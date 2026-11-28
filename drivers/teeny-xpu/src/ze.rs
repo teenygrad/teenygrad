@@ -1,0 +1,285 @@
+/*
+ * Copyright (c) 2026 teenygrad (https://teenygrad.org).
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+//! The few Level Zero calls this backend makes, bound at run time from `libze_loader.so.1`.
+
+use std::ffi::{CStr, CString, c_void};
+use std::sync::OnceLock;
+
+use anyhow::{Context as _, Result, bail};
+
+type Handle = *mut c_void;
+
+const STYPE_CONTEXT_DESC: u32 = 0xd;
+const STYPE_COMMAND_QUEUE_DESC: u32 = 0xe;
+const STYPE_DEVICE_MEM_ALLOC_DESC: u32 = 0x15;
+const STYPE_HOST_MEM_ALLOC_DESC: u32 = 0x16;
+const STYPE_MODULE_DESC: u32 = 0x1b;
+const STYPE_KERNEL_DESC: u32 = 0x1d;
+const MODULE_FORMAT_IL_SPIRV: u32 = 0;
+const QUEUE_MODE_SYNCHRONOUS: u32 = 1;
+
+#[repr(C)]
+struct ContextDesc {
+    stype: u32,
+    p_next: *const c_void,
+    flags: u32,
+}
+#[repr(C)]
+struct QueueDesc {
+    stype: u32,
+    p_next: *const c_void,
+    ordinal: u32,
+    index: u32,
+    flags: u32,
+    mode: u32,
+    priority: u32,
+}
+#[repr(C)]
+struct DeviceAllocDesc {
+    stype: u32,
+    p_next: *const c_void,
+    flags: u32,
+    ordinal: u32,
+}
+#[repr(C)]
+struct HostAllocDesc {
+    stype: u32,
+    p_next: *const c_void,
+    flags: u32,
+}
+#[repr(C)]
+struct ModuleDesc {
+    stype: u32,
+    p_next: *const c_void,
+    format: u32,
+    input_size: usize,
+    input: *const u8,
+    build_flags: *const i8,
+    constants: *const c_void,
+}
+#[repr(C)]
+struct KernelDesc {
+    stype: u32,
+    p_next: *const c_void,
+    flags: u32,
+    name: *const i8,
+}
+#[repr(C)]
+struct GroupCount {
+    x: u32,
+    y: u32,
+    z: u32,
+}
+
+macro_rules! api {
+    ($($name:ident: fn($($arg:ty),*);)*) => {
+        #[allow(non_snake_case)]
+        struct Api { $($name: unsafe extern "C" fn($($arg),*) -> u32,)* _lib: libloading::Library }
+        impl Api {
+            fn load() -> Result<Self> {
+                // Safety: the system Level Zero loader; its initialisers are its own.
+                let lib = unsafe { libloading::Library::new("libze_loader.so.1") }
+                    .context("loading libze_loader.so.1 (Intel's GPU driver stack)")?;
+                // Safety: each symbol is the Level Zero function of that name and signature.
+                unsafe {
+                    Ok(Self {
+                        $($name: *lib.get(concat!(stringify!($name), "\0").as_bytes())
+                            .with_context(|| concat!("resolving ", stringify!($name)))?,)*
+                        _lib: lib,
+                    })
+                }
+            }
+        }
+    };
+}
+
+api! {
+    zeInit: fn(u32);
+    zeDriverGet: fn(*mut u32, *mut Handle);
+    zeDeviceGet: fn(Handle, *mut u32, *mut Handle);
+    zeContextCreate: fn(Handle, *const ContextDesc, *mut Handle);
+    zeCommandListCreateImmediate: fn(Handle, Handle, *const QueueDesc, *mut Handle);
+    zeMemAllocShared: fn(Handle, *const DeviceAllocDesc, *const HostAllocDesc, usize, usize, Handle, *mut *mut c_void);
+    zeMemFree: fn(Handle, *mut c_void);
+    zeModuleCreate: fn(Handle, Handle, *const ModuleDesc, *mut Handle, *mut Handle);
+    zeModuleBuildLogGetString: fn(Handle, *mut usize, *mut i8);
+    zeKernelCreate: fn(Handle, *const KernelDesc, *mut Handle);
+    zeKernelSetGroupSize: fn(Handle, u32, u32, u32);
+    zeKernelSetArgumentValue: fn(Handle, u32, usize, *const c_void);
+    zeCommandListAppendLaunchKernel: fn(Handle, Handle, *const GroupCount, Handle, u32, *const Handle);
+}
+
+fn check(rc: u32, what: &str) -> Result<()> {
+    if rc != 0 {
+        bail!("{what} failed with Level Zero error {rc:#x}");
+    }
+    Ok(())
+}
+
+/// The process's Level Zero GPU: driver, device, a context and an immediate command list.
+pub(crate) struct Gpu {
+    api: Api,
+    context: Handle,
+    device: Handle,
+    list: Handle,
+}
+
+// Safety: Level Zero handles may be used from any thread; launches go through `GPU_LOCK`.
+unsafe impl Send for Gpu {}
+unsafe impl Sync for Gpu {}
+
+/// One launch at a time: arguments are set on the shared kernel object, then appended.
+static GPU_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+impl Gpu {
+    /// The first GPU, opened once per process.
+    pub(crate) fn get() -> Result<&'static Gpu> {
+        static GPU: OnceLock<std::result::Result<Gpu, String>> = OnceLock::new();
+        GPU.get_or_init(|| Gpu::open().map_err(|e| format!("{e:#}")))
+            .as_ref()
+            .map_err(|e| anyhow::anyhow!("{e}"))
+    }
+
+    fn open() -> Result<Gpu> {
+        let api = Api::load()?;
+        // Safety: Level Zero calls with valid out-pointers, as its API documents.
+        unsafe {
+            check((api.zeInit)(1), "zeInit(GPU only)")?;
+            let mut n = 0u32;
+            check((api.zeDriverGet)(&mut n, std::ptr::null_mut()), "zeDriverGet")?;
+            if n == 0 {
+                bail!("no Level Zero GPU driver (is libze-intel-gpu1 installed?)");
+            }
+            let mut drivers = vec![std::ptr::null_mut(); n as usize];
+            check((api.zeDriverGet)(&mut n, drivers.as_mut_ptr()), "zeDriverGet")?;
+            let driver = drivers[0];
+            let mut m = 0u32;
+            check((api.zeDeviceGet)(driver, &mut m, std::ptr::null_mut()), "zeDeviceGet")?;
+            if m == 0 {
+                bail!("the Level Zero driver lists no GPU");
+            }
+            let mut devices = vec![std::ptr::null_mut(); m as usize];
+            check((api.zeDeviceGet)(driver, &mut m, devices.as_mut_ptr()), "zeDeviceGet")?;
+            let device = devices[0];
+            let mut context = std::ptr::null_mut();
+            let desc = ContextDesc { stype: STYPE_CONTEXT_DESC, p_next: std::ptr::null(), flags: 0 };
+            check((api.zeContextCreate)(driver, &desc, &mut context), "zeContextCreate")?;
+            // Synchronous for now: a launch has finished when the append returns, so the
+            // host may read its outputs straight away.
+            let qdesc = QueueDesc {
+                stype: STYPE_COMMAND_QUEUE_DESC,
+                p_next: std::ptr::null(),
+                ordinal: 0,
+                index: 0,
+                flags: 0,
+                mode: QUEUE_MODE_SYNCHRONOUS,
+                priority: 0,
+            };
+            let mut list = std::ptr::null_mut();
+            check((api.zeCommandListCreateImmediate)(context, device, &qdesc, &mut list), "zeCommandListCreateImmediate")?;
+            Ok(Gpu { api, context, device, list })
+        }
+    }
+
+    /// `bytes` of shared memory, zeroed, 64-byte aligned.
+    pub(crate) fn alloc(&self, bytes: usize) -> Result<*mut u8> {
+        let ddesc = DeviceAllocDesc { stype: STYPE_DEVICE_MEM_ALLOC_DESC, p_next: std::ptr::null(), flags: 0, ordinal: 0 };
+        let hdesc = HostAllocDesc { stype: STYPE_HOST_MEM_ALLOC_DESC, p_next: std::ptr::null(), flags: 0 };
+        let mut ptr = std::ptr::null_mut();
+        // Safety: valid descriptors and out-pointer.
+        unsafe {
+            check(
+                (self.api.zeMemAllocShared)(self.context, &ddesc, &hdesc, bytes.max(1), 64, self.device, &mut ptr),
+                "zeMemAllocShared",
+            )?;
+            std::ptr::write_bytes(ptr.cast::<u8>(), 0, bytes);
+        }
+        Ok(ptr.cast())
+    }
+
+    /// Frees memory from [`Self::alloc`].
+    pub(crate) fn free(&self, ptr: *mut u8) {
+        // Safety: `ptr` came from `alloc` on this context.
+        unsafe { (self.api.zeMemFree)(self.context, ptr.cast()) };
+    }
+
+    /// Builds `spirv` and creates its kernel `name`.
+    pub(crate) fn kernel(&self, spirv: &[u8], name: &str, build_flags: &str) -> Result<Kernel> {
+        let flags = CString::new(build_flags)?;
+        let cname = CString::new(name)?;
+        let desc = ModuleDesc {
+            stype: STYPE_MODULE_DESC,
+            p_next: std::ptr::null(),
+            format: MODULE_FORMAT_IL_SPIRV,
+            input_size: spirv.len(),
+            input: spirv.as_ptr(),
+            build_flags: flags.as_ptr(),
+            constants: std::ptr::null(),
+        };
+        let (mut module, mut log) = (std::ptr::null_mut(), std::ptr::null_mut());
+        // Safety: valid descriptors; the log is read back on failure.
+        unsafe {
+            let rc = (self.api.zeModuleCreate)(self.context, self.device, &desc, &mut module, &mut log);
+            if rc != 0 {
+                let mut size = 0usize;
+                (self.api.zeModuleBuildLogGetString)(log, &mut size, std::ptr::null_mut());
+                let mut text = vec![0i8; size.max(1)];
+                (self.api.zeModuleBuildLogGetString)(log, &mut size, text.as_mut_ptr());
+                let text = CStr::from_ptr(text.as_ptr()).to_string_lossy();
+                bail!("building {name} for the GPU failed ({rc:#x}): {text}");
+            }
+            let kdesc = KernelDesc { stype: STYPE_KERNEL_DESC, p_next: std::ptr::null(), flags: 0, name: cname.as_ptr() };
+            let mut kernel = std::ptr::null_mut();
+            check((self.api.zeKernelCreate)(module, &kdesc, &mut kernel), "zeKernelCreate")?;
+            Ok(Kernel { handle: kernel })
+        }
+    }
+
+    /// Launches `kernel` with `args` (each a little-endian value of its own size), then a
+    /// null global-scratch pointer and, when `shared` > 0, that much local memory.
+    pub(crate) fn launch(&self, kernel: &Kernel, group: u32, grid: [u32; 3], args: &[Vec<u8>], shared: usize) -> Result<()> {
+        let _one = GPU_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Safety: argument values outlive the calls that copy them; the kernel is live.
+        unsafe {
+            check((self.api.zeKernelSetGroupSize)(kernel.handle, group, 1, 1), "zeKernelSetGroupSize")?;
+            let mut i = 0u32;
+            for a in args {
+                check((self.api.zeKernelSetArgumentValue)(kernel.handle, i, a.len(), a.as_ptr().cast()), "zeKernelSetArgumentValue")?;
+                i += 1;
+            }
+            let null = 0u64;
+            check((self.api.zeKernelSetArgumentValue)(kernel.handle, i, 8, (&null as *const u64).cast()), "global scratch")?;
+            i += 1;
+            if shared > 0 {
+                check((self.api.zeKernelSetArgumentValue)(kernel.handle, i, shared, std::ptr::null()), "shared memory")?;
+            }
+            let groups = GroupCount { x: grid[0], y: grid[1], z: grid[2] };
+            check(
+                (self.api.zeCommandListAppendLaunchKernel)(self.list, kernel.handle, &groups, std::ptr::null_mut(), 0, std::ptr::null()),
+                "zeCommandListAppendLaunchKernel",
+            )
+        }
+    }
+}
+
+/// A Level Zero kernel object; kept for the life of the process.
+pub(crate) struct Kernel {
+    handle: Handle,
+}
+// Safety: used only under `GPU_LOCK`.
+unsafe impl Send for Kernel {}
+unsafe impl Sync for Kernel {}

@@ -25,10 +25,13 @@ riscv = ["dep:teeny-riscv"]
 qemu = ["riscv", "teeny-riscv/qemu"]
 # x86-64 CPU kernels, run in-process (teeny-x86). Lowest priority after cuda and riscv.
 x86 = ["dep:teeny-x86"]
+# Intel GPUs through Level Zero (teeny-xpu); kernels via Intel's Triton. Lowest priority.
+xpu = ["dep:teeny-xpu"]
 
 [dependencies]
 teeny-core.workspace = true
 teeny-cuda = { workspace = true, optional = true }
 teeny-riscv = { workspace = true, optional = true }
 teeny-x86 = { workspace = true, optional = true }
+teeny-xpu = { workspace = true, optional = true }
 anyhow.workspace = true

@@ -1036,7 +1036,7 @@ fn profile_add(name: &str, elapsed: std::time::Duration) {
     /// returns the outputs of the nodes in `outputs`, in that order.
     ///
     /// A [`Feed::Borrow`] input is read by the kernels where it is, for this run only,
-    /// when the backend's kernels can read host memory ([`teeny_runtime::HOST_MEMORY`]);
+    /// when the backend's kernels can read host memory ([`teeny_runtime::KERNELS_READ_HOST_MEMORY`]);
     /// elsewhere it is copied like a [`Feed::Copy`].
     pub fn run_feeds(
         &mut self,
@@ -1053,7 +1053,7 @@ fn profile_add(name: &str, elapsed: std::time::Duration) {
                     .get(input_cursor)
                     .ok_or_else(|| anyhow!("too few inputs: needed >{input_cursor}"))?;
                 match *feed {
-                    Feed::Borrow(data) if teeny_runtime::HOST_MEMORY => {
+                    Feed::Borrow(data) if teeny_runtime::KERNELS_READ_HOST_MEMORY => {
                         let words: usize = self.nodes[idx].output_shape.iter().product();
                         ensure!(
                             data.len() == words,

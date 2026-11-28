@@ -53,6 +53,8 @@ riscv = ["teeny-test?/riscv", "teeny-kernels?/riscv"]
 qemu = ["riscv", "teeny-test?/qemu", "teeny-kernels?/qemu"]
 # x86-64 CPU, natively (teeny-x86): `--no-default-features --features inkling2,x86`.
 x86 = ["teeny-test?/x86", "teeny-kernels?/x86"]
+# Intel GPU through Level Zero (teeny-xpu): `--no-default-features --features inkling2,xpu`.
+xpu = ["teeny-test?/xpu", "teeny-kernels?/xpu"]
 
 [dependencies]
 futures = { workspace = true }

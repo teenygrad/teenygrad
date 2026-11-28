@@ -33,8 +33,8 @@
 //! elsewhere it runs them under `qemu-riscv64` with this crate's `qemu` feature, and panics
 //! without it.
 
-#[cfg(not(any(feature = "cuda", feature = "riscv", feature = "x86")))]
-compile_error!("teeny-runtime needs at least one of the `cuda`, `riscv` or `x86` features enabled");
+#[cfg(not(any(feature = "cuda", feature = "riscv", feature = "x86", feature = "xpu")))]
+compile_error!("teeny-runtime needs at least one of the `cuda`, `riscv`, `x86` or `xpu` features enabled");
 
 #[cfg(feature = "cuda")]
 mod backend {
@@ -345,12 +345,96 @@ mod backend {
     }
 }
 
+#[cfg(all(feature = "xpu", not(feature = "cuda"), not(feature = "riscv"), not(feature = "x86")))]
+mod backend {
+    use teeny_core::device::program::Kernel;
+
+    /// The compiled-in backend's [`teeny_core::device::context::Context`] type.
+    pub type Context<'a> = teeny_xpu::device::Xpu<'a>;
+    /// The compiled-in backend's [`teeny_core::device::Device`] type.
+    pub type Device<'a> = teeny_xpu::device::XpuDevice<'a>;
+    /// The compiled-in backend's [`teeny_core::device::buffer::Buffer`] type.
+    pub type Buffer<'a, N> = teeny_xpu::device::XpuBuffer<'a, N>;
+
+    /// A buffer's storage as host memory: XPU buffers are Level Zero shared memory, which
+    /// the host reads and writes directly (launches are synchronous).
+    pub fn host_slice<'b, N: teeny_core::dtype::Num>(buf: &'b mut Buffer<'_, N>) -> Option<&'b mut [N]> {
+        // Safety: the buffer owns `count()` contiguous elements at this pointer, and the
+        // exclusive borrow of `buf` keeps anything else from touching them.
+        Some(unsafe { std::slice::from_raw_parts_mut(buf.as_device_ptr(), buf.count()) })
+    }
+    /// The compiled-in backend's [`teeny_core::device::LaunchConfig`] type.
+    pub type LaunchConfig = teeny_xpu::device::XpuLaunchConfig;
+    /// The compiled-in backend's [`teeny_core::compiler::Target`] type.
+    pub type Target = teeny_xpu::compiler::Target;
+    /// The compiled-in backend's [`teeny_core::device::program::Program`] type.
+    pub type Program<'a, K> = teeny_xpu::device::XpuProgram<'a, K>;
+
+    /// Compiles `kernel` for the GPU (see `teeny_xpu::compiler::compile_kernel`).
+    pub use teeny_xpu::compiler::compile_kernel;
+
+    pub(crate) fn context<'a>() -> anyhow::Result<Context<'a>> {
+        Context::try_new()
+    }
+
+    /// The one target: kernels reach TTIR through teenyc's x86 path, pinned to x86-64-v3.
+    pub fn default_target(_device: &Device<'_>) -> anyhow::Result<Target> {
+        Ok(teeny_xpu::compiler::target())
+    }
+
+    /// The same, for compile-only checks.
+    pub fn reference_target() -> Target {
+        teeny_xpu::compiler::target()
+    }
+
+    /// This backend's name, for snapshot/fixture names that vary by compiled target.
+    pub const BACKEND_NAME: &str = "xpu";
+
+    /// Buffers are shared memory the host reads directly.
+    pub const HOST_MEMORY: bool = true;
+
+    /// Opens a [`compile_kernel`]-produced program directory; built for the GPU at first launch.
+    pub fn load_program<K: Kernel>(path: &str) -> anyhow::Result<Program<'static, K>> {
+        Program::<K>::try_new(path)
+    }
+
+    /// One program id per element.
+    pub fn launch_config<K: Kernel>(n_elements: usize, _program: &Program<'_, K>) -> LaunchConfig {
+        LaunchConfig::new([n_elements as u32, 1, 1])
+    }
+
+    /// `grid_x` program ids along x.
+    pub fn launch_config_with_grid<K: Kernel>(grid_x: usize, _program: &Program<'_, K>) -> LaunchConfig {
+        LaunchConfig::new([grid_x as u32, 1, 1])
+    }
+
+    /// `grid` program ids, along all three axes.
+    pub fn launch_config_grid<K: Kernel>(grid: [u32; 3], _program: &Program<'_, K>) -> LaunchConfig {
+        LaunchConfig::new(grid)
+    }
+
+    /// `grid` program ids; `block` and `cluster` only mean something to the CUDA backend.
+    pub fn launch_config_custom(grid: [u32; 3], _block: [u32; 3], _cluster: [u32; 3]) -> LaunchConfig {
+        LaunchConfig::new(grid)
+    }
+}
+
 pub use backend::{
     BACKEND_NAME, Buffer, Context, Device, HOST_MEMORY, LaunchConfig, Program, Target,
     compile_kernel,
     default_target, host_slice, launch_config, launch_config_custom, launch_config_grid,
     launch_config_with_grid, load_program, reference_target,
 };
+
+/// Whether kernels can read any host memory, so an input can be passed by pointer where it
+/// lies instead of copied into a device buffer. True where buffers are host memory, except
+/// on the Intel GPU: its kernels read Level Zero shared allocations, not ordinary process
+/// memory.
+#[cfg(all(feature = "xpu", not(feature = "cuda"), not(feature = "riscv"), not(feature = "x86")))]
+pub const KERNELS_READ_HOST_MEMORY: bool = false;
+/// See the xpu definition.
+#[cfg(not(all(feature = "xpu", not(feature = "cuda"), not(feature = "riscv"), not(feature = "x86"))))]
+pub const KERNELS_READ_HOST_MEMORY: bool = HOST_MEMORY;
 
 /// Opens the compiled-in backend's [`Context`], and opens its first listed device.
 pub fn open<'a>() -> anyhow::Result<Device<'a>> {

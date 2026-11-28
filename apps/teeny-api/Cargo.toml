@@ -32,6 +32,7 @@ cuda = ["teeny-llm?/cuda"]
 riscv = ["teeny-llm?/riscv"]
 qemu = ["teeny-llm?/qemu"]
 x86 = ["teeny-llm?/x86"]
+xpu = ["teeny-llm?/xpu"]
 
 [dependencies]
 teeny-llm = { workspace = true, optional = true }

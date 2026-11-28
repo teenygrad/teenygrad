@@ -20,7 +20,7 @@
 
 #![cfg(all(
     feature = "inkling2",
-    any(feature = "cuda", feature = "qemu", feature = "riscv", feature = "x86")
+    any(feature = "cuda", feature = "qemu", feature = "riscv", feature = "x86", feature = "xpu")
 ))]
 use std::cell::RefCell;
 use std::rc::Rc;
