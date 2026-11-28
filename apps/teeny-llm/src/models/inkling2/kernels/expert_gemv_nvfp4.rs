@@ -553,7 +553,14 @@ pub fn vnni_interleave(words: &[f32], experts: usize, n: usize, k: usize) -> Vec
 /// Both are exact and give identical output. On a Core Ultra X9 388H the VNNI one is
 /// about 13% faster reading a prompt and 5% faster generating. On an x86 CPU
 /// without VNNI the dot falls back to generic vector code, still exact.
+///
+/// On an Intel GPU the layout suits teeny-xpu's SYCL kernel too, whose lanes then read a
+/// word each rather than a byte; there it follows the SYCL switch.
 pub fn vnni_experts() -> bool {
+    if cfg!(all(feature = "xpu", not(feature = "x86"))) {
+        return crate::kernels::linear::xpu_sycl_linears()
+            && std::env::var("INKLING2_VNNI_EXPERTS").map_or(true, |v| v != "0");
+    }
     cfg!(feature = "x86") && std::env::var("INKLING2_VNNI_EXPERTS").map_or(true, |v| v != "0")
 }
 
@@ -947,7 +954,8 @@ impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for ExpertGemvNvfp4Runtime
         if std::env::var("INKLING2_XPU_SYCL").is_ok_and(|v| v == "0") {
             return None;
         }
-        match teeny_xpu::native::kernel("expert_gemv_nvfp4") {
+        let name = if vnni_experts() { "expert_gemv_nvfp4_vnni" } else { "expert_gemv_nvfp4" };
+        match teeny_xpu::native::kernel(name) {
             Ok(dir) => Some(dir),
             Err(e) => {
                 eprintln!("expert_gemv_nvfp4: SYCL kernel unavailable, using Triton's: {e:#}");
