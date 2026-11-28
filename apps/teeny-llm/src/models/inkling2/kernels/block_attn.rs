@@ -273,6 +273,12 @@ impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for BlockAttnRuntimeOp<D> 
 
     /// With [`BlockAttnOp::norm_inputs`], teeny-xpu's SYCL `block_attn_norm`, which
     /// normalises the inputs itself; the graph then has no norm ops to do it.
+    /// The SYCL kernel writes every output element, so the buffer needs no zeroing.
+    #[cfg(all(feature = "xpu", not(feature = "x86")))]
+    fn writes_whole_output(&self) -> bool {
+        self.native_library().is_some()
+    }
+
     #[cfg(all(feature = "xpu", not(feature = "x86")))]
     fn native_library(&self) -> Option<std::path::PathBuf> {
         if !self.norm_inputs {

@@ -165,6 +165,12 @@ pub struct MessageMixRuntimeOp<D: FloatBytes + Send + Sync + 'static> {
 }
 
 impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for MessageMixRuntimeOp<D> {
+    /// Every output element is stored: the grid covers the output and each program
+    /// writes its whole masked range, so the buffer needs no zeroing first.
+    fn writes_whole_output(&self) -> bool {
+        true
+    }
+
     fn n_activation_inputs(&self) -> usize {
         4
     }

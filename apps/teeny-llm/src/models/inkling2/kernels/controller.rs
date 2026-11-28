@@ -484,6 +484,12 @@ impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for ControllerDownRuntimeO
 
     /// On an Intel GPU, teeny-xpu's SYCL kernel `controller_down`: the same parameters and grid.
     /// `INKLING2_XPU_SYCL=0` keeps Triton's.
+    /// The SYCL kernel writes every output element, so the buffer needs no zeroing.
+    #[cfg(all(feature = "xpu", not(feature = "x86")))]
+    fn writes_whole_output(&self) -> bool {
+        self.native_library().is_some()
+    }
+
     #[cfg(all(feature = "xpu", not(feature = "x86")))]
     fn native_library(&self) -> Option<std::path::PathBuf> {
         if !crate::kernels::linear::xpu_sycl_linears() {
@@ -561,6 +567,12 @@ pub struct ControllerApplyRuntimeOp<D: FloatBytes + Send + Sync + 'static> {
 }
 
 impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for ControllerApplyRuntimeOp<D> {
+    /// Every output element is stored: the grid covers the output and each program
+    /// writes its whole masked range, so the buffer needs no zeroing first.
+    fn writes_whole_output(&self) -> bool {
+        true
+    }
+
     fn n_activation_inputs(&self) -> usize {
         3
     }

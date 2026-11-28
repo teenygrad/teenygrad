@@ -290,7 +290,7 @@ impl<'a> BufferPool<'a> {
     /// of its output would otherwise read the last tensor that lived here, which is a
     /// bug that would appear only once buffers start being shared. Only the words the
     /// node will use are zeroed, for the same reason the rest is never read.
-    fn acquire(&mut self, device: &Device<'a>, words: usize) -> Result<(Buffer<'a, f32>, usize)> {
+    fn acquire(&mut self, device: &Device<'a>, words: usize, zero: bool) -> Result<(Buffer<'a, f32>, usize)> {
         self.acquired += 1;
         let words = words.max(1);
         // The smallest free capacity that fits, but not one so much larger that holding
@@ -308,7 +308,9 @@ impl<'a> BufferPool<'a> {
             self.reused += 1;
             self.live_words += capacity;
             self.peak_words = self.peak_words.max(self.live_words);
-            teeny_runtime::zero_fill(&mut buf, self.zeros(words))?;
+            if zero {
+                teeny_runtime::zero_fill(&mut buf, self.zeros(words))?;
+            }
             return Ok((buf, capacity));
         }
         self.allocated_words += words;
@@ -415,6 +417,9 @@ struct NodeOp<'a> {
     params: Vec<Buffer<'a, f32>>,
     param_shapes: Vec<Vec<usize>>,
     padded: Option<Padded<'a>>,
+    /// Whether the output buffer must be zeroed before the kernel runs
+    /// (`!RuntimeOp::writes_whole_output`).
+    zero_output: bool,
 }
 
 /// A lowered graph compiled for, and loaded onto, the [`teeny_runtime`] backend, with every
@@ -606,6 +611,7 @@ impl<'a> RuntimeModel<'a> {
             shapes[idx] = output_shape.clone();
             nodes[idx] = Some(Node {
                 op: Some(NodeOp {
+                    zero_output: padded.is_some() || !runtime_op.writes_whole_output(),
                     program,
                     runtime_op,
                     params,
@@ -1161,7 +1167,8 @@ fn profile_add(name: &str, elapsed: std::time::Duration) {
             let started = Instant::now();
             if self.nodes[idx].op.is_some() {
                 let words = self.nodes[idx].words;
-                let (buffer, capacity) = pool.acquire(device, words)?;
+                let zero = self.nodes[idx].op.as_ref().is_none_or(|op| op.zero_output);
+                let (buffer, capacity) = pool.acquire(device, words, zero)?;
                 self.nodes[idx].output = Some(buffer);
                 self.nodes[idx].capacity = capacity;
             }

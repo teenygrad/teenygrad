@@ -2206,6 +2206,12 @@ impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for LinearLanesI8RuntimeOp
 
     /// On an Intel GPU, teeny-xpu's SYCL int8 linear: the same parameters and grid, on
     /// weights the loader relays to [`vnni_lanes_i8`]'s layout.
+    /// The SYCL kernel writes every output element, so the buffer needs no zeroing.
+    #[cfg(all(feature = "xpu", not(feature = "x86")))]
+    fn writes_whole_output(&self) -> bool {
+        self.native_library().is_some()
+    }
+
     #[cfg(all(feature = "xpu", not(feature = "x86")))]
     fn native_library(&self) -> Option<std::path::PathBuf> {
         if !xpu_sycl_linears() || !self.k.is_multiple_of(16) {

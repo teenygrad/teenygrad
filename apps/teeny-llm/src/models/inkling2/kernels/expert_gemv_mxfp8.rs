@@ -310,4 +310,26 @@ impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for ExpertGemvMxfp8Runtime
     fn grid(&self, output_shape: &[usize]) -> [u32; 3] {
         [(self.n / ROWS) as u32, output_shape[0] as u32, 1]
     }
+
+    /// On an Intel GPU, teeny-xpu's SYCL kernel `expert_gemv_mxfp8`: the same
+    /// parameters and grid. `INKLING2_XPU_SYCL=0` keeps Triton's.
+    /// The SYCL kernel writes every output element, so the buffer needs no zeroing.
+    #[cfg(all(feature = "xpu", not(feature = "x86")))]
+    fn writes_whole_output(&self) -> bool {
+        self.native_library().is_some()
+    }
+
+    #[cfg(all(feature = "xpu", not(feature = "x86")))]
+    fn native_library(&self) -> Option<std::path::PathBuf> {
+        if !crate::kernels::linear::xpu_sycl_linears() {
+            return None;
+        }
+        match teeny_xpu::native::kernel("expert_gemv_mxfp8") {
+            Ok(dir) => Some(dir),
+            Err(e) => {
+                eprintln!("expert_gemv_mxfp8: SYCL kernel unavailable, using Triton's: {e:#}");
+                None
+            }
+        }
+    }
 }

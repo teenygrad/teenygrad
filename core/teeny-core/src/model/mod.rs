@@ -163,6 +163,13 @@ pub trait RuntimeOp: Send + Sync {
         None
     }
 
+    /// Whether the kernel writes every element of its output, so the executor need not
+    /// zero the buffer first. `false` (the default) zeroes it, which kernels that
+    /// accumulate into their output or leave padding untouched rely on.
+    fn writes_whole_output(&self) -> bool {
+        false
+    }
+
     /// Number of sequential kernel launches this op requires.
     ///
     /// Ops like channel-cat scatter N input chunks into one output buffer and

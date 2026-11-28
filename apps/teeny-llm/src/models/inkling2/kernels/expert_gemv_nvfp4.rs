@@ -751,6 +751,12 @@ pub struct QuantRowsQ8RuntimeOp<D: FloatBytes + Send + Sync + 'static> {
 }
 
 impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for QuantRowsQ8RuntimeOp<D> {
+    /// Every output element is stored: the grid covers the output and each program
+    /// writes its whole masked range, so the buffer needs no zeroing first.
+    fn writes_whole_output(&self) -> bool {
+        true
+    }
+
     fn n_activation_inputs(&self) -> usize {
         1
     }
@@ -949,6 +955,12 @@ impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for ExpertGemvNvfp4Runtime
     /// On an Intel GPU, the hand-written SYCL kernel (teeny-xpu's
     /// `sycl/expert_gemv_nvfp4.cpp`): the same parameters, grid and arithmetic.
     /// `INKLING2_XPU_SYCL=0` keeps the Triton kernel.
+    /// The SYCL kernel writes every output element, so the buffer needs no zeroing.
+    #[cfg(all(feature = "xpu", not(feature = "x86")))]
+    fn writes_whole_output(&self) -> bool {
+        self.native_library().is_some()
+    }
+
     #[cfg(all(feature = "xpu", not(feature = "x86")))]
     fn native_library(&self) -> Option<std::path::PathBuf> {
         if std::env::var("INKLING2_XPU_SYCL").is_ok_and(|v| v == "0") {
