@@ -29,3 +29,7 @@ teeny-kernels = { path = "../../kernels/teeny-kernels", default-features = false
 dotenv.workspace = true
 teeny-macros.workspace = true
 teeny-triton.workspace = true
+
+# The ELF kernel loader's math imports: musl's routines, as glibc's give.
+[target.'cfg(windows)'.dependencies]
+libm = "0.2.16"

@@ -60,35 +60,37 @@ unsafe extern "system" {
 }
 
 // The C math functions a kernel may import, with the SysV convention it calls them in.
+// From the `libm` crate (musl's routines, which glibc shares for these): mingw's own are
+// slower, and these keep results the same as on Linux.
 extern "sysv64" fn expf(x: f32) -> f32 {
-    x.exp()
+    libm::expf(x)
 }
 extern "sysv64" fn exp2f(x: f32) -> f32 {
-    x.exp2()
+    libm::exp2f(x)
 }
 extern "sysv64" fn logf(x: f32) -> f32 {
-    x.ln()
+    libm::logf(x)
 }
 extern "sysv64" fn log2f(x: f32) -> f32 {
-    x.log2()
+    libm::log2f(x)
 }
 extern "sysv64" fn tanhf(x: f32) -> f32 {
-    x.tanh()
+    libm::tanhf(x)
 }
 extern "sysv64" fn sinf(x: f32) -> f32 {
-    x.sin()
+    libm::sinf(x)
 }
 extern "sysv64" fn cosf(x: f32) -> f32 {
-    x.cos()
+    libm::cosf(x)
 }
 extern "sysv64" fn sqrtf(x: f32) -> f32 {
-    x.sqrt()
+    libm::sqrtf(x)
 }
 extern "sysv64" fn powf(x: f32, y: f32) -> f32 {
-    x.powf(y)
+    libm::powf(x, y)
 }
 extern "sysv64" fn fmaf(x: f32, y: f32, z: f32) -> f32 {
-    x.mul_add(y, z)
+    libm::fmaf(x, y, z)
 }
 
 fn import(name: &str) -> Option<u64> {
