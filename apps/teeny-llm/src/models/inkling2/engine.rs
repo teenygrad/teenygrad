@@ -391,6 +391,9 @@ pub struct Engine<'d> {
 /// The most block states a token carries in [`Resident`]: far above Inkling-2-Mini's.
 const MAX_BLOCKS: usize = 64;
 
+/// Rows a convolution window can slide before it is moved back to the start.
+const CONV_SLACK: usize = 4 * MAX_TOKENS;
+
 /// The sequence state kept in device memory, so a step's 48 layer executions hand it
 /// on without the host reading or writing it: each layer reads the previous one's
 /// output where it lies, and the KV appends, the convolution rolls and the block
@@ -401,10 +404,14 @@ const MAX_BLOCKS: usize = 64;
 struct Resident<'d> {
     k: Vec<runtime::Buffer<'d, f32>>,
     v: Vec<runtime::Buffer<'d, f32>>,
-    /// Two buffers per convolution window, `cur` the live one: a roll writes the
-    /// other and flips, so no copy reads what it writes.
-    conv: Vec<[[runtime::Buffer<'d, f32>; 2]; 4]>,
-    cur: Vec<[usize; 4]>,
+    /// Each convolution window slides forward through a buffer of
+    /// [`CONV_SLACK`] more rows than it holds: the window is the `keep` words at
+    /// `pos`, and an update appends after it and moves `pos` on, one copy.
+    conv: Vec<[runtime::Buffer<'d, f32>; 4]>,
+    pos: Vec<[usize; 4]>,
+    /// Each window's length and row width, in words.
+    keep: [usize; 4],
+    width: [usize; 4],
     /// This step's block states, block `s` at `s * t * hidden`: for one token, already
     /// the `[n, hidden]` layout the graphs read.
     blocks: runtime::Buffer<'d, f32>,
@@ -412,8 +419,6 @@ struct Resident<'d> {
     /// Interleaved block stacks, built when a step has more than one token.
     stack: runtime::Buffer<'d, f32>,
     stack2: runtime::Buffer<'d, f32>,
-    x: runtime::Buffer<'d, f32>,
-    layer_input: runtime::Buffer<'d, f32>,
     saved_x: runtime::Buffer<'d, f32>,
     /// Zeros enough for any feed, and ones for `msg_scale`.
     zeros: runtime::Buffer<'d, f32>,
@@ -444,25 +449,28 @@ impl<'d> Resident<'d> {
             use teeny_core::device::buffer::Buffer as _;
             ones.to_device(&vec![1.0f32; MAX_TOKENS * hid])?;
         }
+        let kv = cfg.num_key_value_heads * cfg.head_dim;
+        let width = [kv, kv, hid, hid];
+        let keep = [0, 1, 2, 3].map(|w| host.conv.first().map_or(0, |c| c[w].len()));
         let mut conv = Vec::new();
-        for slot in &host.conv {
+        for _ in &host.conv {
             let mut w = Vec::new();
-            for which in slot {
-                w.push([alloc(which.len())?, alloc(which.len())?]);
+            for which in 0..4 {
+                w.push(alloc(keep[which] + CONV_SLACK * width[which])?);
             }
             conv.push(w.try_into().map_err(|_| anyhow::anyhow!("four windows"))?);
         }
         Ok(Self {
             k: host.k.iter().map(|c| alloc(c.len())).collect::<anyhow::Result<_>>()?,
             v: host.v.iter().map(|c| alloc(c.len())).collect::<anyhow::Result<_>>()?,
-            cur: vec![[0; 4]; host.conv.len()],
+            pos: vec![[0; 4]; host.conv.len()],
             conv,
+            keep,
+            width,
             blocks: alloc(big)?,
             n_blocks: 0,
             stack: alloc(big)?,
             stack2: alloc(big)?,
-            x: alloc(MAX_TOKENS * hid)?,
-            layer_input: alloc(MAX_TOKENS * hid)?,
             saved_x: alloc(MAX_TOKENS * hid)?,
             zeros: alloc(big)?,
             ones,
@@ -470,23 +478,37 @@ impl<'d> Resident<'d> {
     }
 
     fn window(&self, slot: usize, which: usize) -> &runtime::Buffer<'d, f32> {
-        &self.conv[slot][which][self.cur[slot][which]]
+        &self.conv[slot][which]
+    }
+
+    /// Where window `which` of `slot` starts.
+    fn window_ptr(&self, slot: usize, which: usize) -> *mut f32 {
+        // Safety: `pos` stays within the buffer (see `roll_conv`).
+        unsafe { dptr(&self.conv[slot][which]).add(self.pos[slot][which]) }
     }
 
     /// [`State::roll_conv`] on the device: the window becomes its last `keep` words of
     /// (window ++ `x`).
-    fn roll_conv(&mut self, slot: usize, which: usize, x: *const f32, len: usize, keep: usize) -> anyhow::Result<()> {
-        let from = self.cur[slot][which];
-        let (old, new) = (dptr(&self.conv[slot][which][from]), dptr(&self.conv[slot][which][1 - from]));
+    fn roll_conv(&mut self, slot: usize, which: usize, x: *const f32, len: usize) -> anyhow::Result<()> {
+        let keep = self.keep[which];
+        let room = keep + CONV_SLACK * self.width[which];
+        let base = dptr(&self.conv[slot][which]);
+        let mut pos = self.pos[slot][which];
         if len >= keep {
-            // Safety: `x` holds `len` words.
-            copy(new, unsafe { x.add(len - keep) }, keep)?;
-        } else {
-            // Safety: the window holds `keep` words.
-            copy(new, unsafe { old.add(len) }, keep - len)?;
-            copy(unsafe { new.add(keep - len) }, x, len)?;
+            // Safety: `x` holds `len` words; the window fits at the start.
+            copy(base, unsafe { x.add(len - keep) }, keep)?;
+            self.pos[slot][which] = 0;
+            return Ok(());
         }
-        self.cur[slot][which] = 1 - from;
+        if pos + keep + len > room {
+            // Back to the start; `pos` is past `keep`, so the ranges do not overlap.
+            anyhow::ensure!(pos >= keep, "convolution window slack too small");
+            copy(base, unsafe { base.add(pos) }, keep)?;
+            pos = 0;
+        }
+        // Safety: inside the buffer, checked above.
+        copy(unsafe { base.add(pos + keep) }, x, len)?;
+        self.pos[slot][which] = pos + len;
         Ok(())
     }
 
@@ -924,7 +946,7 @@ impl<'d> Engine<'d> {
             for which in 0..4 {
                 let w = &mut self.state.conv[slot][which];
                 let len = w.len();
-                w.copy_from_slice(&runtime::read_words(dptr(dev.window(slot, which)), len)?);
+                w.copy_from_slice(&runtime::read_words(dev.window_ptr(slot, which), len)?);
             }
         }
         self.host_stale = false;
@@ -940,8 +962,8 @@ impl<'d> Engine<'d> {
             self.resident.k[slot].to_device(&self.state.k[slot][..rows])?;
             self.resident.v[slot].to_device(&self.state.v[slot][..rows])?;
             for which in 0..4 {
-                let c = self.resident.cur[slot][which];
-                self.resident.conv[slot][which][c].to_device(&self.state.conv[slot][which])?;
+                self.resident.pos[slot][which] = 0;
+                self.resident.conv[slot][which].to_device(&self.state.conv[slot][which])?;
             }
         }
         self.host_stale = false;
@@ -957,6 +979,7 @@ impl<'d> Engine<'d> {
         all_rows: bool,
     ) -> anyhow::Result<Vec<Vec<f32>>> {
         let t = tokens.len();
+        let started = std::time::Instant::now();
         let hid = self.cfg.hidden_size;
         let kv = self.cfg.num_key_value_heads * self.cfg.head_dim;
         let keep_kv = (self.cfg.sconv_kernel_size - 1) * kv;
@@ -969,8 +992,9 @@ impl<'d> Engine<'d> {
         let ids: Vec<f32> = tokens.iter().map(|&id| id as f32).collect();
         let (x0, n0) = self.embed.run_device(device, &[Feed::Copy(&ids)])?.remove(0);
         anyhow::ensure!(n0 == th, "embed gave {n0} values, not {th}");
-        copy(dptr(&self.resident.x), x0, th)?;
-        let x = dptr(&self.resident.x) as *const f32;
+        let mut x = x0;
+        // The input of the layer last run, which a boundary pushes.
+        let mut layer_input = x;
         let core_start = self.cfg.loop_config.core_start;
         let core_end = self.cfg.loop_config.core_end;
         let mut messages: Vec<(*const f32, usize)> = Vec::new();
@@ -983,7 +1007,7 @@ impl<'d> Engine<'d> {
                     saved_n = Some(self.resident.n_blocks);
                 }
                 Action::RestoreCore => {
-                    copy(dptr(&self.resident.x), dptr(&self.resident.saved_x), th)?;
+                    x = dptr(&self.resident.saved_x);
                     self.resident.n_blocks = saved_n.expect("the core was saved before a later pass");
                 }
                 Action::Messages(_) => {
@@ -999,12 +1023,12 @@ impl<'d> Engine<'d> {
                 Action::PushBlock(_) => {
                     let n = self.resident.n_blocks;
                     anyhow::ensure!(n < MAX_BLOCKS, "more than {MAX_BLOCKS} block states");
-                    copy(self.resident.block(n, t, hid), dptr(&self.resident.layer_input), th)?;
+                    copy(self.resident.block(n, t, hid), layer_input, th)?;
                     self.resident.n_blocks = n + 1;
                 }
                 Action::Run(step) => {
                     let r = &self.resident;
-                    copy(dptr(&r.layer_input), x, th)?;
+                    layer_input = x;
                     let slot = step.cache;
                     let n = r.n_blocks;
                     let block_in = r.interleaved(&r.stack, 0, n, t, hid)?;
@@ -1034,10 +1058,10 @@ impl<'d> Engine<'d> {
                         Feed::Device(x, th),
                         block_in,
                         mlp_in,
-                        Feed::Device(dptr(r.window(slot, 0)), keep_kv),
-                        Feed::Device(dptr(r.window(slot, 1)), keep_kv),
-                        Feed::Device(dptr(r.window(slot, 2)), keep_hid),
-                        Feed::Device(dptr(r.window(slot, 3)), keep_hid),
+                        Feed::Device(r.window_ptr(slot, 0), keep_kv),
+                        Feed::Device(r.window_ptr(slot, 1), keep_kv),
+                        Feed::Device(r.window_ptr(slot, 2), keep_hid),
+                        Feed::Device(r.window_ptr(slot, 3), keep_hid),
                         Feed::Device(dptr(&r.k[slot]), cap),
                         Feed::Device(dptr(&r.v[slot]), cap),
                     ];
@@ -1060,11 +1084,12 @@ impl<'d> Engine<'d> {
                     copy(unsafe { dptr(&self.resident.k[slot]).add(at) }, out[1].0, out[1].1)?;
                     copy(unsafe { dptr(&self.resident.v[slot]).add(at) }, out[2].0, out[2].1)?;
                     for which in 0..4 {
-                        let keep = if which < 2 { keep_kv } else { keep_hid };
                         let (p, len) = out[3 + which];
-                        self.resident.roll_conv(slot, which, p, len, keep)?;
+                        self.resident.roll_conv(slot, which, p, len)?;
                     }
-                    copy(dptr(&self.resident.x), out[0].0, th)?;
+                    // The output is read where it lies: it stays put until this layer
+                    // runs again, on the next pass, after everything that reads it.
+                    x = out[0].0;
                 }
             }
         }
@@ -1081,6 +1106,7 @@ impl<'d> Engine<'d> {
             let vocab = logits.len() / t;
             return Ok(logits.chunks(vocab).map(<[f32]>::to_vec).collect());
         }
+        let queued = started.elapsed();
         self.head.set_rows(1)?;
         // Only the last token's: each block's last row, gathered.
         let base = dptr(&r.stack);
@@ -1093,7 +1119,17 @@ impl<'d> Engine<'d> {
             // Safety: the last row of `x`.
             Feed::Device(unsafe { x.add((t - 1) * hid) }, hid),
         ];
-        Ok(vec![self.head.model.run_feeds(device, &feeds, &self.head.outs)?.remove(0)])
+        let logits = self.head.model.run_feeds(device, &feeds, &self.head.outs)?.remove(0);
+        // INKLING2_STEP_TIMING: how long the host took to queue the step, against the
+        // whole step (queueing plus waiting for the GPU to finish).
+        if std::env::var_os("INKLING2_STEP_TIMING").is_some() {
+            eprintln!(
+                "step: queued in {:.1} ms, done in {:.1} ms",
+                queued.as_secs_f64() * 1e3,
+                started.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        Ok(vec![logits])
     }
 
     fn step_rows_host(
