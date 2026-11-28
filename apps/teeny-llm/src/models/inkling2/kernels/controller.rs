@@ -481,6 +481,22 @@ impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for ControllerDownRuntimeO
     fn grid(&self, output_shape: &[usize]) -> [u32; 3] {
         [(self.rank / 4) as u32, output_shape[0] as u32, 1]
     }
+
+    /// On an Intel GPU, teeny-xpu's SYCL kernel `controller_down`: the same parameters and grid.
+    /// `INKLING2_XPU_SYCL=0` keeps Triton's.
+    #[cfg(all(feature = "xpu", not(feature = "x86")))]
+    fn native_library(&self) -> Option<std::path::PathBuf> {
+        if !crate::kernels::linear::xpu_sycl_linears() {
+            return None;
+        }
+        match teeny_xpu::native::kernel("controller_down") {
+            Ok(dir) => Some(dir),
+            Err(e) => {
+                eprintln!("{}: SYCL kernel unavailable, using Triton's: {e:#}", "controller_down");
+                None
+            }
+        }
+    }
 }
 
 /// `(1 - tanh(forget(g))) * hidden + tanh(gain(g)) * message`: inputs `hidden`,
