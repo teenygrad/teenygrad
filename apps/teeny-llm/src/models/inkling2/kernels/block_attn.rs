@@ -155,8 +155,17 @@ pub struct BlockAttnOp<D: FloatBytes + Send + Sync + 'static> {
     pub queries: usize,
     /// Which of them this op uses.
     pub query_index: usize,
+    /// Whether the kernel normalises `states` and `partial` itself (see [`fused_norm`]).
+    pub norm_inputs: bool,
     block: i32,
     _phantom: PhantomData<D>,
+}
+
+/// Whether [`BlockAttnOp`]s normalise their own inputs, so the graph records no
+/// [`super::norm::UnweightedRmsNormOp`] before them: on an Intel GPU with the SYCL
+/// kernels on (teeny-xpu's `block_attn_norm`), one launch instead of three.
+pub fn fused_norm() -> bool {
+    cfg!(all(feature = "xpu", not(feature = "x86"))) && crate::kernels::linear::xpu_sycl_linears()
 }
 
 impl<D: FloatBytes + Send + Sync + 'static> BlockAttnOp<D> {
@@ -173,6 +182,7 @@ impl<D: FloatBytes + Send + Sync + 'static> BlockAttnOp<D> {
             hidden,
             queries,
             query_index,
+            norm_inputs: false,
             block: hidden.next_power_of_two() as i32,
             _phantom: PhantomData,
         }
@@ -209,6 +219,7 @@ impl<D: FloatBytes + Send + Sync + 'static> CustomOp for BlockAttnOp<D> {
                 hidden: self.hidden,
                 queries: self.queries,
                 query_index: self.query_index,
+                norm_inputs: self.norm_inputs,
                 _phantom: PhantomData,
             }),
         ))
@@ -221,6 +232,7 @@ pub struct BlockAttnRuntimeOp<D: FloatBytes + Send + Sync + 'static> {
     hidden: usize,
     queries: usize,
     query_index: usize,
+    norm_inputs: bool,
     _phantom: PhantomData<D>,
 }
 
@@ -257,5 +269,16 @@ impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for BlockAttnRuntimeOp<D> 
     }
     fn grid(&self, output_shape: &[usize]) -> [u32; 3] {
         [output_shape[0] as u32, 1, 1]
+    }
+
+    /// With [`BlockAttnOp::norm_inputs`], teeny-xpu's SYCL `block_attn_norm`, which
+    /// normalises the inputs itself; the graph then has no norm ops to do it.
+    #[cfg(all(feature = "xpu", not(feature = "x86")))]
+    fn native_library(&self) -> Option<std::path::PathBuf> {
+        if !self.norm_inputs {
+            return None;
+        }
+        // No fallback: the inputs are not normalised, so Triton's kernel would be wrong.
+        Some(teeny_xpu::native::kernel("block_attn_norm").expect("block_attn_norm: SYCL kernel"))
     }
 }

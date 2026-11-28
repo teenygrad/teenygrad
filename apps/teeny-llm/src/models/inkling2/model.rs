@@ -566,7 +566,12 @@ pub fn build_attn_res<D: FloatBytes + Send + Sync + 'static>(
     let _a = name_scope("attn_res");
     // The reference norms the stack once; normalising the committed states and the
     // partial separately is the same, since the norm is per row.
+    // The block attention normalises its own inputs where it can (`fused_norm`).
+    let fused = super::kernels::block_attn::fused_norm();
     let norm = |x: &SymTensor| {
+        if fused {
+            return x.clone();
+        }
         x.record_named(
             CustomData::new(UnweightedRmsNormOp::<D>::new(cfg.hidden_size)),
             &[],
@@ -583,7 +588,7 @@ pub fn build_attn_res<D: FloatBytes + Send + Sync + 'static>(
         .map(|q| {
             let _g = name_scope(format!("{name}_{q}"));
             normed.record_named(
-                CustomData::new(BlockAttnOp::<D>::new(n_states, cfg.hidden_size, queries, q)),
+                CustomData::new({ let mut op = BlockAttnOp::<D>::new(n_states, cfg.hidden_size, queries, q); op.norm_inputs = fused; op }),
                 &[&normed_partial],
                 None,
             )
@@ -623,7 +628,12 @@ pub fn build_messages<D: FloatBytes + Send + Sync + 'static>(
     let _a = name_scope("cross_pass");
     let hid = cfg.hidden_size;
     let rows = 2 * (cfg.loop_config.core_end - cfg.loop_config.core_start);
+    // The block attention normalises its own inputs where it can (`fused_norm`).
+    let fused = super::kernels::block_attn::fused_norm();
     let norm = |x: &SymTensor| {
+        if fused {
+            return x.clone();
+        }
         x.record_named(
             CustomData::new(UnweightedRmsNormOp::<D>::new(hid)),
             &[],
@@ -648,7 +658,7 @@ pub fn build_messages<D: FloatBytes + Send + Sync + 'static>(
             // carries which checkpoint tensor the loader must put there.
             let _g = name_scope(format!("{tensor}_{loop_layer}_{i}"));
             normed.record_named(
-                CustomData::new(BlockAttnOp::<D>::new(n_states, hid, rows, *row)),
+                CustomData::new({ let mut op = BlockAttnOp::<D>::new(n_states, hid, rows, *row); op.norm_inputs = fused; op }),
                 &[&normed_partial],
                 None,
             )
