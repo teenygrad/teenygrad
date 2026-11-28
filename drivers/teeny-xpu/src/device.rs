@@ -143,7 +143,7 @@ impl<'a> Device<'a> for XpuDevice<'a> {
             .zip(&loaded.signature)
             .map(|(a, t)| encode(a, t))
             .collect::<anyhow::Result<Vec<_>>>()?;
-        Gpu::get()?.launch(&loaded.kernel, loaded.group, cfg.grid, &encoded, loaded.shared)
+        Gpu::get()?.launch(&loaded.kernel, loaded.group, cfg.grid, &encoded, loaded.scratch, loaded.shared)
     }
 }
 
@@ -199,6 +199,8 @@ pub mod buffer {
     impl<'a, N: Num> Buffer<'a, N> for XpuBuffer<'a, N> {
         fn to_device(&mut self, src: &[N]) -> anyhow::Result<()> {
             anyhow::ensure!(src.len() <= self.count, "buffer overflow: {} into {}", src.len(), self.count);
+            // Queued kernels may still read the old contents.
+            Gpu::get()?.sync()?;
             // Safety: `src.len()` elements fit; the memory is host-visible.
             unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), self.ptr, src.len()) };
             Ok(())
@@ -206,7 +208,8 @@ pub mod buffer {
 
         fn to_host(&self, dst: &mut [N]) -> anyhow::Result<()> {
             let n = dst.len().min(self.count);
-            // Safety: as above; launches are synchronous, so the GPU is done with it.
+            Gpu::get()?.sync()?;
+            // Safety: as above; the sync means the GPU is done with it.
             unsafe { std::ptr::copy_nonoverlapping(self.ptr, dst.as_mut_ptr(), n) };
             Ok(())
         }
@@ -287,6 +290,8 @@ pub mod program {
         pub(crate) kernel: ZeKernel,
         pub(crate) group: u32,
         pub(crate) shared: usize,
+        /// Whether a global-scratch pointer follows the parameters (Triton kernels).
+        pub(crate) scratch: bool,
         /// Triton types of the kernel's own parameters, in order.
         pub(crate) signature: Vec<String>,
     }
@@ -317,25 +322,41 @@ pub mod program {
             let meta: serde_json::Value = serde_json::from_slice(&std::fs::read(self.dir.join("kernel.json"))?)
                 .with_context(|| format!("{:?}/kernel.json", self.dir))?;
             let name = meta["name"].as_str().context("kernel.json: name")?.to_string();
-            let warps = meta["num_warps"].as_u64().context("kernel.json: num_warps")?;
-            let tpw = meta["threads_per_warp"].as_u64().context("kernel.json: threads_per_warp")?;
+            // A Triton kernel's work-group is its warps times threads per warp; a SYCL
+            // kernel (crate::native) states its own.
+            let group = match meta["group"].as_u64() {
+                Some(g) => g,
+                None => {
+                    meta["num_warps"].as_u64().context("kernel.json: num_warps")?
+                        * meta["threads_per_warp"].as_u64().context("kernel.json: threads_per_warp")?
+                }
+            };
             let shared = meta["shared"].as_u64().unwrap_or(0) as usize;
             let flags = meta["build_flags"].as_str().unwrap_or("").to_string();
-            let sig = meta["signature"].as_object().context("kernel.json: signature")?;
-            let mut signature: Vec<(usize, String)> = sig
-                .iter()
-                .filter(|(_, t)| t.as_str() != Some("constexpr"))
-                .map(|(i, t)| (i.parse().unwrap_or(0), t.as_str().unwrap_or("").to_string()))
-                .collect();
-            signature.sort();
+            // Triton: {"index": "type"} with constexprs to skip; SYCL: ["type", ...].
+            let signature: Vec<String> = match &meta["signature"] {
+                serde_json::Value::Array(types) => types.iter().map(|t| t.as_str().unwrap_or("").to_string()).collect(),
+                serde_json::Value::Object(sig) => {
+                    let mut s: Vec<(usize, String)> = sig
+                        .iter()
+                        .filter(|(_, t)| t.as_str() != Some("constexpr"))
+                        .map(|(i, t)| (i.parse().unwrap_or(0), t.as_str().unwrap_or("").to_string()))
+                        .collect();
+                    s.sort();
+                    s.into_iter().map(|(_, t)| t).collect()
+                }
+                _ => anyhow::bail!("kernel.json: signature"),
+            };
             let spirv = std::fs::read(self.dir.join("kernel.spv"))?;
             let kernel = Gpu::get()?.kernel(&spirv, &name, &flags)?;
             Ok(Loaded {
                 name,
                 kernel,
-                group: (warps * tpw) as u32,
+                group: group as u32,
                 shared,
-                signature: signature.into_iter().map(|(_, t)| t).collect(),
+                // Triton appends a global-scratch pointer; SYCL kernels take none.
+                scratch: meta["scratch"].as_bool().unwrap_or(true),
+                signature,
             })
         }
     }

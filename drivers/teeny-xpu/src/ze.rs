@@ -31,6 +31,7 @@ const STYPE_MODULE_DESC: u32 = 0x1b;
 const STYPE_KERNEL_DESC: u32 = 0x1d;
 const MODULE_FORMAT_IL_SPIRV: u32 = 0;
 const QUEUE_MODE_SYNCHRONOUS: u32 = 1;
+const QUEUE_MODE_ASYNCHRONOUS: u32 = 2;
 
 #[repr(C)]
 struct ContextDesc {
@@ -121,6 +122,7 @@ api! {
     zeKernelSetGroupSize: fn(Handle, u32, u32, u32);
     zeKernelSetArgumentValue: fn(Handle, u32, usize, *const c_void);
     zeCommandListAppendLaunchKernel: fn(Handle, Handle, *const GroupCount, Handle, u32, *const Handle);
+    zeCommandListHostSynchronize: fn(Handle, u64);
 }
 
 fn check(rc: u32, what: &str) -> Result<()> {
@@ -136,6 +138,8 @@ pub(crate) struct Gpu {
     context: Handle,
     device: Handle,
     list: Handle,
+    /// Launches queued since the last [`Gpu::sync`].
+    pending: std::sync::atomic::AtomicBool,
 }
 
 // Safety: Level Zero handles may be used from any thread; launches go through `GPU_LOCK`.
@@ -178,20 +182,25 @@ impl Gpu {
             let mut context = std::ptr::null_mut();
             let desc = ContextDesc { stype: STYPE_CONTEXT_DESC, p_next: std::ptr::null(), flags: 0 };
             check((api.zeContextCreate)(driver, &desc, &mut context), "zeContextCreate")?;
-            // Synchronous for now: a launch has finished when the append returns, so the
-            // host may read its outputs straight away.
+            // In order, asynchronous: launches queue without waiting, and the host waits
+            // (`sync`) only before it reads or writes a buffer. `TEENY_XPU_SYNC=1` waits
+            // after every launch instead, for debugging.
             let qdesc = QueueDesc {
                 stype: STYPE_COMMAND_QUEUE_DESC,
                 p_next: std::ptr::null(),
                 ordinal: 0,
                 index: 0,
                 flags: 0,
-                mode: QUEUE_MODE_SYNCHRONOUS,
+                mode: if std::env::var("TEENY_XPU_SYNC").is_ok_and(|v| v == "1") {
+                    QUEUE_MODE_SYNCHRONOUS
+                } else {
+                    QUEUE_MODE_ASYNCHRONOUS
+                },
                 priority: 0,
             };
             let mut list = std::ptr::null_mut();
             check((api.zeCommandListCreateImmediate)(context, device, &qdesc, &mut list), "zeCommandListCreateImmediate")?;
-            Ok(Gpu { api, context, device, list })
+            Ok(Gpu { api, context, device, list, pending: std::sync::atomic::AtomicBool::new(false) })
         }
     }
 
@@ -211,8 +220,21 @@ impl Gpu {
         Ok(ptr.cast())
     }
 
-    /// Frees memory from [`Self::alloc`].
+    /// Waits for every queued launch to finish.
+    pub(crate) fn sync(&self) -> Result<()> {
+        // Checked and cleared under the lock that launches set it under, so a launch
+        // cannot slip in between another thread's check and its wait.
+        let _one = GPU_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.pending.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            // Safety: the process's command list.
+            check(unsafe { (self.api.zeCommandListHostSynchronize)(self.list, u64::MAX) }, "zeCommandListHostSynchronize")?;
+        }
+        Ok(())
+    }
+
+    /// Frees memory from [`Self::alloc`], once no queued launch can still use it.
     pub(crate) fn free(&self, ptr: *mut u8) {
+        let _ = self.sync();
         // Safety: `ptr` came from `alloc` on this context.
         unsafe { (self.api.zeMemFree)(self.context, ptr.cast()) };
     }
@@ -249,9 +271,10 @@ impl Gpu {
         }
     }
 
-    /// Launches `kernel` with `args` (each a little-endian value of its own size), then a
-    /// null global-scratch pointer and, when `shared` > 0, that much local memory.
-    pub(crate) fn launch(&self, kernel: &Kernel, group: u32, grid: [u32; 3], args: &[Vec<u8>], shared: usize) -> Result<()> {
+    /// Launches `kernel` with `args` (each a little-endian value of its own size), then,
+    /// for a Triton kernel (`scratch`), a null global-scratch pointer and, when `shared` > 0,
+    /// that much local memory.
+    pub(crate) fn launch(&self, kernel: &Kernel, group: u32, grid: [u32; 3], args: &[Vec<u8>], scratch: bool, shared: usize) -> Result<()> {
         let _one = GPU_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         // Safety: argument values outlive the calls that copy them; the kernel is live.
         unsafe {
@@ -261,13 +284,16 @@ impl Gpu {
                 check((self.api.zeKernelSetArgumentValue)(kernel.handle, i, a.len(), a.as_ptr().cast()), "zeKernelSetArgumentValue")?;
                 i += 1;
             }
-            let null = 0u64;
-            check((self.api.zeKernelSetArgumentValue)(kernel.handle, i, 8, (&null as *const u64).cast()), "global scratch")?;
-            i += 1;
+            if scratch {
+                let null = 0u64;
+                check((self.api.zeKernelSetArgumentValue)(kernel.handle, i, 8, (&null as *const u64).cast()), "global scratch")?;
+                i += 1;
+            }
             if shared > 0 {
                 check((self.api.zeKernelSetArgumentValue)(kernel.handle, i, shared, std::ptr::null()), "shared memory")?;
             }
             let groups = GroupCount { x: grid[0], y: grid[1], z: grid[2] };
+            self.pending.store(true, std::sync::atomic::Ordering::Release);
             check(
                 (self.api.zeCommandListAppendLaunchKernel)(self.list, kernel.handle, &groups, std::ptr::null_mut(), 0, std::ptr::null()),
                 "zeCommandListAppendLaunchKernel",

@@ -938,6 +938,23 @@ impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for ExpertGemvNvfp4Runtime
     fn grid(&self, output_shape: &[usize]) -> [u32; 3] {
         [(self.n / ROWS) as u32, output_shape[0] as u32, 1]
     }
+
+    /// On an Intel GPU, the hand-written SYCL kernel (teeny-xpu's
+    /// `sycl/expert_gemv_nvfp4.cpp`): the same parameters, grid and arithmetic.
+    /// `INKLING2_XPU_SYCL=0` keeps the Triton kernel.
+    #[cfg(all(feature = "xpu", not(feature = "x86")))]
+    fn native_library(&self) -> Option<std::path::PathBuf> {
+        if std::env::var("INKLING2_XPU_SYCL").is_ok_and(|v| v == "0") {
+            return None;
+        }
+        match teeny_xpu::native::kernel("expert_gemv_nvfp4") {
+            Ok(dir) => Some(dir),
+            Err(e) => {
+                eprintln!("expert_gemv_nvfp4: SYCL kernel unavailable, using Triton's: {e:#}");
+                None
+            }
+        }
+    }
 }
 
 #[cfg(test)]

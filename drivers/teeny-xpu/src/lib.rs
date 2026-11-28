@@ -38,4 +38,12 @@
 pub mod compiler;
 /// `teeny_core::device` implementations over Level Zero.
 pub mod device;
+/// Hand-written SYCL kernels for the hot ops.
+pub mod native;
 mod ze;
+
+/// Waits for every queued GPU launch to finish, before the host touches a buffer's memory
+/// directly (a buffer's own `to_device` and `to_host` already do).
+pub fn sync() -> anyhow::Result<()> {
+    ze::Gpu::get()?.sync()
+}

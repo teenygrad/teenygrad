@@ -357,8 +357,9 @@ mod backend {
     pub type Buffer<'a, N> = teeny_xpu::device::XpuBuffer<'a, N>;
 
     /// A buffer's storage as host memory: XPU buffers are Level Zero shared memory, which
-    /// the host reads and writes directly (launches are synchronous).
+    /// the host reads and writes directly once queued launches have finished.
     pub fn host_slice<'b, N: teeny_core::dtype::Num>(buf: &'b mut Buffer<'_, N>) -> Option<&'b mut [N]> {
+        teeny_xpu::sync().ok()?;
         // Safety: the buffer owns `count()` contiguous elements at this pointer, and the
         // exclusive borrow of `buf` keeps anything else from touching them.
         Some(unsafe { std::slice::from_raw_parts_mut(buf.as_device_ptr(), buf.count()) })
