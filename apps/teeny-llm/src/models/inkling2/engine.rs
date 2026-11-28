@@ -271,6 +271,15 @@ impl<'d> Compiled<'d> {
         self.model.set_rows(rows)
     }
 
+    /// Runs with `feeds`, leaving the outputs on the device: their pointers and lengths.
+    fn run_device(
+        &mut self,
+        device: &runtime::Device<'d>,
+        feeds: &[Feed<'_>],
+    ) -> anyhow::Result<Vec<(*const f32, usize)>> {
+        self.model.run_feeds_device(device, feeds, &self.outs)
+    }
+
     /// [`Self::run`] with each input either copied or read in place.
     fn run_feeds(
         &mut self,
@@ -373,7 +382,141 @@ pub struct Engine<'d> {
     keep_undo: bool,
     /// How to undo the last step, when [`Self::keep_undo`] is on.
     undo: Option<StepUndo>,
+    /// The state in device memory, which plain steps run on.
+    resident: Resident<'d>,
+    /// Whether `resident` holds steps `state` has not seen.
+    host_stale: bool,
 }
+
+/// The most block states a token carries in [`Resident`]: far above Inkling-2-Mini's.
+const MAX_BLOCKS: usize = 64;
+
+/// The sequence state kept in device memory, so a step's 48 layer executions hand it
+/// on without the host reading or writing it: each layer reads the previous one's
+/// output where it lies, and the KV appends, the convolution rolls and the block
+/// stack are queued copies. Only the logits come back.
+///
+/// [`State`] stays the host's copy, for the paths that need the values themselves
+/// (tracing, undo); [`Engine::pull`] and [`Engine::push`] move it across.
+struct Resident<'d> {
+    k: Vec<runtime::Buffer<'d, f32>>,
+    v: Vec<runtime::Buffer<'d, f32>>,
+    /// Two buffers per convolution window, `cur` the live one: a roll writes the
+    /// other and flips, so no copy reads what it writes.
+    conv: Vec<[[runtime::Buffer<'d, f32>; 2]; 4]>,
+    cur: Vec<[usize; 4]>,
+    /// This step's block states, block `s` at `s * t * hidden`: for one token, already
+    /// the `[n, hidden]` layout the graphs read.
+    blocks: runtime::Buffer<'d, f32>,
+    n_blocks: usize,
+    /// Interleaved block stacks, built when a step has more than one token.
+    stack: runtime::Buffer<'d, f32>,
+    stack2: runtime::Buffer<'d, f32>,
+    x: runtime::Buffer<'d, f32>,
+    layer_input: runtime::Buffer<'d, f32>,
+    saved_x: runtime::Buffer<'d, f32>,
+    /// Zeros enough for any feed, and ones for `msg_scale`.
+    zeros: runtime::Buffer<'d, f32>,
+    ones: runtime::Buffer<'d, f32>,
+}
+
+fn dptr(b: &runtime::Buffer<'_, f32>) -> *mut f32 {
+    b.as_device_ptr()
+}
+
+fn copy(dst: *mut f32, src: *const f32, words: usize) -> anyhow::Result<()> {
+    runtime::copy_words(dst, src, words)
+}
+
+impl<'d> Resident<'d> {
+    fn new(device: &runtime::Device<'d>, cfg: &Inkling2TextConfig, capacity: usize) -> anyhow::Result<Self> {
+        use teeny_core::device::Device as _;
+        let host = State::new(cfg, capacity);
+        let hid = cfg.hidden_size;
+        let alloc = |words: usize| -> anyhow::Result<runtime::Buffer<'d, f32>> {
+            let mut b = device.buffer::<f32>(words.max(1))?;
+            runtime::zero_fill(&mut b, &vec![0.0; words.max(1)])?;
+            Ok(b)
+        };
+        let big = MAX_BLOCKS * MAX_TOKENS * hid;
+        let mut ones = alloc(MAX_TOKENS * hid)?;
+        {
+            use teeny_core::device::buffer::Buffer as _;
+            ones.to_device(&vec![1.0f32; MAX_TOKENS * hid])?;
+        }
+        let mut conv = Vec::new();
+        for slot in &host.conv {
+            let mut w = Vec::new();
+            for which in slot {
+                w.push([alloc(which.len())?, alloc(which.len())?]);
+            }
+            conv.push(w.try_into().map_err(|_| anyhow::anyhow!("four windows"))?);
+        }
+        Ok(Self {
+            k: host.k.iter().map(|c| alloc(c.len())).collect::<anyhow::Result<_>>()?,
+            v: host.v.iter().map(|c| alloc(c.len())).collect::<anyhow::Result<_>>()?,
+            cur: vec![[0; 4]; host.conv.len()],
+            conv,
+            blocks: alloc(big)?,
+            n_blocks: 0,
+            stack: alloc(big)?,
+            stack2: alloc(big)?,
+            x: alloc(MAX_TOKENS * hid)?,
+            layer_input: alloc(MAX_TOKENS * hid)?,
+            saved_x: alloc(MAX_TOKENS * hid)?,
+            zeros: alloc(big)?,
+            ones,
+        })
+    }
+
+    fn window(&self, slot: usize, which: usize) -> &runtime::Buffer<'d, f32> {
+        &self.conv[slot][which][self.cur[slot][which]]
+    }
+
+    /// [`State::roll_conv`] on the device: the window becomes its last `keep` words of
+    /// (window ++ `x`).
+    fn roll_conv(&mut self, slot: usize, which: usize, x: *const f32, len: usize, keep: usize) -> anyhow::Result<()> {
+        let from = self.cur[slot][which];
+        let (old, new) = (dptr(&self.conv[slot][which][from]), dptr(&self.conv[slot][which][1 - from]));
+        if len >= keep {
+            // Safety: `x` holds `len` words.
+            copy(new, unsafe { x.add(len - keep) }, keep)?;
+        } else {
+            // Safety: the window holds `keep` words.
+            copy(new, unsafe { old.add(len) }, keep - len)?;
+            copy(unsafe { new.add(keep - len) }, x, len)?;
+        }
+        self.cur[slot][which] = 1 - from;
+        Ok(())
+    }
+
+    /// Block `s`'s rows, `[t, hidden]`.
+    fn block(&self, s: usize, t: usize, hid: usize) -> *mut f32 {
+        // Safety: `s < MAX_BLOCKS` and `t <= MAX_TOKENS` keep it inside.
+        unsafe { dptr(&self.blocks).add(s * t * hid) }
+    }
+
+    /// Blocks `from..to` interleaved as `[t, to - from, hidden]`, the layout the
+    /// graphs read: in place for one token, else copied into `into`.
+    fn interleaved(&self, into: &runtime::Buffer<'d, f32>, from: usize, to: usize, t: usize, hid: usize) -> anyhow::Result<Feed<'static>> {
+        let n = to - from;
+        if n == 0 {
+            return Ok(Feed::Device(dptr(&self.zeros), 0));
+        }
+        if t == 1 {
+            return Ok(Feed::Device(self.block(from, 1, hid), n * hid));
+        }
+        let base = dptr(into);
+        for s in 0..n {
+            for r in 0..t {
+                // Safety: within `into`'s `MAX_BLOCKS * MAX_TOKENS * hidden` words.
+                copy(unsafe { base.add((r * n + s) * hid) }, unsafe { self.block(from + s, t, hid).add(r * hid) }, hid)?;
+            }
+        }
+        Ok(Feed::Device(base, t * n * hid))
+    }
+}
+
 
 /// What a step changed that cannot be undone by shortening the sequence: the
 /// convolution windows. The KV caches need no record, since attention reads only up
@@ -413,6 +556,8 @@ impl<'d> Engine<'d> {
         self.past.set(0);
         self.tokens.clear();
         self.undo = None;
+        self.host_stale = false;
+        let _ = self.push();
     }
 
     /// Takes the sequence back to `len` tokens, within the latest step: as if that
@@ -446,7 +591,7 @@ impl<'d> Engine<'d> {
         self.state.len = len;
         self.past.set(len);
         self.tokens.truncate(len);
-        Ok(())
+        self.push()
     }
 
     /// Compiles every graph and loads every weight. This is the slow part: the
@@ -684,6 +829,7 @@ impl<'d> Engine<'d> {
             std::fs::write(path, text)?;
         }
         let state = State::new(&cfg, capacity);
+        let resident = Resident::new(device, &cfg, capacity)?;
         Ok(Self {
             cfg,
             layers,
@@ -695,6 +841,8 @@ impl<'d> Engine<'d> {
             tokens: Vec::new(),
             keep_undo: false,
             undo: None,
+            resident,
+            host_stale: false,
         })
     }
 
@@ -730,6 +878,225 @@ impl<'d> Engine<'d> {
     }
 
     fn step_rows(
+        &mut self,
+        device: &runtime::Device<'d>,
+        tokens: &[u32],
+        all_rows: bool,
+    ) -> anyhow::Result<Vec<Vec<f32>>> {
+        let t = tokens.len();
+        anyhow::ensure!(
+            (1..=MAX_TOKENS).contains(&t),
+            "a step takes 1 to {MAX_TOKENS} tokens, not {t}"
+        );
+        // The host path is kept for what needs the values themselves: tracing them
+        // and undoing a step. INKLING2_HOST_STATE=1 forces it, for comparison.
+        let host = self.keep_undo
+            || std::env::var_os("INKLING2_TRACE").is_some()
+            || std::env::var_os("INKLING2_HOST_STATE").is_some_and(|v| v == "1");
+        if !host {
+            for graph in self
+                .layers
+                .iter_mut()
+                .chain([&mut self.embed, &mut self.messages])
+            {
+                graph.set_rows(t)?;
+            }
+            self.undo = None;
+            return self.step_rows_resident(device, tokens, all_rows);
+        }
+        self.pull()?;
+        let rows = self.step_rows_host(device, tokens, all_rows)?;
+        self.push()?;
+        Ok(rows)
+    }
+
+    /// Copies the device state into [`State`], if a resident step changed it since.
+    fn pull(&mut self) -> anyhow::Result<()> {
+        if !self.host_stale {
+            return Ok(());
+        }
+        let kv = self.cfg.num_key_value_heads * self.cfg.head_dim;
+        let rows = self.state.len * kv;
+        let dev = &self.resident;
+        for slot in 0..self.state.k.len() {
+            self.state.k[slot][..rows].copy_from_slice(&runtime::read_words(dptr(&dev.k[slot]), rows)?);
+            self.state.v[slot][..rows].copy_from_slice(&runtime::read_words(dptr(&dev.v[slot]), rows)?);
+            for which in 0..4 {
+                let w = &mut self.state.conv[slot][which];
+                let len = w.len();
+                w.copy_from_slice(&runtime::read_words(dptr(dev.window(slot, which)), len)?);
+            }
+        }
+        self.host_stale = false;
+        Ok(())
+    }
+
+    /// Copies [`State`] into the device state, after the host changed it.
+    fn push(&mut self) -> anyhow::Result<()> {
+        use teeny_core::device::buffer::Buffer as _;
+        let kv = self.cfg.num_key_value_heads * self.cfg.head_dim;
+        let rows = self.state.len * kv;
+        for slot in 0..self.state.k.len() {
+            self.resident.k[slot].to_device(&self.state.k[slot][..rows])?;
+            self.resident.v[slot].to_device(&self.state.v[slot][..rows])?;
+            for which in 0..4 {
+                let c = self.resident.cur[slot][which];
+                self.resident.conv[slot][which][c].to_device(&self.state.conv[slot][which])?;
+            }
+        }
+        self.host_stale = false;
+        Ok(())
+    }
+
+    /// [`Self::step_rows`] with the state in device memory: the same actions, every
+    /// tensor between them left where the kernels wrote it.
+    fn step_rows_resident(
+        &mut self,
+        device: &runtime::Device<'d>,
+        tokens: &[u32],
+        all_rows: bool,
+    ) -> anyhow::Result<Vec<Vec<f32>>> {
+        let t = tokens.len();
+        let hid = self.cfg.hidden_size;
+        let kv = self.cfg.num_key_value_heads * self.cfg.head_dim;
+        let keep_kv = (self.cfg.sconv_kernel_size - 1) * kv;
+        let keep_hid = (self.cfg.sconv_kernel_size - 1) * hid;
+        let th = t * hid;
+        self.past.set(self.state.len);
+        self.resident.n_blocks = 0;
+        self.host_stale = true;
+
+        let ids: Vec<f32> = tokens.iter().map(|&id| id as f32).collect();
+        let (x0, n0) = self.embed.run_device(device, &[Feed::Copy(&ids)])?.remove(0);
+        anyhow::ensure!(n0 == th, "embed gave {n0} values, not {th}");
+        copy(dptr(&self.resident.x), x0, th)?;
+        let x = dptr(&self.resident.x) as *const f32;
+        let core_start = self.cfg.loop_config.core_start;
+        let core_end = self.cfg.loop_config.core_end;
+        let mut messages: Vec<(*const f32, usize)> = Vec::new();
+        let mut saved_n: Option<usize> = None;
+
+        for action in actions(&self.cfg) {
+            match action {
+                Action::SaveCore => {
+                    copy(dptr(&self.resident.saved_x), x, th)?;
+                    saved_n = Some(self.resident.n_blocks);
+                }
+                Action::RestoreCore => {
+                    copy(dptr(&self.resident.x), dptr(&self.resident.saved_x), th)?;
+                    self.resident.n_blocks = saved_n.expect("the core was saved before a later pass");
+                }
+                Action::Messages(_) => {
+                    let want = message_states(&self.cfg).max(1);
+                    let n = self.resident.n_blocks;
+                    let states = if n >= want {
+                        self.resident.interleaved(&self.resident.stack, n - want, n, t, hid)?
+                    } else {
+                        Feed::Device(dptr(&self.resident.zeros), t * want * hid)
+                    };
+                    messages = self.messages.run_device(device, &[states, Feed::Device(x, th)])?;
+                }
+                Action::PushBlock(_) => {
+                    let n = self.resident.n_blocks;
+                    anyhow::ensure!(n < MAX_BLOCKS, "more than {MAX_BLOCKS} block states");
+                    copy(self.resident.block(n, t, hid), dptr(&self.resident.layer_input), th)?;
+                    self.resident.n_blocks = n + 1;
+                }
+                Action::Run(step) => {
+                    let r = &self.resident;
+                    copy(dptr(&r.layer_input), x, th)?;
+                    let slot = step.cache;
+                    let n = r.n_blocks;
+                    let block_in = r.interleaved(&r.stack, 0, n, t, hid)?;
+                    let mlp_in = if step.is_boundary {
+                        anyhow::ensure!(n < MAX_BLOCKS, "more than {MAX_BLOCKS} block states");
+                        if t == 1 {
+                            // The block a boundary pushes after it runs is this input,
+                            // so writing it now is what the push writes then.
+                            copy(r.block(n, 1, hid), x, hid)?;
+                            Feed::Device(r.block(0, 1, hid), (n + 1) * hid)
+                        } else {
+                            let base = dptr(&r.stack2);
+                            for row in 0..t {
+                                for s in 0..n {
+                                    // Safety: inside `stack2`.
+                                    copy(unsafe { base.add((row * (n + 1) + s) * hid) }, unsafe { r.block(s, t, hid).add(row * hid) }, hid)?;
+                                }
+                                copy(unsafe { base.add((row * (n + 1) + n) * hid) }, unsafe { x.add(row * hid) }, hid)?;
+                            }
+                            Feed::Device(base, t * (n + 1) * hid)
+                        }
+                    } else {
+                        block_in
+                    };
+                    let cap = self.state.k[slot].len();
+                    let mut feeds: Vec<Feed<'_>> = vec![
+                        Feed::Device(x, th),
+                        block_in,
+                        mlp_in,
+                        Feed::Device(dptr(r.window(slot, 0)), keep_kv),
+                        Feed::Device(dptr(r.window(slot, 1)), keep_kv),
+                        Feed::Device(dptr(r.window(slot, 2)), keep_hid),
+                        Feed::Device(dptr(r.window(slot, 3)), keep_hid),
+                        Feed::Device(dptr(&r.k[slot]), cap),
+                        Feed::Device(dptr(&r.v[slot]), cap),
+                    ];
+                    if core_start <= step.layer && step.layer < core_end {
+                        let idx = step.layer - core_start;
+                        let on_pass = step.pass.is_some_and(|p| p > 0);
+                        for m in 0..4 {
+                            feeds.push(match (on_pass, messages.get(idx * 4 + m)) {
+                                (true, Some(&(p, len))) => Feed::Device(p, len),
+                                _ => Feed::Device(dptr(&r.zeros), th),
+                            });
+                        }
+                        feeds.push(Feed::Device(dptr(if on_pass { &r.ones } else { &r.zeros }), th));
+                    }
+                    let out = self.layers[step.layer].run_device(device, &feeds)?;
+                    // Outputs: x, then the new keys and values, then the four windows' rows.
+                    let at = self.state.len * kv;
+                    anyhow::ensure!(at + out[1].1 <= cap, "slot {slot} is full");
+                    // Safety: inside the caches, checked above.
+                    copy(unsafe { dptr(&self.resident.k[slot]).add(at) }, out[1].0, out[1].1)?;
+                    copy(unsafe { dptr(&self.resident.v[slot]).add(at) }, out[2].0, out[2].1)?;
+                    for which in 0..4 {
+                        let keep = if which < 2 { keep_kv } else { keep_hid };
+                        let (p, len) = out[3 + which];
+                        self.resident.roll_conv(slot, which, p, len, keep)?;
+                    }
+                    copy(dptr(&self.resident.x), out[0].0, th)?;
+                }
+            }
+        }
+
+        self.state.len += t;
+        self.past.set(self.state.len);
+        self.tokens.extend_from_slice(tokens);
+        let r = &self.resident;
+        let n = r.n_blocks;
+        if all_rows {
+            self.head.set_rows(t)?;
+            let blocks = r.interleaved(&r.stack, 0, n, t, hid)?;
+            let logits = self.head.model.run_feeds(device, &[blocks, Feed::Device(x, th)], &self.head.outs)?.remove(0);
+            let vocab = logits.len() / t;
+            return Ok(logits.chunks(vocab).map(<[f32]>::to_vec).collect());
+        }
+        self.head.set_rows(1)?;
+        // Only the last token's: each block's last row, gathered.
+        let base = dptr(&r.stack);
+        for s in 0..n {
+            // Safety: inside `stack` and the block store.
+            copy(unsafe { base.add(s * hid) }, unsafe { r.block(s, t, hid).add((t - 1) * hid) }, hid)?;
+        }
+        let feeds = [
+            Feed::Device(base, n * hid),
+            // Safety: the last row of `x`.
+            Feed::Device(unsafe { x.add((t - 1) * hid) }, hid),
+        ];
+        Ok(vec![self.head.model.run_feeds(device, &feeds, &self.head.outs)?.remove(0)])
+    }
+
+    fn step_rows_host(
         &mut self,
         device: &runtime::Device<'d>,
         tokens: &[u32],

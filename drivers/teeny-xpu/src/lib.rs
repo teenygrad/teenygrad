@@ -44,6 +44,12 @@ mod ze;
 
 /// Waits for every queued GPU launch to finish, before the host touches a buffer's memory
 /// directly (a buffer's own `to_device` and `to_host` already do).
+/// Queues a copy of `words` f32s from `src` to `dst` (GPU memory, not overlapping),
+/// in order with the launches.
+pub fn copy_words(dst: *mut f32, src: *const f32, words: usize) -> anyhow::Result<()> {
+    ze::Gpu::get()?.copy(dst.cast(), src.cast(), words * 4)
+}
+
 pub fn sync() -> anyhow::Result<()> {
     ze::Gpu::get()?.sync()
 }

@@ -153,6 +153,7 @@ api! {
     zeKernelSetArgumentValue: fn(Handle, u32, usize, *const c_void);
     zeCommandListAppendLaunchKernel: fn(Handle, Handle, *const GroupCount, Handle, u32, *const Handle);
     zeCommandListHostSynchronize: fn(Handle, u64);
+    zeCommandListAppendMemoryCopy: fn(Handle, *mut c_void, *const c_void, usize, Handle, u32, *const Handle);
     zeCommandListAppendMemoryFill: fn(Handle, *mut c_void, *const c_void, usize, usize, Handle, u32, *const Handle);
     zeDeviceGetProperties: fn(Handle, *mut u8);
     zeEventPoolCreate: fn(Handle, *const EventPoolDesc, u32, *const Handle, *mut Handle);
@@ -287,11 +288,11 @@ impl Gpu {
         if self.pending.swap(false, std::sync::atomic::Ordering::AcqRel) {
             // Safety: the process's command list.
             check(unsafe { (self.api.zeCommandListHostSynchronize)(self.list, u64::MAX) }, "zeCommandListHostSynchronize")?;
-        }
-        if let Some(t) = &self.timing {
-            let mut t = t.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            t.waits += 1;
-            t.harvest(&self.api)?;
+            if let Some(t) = &self.timing {
+                let mut t = t.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                t.waits += 1;
+                t.harvest(&self.api)?;
+            }
         }
         Ok(())
     }
@@ -319,6 +320,31 @@ impl Gpu {
                 )
             },
             "zeCommandListAppendMemoryFill",
+        )
+    }
+
+    /// Queues a copy of `bytes` from `src` to `dst`, in order with the launches and
+    /// without waiting. The ranges must not overlap.
+    pub(crate) fn copy(&self, dst: *mut u8, src: *const u8, bytes: usize) -> Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let _one = GPU_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.pending.store(true, std::sync::atomic::Ordering::Release);
+        // Safety: both are live shared allocations of at least `bytes`.
+        check(
+            unsafe {
+                (self.api.zeCommandListAppendMemoryCopy)(
+                    self.list,
+                    dst.cast(),
+                    src.cast(),
+                    bytes,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null(),
+                )
+            },
+            "zeCommandListAppendMemoryCopy",
         )
     }
 

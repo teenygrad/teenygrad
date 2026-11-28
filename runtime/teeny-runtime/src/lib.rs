@@ -452,6 +452,32 @@ pub fn zero_fill(buf: &mut Buffer<'_, f32>, zeros: &[f32]) -> anyhow::Result<()>
     }
 }
 
+/// Copies `words` f32s between two device allocations of this backend (they must not
+/// overlap). On the Intel GPU the copy is queued with the launches; on the backends
+/// whose memory is the host's it is done now, the kernels before it having finished.
+pub fn copy_words(dst: *mut f32, src: *const f32, words: usize) -> anyhow::Result<()> {
+    #[cfg(all(feature = "xpu", not(feature = "cuda"), not(feature = "riscv"), not(feature = "x86")))]
+    {
+        teeny_xpu::copy_words(dst, src, words)
+    }
+    #[cfg(not(all(feature = "xpu", not(feature = "cuda"), not(feature = "riscv"), not(feature = "x86"))))]
+    {
+        anyhow::ensure!(HOST_MEMORY, "copy_words needs a backend whose memory the host can address");
+        // Safety: the caller passes live, non-overlapping allocations of `words`.
+        unsafe { std::ptr::copy_nonoverlapping(src, dst, words) };
+        Ok(())
+    }
+}
+
+/// Reads `words` f32s of device memory at `src`, after the queued work that writes it.
+pub fn read_words(src: *const f32, words: usize) -> anyhow::Result<Vec<f32>> {
+    #[cfg(all(feature = "xpu", not(feature = "cuda"), not(feature = "riscv"), not(feature = "x86")))]
+    teeny_xpu::sync()?;
+    anyhow::ensure!(HOST_MEMORY, "read_words needs a backend whose memory the host can address");
+    // Safety: the caller passes a live allocation of `words`, and nothing writes it now.
+    Ok(unsafe { std::slice::from_raw_parts(src, words) }.to_vec())
+}
+
 /// Opens the compiled-in backend's [`Context`], and opens its first listed device.
 pub fn open<'a>() -> anyhow::Result<Device<'a>> {
     use teeny_core::device::context::{Context as _, DeviceInfo as _};

@@ -360,6 +360,9 @@ pub enum Feed<'f> {
     /// Read in place by the kernels, where they can read host memory, and copied
     /// otherwise. For large inputs the kernels only read, such as a KV cache.
     Borrow(&'f [f32]),
+    /// Device memory of this backend, `words` long, read in place: an output of another
+    /// run or an engine's own buffer. Nothing crosses to the host.
+    Device(*const f32, usize),
 }
 
 fn ptr(buf: &Buffer<'_, f32>) -> RawPtr {
@@ -1045,6 +1048,54 @@ fn profile_add(name: &str, elapsed: std::time::Duration) {
         outputs: &[usize],
     ) -> Result<Vec<Vec<f32>>> {
         let run_started = Instant::now();
+        self.launch_all(device, inputs, outputs)?;
+        let read_started = Instant::now();
+        let out = outputs
+            .iter()
+            .map(|&idx| self.read_output_f32(idx))
+            .collect();
+        if self.profile {
+            Self::profile_add("(run) outputs", read_started.elapsed());
+            Self::profile_add("(run) total", run_started.elapsed());
+        }
+        if self.trace {
+            eprintln!(
+                "outputs read: {:.2?}; run total: {:.2?}",
+                read_started.elapsed(),
+                run_started.elapsed()
+            );
+        }
+        out
+    }
+
+    /// [`Self::run_feeds`] without reading the outputs back: each output's device
+    /// pointer and length in f32s, valid until this model runs again. The launches are
+    /// only queued, so a caller reading the memory must wait for them first
+    /// ([`teeny_runtime::read_words`] does).
+    pub fn run_feeds_device(
+        &mut self,
+        device: &Device<'a>,
+        inputs: &[Feed<'_>],
+        outputs: &[usize],
+    ) -> Result<Vec<(*const f32, usize)>> {
+        let run_started = Instant::now();
+        self.launch_all(device, inputs, outputs)?;
+        if self.profile {
+            Self::profile_add("(run) total", run_started.elapsed());
+        }
+        outputs
+            .iter()
+            .map(|&idx| {
+                let node = &self.nodes[idx];
+                let n: usize = node.output_shape.iter().product();
+                Ok((ptr(self.buffer(idx)?) as *const f32, n))
+            })
+            .collect()
+    }
+
+    /// Uploads `inputs` and queues every node's kernels, keeping `outputs`' buffers.
+    fn launch_all(&mut self, device: &Device<'a>, inputs: &[Feed<'_>], outputs: &[usize]) -> Result<()> {
+        let run_started = Instant::now();
         let mut input_cursor = 0usize;
         self.borrowed.clear();
         for &idx in &self.topo {
@@ -1053,6 +1104,14 @@ fn profile_add(name: &str, elapsed: std::time::Duration) {
                     .get(input_cursor)
                     .ok_or_else(|| anyhow!("too few inputs: needed >{input_cursor}"))?;
                 match *feed {
+                    Feed::Device(data, len) => {
+                        let words: usize = self.nodes[idx].output_shape.iter().product();
+                        ensure!(
+                            len == words,
+                            "input node {idx}: device feed of {len} values, expected {words}"
+                        );
+                        self.borrowed.insert(idx, data as RawPtr);
+                    }
                     Feed::Borrow(data) if teeny_runtime::KERNELS_READ_HOST_MEMORY => {
                         let words: usize = self.nodes[idx].output_shape.iter().product();
                         ensure!(
@@ -1156,24 +1215,7 @@ fn profile_add(name: &str, elapsed: std::time::Duration) {
                 (self.buffers.peak_words * 4) as f64 / (1 << 20) as f64,
             );
         }
-
-        let read_started = Instant::now();
-        let out = outputs
-            .iter()
-            .map(|&idx| self.read_output_f32(idx))
-            .collect();
-        if self.profile {
-            Self::profile_add("(run) outputs", read_started.elapsed());
-            Self::profile_add("(run) total", run_started.elapsed());
-        }
-        if self.trace {
-            eprintln!(
-                "outputs read: {:.2?}; run total: {:.2?}",
-                read_started.elapsed(),
-                run_started.elapsed()
-            );
-        }
-        out
+        Ok(())
     }
 
     /// Launches node `idx`'s kernel(s). Returns `None` for an `Input` node, and otherwise the
