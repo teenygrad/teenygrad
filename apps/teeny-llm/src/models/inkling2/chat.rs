@@ -158,6 +158,11 @@ impl Chat {
     }
 
     /// Decodes `ids` as readable text, dropping the special tokens.
+    /// The id of a special token, such as `<|content_thinking|>`.
+    pub fn token_id(&self, token: &str) -> Option<u32> {
+        self.tokenizer.token_to_id(token)
+    }
+
     pub fn decode_visible(&self, ids: &[u32]) -> anyhow::Result<String> {
         self.tokenizer
             .decode(ids, true)

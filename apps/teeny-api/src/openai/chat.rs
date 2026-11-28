@@ -423,6 +423,8 @@ fn message_to_core(i: usize, m: ChatCompletionRequestMessage) -> Result<chat::Me
                 .collect::<Result<_, _>>()?;
             chat::Message::Assistant(chat::AssistantMessage {
                 content,
+                // A client's earlier turns are replayed as the model's answers alone.
+                reasoning: None,
                 refusal,
                 tool_calls,
                 audio: m.audio.map(|a| chat::AudioReply {
@@ -786,6 +788,10 @@ pub struct ChatCompletionResponseMessage {
     pub role: Role,
     /// Required-but-nullable.
     pub content: Option<String>,
+    /// The model's reasoning before `content` (not in the OpenAI spec; the field
+    /// DeepSeek, vLLM and llama.cpp's server use, which OpenAI-compatible clients read).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
     pub refusal: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<ToolCall>>,
@@ -883,6 +889,9 @@ pub struct ChatCompletionStreamResponseDelta {
     pub role: Option<Role>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
+    /// See [`ChatCompletionResponseMessage::reasoning_content`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refusal: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -989,6 +998,7 @@ pub fn choice_from_core(c: chat::Choice, logprobs: bool) -> ChatCompletionChoice
         message: ChatCompletionResponseMessage {
             role: Role::Assistant,
             content: m.content,
+            reasoning_content: m.reasoning,
             refusal: m.refusal,
             tool_calls: (!m.tool_calls.is_empty())
                 .then(|| m.tool_calls.into_iter().map(tool_call_from_core).collect()),
@@ -1009,6 +1019,7 @@ pub fn delta_from_core(d: chat::Delta) -> ChatCompletionStreamResponseDelta {
     ChatCompletionStreamResponseDelta {
         role: None,
         content: d.content,
+        reasoning_content: d.reasoning,
         refusal: d.refusal,
         tool_calls: (!d.tool_calls.is_empty()).then(|| {
             d.tool_calls

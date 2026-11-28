@@ -27,6 +27,7 @@ audio = ["dep:teeny-audio"]
 # Image generations, edits and variations, served by teeny-image models.
 image = ["dep:teeny-image"]
 functiongemma3 = ["llm", "teeny-llm/functiongemma3"]
+inkling2 = ["llm", "teeny-llm/inkling2"]
 cuda = ["teeny-llm?/cuda"]
 riscv = ["teeny-llm?/riscv"]
 qemu = ["teeny-llm?/qemu"]

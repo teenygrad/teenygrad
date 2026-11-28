@@ -165,6 +165,8 @@ impl Message {
 pub struct AssistantMessage {
     /// What the model said. `None` when the turn was only tool calls or a refusal.
     pub content: Option<String>,
+    /// The model's reasoning before its answer, for a model that thinks aloud.
+    pub reasoning: Option<String>,
     /// The model's explanation, when it declined to answer.
     pub refusal: Option<String>,
     /// The tools the model called.

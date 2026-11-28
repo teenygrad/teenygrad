@@ -325,29 +325,41 @@ impl<'d> Worker<'d> {
         let limit = max_tokens.map_or(room, |n| (n as usize).min(room));
         let send = |e: Result<ChatEvent>| events.unbounded_send(e).is_ok();
         let mut out: Vec<u32> = Vec::new();
-        let mut shown = 0usize;
+        // The reply is messages on channels: `<|content_thinking|>` opens the
+        // reasoning and `<|content_text|>` the answer. Each channel's tokens are
+        // decoded apart, reasoning sent as `reasoning` and the rest as `content`.
+        let thinking_id = self.chat.token_id("<|content_thinking|>");
+        let text_id = self.chat.token_id("<|content_text|>");
+        let mut thinking = false;
+        let mut channels: [(Vec<u32>, usize); 2] = [(Vec::new(), 0), (Vec::new(), 0)];
         let outcome = loop {
             let tok = self.engine.pick(&logits);
             timings.token();
             out.push(tok);
+            if Some(tok) == thinking_id {
+                thinking = true;
+            } else if Some(tok) == text_id {
+                thinking = false;
+            }
+            let (ids, shown) = &mut channels[usize::from(thinking)];
+            ids.push(tok);
             // Decoded whole each time, as a token can end partway through a character.
-            let text = match self.chat.decode_visible(&out) {
+            let text = match self.chat.decode_visible(ids) {
                 Ok(t) => t,
                 Err(e) => break Err(Error::Tokenizer(format!("{e:#}"))),
             };
-            if text.len() > shown && text.is_char_boundary(shown) {
-                let delta = ChatEvent::Delta {
-                    index: 0,
-                    delta: Delta {
-                        content: Some(text[shown..].to_owned()),
-                        ..Delta::default()
-                    },
+            if text.len() > *shown && text.is_char_boundary(*shown) {
+                let piece = Some(text[*shown..].to_owned());
+                let delta = if thinking {
+                    Delta { reasoning: piece, ..Delta::default() }
+                } else {
+                    Delta { content: piece, ..Delta::default() }
                 };
-                if !send(Ok(delta)) {
+                if !send(Ok(ChatEvent::Delta { index: 0, delta })) {
                     // The client went away: stop generating.
                     return;
                 }
-                shown = text.len();
+                *shown = text.len();
             }
             if tok == self.chat.eos {
                 break Ok(ChatFinishReason::Stop);

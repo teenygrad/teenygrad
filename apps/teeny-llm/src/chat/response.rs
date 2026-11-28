@@ -53,6 +53,8 @@ pub enum ChatEvent {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Delta {
     pub content: Option<String>,
+    /// The model's reasoning before its answer, for a model that thinks aloud.
+    pub reasoning: Option<String>,
     pub refusal: Option<String>,
     pub tool_calls: Vec<ToolCallDelta>,
     pub audio: Option<AudioDelta>,
@@ -245,6 +247,7 @@ fn append(into: &mut Option<String>, more: Option<String>) {
 
 fn apply(p: &mut Partial, delta: Delta) -> std::result::Result<(), String> {
     append(&mut p.message.content, delta.content);
+    append(&mut p.message.reasoning, delta.reasoning);
     append(&mut p.message.refusal, delta.refusal);
     p.content_logprobs.extend(delta.content_logprobs);
     p.refusal_logprobs.extend(delta.refusal_logprobs);
