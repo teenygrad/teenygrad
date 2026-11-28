@@ -29,9 +29,16 @@ const STYPE_DEVICE_MEM_ALLOC_DESC: u32 = 0x15;
 const STYPE_HOST_MEM_ALLOC_DESC: u32 = 0x16;
 const STYPE_MODULE_DESC: u32 = 0x1b;
 const STYPE_KERNEL_DESC: u32 = 0x1d;
+const STYPE_EVENT_POOL_DESC: u32 = 0x10;
+const STYPE_EVENT_DESC: u32 = 0x11;
+const STYPE_DEVICE_PROPERTIES: u32 = 0x3;
+const EVENT_POOL_HOST_VISIBLE_KERNEL_TIMESTAMP: u32 = 0x1 | 0x4;
+/// Timestamp events per pool; a full pool is harvested (after a sync) and reused.
+const TIMING_EVENTS: u32 = 8192;
 const MODULE_FORMAT_IL_SPIRV: u32 = 0;
 const QUEUE_MODE_SYNCHRONOUS: u32 = 1;
 const QUEUE_MODE_ASYNCHRONOUS: u32 = 2;
+const QUEUE_FLAG_IN_ORDER: u32 = 1 << 1;
 
 #[repr(C)]
 struct ContextDesc {
@@ -80,6 +87,29 @@ struct KernelDesc {
     name: *const i8,
 }
 #[repr(C)]
+struct EventPoolDesc {
+    stype: u32,
+    p_next: *const c_void,
+    flags: u32,
+    count: u32,
+}
+#[repr(C)]
+struct EventDesc {
+    stype: u32,
+    p_next: *const c_void,
+    index: u32,
+    signal: u32,
+    wait: u32,
+}
+#[repr(C)]
+#[derive(Default)]
+struct KernelTimestamp {
+    global_start: u64,
+    global_end: u64,
+    context_start: u64,
+    context_end: u64,
+}
+#[repr(C)]
 struct GroupCount {
     x: u32,
     y: u32,
@@ -123,6 +153,12 @@ api! {
     zeKernelSetArgumentValue: fn(Handle, u32, usize, *const c_void);
     zeCommandListAppendLaunchKernel: fn(Handle, Handle, *const GroupCount, Handle, u32, *const Handle);
     zeCommandListHostSynchronize: fn(Handle, u64);
+    zeCommandListAppendMemoryFill: fn(Handle, *mut c_void, *const c_void, usize, usize, Handle, u32, *const Handle);
+    zeDeviceGetProperties: fn(Handle, *mut u8);
+    zeEventPoolCreate: fn(Handle, *const EventPoolDesc, u32, *const Handle, *mut Handle);
+    zeEventCreate: fn(Handle, *const EventDesc, *mut Handle);
+    zeEventHostReset: fn(Handle);
+    zeEventQueryKernelTimestamp: fn(Handle, *mut KernelTimestamp);
 }
 
 fn check(rc: u32, what: &str) -> Result<()> {
@@ -140,6 +176,23 @@ pub(crate) struct Gpu {
     list: Handle,
     /// Launches queued since the last [`Gpu::sync`].
     pending: std::sync::atomic::AtomicBool,
+    /// GPU time per kernel, with `TEENY_XPU_TIMING=<file>`.
+    timing: Option<std::sync::Mutex<Timing>>,
+}
+
+/// Kernel execution times from Level Zero timestamp events.
+struct Timing {
+    file: std::path::PathBuf,
+    /// Nanoseconds per timer tick, and the valid bits of a kernel timestamp.
+    ns_per_tick: f64,
+    valid_bits: u32,
+    events: Vec<Handle>,
+    /// Launches since the last harvest: (kernel name, event index).
+    recorded: Vec<(std::sync::Arc<str>, usize)>,
+    /// Name -> (total ns, launches).
+    totals: std::collections::BTreeMap<String, (f64, u64)>,
+    /// Host waits for the GPU (`Gpu::sync` with launches pending).
+    waits: u64,
 }
 
 // Safety: Level Zero handles may be used from any thread; launches go through `GPU_LOCK`.
@@ -190,7 +243,9 @@ impl Gpu {
                 p_next: std::ptr::null(),
                 ordinal: 0,
                 index: 0,
-                flags: 0,
+                // In order: a fill or launch starts only after everything appended before
+                // it, which reusing a buffer for the next op relies on.
+                flags: QUEUE_FLAG_IN_ORDER,
                 mode: if std::env::var("TEENY_XPU_SYNC").is_ok_and(|v| v == "1") {
                     QUEUE_MODE_SYNCHRONOUS
                 } else {
@@ -200,7 +255,11 @@ impl Gpu {
             };
             let mut list = std::ptr::null_mut();
             check((api.zeCommandListCreateImmediate)(context, device, &qdesc, &mut list), "zeCommandListCreateImmediate")?;
-            Ok(Gpu { api, context, device, list, pending: std::sync::atomic::AtomicBool::new(false) })
+            let timing = match std::env::var("TEENY_XPU_TIMING") {
+                Ok(file) if !file.is_empty() => Some(std::sync::Mutex::new(Timing::new(&api, context, device, file.into())?)),
+                _ => None,
+            };
+            Ok(Gpu { api, context, device, list, pending: std::sync::atomic::AtomicBool::new(false), timing })
         }
     }
 
@@ -229,7 +288,38 @@ impl Gpu {
             // Safety: the process's command list.
             check(unsafe { (self.api.zeCommandListHostSynchronize)(self.list, u64::MAX) }, "zeCommandListHostSynchronize")?;
         }
+        if let Some(t) = &self.timing {
+            let mut t = t.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            t.waits += 1;
+            t.harvest(&self.api)?;
+        }
         Ok(())
+    }
+
+    /// Queues `bytes` of zeros into `ptr`, in order with the launches and without waiting.
+    pub(crate) fn fill_zero(&self, ptr: *mut u8, bytes: usize) -> Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let _one = GPU_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let zero = 0u32;
+        self.pending.store(true, std::sync::atomic::Ordering::Release);
+        // Safety: `ptr` is a live shared allocation of at least `bytes`.
+        check(
+            unsafe {
+                (self.api.zeCommandListAppendMemoryFill)(
+                    self.list,
+                    ptr.cast(),
+                    (&zero as *const u32).cast(),
+                    if bytes % 4 == 0 { 4 } else { 1 },
+                    bytes,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null(),
+                )
+            },
+            "zeCommandListAppendMemoryFill",
+        )
     }
 
     /// Frees memory from [`Self::alloc`], once no queued launch can still use it.
@@ -267,7 +357,7 @@ impl Gpu {
             let kdesc = KernelDesc { stype: STYPE_KERNEL_DESC, p_next: std::ptr::null(), flags: 0, name: cname.as_ptr() };
             let mut kernel = std::ptr::null_mut();
             check((self.api.zeKernelCreate)(module, &kdesc, &mut kernel), "zeKernelCreate")?;
-            Ok(Kernel { handle: kernel })
+            Ok(Kernel { handle: kernel, name: name.into() })
         }
     }
 
@@ -293,9 +383,21 @@ impl Gpu {
                 check((self.api.zeKernelSetArgumentValue)(kernel.handle, i, shared, std::ptr::null()), "shared memory")?;
             }
             let groups = GroupCount { x: grid[0], y: grid[1], z: grid[2] };
+            let mut signal = std::ptr::null_mut();
+            if let Some(t) = &self.timing {
+                let mut t = t.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if t.recorded.len() == t.events.len() {
+                    // Every event is in use: wait, harvest, and start the pool over.
+                    check((self.api.zeCommandListHostSynchronize)(self.list, u64::MAX), "zeCommandListHostSynchronize")?;
+                    t.harvest(&self.api)?;
+                }
+                let index = t.recorded.len();
+                signal = t.events[index];
+                t.recorded.push((std::sync::Arc::clone(&kernel.name), index));
+            }
             self.pending.store(true, std::sync::atomic::Ordering::Release);
             check(
-                (self.api.zeCommandListAppendLaunchKernel)(self.list, kernel.handle, &groups, std::ptr::null_mut(), 0, std::ptr::null()),
+                (self.api.zeCommandListAppendLaunchKernel)(self.list, kernel.handle, &groups, signal, 0, std::ptr::null()),
                 "zeCommandListAppendLaunchKernel",
             )
         }
@@ -305,7 +407,69 @@ impl Gpu {
 /// A Level Zero kernel object; kept for the life of the process.
 pub(crate) struct Kernel {
     handle: Handle,
+    name: std::sync::Arc<str>,
 }
 // Safety: used only under `GPU_LOCK`.
 unsafe impl Send for Kernel {}
 unsafe impl Sync for Kernel {}
+
+impl Timing {
+    fn new(api: &Api, context: Handle, device: Handle, file: std::path::PathBuf) -> Result<Timing> {
+        // Safety: valid descriptors and out-pointers.
+        unsafe {
+            // ze_device_properties_t: timerResolution (ns per tick for this stype) at byte
+            // 80, kernelTimestampValidBits at 92.
+            let mut props = [0u8; 1024];
+            props[..4].copy_from_slice(&STYPE_DEVICE_PROPERTIES.to_le_bytes());
+            check((api.zeDeviceGetProperties)(device, props.as_mut_ptr()), "zeDeviceGetProperties")?;
+            let ns_per_tick = u64::from_le_bytes(props[80..88].try_into().unwrap()) as f64;
+            let valid_bits = u32::from_le_bytes(props[92..96].try_into().unwrap());
+            let desc = EventPoolDesc {
+                stype: STYPE_EVENT_POOL_DESC,
+                p_next: std::ptr::null(),
+                flags: EVENT_POOL_HOST_VISIBLE_KERNEL_TIMESTAMP,
+                count: TIMING_EVENTS,
+            };
+            let mut pool = std::ptr::null_mut();
+            check((api.zeEventPoolCreate)(context, &desc, 1, &device, &mut pool), "zeEventPoolCreate")?;
+            let mut events = Vec::with_capacity(TIMING_EVENTS as usize);
+            for index in 0..TIMING_EVENTS {
+                let edesc = EventDesc { stype: STYPE_EVENT_DESC, p_next: std::ptr::null(), index, signal: 0, wait: 0 };
+                let mut e = std::ptr::null_mut();
+                check((api.zeEventCreate)(pool, &edesc, &mut e), "zeEventCreate")?;
+                events.push(e);
+            }
+            Ok(Timing { file, ns_per_tick: ns_per_tick.max(1e-3), valid_bits, events, recorded: Vec::new(), totals: Default::default(), waits: 0 })
+        }
+    }
+
+    /// Adds up the finished launches' times, resets their events and rewrites the file:
+    /// one line per kernel, `total_ms<TAB>launches<TAB>name`.
+    fn harvest(&mut self, api: &Api) -> Result<()> {
+        if self.recorded.is_empty() {
+            return Ok(());
+        }
+        let waits = self.waits;
+        let mask = if self.valid_bits >= 64 || self.valid_bits == 0 { u64::MAX } else { (1u64 << self.valid_bits) - 1 };
+        for (name, index) in self.recorded.drain(..) {
+            let mut ts = KernelTimestamp::default();
+            // Safety: an event from this pool, signalled by a finished launch.
+            unsafe {
+                check((api.zeEventQueryKernelTimestamp)(self.events[index], &mut ts), "zeEventQueryKernelTimestamp")?;
+                (api.zeEventHostReset)(self.events[index]);
+            }
+            let ticks = ts.context_end.wrapping_sub(ts.context_start) & mask;
+            let entry = self.totals.entry(name.to_string()).or_default();
+            entry.0 += ticks as f64 * self.ns_per_tick;
+            entry.1 += 1;
+        }
+        let text: String = self
+            .totals
+            .iter()
+            .map(|(name, (ns, n))| format!("{:.3}\t{}\t{}\n", ns / 1e6, n, name))
+            .chain(std::iter::once(format!("0\t{waits}\t(host waits)\n")))
+            .collect();
+        std::fs::write(&self.file, text)?;
+        Ok(())
+    }
+}

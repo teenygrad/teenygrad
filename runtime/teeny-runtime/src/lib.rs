@@ -437,6 +437,21 @@ pub const KERNELS_READ_HOST_MEMORY: bool = false;
 #[cfg(not(all(feature = "xpu", not(feature = "cuda"), not(feature = "riscv"), not(feature = "x86"))))]
 pub const KERNELS_READ_HOST_MEMORY: bool = HOST_MEMORY;
 
+/// Zeroes the first `zeros.len()` words of `buf` before a kernel writes it. On the Intel
+/// GPU this is a fill queued with the launches, so the host does not wait for the queue
+/// to drain first; elsewhere it writes `zeros` in.
+pub fn zero_fill(buf: &mut Buffer<'_, f32>, zeros: &[f32]) -> anyhow::Result<()> {
+    #[cfg(all(feature = "xpu", not(feature = "cuda"), not(feature = "riscv"), not(feature = "x86")))]
+    {
+        buf.fill_zero(zeros.len())
+    }
+    #[cfg(not(all(feature = "xpu", not(feature = "cuda"), not(feature = "riscv"), not(feature = "x86"))))]
+    {
+        use teeny_core::device::buffer::Buffer as _;
+        buf.to_device(zeros)
+    }
+}
+
 /// Opens the compiled-in backend's [`Context`], and opens its first listed device.
 pub fn open<'a>() -> anyhow::Result<Device<'a>> {
     use teeny_core::device::context::{Context as _, DeviceInfo as _};

@@ -308,14 +308,14 @@ impl<'a> BufferPool<'a> {
             self.reused += 1;
             self.live_words += capacity;
             self.peak_words = self.peak_words.max(self.live_words);
-            buf.to_device(self.zeros(words))?;
+            teeny_runtime::zero_fill(&mut buf, self.zeros(words))?;
             return Ok((buf, capacity));
         }
         self.allocated_words += words;
         self.live_words += words;
         self.peak_words = self.peak_words.max(self.live_words);
         let mut buf = device.buffer::<f32>(words)?;
-        buf.to_device(self.zeros(words))?;
+        teeny_runtime::zero_fill(&mut buf, self.zeros(words))?;
         Ok((buf, words))
     }
 

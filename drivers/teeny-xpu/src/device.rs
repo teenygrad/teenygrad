@@ -175,6 +175,13 @@ pub mod buffer {
             Ok(Self { ptr, count, _unused: PhantomData })
         }
 
+        /// Zeroes the first `count` elements on the GPU, in order with queued launches and
+        /// without the host waiting for them (unlike `to_device`).
+        pub fn fill_zero(&mut self, count: usize) -> anyhow::Result<()> {
+            let n = count.min(self.count);
+            Gpu::get()?.fill_zero(self.ptr.cast(), n * std::mem::size_of::<N>())
+        }
+
         /// Elements in the buffer.
         pub fn count(&self) -> usize {
             self.count
