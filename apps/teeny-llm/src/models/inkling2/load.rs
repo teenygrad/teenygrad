@@ -262,7 +262,7 @@ fn stored_as_is(ck: &Checkpoint, src: &Source) -> Option<String> {
         // cannot be borrowed.
         Source::LanesI8(_)
             if crate::kernels::linear::signed_i8_linears()
-                || crate::kernels::linear::vnni_i8_linears() =>
+                || crate::kernels::linear::vnni_lanes_layout() =>
         {
             return None;
         }
@@ -385,7 +385,7 @@ fn read_source(
                         n * (k / 4 + 1)
                     );
                     let mut buf = buf;
-                    if crate::kernels::linear::vnni_i8_linears() && k % 16 == 0 {
+                    if crate::kernels::linear::vnni_lanes_layout() && k % 16 == 0 {
                         crate::kernels::linear::vnni_lanes_i8(&mut buf, n, k);
                     } else if crate::kernels::linear::signed_i8_linears() {
                         crate::kernels::linear::flip_lanes_i8(&mut buf, n, k);
@@ -396,7 +396,7 @@ fn read_source(
             let values = read_source(ck, slot, inner, &[n, k])?;
             let mut buf =
                 quantize_lanes_i8(&values, n, k).map_err(|e| anyhow::anyhow!("slot {slot}: {e}"))?;
-            if crate::kernels::linear::vnni_i8_linears() && k % 16 == 0 {
+            if crate::kernels::linear::vnni_lanes_layout() && k % 16 == 0 {
                 crate::kernels::linear::vnni_lanes_i8(&mut buf, n, k);
             } else if crate::kernels::linear::signed_i8_linears() {
                 crate::kernels::linear::flip_lanes_i8(&mut buf, n, k);

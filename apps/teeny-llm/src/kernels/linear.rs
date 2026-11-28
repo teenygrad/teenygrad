@@ -1553,6 +1553,19 @@ pub fn vnni_i8_linears() -> bool {
     cfg!(feature = "x86") && std::env::var("INKLING2_VNNI_LINEARS").is_ok_and(|v| v == "1")
 }
 
+/// Whether the int8 linears' weights take [`vnni_lanes_i8`]'s layout: for the x86 VNNI
+/// kernel ([`vnni_i8_linears`]), and on the Intel GPU, whose SYCL int8 linear reads 4
+/// consecutive elements of a column as one word (teeny-xpu's `sycl/linear_lanes_i8.cpp`).
+pub fn vnni_lanes_layout() -> bool {
+    vnni_i8_linears() || xpu_sycl_linears()
+}
+
+/// Whether the int8 linears run teeny-xpu's SYCL kernel: on the Intel GPU, unless
+/// `INKLING2_XPU_SYCL=0`.
+pub fn xpu_sycl_linears() -> bool {
+    cfg!(all(feature = "xpu", not(feature = "x86"))) && std::env::var("INKLING2_XPU_SYCL").map_or(true, |v| v != "0")
+}
+
 /// Re-lays [`quantize_lanes_i8`]'s `[n / I8_LANES][k][I8_LANES]` bytes for
 /// [`linear_lanes_i8_vnni_forward`]: per lane block and 16-element block `b`,
 /// `[4][I8_LANES][4]` bytes where byte `(g, lane, i)` is element `16 b + 4 g + i` of
@@ -2189,5 +2202,18 @@ impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for LinearLanesI8RuntimeOp
             output_shape[0].div_ceil(ROW_TILE) as u32,
             1,
         ]
+    }
+
+    /// On an Intel GPU, teeny-xpu's SYCL int8 linear: the same parameters and grid, on
+    /// weights the loader relays to [`vnni_lanes_i8`]'s layout.
+    #[cfg(all(feature = "xpu", not(feature = "x86")))]
+    fn native_library(&self) -> Option<std::path::PathBuf> {
+        if !xpu_sycl_linears() || !self.k.is_multiple_of(16) {
+            return None;
+        }
+        match teeny_xpu::native::kernel("linear_lanes_i8") {
+            Ok(dir) => Some(dir),
+            Err(e) => panic!("linear_lanes_i8: the SYCL kernel is needed for the relaid weights: {e:#}"),
+        }
     }
 }
