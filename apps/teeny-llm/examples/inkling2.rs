@@ -66,6 +66,11 @@ struct Args {
     /// same as without it.
     #[arg(long)]
     rewind_check: bool,
+    /// Greedy speculative decoding: draft up to this many tokens from the context
+    /// (prompt lookup) and check them in one step. 0 is off. The output is what plain
+    /// greedy decoding gives.
+    #[arg(long, default_value_t = 0)]
+    speculate: usize,
     /// A system turn to open the conversation with.
     #[arg(long)]
     system: Option<String>,
@@ -169,8 +174,12 @@ fn main() -> anyhow::Result<()> {
         let t_gen = Instant::now();
         let mut out: Vec<u32> = Vec::new();
         let mut shown = 0usize;
+        // Tokens already checked by a speculative step, still to be shown.
+        let mut queued: std::collections::VecDeque<u32> = Default::default();
+        let (mut steps, mut drafted, mut accepted) = (0usize, 0usize, 0usize);
         loop {
-            let next = engine.pick(&logits);
+            let from_queue = !queued.is_empty();
+            let next = queued.pop_front().unwrap_or_else(|| engine.pick(&logits));
             out.push(next);
             let text = chat.decode(&out)?;
             if text.len() > shown && text.is_char_boundary(shown) {
@@ -185,7 +194,20 @@ fn main() -> anyhow::Result<()> {
                 eprintln!("\n  [out of context]");
                 break;
             }
-            if args.rewind_check {
+            // A token a speculative step accepted is already in the cache.
+            if from_queue {
+                continue;
+            }
+            if args.speculate > 0 {
+                let room = args.context.saturating_sub(engine.len() + 1);
+                let draft = engine.lookup_draft(next, args.speculate.min(room));
+                let (ok, l) = engine.step_speculative(&device, next, &draft)?;
+                steps += 1;
+                drafted += draft.len().min(teeny_llm::models::inkling2::engine::MAX_TOKENS - 1);
+                accepted += ok.len();
+                queued.extend(ok);
+                logits = l;
+            } else if args.rewind_check {
                 engine.keep_undo(true);
                 let mut rows = engine.step_many_logits(&device, &[next, 13, 42])?;
                 engine.truncate(engine.len() - 2)?;
@@ -196,6 +218,9 @@ fn main() -> anyhow::Result<()> {
         }
         let gen_s = t_gen.elapsed().as_secs_f64();
         println!();
+        if args.speculate > 0 {
+            eprintln!("  [speculative: {steps} steps, {accepted} of {drafted} drafted tokens accepted]");
+        }
         eprintln!(
             "  [{} tokens in {gen_s:.1} s, {:.2} tokens/s; context {}/{}]",
             out.len(),

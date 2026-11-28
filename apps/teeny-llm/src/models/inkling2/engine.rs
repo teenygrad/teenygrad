@@ -409,6 +409,11 @@ struct Resident<'d> {
     /// `pos`, and an update appends after it and moves `pos` on, one copy.
     conv: Vec<[runtime::Buffer<'d, f32>; 4]>,
     pos: Vec<[usize; 4]>,
+    /// Where each window started before the latest step appended to it, and that
+    /// step's start: what [`Engine::truncate`] needs, since moving `pos` back is the
+    /// whole undo.
+    undo_pos: Vec<[usize; 4]>,
+    undo_start: Option<usize>,
     /// Each window's length and row width, in words.
     keep: [usize; 4],
     width: [usize; 4],
@@ -464,6 +469,8 @@ impl<'d> Resident<'d> {
             k: host.k.iter().map(|c| alloc(c.len())).collect::<anyhow::Result<_>>()?,
             v: host.v.iter().map(|c| alloc(c.len())).collect::<anyhow::Result<_>>()?,
             pos: vec![[0; 4]; host.conv.len()],
+            undo_pos: vec![[0; 4]; host.conv.len()],
+            undo_start: None,
             conv,
             keep,
             width,
@@ -488,24 +495,22 @@ impl<'d> Resident<'d> {
     }
 
     /// [`State::roll_conv`] on the device: the window becomes its last `keep` words of
-    /// (window ++ `x`).
+    /// (window ++ `x`). The rows are always appended after the window, never copied
+    /// over it, so the window before them stays where it was and undoing part of the
+    /// step only moves `pos` (see `undo_pos`).
     fn roll_conv(&mut self, slot: usize, which: usize, x: *const f32, len: usize) -> anyhow::Result<()> {
         let keep = self.keep[which];
         let room = keep + CONV_SLACK * self.width[which];
         let base = dptr(&self.conv[slot][which]);
         let mut pos = self.pos[slot][which];
-        if len >= keep {
-            // Safety: `x` holds `len` words; the window fits at the start.
-            copy(base, unsafe { x.add(len - keep) }, keep)?;
-            self.pos[slot][which] = 0;
-            return Ok(());
-        }
+        anyhow::ensure!(len <= MAX_TOKENS * self.width[which], "convolution rows: {len} words");
         if pos + keep + len > room {
-            // Back to the start; `pos` is past `keep`, so the ranges do not overlap.
+            // Back to the start; `pos` is far past `keep`, so the ranges do not overlap.
             anyhow::ensure!(pos >= keep, "convolution window slack too small");
             copy(base, unsafe { base.add(pos) }, keep)?;
             pos = 0;
         }
+        self.undo_pos[slot][which] = pos;
         // Safety: inside the buffer, checked above.
         copy(unsafe { base.add(pos + keep) }, x, len)?;
         self.pos[slot][which] = pos + len;
@@ -588,6 +593,25 @@ impl<'d> Engine<'d> {
     /// This is how rejected draft tokens are discarded. Fails if undo is not kept or
     /// `len` lies outside the latest step.
     pub fn truncate(&mut self, len: usize) -> anyhow::Result<()> {
+        if let Some(start) = self.resident.undo_start {
+            anyhow::ensure!(
+                (start..=self.state.len).contains(&len),
+                "can only truncate to {start}..={}, not {len}",
+                self.state.len
+            );
+            let kept = len - start;
+            let r = &mut self.resident;
+            for (pos, before) in r.pos.iter_mut().zip(&r.undo_pos) {
+                for which in 0..4 {
+                    pos[which] = before[which] + kept * r.width[which];
+                }
+            }
+            self.state.len = len;
+            self.past.set(len);
+            self.tokens.truncate(len);
+            self.host_stale = true;
+            return Ok(());
+        }
         let undo = self
             .undo
             .as_ref()
@@ -912,8 +936,7 @@ impl<'d> Engine<'d> {
         );
         // The host path is kept for what needs the values themselves: tracing them
         // and undoing a step. INKLING2_HOST_STATE=1 forces it, for comparison.
-        let host = self.keep_undo
-            || std::env::var_os("INKLING2_TRACE").is_some()
+        let host = std::env::var_os("INKLING2_TRACE").is_some()
             || std::env::var_os("INKLING2_HOST_STATE").is_some_and(|v| v == "1");
         if !host {
             for graph in self
@@ -924,9 +947,11 @@ impl<'d> Engine<'d> {
                 graph.set_rows(t)?;
             }
             self.undo = None;
+            self.resident.undo_start = self.keep_undo.then_some(self.state.len);
             return self.step_rows_resident(device, tokens, all_rows);
         }
         self.pull()?;
+        self.resident.undo_start = None;
         let rows = self.step_rows_host(device, tokens, all_rows)?;
         self.push()?;
         Ok(rows)
@@ -1345,6 +1370,56 @@ impl<'d> Engine<'d> {
         ])
     }
 
+    /// Greedy speculative decoding's step: runs `next` with `draft` after it in one
+    /// step and keeps `next` plus the longest prefix of `draft` that greedy decoding
+    /// would have produced, undoing the rest. Returns the accepted draft tokens and the
+    /// logits after the last token kept, as [`Self::step`] after each would have.
+    ///
+    /// The checks read each weight once for all of them, which is the saving; an
+    /// empty draft is a plain step.
+    pub fn step_speculative(
+        &mut self,
+        device: &runtime::Device<'d>,
+        next: u32,
+        draft: &[u32],
+    ) -> anyhow::Result<(Vec<u32>, Vec<f32>)> {
+        let draft = &draft[..draft.len().min(MAX_TOKENS - 1)];
+        if draft.is_empty() {
+            return Ok((Vec::new(), self.step(device, next)?));
+        }
+        let was = self.keep_undo;
+        self.keep_undo(true);
+        let mut tokens = vec![next];
+        tokens.extend_from_slice(draft);
+        let result = self.step_many_logits(device, &tokens);
+        let mut rows = match result {
+            Ok(rows) => rows,
+            Err(e) => {
+                self.keep_undo(was);
+                return Err(e);
+            }
+        };
+        let accepted = draft
+            .iter()
+            .zip(&rows)
+            .take_while(|(d, row)| self.pick(row) == **d)
+            .count();
+        let len = self.len() - (draft.len() - accepted);
+        self.truncate(len)?;
+        self.keep_undo(was);
+        Ok((draft[..accepted].to_vec(), rows.swap_remove(accepted)))
+    }
+
+    /// A draft for [`Self::step_speculative`] from the sequence itself (prompt lookup):
+    /// what followed the latest earlier occurrence of its last `n` tokens, longest `n`
+    /// first, with `next` taken as already appended. Up to `k` tokens; empty when the
+    /// tail has not been seen before.
+    pub fn lookup_draft(&self, next: u32, k: usize) -> Vec<u32> {
+        let mut ctx = self.tokens.clone();
+        ctx.push(next);
+        lookup_draft(&ctx, k)
+    }
+
     /// The most likely next token, masked to the real vocabulary.
     ///
     /// The unembedding is padded out to `vocab_size` and those rows are not trained, so
@@ -1372,6 +1447,29 @@ impl<'d> Engine<'d> {
 
 /// `blocks`, each `[T, hidden]` (one row per token), as `[T, blocks, hidden]`: each
 /// token's states together, which is how the block attention reads a stack.
+/// [`Engine::lookup_draft`] over `ctx`: the continuation of the latest earlier
+/// occurrence of `ctx`'s last 3 or 2 tokens (one token alone matches too often to
+/// be worth a check), up to `k` of them.
+pub fn lookup_draft(ctx: &[u32], k: usize) -> Vec<u32> {
+    for n in (2..=3usize).rev() {
+        if ctx.len() <= n {
+            continue;
+        }
+        let tail = &ctx[ctx.len() - n..];
+        // Latest first; the match must end before the tail itself.
+        for start in (0..ctx.len() - n).rev() {
+            if &ctx[start..start + n] == tail {
+                let from = start + n;
+                let to = (from + k).min(ctx.len());
+                if from < to {
+                    return ctx[from..to].to_vec();
+                }
+            }
+        }
+    }
+    Vec::new()
+}
+
 fn interleave_blocks(blocks: &[Vec<f32>], tokens: usize, hidden: usize) -> Vec<f32> {
     let n = blocks.len();
     let mut out = vec![0.0f32; tokens * n * hidden];
