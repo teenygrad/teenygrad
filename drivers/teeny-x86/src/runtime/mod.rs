@@ -16,7 +16,13 @@
 
 use std::path::{Path, PathBuf};
 
+#[cfg(not(windows))]
 use libloading::{Library, Symbol};
+
+#[cfg(windows)]
+mod elf_image;
+#[cfg(windows)]
+use elf_image::ElfImage;
 
 use crate::errors::{Error, Result};
 
@@ -27,11 +33,38 @@ use crate::errors::{Error, Result};
 /// This only makes sense to actually load on x86-64 (native, or under user-mode emulation like
 /// `qemu-riscv64`) -- `dlopen`-ing a x86-64 `.so` from an x86_64 process fails immediately with
 /// an architecture mismatch. See the crate README for how this was verified during development.
+#[cfg(not(windows))]
 pub struct KernelLibrary {
     path: PathBuf,
     lib: Library,
 }
 
+/// On Windows, the same ELF library mapped by [`ElfImage`]: teenyc's kernels are
+/// OS-independent x86-64 code in the SysV convention, compiled in WSL.
+#[cfg(windows)]
+pub struct KernelLibrary {
+    image: ElfImage,
+}
+
+#[cfg(windows)]
+impl KernelLibrary {
+    /// Maps the kernel library at `path`.
+    pub fn load(path: impl Into<PathBuf>) -> Result<Self> {
+        Ok(Self { image: ElfImage::load(&path.into())? })
+    }
+
+    /// Path this library was loaded from.
+    pub fn path(&self) -> &Path {
+        self.image.path()
+    }
+
+    /// The address of the function `symbol`, for the caller to call with its real signature.
+    pub(crate) fn symbol(&self, symbol: &str) -> Result<*const core::ffi::c_void> {
+        self.image.symbol(symbol)
+    }
+}
+
+#[cfg(not(windows))]
 impl KernelLibrary {
     /// Loads the kernel shared library at `path`.
     pub fn load(path: impl Into<PathBuf>) -> Result<Self> {

@@ -36,6 +36,7 @@ pub mod errors;
 mod native;
 // Used by the native launcher, which exists only on x86_64; built everywhere so its tests run.
 #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+mod pin;
 mod spin_pool;
 /// Loading and calling a compiled kernel's shared library.
 pub mod runtime;

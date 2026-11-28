@@ -203,7 +203,7 @@ pub(crate) use launcher::{Libraries, launch};
 /// [`STACK_SLOTS`] stack slots filled from a [`Frame`].
 #[cfg(target_arch = "x86_64")]
 #[rustfmt::skip]
-type Entry = unsafe extern "C" fn(
+type Entry = unsafe extern "sysv64" fn(
     u64, u64, u64, u64, u64, u64,
     f64, f64, f64, f64, f64, f64, f64, f64,
     u64, u64, u64, u64, u64, u64, u64, u64,
@@ -298,7 +298,14 @@ mod launcher {
         }
     }
 
+    /// On Windows the ELF loader resolves the math imports itself.
+    #[cfg(windows)]
+    fn load_libm() -> Result<()> {
+        Ok(())
+    }
+
     /// Kernels call libm (e.g. `expf`) without listing it as a dependency.
+    #[cfg(not(windows))]
     fn load_libm() -> Result<()> {
         static LIBM: OnceLock<std::result::Result<(), String>> = OnceLock::new();
         LIBM.get_or_init(|| {
@@ -316,6 +323,10 @@ mod launcher {
     /// The launch pool: `TEENY_X86_THREADS` threads counting the caller (default: every core
     /// the process may use). Workers spin `TEENY_X86_SPIN_US` microseconds (default 200)
     /// between jobs; see [`SpinPool`].
+    /// Stack each launch thread commits before running kernels (Windows; see
+    /// [`crate::pin::commit_stack`]). Rust's threads reserve 2 MiB.
+    const STACK_COMMIT: usize = 1 << 20;
+
     fn pool() -> &'static SpinPool {
         static POOL: OnceLock<SpinPool> = OnceLock::new();
         POOL.get_or_init(|| {
@@ -325,7 +336,13 @@ mod launcher {
                 .unwrap_or(1)
                 .max(1);
             let spin = Duration::from_micros(env("TEENY_X86_SPIN_US").unwrap_or(200) as u64);
-            SpinPool::new(threads, spin, |_| {})
+            // The caller takes the fastest core, worker `i` the `i + 1`-th (Windows only).
+            crate::pin::pin_current_thread(0);
+            crate::pin::commit_stack(STACK_COMMIT);
+            SpinPool::new(threads, spin, |i| {
+                crate::pin::pin_current_thread(i + 1);
+                crate::pin::commit_stack(STACK_COMMIT);
+            })
         })
     }
 
@@ -429,7 +446,7 @@ mod tests {
     #[test]
     fn fixed_signature_call_matches_the_platform_abi() {
         #[allow(clippy::too_many_arguments)]
-        extern "C" fn kernel(
+        extern "sysv64" fn kernel(
             out: *mut u64,
             b: i32,
             x: f32,
