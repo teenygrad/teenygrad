@@ -9,38 +9,17 @@
 
 Changes reach `main` only through a reviewed pull request. A `PreToolUse` hook in `.claude/settings.json` blocks file edits while the default branch is checked out.
 
-The one exception is the orphan `beads` branch (see Issue Tracking below): it holds only issue data, shares no history with `main`, and is committed and pushed directly, never through a pull request.
+## Issue Tracking (Linear)
 
-## Issue Tracking (beads)
+Issues are tracked in Linear: the **teenygrad** project of the **Artemissoft** team (issue keys `ART-<n>`), https://linear.app/artemissoft/project/teenygrad-8b1ebb2b66bb. Agents use the Linear MCP server (`linear-server`).
 
-Issues are tracked with **br** (beads_rust). The tracker lives on an orphan `beads` branch of this repo, checked out as a git worktree at `.beads/`. `.beads` is gitignored on code branches, so issues never travel with feature branches and never conflict in their merges.
+- Epics are parent issues; their work items are sub-issues. Use Linear's blocks and related relations for dependencies.
+- File issues in the teenygrad project with a type label (`Feature`, `Bug`, `Task` or `Epic`) and any area labels that fit (`kernels`, `fusion`, `perf`, `teeny-llm`, ...).
+- Reference the Linear key (`ART-123`) in branch names, commits and PRs.
 
-One-time setup per clone:
+### Legacy beads tracker (read-only)
 
-```bash
-git fetch origin beads
-git worktree add .beads beads
-```
-
-Day-to-day:
-
-```bash
-br ready                      # find available work
-br show <id>                  # view an issue
-br create ... --parent <id>   # file an issue (under an epic)
-br update <id> --claim        # claim work
-br close <id>                 # complete work
-br sync --flush-only          # export the DB to .beads/issues.jsonl
-git -C .beads add issues.jsonl
-git -C .beads commit -m "sync beads: <summary>"
-git -C .beads push
-```
-
-- Only `issues.jsonl`, `config.yaml`, `metadata.json` and `.gitignore` are tracked on the `beads` branch; `beads.db`, lock files and `last-touched` stay local.
-- `br` never runs git itself: after `br sync --flush-only`, commit and push from `.beads/` as above.
-- Never add `.beads` to a code branch, and never merge `beads` into `main` (or the reverse).
-- Pushing from `.beads/` runs no git hooks: the relative `core.hooksPath` (`.githooks`) resolves inside that worktree, which has no `.githooks/`. If you push `beads` from the main checkout instead (`git push origin beads`), the pre-push hook sees only `refs/heads/beads` and skips clippy.
-- This repo is public, so everything written in an issue is public.
+Until 2026-11-29, issues were tracked with `br` (beads_rust) on the orphan `beads` branch. The open issues were migrated to Linear; each migrated issue's description starts with its original beads ID (`teenygrad-xxx`), so older commits and PRs that cite a beads ID can be found by searching Linear for it. Closed issues were not migrated and remain on the `beads` branch as an archive. Do not file or update issues there, and never merge `beads` into `main` (or the reverse).
 
 ## Rust Engineering Standards
 
