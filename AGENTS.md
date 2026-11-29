@@ -17,9 +17,9 @@ Issues are tracked in Linear: the **teenygrad** project of the **Artemissoft** t
 - File issues in the teenygrad project with a type label (`Feature`, `Bug`, `Task` or `Epic`) and any area labels that fit (`kernels`, `fusion`, `perf`, `teeny-llm`, ...).
 - Reference the Linear key (`ART-123`) in branch names, commits and PRs.
 
-### Legacy beads tracker (read-only)
+### Former beads tracker
 
-Until 2026-11-29, issues were tracked with `br` (beads_rust) on the orphan `beads` branch. The open issues were migrated to Linear; each migrated issue's description starts with its original beads ID (`teenygrad-xxx`), so older commits and PRs that cite a beads ID can be found by searching Linear for it. Closed issues were not migrated and remain on the `beads` branch as an archive. Do not file or update issues there, and never merge `beads` into `main` (or the reverse).
+Until 2026-11-29, issues were tracked with `br` (beads). The open issues were migrated to Linear, and each migrated issue's description starts with its original beads ID (`teenygrad-xxx`), so older commits and PRs that cite a beads ID can be found by searching Linear for it. The beads tracker and its `beads` branch have been removed.
 
 ## Rust Engineering Standards
 
