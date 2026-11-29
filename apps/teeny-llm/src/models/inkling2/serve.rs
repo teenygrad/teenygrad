@@ -38,7 +38,7 @@ use super::engine::{Engine, MAX_TOKENS};
 use super::weights::Checkpoint;
 use crate::chat::{
     Capabilities, ChatEvent, ChatFinishReason, ChatModel, ChatRequest, ChatStream, ChatUsage,
-    ContentPart, Delta, Message, ReasoningEffort,
+    ContentPart, Delta, Message, ReasoningEffort, ToolCallDelta, ToolCallKind, ToolChoice, ToolKind,
 };
 use crate::models::{LoadOptions, LoadedModel, Model};
 use crate::timings::Recorder;
@@ -127,6 +127,15 @@ pub fn capabilities(context_length: u32) -> Capabilities {
         context_length,
         max_choices: 1,
         reasoning: true,
+        // The checkpoint's template declares function tools and the model answers with
+        // `<|content_invoke_tool_json|>` calls; it decides for itself when to call.
+        tools: crate::chat::ToolSupport {
+            functions: true,
+            custom: false,
+            parallel: true,
+            forced: false,
+            strict: false,
+        },
         ..Capabilities::default()
     }
 }
@@ -143,6 +152,7 @@ struct Job {
     /// When the request was accepted, so its timings include waiting for the worker.
     accepted: Instant,
     messages: Value,
+    tools: Value,
     effort: Option<&'static str>,
     max_tokens: Option<u32>,
     started: oneshot::Sender<Result<()>>,
@@ -161,12 +171,14 @@ impl ChatModel for Inkling2Chat {
     fn chat(&self, request: ChatRequest) -> BoxFuture<'_, Result<ChatStream>> {
         Box::pin(async move {
             let messages = template_messages(&request)?;
+            let tools = template_tools(&request);
             let (started, on_start) = oneshot::channel();
             let (events, stream) = async_mpsc::unbounded();
             self.jobs
                 .send(Job {
                     accepted: Instant::now(),
                     messages,
+                    tools,
                     effort: request.reasoning_effort.map(effort_name),
                     max_tokens: request.max_completion_tokens,
                     started,
@@ -200,8 +212,11 @@ fn effort_name(effort: ReasoningEffort) -> &'static str {
     }
 }
 
-/// The chat template's `messages` for `request`, as OpenAI-style JSON.
+/// The chat template's `messages` for `request`, as OpenAI-style JSON, with the
+/// assistant's tool calls (arguments as parsed objects, as the template requires) and
+/// the tool results that answer them.
 fn template_messages(request: &ChatRequest) -> Result<Value> {
+    let mut call_names: std::collections::HashMap<&str, &str> = Default::default();
     let mut messages = Vec::with_capacity(request.messages.len());
     for (i, m) in request.messages.iter().enumerate() {
         let text = |parts: &[ContentPart]| -> Result<String> {
@@ -223,18 +238,59 @@ fn template_messages(request: &ChatRequest) -> Result<Value> {
             }
             Message::User { content, .. } => json!({"role": "user", "content": text(content)?}),
             Message::Assistant(a) => {
-                json!({"role": "assistant", "content": a.content.clone().unwrap_or_default()})
+                let mut msg = json!({"role": "assistant", "content": a.content.clone().unwrap_or_default()});
+                if !a.tool_calls.is_empty() {
+                    for c in &a.tool_calls {
+                        call_names.insert(c.id.as_str(), c.name.as_str());
+                    }
+                    msg["tool_calls"] = a
+                        .tool_calls
+                        .iter()
+                        .map(|c| {
+                            let args = serde_json::from_str::<Value>(&c.input)
+                                .ok()
+                                .filter(Value::is_object)
+                                .unwrap_or_else(|| json!({}));
+                            json!({"id": c.id, "type": "function",
+                                   "function": {"name": c.name, "arguments": args}})
+                        })
+                        .collect();
+                }
+                msg
             }
-            _ => {
-                return Err(Error::UnsupportedParameter {
-                    model: request.model.clone(),
-                    parameter: format!("messages[{i}].role"),
-                    detail: format!("{} messages are not supported", m.role()),
-                });
+            Message::Tool { tool_call_id, content } => {
+                let mut msg = json!({"role": "tool", "tool_call_id": tool_call_id, "content": content});
+                if let Some(name) = call_names.get(tool_call_id.as_str()) {
+                    msg["name"] = json!(name);
+                }
+                msg
             }
         });
     }
     Ok(Value::Array(messages))
+}
+
+/// The function tools the model is shown, in the template's OpenAI shape: none under
+/// `tool_choice: none`, only the allowed ones under `allowed_tools`.
+fn template_tools(request: &ChatRequest) -> Value {
+    let allowed: Option<&[String]> = match &request.tool_choice {
+        ToolChoice::None => return Value::Array(Vec::new()),
+        ToolChoice::Allowed { tools, .. } => Some(tools),
+        _ => None,
+    };
+    request
+        .tools
+        .iter()
+        .filter(|t| allowed.is_none_or(|a| a.contains(&t.name)))
+        .filter_map(|t| match &t.kind {
+            ToolKind::Function { parameters, .. } => {
+                let mut f = json!({"name": t.name, "description": t.description.clone().unwrap_or_default()});
+                f["parameters"] = parameters.clone().unwrap_or_else(|| json!({"type": "object", "properties": {}}));
+                Some(json!({"type": "function", "function": f}))
+            }
+            ToolKind::Custom { .. } => None,
+        })
+        .collect()
 }
 
 /// The parts of a loaded model that live on its worker thread.
@@ -277,12 +333,13 @@ impl<'d> Worker<'d> {
         let Job {
             accepted,
             messages,
+            tools,
             effort,
             max_tokens,
             started,
             events,
         } = job;
-        let prompt = match self.prompt(&messages, effort) {
+        let prompt = match self.prompt(&messages, effort, &tools) {
             Ok(p) => p,
             Err(e) => {
                 let _ = started.send(Err(e));
@@ -332,17 +389,80 @@ impl<'d> Worker<'d> {
         let text_id = self.chat.token_id("<|content_text|>");
         let mut thinking = false;
         let mut channels: [(Vec<u32>, usize); 2] = [(Vec::new(), 0), (Vec::new(), 0)];
+        // A tool call is its own message: `<|message_model|>`, the function's name,
+        // `<|content_invoke_tool_json|>`, then `{"name": ..., "args": {...}}` up to
+        // `<|end_message|>`. The tokens after a `<|message_model|>` are held until it is
+        // clear whether they name a call or open ordinary channels.
+        let invoke_id = self.chat.token_id("<|content_invoke_tool_json|>");
+        let end_message_id = self.chat.token_id("<|end_message|>");
+        let turn_id = self.chat.token_id("<|message_model|>");
+        let mut held: Option<Vec<u32>> = None;
+        let mut call: Option<Vec<u32>> = None;
+        let mut call_name = String::new();
+        let mut calls = 0u32;
+        let call_tag = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis());
         let outcome = loop {
             let tok = self.engine.pick(&logits);
             timings.token();
             out.push(tok);
-            if Some(tok) == thinking_id {
+            let in_call = if let Some(ids) = call.as_mut() {
+                if Some(tok) == end_message_id {
+                    let raw = match self.chat.decode_visible(ids) {
+                        Ok(t) => t,
+                        Err(e) => break Err(Error::Tokenizer(format!("{e:#}"))),
+                    };
+                    let (name, input) = read_call(&raw, &call_name);
+                    let delta = Delta {
+                        tool_calls: vec![ToolCallDelta {
+                            index: calls,
+                            id: Some(format!("call_{call_tag}_{calls}")),
+                            name: Some(name),
+                            kind: Some(ToolCallKind::Function),
+                            input,
+                        }],
+                        ..Delta::default()
+                    };
+                    if !send(Ok(ChatEvent::Delta { index: 0, delta })) {
+                        return;
+                    }
+                    calls += 1;
+                    call = None;
+                } else {
+                    ids.push(tok);
+                }
+                true
+            } else if let Some(h) = held.as_mut() {
+                if Some(tok) == invoke_id {
+                    call_name = self.chat.decode_visible(h).unwrap_or_default().trim().to_owned();
+                    held = None;
+                    call = Some(Vec::new());
+                    true
+                } else if Some(tok) == thinking_id || Some(tok) == text_id || h.len() >= 16 {
+                    held = None;
+                    false
+                } else {
+                    h.push(tok);
+                    true
+                }
+            } else if Some(tok) == turn_id {
+                held = Some(Vec::new());
+                true
+            } else {
+                false
+            };
+            if in_call {
+                // Nothing to show for these tokens.
+            } else if Some(tok) == thinking_id {
                 thinking = true;
             } else if Some(tok) == text_id {
                 thinking = false;
             }
             let (ids, shown) = &mut channels[usize::from(thinking)];
-            ids.push(tok);
+            if !in_call {
+                ids.push(tok);
+            }
             // Decoded whole each time, as a token can end partway through a character.
             let text = match self.chat.decode_visible(ids) {
                 Ok(t) => t,
@@ -362,7 +482,7 @@ impl<'d> Worker<'d> {
                 *shown = text.len();
             }
             if tok == self.chat.eos {
-                break Ok(ChatFinishReason::Stop);
+                break Ok(if calls > 0 { ChatFinishReason::ToolCalls } else { ChatFinishReason::Stop });
             }
             if out.len() >= limit {
                 break Ok(ChatFinishReason::Length);
@@ -392,10 +512,10 @@ impl<'d> Worker<'d> {
     }
 
     /// The prompt's token ids, refused if it leaves no room in the context for a reply.
-    fn prompt(&self, messages: &Value, effort: Option<&str>) -> Result<Vec<u32>> {
+    fn prompt(&self, messages: &Value, effort: Option<&str>, tools: &Value) -> Result<Vec<u32>> {
         let prompt = self
             .chat
-            .prompt(messages, effort)
+            .prompt_with_tools(messages, effort, tools)
             .map_err(|e| Error::InvalidRequest(format!("rendering the chat template: {e:#}")))?;
         if prompt.len() >= self.capacity {
             return Err(Error::InvalidRequest(format!(
@@ -407,6 +527,42 @@ impl<'d> Worker<'d> {
         }
         Ok(prompt)
     }
+}
+
+/// A call's function name and JSON arguments from what the model wrote after
+/// `<|content_invoke_tool_json|>`: `{"name": ..., "args": {...}}`. A small model gets
+/// the shape slightly wrong at times (an unbalanced closing brace, or an argument
+/// beside `args` rather than in it), so those are mended; `fallback` is the name that
+/// opened the call's message.
+fn read_call(raw: &str, fallback: &str) -> (String, String) {
+    let text = raw.trim();
+    let parsed = serde_json::from_str::<Value>(text).ok().or_else(|| {
+        // Drop unbalanced closing braces from the end, one at a time.
+        let mut t = text;
+        while let Some(shorter) = t.strip_suffix('}') {
+            t = shorter.trim_end();
+            if let Ok(v) = serde_json::from_str::<Value>(t) {
+                return Some(v);
+            }
+        }
+        None
+    });
+    let Some(Value::Object(mut obj)) = parsed else {
+        return (fallback.to_owned(), text.to_owned());
+    };
+    let name = match obj.remove("name") {
+        Some(Value::String(n)) if !n.is_empty() => n,
+        _ => fallback.to_owned(),
+    };
+    let mut args = match obj.remove("args") {
+        Some(Value::Object(a)) => a,
+        _ => serde_json::Map::new(),
+    };
+    // Anything else at the top level was meant as an argument.
+    for (k, v) in obj {
+        args.entry(k).or_insert(v);
+    }
+    (name, Value::Object(args).to_string())
 }
 
 fn count(n: usize) -> u32 {

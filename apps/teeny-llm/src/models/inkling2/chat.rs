@@ -91,6 +91,10 @@ impl Chat {
         env.add_function("raise_exception", |msg: String| -> Result<(), Error> {
             Err(Error::new(ErrorKind::InvalidOperation, msg))
         });
+        // Hugging Face's `tojson` is Python's `json.dumps(ensure_ascii=False)` and takes
+        // its `sort_keys` and `separators`; the tool declarations and calls depend on
+        // both. minijinja's own takes neither, and escapes HTML characters.
+        env.add_filter("tojson", tojson);
         env.add_template_owned("chat", template)?;
         let turn_start = tokenizer
             .token_to_id("<|message_model|>")
@@ -113,10 +117,34 @@ impl Chat {
         messages: &Value,
         reasoning_effort: Option<&str>,
     ) -> anyhow::Result<String> {
+        self.render_with_tools(messages, reasoning_effort, &Value::Null)
+    }
+
+    /// [`Self::render`] with OpenAI-style `tools` declared (`[{"type": "function",
+    /// "function": {...}}]`), which the template writes as its `tool_declare` turn.
+    /// `Null` or an empty array declares none.
+    pub fn render_with_tools(
+        &self,
+        messages: &Value,
+        reasoning_effort: Option<&str>,
+        tools: &Value,
+    ) -> anyhow::Result<String> {
+        let tools = tools.as_array().filter(|t| !t.is_empty());
         Ok(self.env.get_template("chat")?.render(context! {
             messages => messages,
             reasoning_effort => reasoning_effort,
+            tools => tools,
         })?)
+    }
+
+    /// [`Self::prompt`] with `tools` declared (see [`Self::render_with_tools`]).
+    pub fn prompt_with_tools(
+        &self,
+        messages: &Value,
+        reasoning_effort: Option<&str>,
+        tools: &Value,
+    ) -> anyhow::Result<Vec<u32>> {
+        self.encode(&self.render_with_tools(messages, reasoning_effort, tools)?)
     }
 
     /// The token ids of `messages`.
@@ -167,5 +195,58 @@ impl Chat {
         self.tokenizer
             .decode(ids, true)
             .map_err(|e| anyhow::anyhow!("decoding: {e}"))
+    }
+}
+
+/// `tojson` as Hugging Face's templates have it: `json.dumps(value, ensure_ascii=False,
+/// sort_keys=..., separators=...)`, with Python's default separators `", "` and `": "`.
+fn tojson(
+    value: minijinja::Value,
+    kwargs: minijinja::value::Kwargs,
+) -> Result<minijinja::Value, Error> {
+    let sort: bool = kwargs.get::<Option<bool>>("sort_keys")?.unwrap_or(false);
+    let seps: Option<Vec<String>> = kwargs.get("separators")?;
+    let _: Option<minijinja::Value> = kwargs.get("indent")?;
+    kwargs.assert_all_used()?;
+    let (item, key) = match seps.as_deref() {
+        Some([a, b]) => (a.clone(), b.clone()),
+        _ => (", ".to_string(), ": ".to_string()),
+    };
+    let v = serde_json::to_value(&value)
+        .map_err(|e| Error::new(ErrorKind::InvalidOperation, format!("tojson: {e}")))?;
+    let mut out = String::new();
+    dump(&v, sort, &item, &key, &mut out);
+    Ok(minijinja::Value::from_safe_string(out))
+}
+
+fn dump(v: &Value, sort: bool, item: &str, key: &str, out: &mut String) {
+    match v {
+        Value::Array(a) => {
+            out.push('[');
+            for (i, x) in a.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(item);
+                }
+                dump(x, sort, item, key, out);
+            }
+            out.push(']');
+        }
+        Value::Object(m) => {
+            let mut entries: Vec<(&String, &Value)> = m.iter().collect();
+            if sort {
+                entries.sort_by(|a, b| a.0.cmp(b.0));
+            }
+            out.push('{');
+            for (i, (k, x)) in entries.into_iter().enumerate() {
+                if i > 0 {
+                    out.push_str(item);
+                }
+                out.push_str(&serde_json::to_string(k).unwrap_or_default());
+                out.push_str(key);
+                dump(x, sort, item, key, out);
+            }
+            out.push('}');
+        }
+        other => out.push_str(&serde_json::to_string(other).unwrap_or_default()),
     }
 }
