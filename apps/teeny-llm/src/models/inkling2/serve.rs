@@ -388,6 +388,12 @@ impl<'d> Worker<'d> {
         let thinking_id = self.chat.token_id("<|content_thinking|>");
         let text_id = self.chat.token_id("<|content_text|>");
         let mut thinking = false;
+        // The model often reasons far past its effort level, and the whole context is
+        // small, so long reasoning crowds out the call or answer it was working toward.
+        // Past a budget set by the effort, the reasoning message is closed for it
+        // (`<|end_message|>` fed in) and the model goes on to act.
+        let think_budget = think_budget(effort);
+        let mut think_n = 0usize;
         let mut channels: [(Vec<u32>, usize); 2] = [(Vec::new(), 0), (Vec::new(), 0)];
         // A tool call is its own message: `<|message_model|>`, the function's name,
         // `<|content_invoke_tool_json|>`, then `{"name": ..., "args": {...}}` up to
@@ -456,6 +462,7 @@ impl<'d> Worker<'d> {
                 // Nothing to show for these tokens.
             } else if Some(tok) == thinking_id {
                 thinking = true;
+                think_n = 0;
             } else if Some(tok) == text_id {
                 thinking = false;
             }
@@ -491,6 +498,19 @@ impl<'d> Worker<'d> {
                 Ok(l) => l,
                 Err(e) => break Err(Error::Inference(format!("{e:#}"))),
             };
+            if thinking && !in_call {
+                think_n += 1;
+                if let (Some(budget), Some(end)) = (think_budget, end_message_id) {
+                    if think_n >= budget && out.len() + 1 < limit {
+                        thinking = false;
+                        out.push(end);
+                        logits = match self.engine.step(device, end) {
+                            Ok(l) => l,
+                            Err(e) => break Err(Error::Inference(format!("{e:#}"))),
+                        };
+                    }
+                }
+            }
         };
         match outcome {
             Ok(reason) => {
@@ -563,6 +583,18 @@ fn read_call(raw: &str, fallback: &str) -> (String, String) {
         args.entry(k).or_insert(v);
     }
     (name, Value::Object(args).to_string())
+}
+
+/// How many tokens of reasoning a reply may spend before its reasoning is closed,
+/// by effort; none when no effort was asked for or at `high`.
+fn think_budget(effort: Option<&str>) -> Option<usize> {
+    match effort? {
+        "none" => Some(32),
+        "minimal" => Some(64),
+        "low" => Some(160),
+        "medium" => Some(400),
+        _ => None,
+    }
 }
 
 fn count(n: usize) -> u32 {
