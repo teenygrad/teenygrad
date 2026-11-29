@@ -346,17 +346,17 @@ impl<'d> Worker<'d> {
                 return;
             }
         };
-        // Keep the cache only when the prompt extends it, with at least one new token to
-        // run for the next logits.
-        let shared = self
-            .engine
-            .tokens
-            .iter()
-            .zip(&prompt)
-            .take_while(|(a, b)| a == b)
-            .count();
-        if shared < self.engine.tokens.len() || shared == prompt.len() {
-            self.engine.reset();
+        // Keep the cache when the prompt extends it, with at least one new token to run
+        // for the next logits. A conversation's next request usually does not extend
+        // it: the reply's reasoning is not sent back, and a tool call is rendered anew.
+        // It does extend the previous prompt, where the engine was marked, so the
+        // sequence goes back there rather than to the start.
+        let extends = |have: &[u32]| have.len() < prompt.len() && prompt.starts_with(have);
+        if !extends(&self.engine.tokens) {
+            let back = self.engine.marked().is_some_and(|m| extends(m));
+            if !back || self.engine.rewind_to_mark().is_err() {
+                self.engine.reset();
+            }
         }
         let cached = self.engine.len();
 
@@ -374,6 +374,9 @@ impl<'d> Worker<'d> {
             };
         }
         timings.end_prompt(prompt.len() - cached, cached);
+        if let Err(e) = self.engine.mark() {
+            eprintln!("could not mark the prompt for the next request: {e:#}");
+        }
         if started.send(Ok(())).is_err() {
             return;
         }

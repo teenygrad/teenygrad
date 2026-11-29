@@ -425,6 +425,10 @@ struct Resident<'d> {
     stack: runtime::Buffer<'d, f32>,
     stack2: runtime::Buffer<'d, f32>,
     saved_x: runtime::Buffer<'d, f32>,
+    /// A copy of every convolution window at a marked point of the sequence (see
+    /// [`Engine::mark`]), with the tokens up to it.
+    mark: Vec<[runtime::Buffer<'d, f32>; 4]>,
+    mark_tokens: Option<Vec<u32>>,
     /// Zeros enough for any feed, and ones for `msg_scale`.
     zeros: runtime::Buffer<'d, f32>,
     ones: runtime::Buffer<'d, f32>,
@@ -458,7 +462,10 @@ impl<'d> Resident<'d> {
         let width = [kv, kv, hid, hid];
         let keep = [0, 1, 2, 3].map(|w| host.conv.first().map_or(0, |c| c[w].len()));
         let mut conv = Vec::new();
+        let mut mark = Vec::new();
         for _ in &host.conv {
+            let m: Vec<_> = (0..4).map(|w| alloc(keep[w])).collect::<anyhow::Result<_>>()?;
+            mark.push(m.try_into().map_err(|_| anyhow::anyhow!("four windows"))?);
             let mut w = Vec::new();
             for which in 0..4 {
                 w.push(alloc(keep[which] + CONV_SLACK * width[which])?);
@@ -479,6 +486,8 @@ impl<'d> Resident<'d> {
             stack: alloc(big)?,
             stack2: alloc(big)?,
             saved_x: alloc(MAX_TOKENS * hid)?,
+            mark,
+            mark_tokens: None,
             zeros: alloc(big)?,
             ones,
         })
@@ -583,8 +592,48 @@ impl<'d> Engine<'d> {
         self.past.set(0);
         self.tokens.clear();
         self.undo = None;
+        self.resident.mark_tokens = None;
         self.host_stale = false;
         let _ = self.push();
+    }
+
+    /// Remembers the sequence as it is now, so [`Self::rewind_to_mark`] can come back to
+    /// it after later steps: a copy of each convolution window, a few rows each. The
+    /// key and value caches need none, since a shorter sequence reads only its rows.
+    pub fn mark(&mut self) -> anyhow::Result<()> {
+        let r = &mut self.resident;
+        for slot in 0..r.conv.len() {
+            for which in 0..4 {
+                copy(dptr(&r.mark[slot][which]), r.window_ptr(slot, which), r.keep[which])?;
+            }
+        }
+        r.mark_tokens = Some(self.tokens.clone());
+        Ok(())
+    }
+
+    /// The tokens at the mark, if one was set.
+    pub fn marked(&self) -> Option<&[u32]> {
+        self.resident.mark_tokens.as_deref()
+    }
+
+    /// Takes the sequence back to the mark: its tokens, caches and windows as they were
+    /// when [`Self::mark`] was called.
+    pub fn rewind_to_mark(&mut self) -> anyhow::Result<()> {
+        let r = &mut self.resident;
+        let tokens = r.mark_tokens.clone().ok_or_else(|| anyhow::anyhow!("no mark set"))?;
+        for slot in 0..r.conv.len() {
+            for which in 0..4 {
+                r.pos[slot][which] = 0;
+                copy(dptr(&r.conv[slot][which]), dptr(&r.mark[slot][which]), r.keep[which])?;
+            }
+        }
+        r.undo_start = None;
+        self.undo = None;
+        self.state.len = tokens.len();
+        self.past.set(tokens.len());
+        self.tokens = tokens;
+        self.host_stale = true;
+        Ok(())
     }
 
     /// Takes the sequence back to `len` tokens, within the latest step: as if that
