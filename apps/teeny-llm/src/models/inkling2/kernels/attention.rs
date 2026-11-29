@@ -346,4 +346,27 @@ impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for SinkAttentionRuntimeOp
     fn grid(&self, output_shape: &[usize]) -> [u32; 3] {
         [(output_shape[0] * self.spec.heads) as u32, 1, 1]
     }
+
+    /// The SYCL kernel writes every output element, so the buffer needs no zeroing.
+    #[cfg(all(feature = "xpu", not(feature = "x86")))]
+    fn writes_whole_output(&self) -> bool {
+        self.native_library().is_some()
+    }
+
+    /// On an Intel GPU, teeny-xpu's SYCL kernel `sink_attention`: the same parameters
+    /// and grid, with the keys split across sub-groups. `INKLING2_XPU_SYCL=0` keeps
+    /// Triton's.
+    #[cfg(all(feature = "xpu", not(feature = "x86")))]
+    fn native_library(&self) -> Option<std::path::PathBuf> {
+        if !crate::kernels::linear::xpu_sycl_linears() {
+            return None;
+        }
+        match teeny_xpu::native::kernel("sink_attention") {
+            Ok(dir) => Some(dir),
+            Err(e) => {
+                eprintln!("sink_attention: SYCL kernel unavailable, using Triton's: {e:#}");
+                None
+            }
+        }
+    }
 }

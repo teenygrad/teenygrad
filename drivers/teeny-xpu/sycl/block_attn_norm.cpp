@@ -4,7 +4,7 @@
 // `block_attn_forward` (models/inkling2/kernels/block_attn.rs) on states and partial that
 // are NOT yet normalised, each row normalised here as `unweighted_rmsnorm` would
 // (x / sqrt(mean(x^2) + 1e-6)). Same parameters and grid as the Triton kernel; one
-// 128-item work-group per token.
+// 512-item work-group per token.
 //
 //   out[t] = sum_s softmax_s(scale * query . norm(states[t, s])) norm(states[t, s])
 //
@@ -13,7 +13,7 @@
 
 namespace syclexp = sycl::ext::oneapi::experimental;
 
-constexpr int MAXE = 32;  // elements per item: hidden up to 128 * 32
+constexpr int MAXE = 8;  // elements per item: hidden up to 512 * 8
 
 SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
 void block_attn_norm(const float *st, const float *partial, const float *query, float *y, int S, int H, int QI,
