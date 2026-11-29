@@ -86,7 +86,7 @@ fn wrap(like: &SymTensor, node_id: usize, shape: Shape) -> SymTensor {
     }
 }
 
-fn add(a: &SymTensor, b: &SymTensor) -> SymTensor {
+pub fn add(a: &SymTensor, b: &SymTensor) -> SymTensor {
     assert_eq!(a.shape, b.shape, "add: operand shapes differ");
     let shape = a.shape.clone();
     let node_id =
@@ -106,7 +106,7 @@ fn add(a: &SymTensor, b: &SymTensor) -> SymTensor {
 /// per output row at load: half the bytes again. A projection too narrow
 /// for whole blocks of lanes (24 outputs) keeps the lanes-along-`K` kernel and its
 /// `weight_bf16` slot.
-fn linear<D: FloatBytes + Send + Sync + 'static>(x: &SymTensor, k: usize, n: usize) -> SymTensor {
+pub fn linear<D: FloatBytes + Send + Sync + 'static>(x: &SymTensor, k: usize, n: usize) -> SymTensor {
     // INKLING2_BF16_LINEARS keeps the exact bf16 weights, to compare against.
     let int8 = std::env::var_os("INKLING2_BF16_LINEARS").is_none();
     // INKLING2_IME=1 runs the int8 linears on the K3's A100 matrix engine, with int8

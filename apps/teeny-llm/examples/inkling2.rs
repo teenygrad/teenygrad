@@ -33,6 +33,7 @@ use serde_json::json;
 use teeny_llm::models::inkling2::Inkling2Config;
 use teeny_llm::models::inkling2::chat::Chat;
 use teeny_llm::models::inkling2::engine::Engine;
+use teeny_llm::models::inkling2::mtp::Drafter;
 use teeny_llm::models::inkling2::weights::Checkpoint;
 use teeny_test::model::runtime;
 
@@ -71,6 +72,12 @@ struct Args {
     /// greedy decoding gives.
     #[arg(long, default_value_t = 0)]
     speculate: usize,
+    /// Greedy speculative decoding with the draft model: draft up to this many tokens
+    /// (at most 7) and check them in one step. Needs INKLING2_MTP=<mtp.safetensors>;
+    /// INKLING2_MTP_VOCAB names the draft vocabulary (token ids, most frequent first)
+    /// and INKLING2_MTP_VOCAB_SIZE its size (32768). The output is plain greedy's.
+    #[arg(long, default_value_t = 0)]
+    mtp: usize,
     /// A system turn to open the conversation with.
     #[arg(long)]
     system: Option<String>,
@@ -113,6 +120,32 @@ fn main() -> anyhow::Result<()> {
         engine.executions()
     );
 
+    let mut drafter = if args.mtp > 0 {
+        let mtp = std::env::var_os("INKLING2_MTP")
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("--mtp needs INKLING2_MTP=<mtp.safetensors>"))?;
+        let vocab = std::env::var_os("INKLING2_MTP_VOCAB").map(PathBuf::from);
+        let size = std::env::var("INKLING2_MTP_VOCAB_SIZE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(32768);
+        let t = Instant::now();
+        let mut d = Drafter::load(&device, &dir, std::path::Path::new(&mtp), vocab.as_deref(), size)?;
+        if let Some(w) = std::env::var("INKLING2_MTP_WINDOW").ok().and_then(|v| v.parse().ok()) {
+            d.window = w;
+        }
+        if let Some(b) = std::env::var("INKLING2_MTP_BLOCK").ok().and_then(|v| v.parse().ok()) {
+            d.block = b;
+        }
+        if let Some(p) = std::env::var("INKLING2_MTP_MIN_P").ok().and_then(|v| v.parse().ok()) {
+            d.min_p = p;
+        }
+        eprintln!("draft model loaded in {:.1} s", t.elapsed().as_secs_f64());
+        Some(d)
+    } else {
+        None
+    };
+
     let mut messages: Vec<serde_json::Value> = Vec::new();
     if let Some(system) = &args.system {
         messages.push(json!({"role": "system", "content": system}));
@@ -144,6 +177,9 @@ fn main() -> anyhow::Result<()> {
         if shared < engine.tokens.len() || shared == prompt.len() {
             engine.reset();
         }
+        if let Some(d) = drafter.as_mut() {
+            d.truncate(engine.len());
+        }
         let fresh = prompt.len() - engine.tokens.len();
         anyhow::ensure!(
             prompt.len() < args.context,
@@ -159,6 +195,9 @@ fn main() -> anyhow::Result<()> {
         let mut done = 0usize;
         for tokens in prompt[engine.tokens.len()..].chunks(chunk) {
             logits = engine.step_many(&device, tokens)?;
+            if let Some(d) = drafter.as_mut() {
+                d.append(&device, &engine.last_taps, tokens.len())?;
+            }
             done += tokens.len();
             eprint!("\r  prompt {done}/{fresh}");
             std::io::stderr().flush()?;
@@ -177,6 +216,7 @@ fn main() -> anyhow::Result<()> {
         // Tokens already checked by a speculative step, still to be shown.
         let mut queued: std::collections::VecDeque<u32> = Default::default();
         let (mut steps, mut drafted, mut accepted) = (0usize, 0usize, 0usize);
+        let (mut draft_s, mut verify_s, mut append_s) = (0f64, 0f64, 0f64);
         loop {
             let from_queue = !queued.is_empty();
             let next = queued.pop_front().unwrap_or_else(|| engine.pick(&logits));
@@ -198,7 +238,24 @@ fn main() -> anyhow::Result<()> {
             if from_queue {
                 continue;
             }
-            if args.speculate > 0 {
+            if let Some(d) = drafter.as_mut() {
+                let room = args.context.saturating_sub(engine.len() + 1);
+                let t = Instant::now();
+                d.truncate(engine.len());
+                let draft = d.draft(&device, &mut engine, next, args.mtp.min(room))?;
+                draft_s += t.elapsed().as_secs_f64();
+                let t = Instant::now();
+                let (ok, l) = engine.step_speculative(&device, next, &draft)?;
+                verify_s += t.elapsed().as_secs_f64();
+                let t = Instant::now();
+                d.append(&device, &engine.last_taps, 1 + ok.len())?;
+                append_s += t.elapsed().as_secs_f64();
+                steps += 1;
+                drafted += draft.len();
+                accepted += ok.len();
+                queued.extend(ok);
+                logits = l;
+            } else if args.speculate > 0 {
                 let room = args.context.saturating_sub(engine.len() + 1);
                 let draft = engine.lookup_draft(next, args.speculate.min(room));
                 let (ok, l) = engine.step_speculative(&device, next, &draft)?;
@@ -218,6 +275,14 @@ fn main() -> anyhow::Result<()> {
         }
         let gen_s = t_gen.elapsed().as_secs_f64();
         println!();
+        if drafter.is_some() {
+            eprintln!(
+                "  [mtp: {steps} steps, {accepted} of {drafted} drafted tokens accepted, drafting {:.1} ms, checking {:.1} ms, context {:.1} ms a step]",
+                1e3 * draft_s / steps.max(1) as f64,
+                1e3 * verify_s / steps.max(1) as f64,
+                1e3 * append_s / steps.max(1) as f64
+            );
+        }
         if args.speculate > 0 {
             eprintln!("  [speculative: {steps} steps, {accepted} of {drafted} drafted tokens accepted]");
         }

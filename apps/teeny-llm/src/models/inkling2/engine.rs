@@ -49,9 +49,9 @@ use super::session::{Action, actions, message_states};
 use super::weights::Checkpoint;
 
 /// A compiled graph with its outputs, ready to run.
-struct Compiled<'d> {
-    model: RuntimeModel<'d>,
-    outs: Vec<usize>,
+pub(super) struct Compiled<'d> {
+    pub(super) model: RuntimeModel<'d>,
+    pub(super) outs: Vec<usize>,
 }
 
 /// What a worker needs to read one graph's parameters: plain data, so it can
@@ -258,7 +258,7 @@ fn prefault(values: &[(String, std::borrow::Cow<'_, [f32]>)]) {
 }
 
 impl<'d> Compiled<'d> {
-    fn run(
+    pub(super) fn run(
         &mut self,
         device: &runtime::Device<'d>,
         feeds: &[&[f32]],
@@ -267,7 +267,7 @@ impl<'d> Compiled<'d> {
     }
 
     /// Makes later runs process `rows` tokens; see [`RuntimeModel::set_rows`].
-    fn set_rows(&mut self, rows: usize) -> anyhow::Result<()> {
+    pub(super) fn set_rows(&mut self, rows: usize) -> anyhow::Result<()> {
         self.model.set_rows(rows)
     }
 
@@ -291,9 +291,9 @@ impl<'d> Compiled<'d> {
 }
 
 /// Builds a graph whose inputs are created in feed order.
-struct Builder {
-    graph: std::rc::Rc<std::cell::RefCell<Graph>>,
-    first: SymTensor,
+pub(super) struct Builder {
+    pub(super) graph: std::rc::Rc<std::cell::RefCell<Graph>>,
+    pub(super) first: SymTensor,
 }
 
 impl Builder {
@@ -305,7 +305,7 @@ impl Builder {
 
     /// A graph whose first input is `shape`, `None` for a dimension that follows the
     /// row count: the token count, for a graph that runs on several tokens at once.
-    fn new_dyn(shape: &[Option<usize>]) -> Self {
+    pub(super) fn new_dyn(shape: &[Option<usize>]) -> Self {
         let (first, graph) = SymTensor::input(DtypeRepr::F32, shape.to_vec());
         Self { graph, first }
     }
@@ -315,7 +315,7 @@ impl Builder {
         self.input_dyn(&shape)
     }
 
-    fn input_dyn(&self, shape: &[Option<usize>]) -> SymTensor {
+    pub(super) fn input_dyn(&self, shape: &[Option<usize>]) -> SymTensor {
         let shape: Vec<Option<usize>> = shape.to_vec();
         let node_id =
             self.graph
@@ -386,6 +386,9 @@ pub struct Engine<'d> {
     resident: Resident<'d>,
     /// Whether `resident` holds steps `state` has not seen.
     host_stale: bool,
+    /// The last resident step's tap states for the draft model, `[T, 4, hidden]`,
+    /// when [`mtp_enabled`]: what [`super::mtp::Drafter::append`] takes.
+    pub last_taps: Vec<f32>,
 }
 
 /// `INKLING2_DUMP_TAPS=<file>`: append, for every token stepped, its id and the four
@@ -395,6 +398,12 @@ pub struct Engine<'d> {
 /// measuring the draft model offline; it slows every step.
 fn dump_taps() -> Option<std::path::PathBuf> {
     std::env::var_os("INKLING2_DUMP_TAPS").filter(|v| !v.is_empty()).map(Into::into)
+}
+
+/// Whether the speculative draft model is on (`INKLING2_MTP` names its file): then
+/// every step keeps the target's tap states in [`Engine::last_taps`].
+pub fn mtp_enabled() -> bool {
+    std::env::var_os("INKLING2_MTP").is_some_and(|v| !v.is_empty())
 }
 
 /// The layer executions whose inputs [`dump_taps`] records.
@@ -867,7 +876,7 @@ impl<'d> Engine<'d> {
                     build_head_parts::<f32>(&cfg, &partial, &b.first, head_states, mup_width_multiplier);
                 let g: &Graph = &b.graph.borrow();
                 // INKLING2_DUMP_TAPS keeps the normed hidden state as a second output.
-                if dump_taps().is_some() {
+                if dump_taps().is_some() || mtp_enabled() {
                     stage(g, &[&out, &normed], 0)?
                 } else {
                     stage(g, &[&out], 0)?
@@ -955,6 +964,7 @@ impl<'d> Engine<'d> {
             undo: None,
             resident,
             host_stale: false,
+            last_taps: Vec::new(),
         })
     }
 
@@ -1091,6 +1101,7 @@ impl<'d> Engine<'d> {
         let mut messages: Vec<(*const f32, usize)> = Vec::new();
         let mut saved_n: Option<usize> = None;
         let dump = dump_taps();
+        let capture = dump.is_some() || mtp_enabled();
         let mut visit = 0usize;
         let mut taps: Vec<Vec<f32>> = Vec::new();
 
@@ -1121,7 +1132,7 @@ impl<'d> Engine<'d> {
                     self.resident.n_blocks = n + 1;
                 }
                 Action::Run(step) => {
-                    if dump.is_some() && TAP_VISITS.contains(&visit) {
+                    if capture && TAP_VISITS.contains(&visit) {
                         taps.push(runtime::read_words(x, th)?);
                     }
                     visit += 1;
@@ -1197,19 +1208,26 @@ impl<'d> Engine<'d> {
         self.tokens.extend_from_slice(tokens);
         let r = &self.resident;
         let n = r.n_blocks;
-        if let Some(path) = &dump {
-            anyhow::ensure!(taps.len() == TAP_VISITS.len(), "dump: {} of the tap visits ran", taps.len());
+        if capture {
+            anyhow::ensure!(taps.len() == TAP_VISITS.len(), "taps: {} of the tap visits ran", taps.len());
             self.head.set_rows(t)?;
             let blocks = r.interleaved(&r.stack, 0, n, t, hid)?;
             let mut outs = self.head.model.run_feeds(device, &[blocks, Feed::Device(x, th)], &self.head.outs)?;
             let normed = outs.remove(1);
             let logits = outs.remove(0);
-            use std::io::Write as _;
-            let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
-            for (row, &tok) in tokens.iter().enumerate() {
-                f.write_all(&tok.to_le_bytes())?;
+            // Each row's four states together: [T, 4, hidden].
+            self.last_taps.clear();
+            for row in 0..t {
                 for tap in taps.iter().chain(std::iter::once(&normed)) {
-                    for v in &tap[row * hid..(row + 1) * hid] {
+                    self.last_taps.extend_from_slice(&tap[row * hid..(row + 1) * hid]);
+                }
+            }
+            if let Some(path) = &dump {
+                use std::io::Write as _;
+                let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+                for (row, &tok) in tokens.iter().enumerate() {
+                    f.write_all(&tok.to_le_bytes())?;
+                    for v in &self.last_taps[row * 4 * hid..(row + 1) * 4 * hid] {
                         f.write_all(&v.to_le_bytes())?;
                     }
                 }
@@ -1521,6 +1539,12 @@ impl<'d> Engine<'d> {
     pub fn pick(&self, logits: &[f32]) -> u32 {
         let n = self.cfg.unpadded_vocab_size;
         argmax(&logits[..n.min(logits.len())])
+    }
+
+    /// One token's embedding after `embed_norm`: the draft model's anchor input.
+    pub fn embed_row(&mut self, device: &runtime::Device<'d>, token: u32) -> anyhow::Result<Vec<f32>> {
+        self.embed.set_rows(1)?;
+        Ok(self.embed.run(device, &[&[token as f32]])?.remove(0))
     }
 
     /// How many tokens are in the cache.

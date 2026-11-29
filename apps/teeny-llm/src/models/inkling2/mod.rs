@@ -153,6 +153,8 @@ pub mod engine;
 pub mod kernels;
 pub mod load;
 pub mod model;
+#[cfg(any(feature = "cuda", feature = "qemu", feature = "riscv", feature = "x86", feature = "xpu"))]
+pub mod mtp;
 pub mod naming;
 pub mod runner;
 #[cfg(any(feature = "cuda", feature = "qemu", feature = "riscv", feature = "x86", feature = "xpu"))]
