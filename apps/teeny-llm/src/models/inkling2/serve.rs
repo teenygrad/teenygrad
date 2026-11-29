@@ -698,9 +698,11 @@ fn read_call(raw: &str, fallback: &str) -> (String, String) {
 }
 
 /// How many tokens of reasoning a reply may spend before its reasoning is closed,
-/// by effort; none when no effort was asked for or at `high`.
+/// by effort; none at `high` and above. A request that names no effort gets
+/// `medium`'s: clients such as OpenCode send none, and greedy decoding can loop in
+/// its reasoning without end.
 fn think_budget(effort: Option<&str>) -> Option<usize> {
-    match effort? {
+    match effort.unwrap_or("medium") {
         "none" => Some(32),
         "minimal" => Some(64),
         "low" => Some(160),
