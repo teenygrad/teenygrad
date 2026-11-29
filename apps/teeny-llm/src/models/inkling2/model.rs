@@ -904,18 +904,22 @@ pub fn build_layer<D: FloatBytes + Send + Sync + 'static>(
         window,
         inputs.bias_width,
     );
-    let h = {
+    // Away from a block boundary the convolution adds the layer input itself.
+    let residual = {
         let _g = name_scope("attn_sconv");
-        inputs.attn_hist.record_named(
-            CustomData::new(SconvOp::<D>::new(hid, cfg.sconv_kernel_size)),
-            &[&attn.out],
-            None,
-        )
-    };
-    let residual = if is_boundary {
-        h.clone()
-    } else {
-        add(inputs.x, &h)
+        if is_boundary {
+            inputs.attn_hist.record_named(
+                CustomData::new(SconvOp::<D>::new(hid, cfg.sconv_kernel_size)),
+                &[&attn.out],
+                None,
+            )
+        } else {
+            inputs.attn_hist.record_named(
+                CustomData::new(SconvOp::<D>::with_post(hid, cfg.sconv_kernel_size, Post::Residual)),
+                &[&attn.out, inputs.x],
+                None,
+            )
+        }
     };
 
     let m = build_attn_res::<D>(
@@ -936,16 +940,17 @@ pub fn build_layer<D: FloatBytes + Send + Sync + 'static>(
     let m = build_norm::<D>("mlp_norm", &m, hid);
     let routed = build_router::<D>(cfg, &m);
     let moe = build_moe::<D>(cfg, &m, &routed, Some(super::runner::quant_of(cfg, layer)));
-    let m_conv = {
+    // The convolution adds the residual stream itself.
+    let out = {
         let _g = name_scope("mlp_sconv");
         inputs.mlp_hist.record_named(
-            CustomData::new(SconvOp::<D>::new(hid, cfg.sconv_kernel_size)),
-            &[&moe],
+            CustomData::new(SconvOp::<D>::with_post(hid, cfg.sconv_kernel_size, Post::Residual)),
+            &[&moe, &residual],
             None,
         )
     };
     Layer {
-        out: add(&residual, &m_conv),
+        out,
         k: attn.k,
         v: attn.v,
         // The four convolution states, in the order State::conv holds them: the key

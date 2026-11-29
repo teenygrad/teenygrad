@@ -53,6 +53,7 @@ pub fn sconv_forward<T: Triton, D: Float, const BLOCK: i32, const K: i32, const 
     h_ptr: InPtr<T::Pointer<D>>,
     x_ptr: InPtr<T::Pointer<D>>,
     w_ptr: InPtr<T::Pointer<D>>,
+    r_ptr: InPtr<T::Pointer<D>>,
     y_ptr: OutPtr<T::Pointer<D>>,
     C: i32,
     NORM: f32,
@@ -135,6 +136,21 @@ pub fn sconv_forward<T: Triton, D: Float, const BLOCK: i32, const K: i32, const 
     if POST == 0 {
         T::store(y_ptr.add_offsets(offs + t * C), y, Some(m), &[], None, None);
     }
+    // POST 3 adds the layer's residual stream (`r`, `[T, C]`), which a separate
+    // elementwise add did after every attention and MoE convolution.
+    if POST == 3 {
+        let r = T::load(
+            r_ptr.add_offsets(offs + t * C),
+            Some(m),
+            Some(zeros),
+            &[],
+            None,
+            None,
+            None,
+            false,
+        );
+        T::store(y_ptr.add_offsets(offs + t * C), r + y, Some(m), &[], None, None);
+    }
     if POST == 1 {
         let ss = T::sum(y * y, Some(0), true);
         let ratio = T::minimum(
@@ -195,6 +211,8 @@ pub enum Post {
     L2Clip { head_dim: usize, threshold: f32 },
     /// The values' unweighted RMS norm over each head.
     Rms { head_dim: usize },
+    /// Add a third input, the residual stream `[T, C]`: `out = residual + conv`.
+    Residual,
 }
 
 impl Post {
@@ -204,13 +222,14 @@ impl Post {
             Post::None => 0,
             Post::L2Clip { .. } => 1,
             Post::Rms { .. } => 2,
+            Post::Residual => 3,
         }
     }
 
     /// Channels per program: one head with a post-op, [`BLOCK`] without.
     pub fn block(self) -> i32 {
         match self {
-            Post::None => BLOCK,
+            Post::None | Post::Residual => BLOCK,
             Post::L2Clip { head_dim, .. } | Post::Rms { head_dim } => head_dim as i32,
         }
     }
@@ -311,7 +330,7 @@ impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for SconvRuntimeOp<D> {
     }
 
     fn n_activation_inputs(&self) -> usize {
-        2
+        if self.post == Post::Residual { 3 } else { 2 }
     }
 
     fn param_shapes(&self, _input_shapes: &[&[usize]], _output_shape: &[usize]) -> Vec<Vec<usize>> {
@@ -342,6 +361,13 @@ impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for SconvRuntimeOp<D> {
         visitor.visit_ptr(inputs[0].0);
         visitor.visit_ptr(inputs[1].0);
         visitor.visit_ptr(params[0]);
+        // The residual when there is one; otherwise any valid pointer, never read.
+        if self.post == Post::Residual {
+            assert_eq!(inputs[2].1, inputs[1].1, "sconv: residual shape");
+            visitor.visit_ptr(inputs[2].0);
+        } else {
+            visitor.visit_ptr(inputs[1].0);
+        }
         visitor.visit_ptr(output);
         visitor.visit_i32(self.channels as i32);
         visitor.visit_f32(1.0 / ((self.width + 1) as f32).sqrt());
