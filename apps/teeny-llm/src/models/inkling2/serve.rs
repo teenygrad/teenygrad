@@ -35,6 +35,7 @@ use teeny_test::model::runtime;
 use super::Inkling2Config;
 use super::chat::Chat;
 use super::engine::{Engine, MAX_TOKENS};
+use super::mtp::Drafter;
 use super::weights::Checkpoint;
 use crate::chat::{
     Capabilities, ChatEvent, ChatFinishReason, ChatModel, ChatRequest, ChatStream, ChatUsage,
@@ -298,6 +299,34 @@ struct Worker<'d> {
     chat: Chat,
     engine: Engine<'d>,
     capacity: usize,
+    /// The speculative draft model, when `INKLING2_MTP` names `mtp.safetensors`,
+    /// and how many tokens it drafts a step (`INKLING2_MTP_DRAFTS`, 3).
+    drafter: Option<(Drafter<'d>, usize)>,
+}
+
+/// Loads the draft model when `INKLING2_MTP` is set; see [`Drafter`].
+fn load_drafter<'d>(
+    device: &runtime::Device<'d>,
+    dir: &std::path::Path,
+) -> anyhow::Result<Option<(Drafter<'d>, usize)>> {
+    let Some(mtp) = std::env::var_os("INKLING2_MTP").filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    let env = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<f64>().ok());
+    let vocab = std::env::var_os("INKLING2_MTP_VOCAB").map(std::path::PathBuf::from);
+    let size = env("INKLING2_MTP_VOCAB_SIZE").map_or(32768, |v| v as usize);
+    let mut d = Drafter::load(device, dir, std::path::Path::new(&mtp), vocab.as_deref(), size)?;
+    if let Some(w) = env("INKLING2_MTP_WINDOW") {
+        d.window = w as usize;
+    }
+    if let Some(b) = env("INKLING2_MTP_BLOCK") {
+        d.block = b as usize;
+    }
+    if let Some(p) = env("INKLING2_MTP_MIN_P") {
+        d.min_p = p as f32;
+    }
+    let drafts = env("INKLING2_MTP_DRAFTS").map_or(3, |v| v as usize);
+    Ok(Some((d, drafts)))
 }
 
 impl<'d> Worker<'d> {
@@ -321,10 +350,15 @@ impl<'d> Worker<'d> {
         // The reference applies no muP scaling to the logits, so the multiplier is 1.
         let engine = Engine::load(device, cfg, 1.0, &mut ck, capacity)
             .map_err(|e| weights("loading the engine", e))?;
+        if std::env::var_os("INKLING2_MTP").is_some() {
+            options.report("loading the speculative draft model");
+        }
+        let drafter = load_drafter(device, dir).map_err(|e| weights("loading the draft model", e))?;
         Ok(Self {
             chat,
             engine,
             capacity,
+            drafter,
         })
     }
 
@@ -359,12 +393,21 @@ impl<'d> Worker<'d> {
             }
         }
         let cached = self.engine.len();
+        if let Some((d, _)) = self.drafter.as_mut() {
+            d.truncate(cached);
+        }
 
         let mut timings = Recorder::accepted_at(accepted);
         timings.begin_prompt();
         let mut logits = Vec::new();
         for tokens in prompt[cached..].chunks(MAX_TOKENS) {
-            logits = match self.engine.step_many(device, tokens) {
+            let stepped = self.engine.step_many(device, tokens).and_then(|l| {
+                if let Some((d, _)) = self.drafter.as_mut() {
+                    d.append(device, &self.engine.last_taps, tokens.len())?;
+                }
+                Ok(l)
+            });
+            logits = match stepped {
                 Ok(l) => l,
                 Err(e) => {
                     self.engine.reset();
@@ -412,8 +455,12 @@ impl<'d> Worker<'d> {
         let call_tag = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_millis());
+        // Tokens a speculative step already checked and put in the cache, still to go
+        // through the loop below as if each had been stepped.
+        let mut queued: std::collections::VecDeque<u32> = Default::default();
         let outcome = loop {
-            let tok = self.engine.pick(&logits);
+            let from_queue = !queued.is_empty();
+            let tok = queued.pop_front().unwrap_or_else(|| self.engine.pick(&logits));
             timings.token();
             out.push(tok);
             let in_call = if let Some(ids) = call.as_mut() {
@@ -497,17 +544,50 @@ impl<'d> Worker<'d> {
             if out.len() >= limit {
                 break Ok(ChatFinishReason::Length);
             }
-            logits = match self.engine.step(device, tok) {
+            if from_queue {
+                // Already in the cache; the drafts were capped so none crosses the
+                // thinking budget.
+                if thinking && !in_call {
+                    think_n += 1;
+                }
+                continue;
+            }
+            // Drafts may not run past the reply's limit, the context, or the point
+            // where the thinking budget closes the reasoning.
+            let mut drafts = self.drafter.as_ref().map_or(0, |(_, k)| *k);
+            drafts = drafts.min(limit.saturating_sub(out.len() + 1));
+            drafts = drafts.min(self.capacity.saturating_sub(self.engine.len() + 1));
+            if let (true, Some(budget)) = (thinking && !in_call, think_budget) {
+                drafts = drafts.min(budget.saturating_sub(think_n + 2));
+            }
+            let stepped = match self.drafter.as_mut() {
+                Some((d, _)) => (|| -> anyhow::Result<Vec<f32>> {
+                    d.truncate(self.engine.len());
+                    let draft = d.draft(device, &mut self.engine, tok, drafts)?;
+                    let (ok, l) = self.engine.step_speculative(device, tok, &draft)?;
+                    d.append(device, &self.engine.last_taps, 1 + ok.len())?;
+                    queued.extend(ok);
+                    Ok(l)
+                })(),
+                None => self.engine.step(device, tok),
+            };
+            logits = match stepped {
                 Ok(l) => l,
                 Err(e) => break Err(Error::Inference(format!("{e:#}"))),
             };
             if thinking && !in_call {
                 think_n += 1;
                 if let (Some(budget), Some(end)) = (think_budget, end_message_id) {
-                    if think_n >= budget && out.len() + 1 < limit {
+                    if think_n >= budget && out.len() + 1 < limit && queued.is_empty() {
                         thinking = false;
                         out.push(end);
-                        logits = match self.engine.step(device, end) {
+                        let stepped = self.engine.step(device, end).and_then(|l| {
+                            if let Some((d, _)) = self.drafter.as_mut() {
+                                d.append(device, &self.engine.last_taps, 1)?;
+                            }
+                            Ok(l)
+                        });
+                        logits = match stepped {
                             Ok(l) => l,
                             Err(e) => break Err(Error::Inference(format!("{e:#}"))),
                         };
