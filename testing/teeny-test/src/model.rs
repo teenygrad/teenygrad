@@ -413,6 +413,8 @@ struct Node<'a> {
 
 struct NodeOp<'a> {
     program: Rc<Program<'static, PackedKernel>>,
+    /// The op's alternate library, for launches it prefers it for.
+    alternate: Option<Rc<Program<'static, PackedKernel>>>,
     runtime_op: Arc<dyn RuntimeOp>,
     params: Vec<Buffer<'a, f32>>,
     param_shapes: Vec<Vec<usize>>,
@@ -571,6 +573,10 @@ impl<'a> RuntimeModel<'a> {
             Self::profile_add("\0compile:lookup", t_lookup.elapsed());
             let t_program = Instant::now();
             let program = loaded_program(&path)?;
+            let alternate = match runtime_op.alternate_native_library() {
+                Some(lib) => Some(loaded_program(&lib.to_string_lossy())?),
+                None => None,
+            };
             Self::profile_add("\0compile:program", t_program.elapsed());
 
             let param_shapes = runtime_op.param_shapes(&parent_shapes, &output_shape);
@@ -613,6 +619,7 @@ impl<'a> RuntimeModel<'a> {
                 op: Some(NodeOp {
                     zero_output: padded.is_some() || !runtime_op.writes_whole_output(),
                     program,
+                    alternate,
                     runtime_op,
                     params,
                     param_shapes,
@@ -1264,6 +1271,10 @@ fn profile_add(name: &str, elapsed: std::time::Duration) {
             }
         };
 
+        let program = match &op.alternate {
+            Some(alt) if op.runtime_op.prefer_alternate(&node.output_shape) => alt,
+            _ => &op.program,
+        };
         let n_launches = op.runtime_op.n_launches();
         for launch_idx in 0..n_launches {
             let mut args = PackedArgs::default();
@@ -1305,8 +1316,8 @@ fn profile_add(name: &str, elapsed: std::time::Duration) {
                 }
                 continue;
             }
-            let cfg = teeny_runtime::launch_config_grid(grid, &op.program);
-            device.launch(&op.program, &cfg, args).with_context(|| {
+            let cfg = teeny_runtime::launch_config_grid(grid, program);
+            device.launch(program, &cfg, args).with_context(|| {
                 format!(
                     "launch {launch_idx}/{n_launches} failed at node {idx} ({}, grid={grid:?}, \
                          shape={:?})",

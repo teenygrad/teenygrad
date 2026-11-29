@@ -877,6 +877,11 @@ pub struct ExpertGemvNvfp4RuntimeOp<D: FloatBytes + Send + Sync + 'static> {
     _phantom: PhantomData<D>,
 }
 
+/// Output rows above which a launch is a prompt chunk rather than one decoded token:
+/// a token's eight routed slots, in both the gate-and-up projection and the down one.
+#[cfg(all(feature = "xpu", not(feature = "x86")))]
+const PROMPT_ROWS: usize = 8;
+
 impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for ExpertGemvNvfp4RuntimeOp<D> {
     fn n_activation_inputs(&self) -> usize {
         2
@@ -974,6 +979,29 @@ impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for ExpertGemvNvfp4Runtime
                 None
             }
         }
+    }
+
+    /// For a prompt chunk, `sycl/expert_gemv_nvfp4_vnni_many.cpp`: it decodes each
+    /// weight word once for every slot routed to the expert, where the decode kernel
+    /// (tuned for one token's eight slots) decodes it once per slot.
+    #[cfg(all(feature = "xpu", not(feature = "x86")))]
+    fn alternate_native_library(&self) -> Option<std::path::PathBuf> {
+        if !vnni_experts() || self.native_library().is_none() {
+            return None;
+        }
+        match teeny_xpu::native::kernel("expert_gemv_nvfp4_vnni_many") {
+            Ok(dir) => Some(dir),
+            Err(e) => {
+                eprintln!("expert_gemv_nvfp4: prompt kernel unavailable: {e:#}");
+                None
+            }
+        }
+    }
+
+    /// More rows than one token's slots: a prompt chunk.
+    #[cfg(all(feature = "xpu", not(feature = "x86")))]
+    fn prefer_alternate(&self, output_shape: &[usize]) -> bool {
+        output_shape[0] > PROMPT_ROWS
     }
 }
 

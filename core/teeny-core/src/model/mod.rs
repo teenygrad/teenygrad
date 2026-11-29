@@ -163,6 +163,19 @@ pub trait RuntimeOp: Send + Sync {
         None
     }
 
+    /// A second prebuilt library, with the same parameters and grid as the first, that
+    /// [`Self::prefer_alternate`] picks per launch: for an op whose best kernel depends
+    /// on the step, such as one shape for a single decoded token and another for a
+    /// chunk of prompt. `None` (the default) has only the one.
+    fn alternate_native_library(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+
+    /// Whether a launch with this output shape uses [`Self::alternate_native_library`].
+    fn prefer_alternate(&self, _output_shape: &[usize]) -> bool {
+        false
+    }
+
     /// Whether the kernel writes every element of its output, so the executor need not
     /// zero the buffer first. `false` (the default) zeroes it, which kernels that
     /// accumulate into their output or leave padding untouched rely on.

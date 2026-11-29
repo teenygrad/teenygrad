@@ -364,7 +364,7 @@ pub fn block_counts(cfg: &Inkling2TextConfig) -> anyhow::Result<Vec<usize>> {
 /// The most tokens one [`Engine::step_many`] processes: what every per-token graph
 /// is compiled for. A compiled graph runs at any count up to this with one copy of
 /// its weights, so this sizes only the activation buffers.
-pub const MAX_TOKENS: usize = 16;
+pub const MAX_TOKENS: usize = 64;
 
 /// A loaded model, ready to generate.
 pub struct Engine<'d> {

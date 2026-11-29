@@ -332,4 +332,23 @@ impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for ExpertGemvMxfp8Runtime
             }
         }
     }
+    /// For a prompt chunk, `sycl/expert_gemv_mxfp8_many.cpp`: each weight word decoded
+    /// once for every slot routed to the expert, rather than once per slot.
+    #[cfg(all(feature = "xpu", not(feature = "x86")))]
+    fn alternate_native_library(&self) -> Option<std::path::PathBuf> {
+        self.native_library()?;
+        match teeny_xpu::native::kernel("expert_gemv_mxfp8_many") {
+            Ok(dir) => Some(dir),
+            Err(e) => {
+                eprintln!("expert_gemv_mxfp8: prompt kernel unavailable: {e:#}");
+                None
+            }
+        }
+    }
+
+    /// More rows than one token's eight slots: a prompt chunk.
+    #[cfg(all(feature = "xpu", not(feature = "x86")))]
+    fn prefer_alternate(&self, output_shape: &[usize]) -> bool {
+        output_shape[0] > 8
+    }
 }
