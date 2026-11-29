@@ -1010,6 +1010,18 @@ pub fn build_head<D: FloatBytes + Send + Sync + 'static>(
     n_states: usize,
     mup_width_multiplier: f64,
 ) -> SymTensor {
+    build_head_parts::<D>(cfg, x, block_states, n_states, mup_width_multiplier).1
+}
+
+/// [`build_head`]'s normed hidden state (the input of the unembedding, which the
+/// speculative draft model reads as the target's last layer visit) and its logits.
+pub fn build_head_parts<D: FloatBytes + Send + Sync + 'static>(
+    cfg: &Inkling2TextConfig,
+    x: &SymTensor,
+    block_states: &SymTensor,
+    n_states: usize,
+    mup_width_multiplier: f64,
+) -> (SymTensor, SymTensor) {
     // One last block-attention residual before the norm, with its own query:
     // `TextModel.forward` ends `hidden = self.final_input(block_states, hidden)[0]`.
     // Skipping it feeds the head a hidden state the model never produces.
@@ -1026,10 +1038,11 @@ pub fn build_head<D: FloatBytes + Send + Sync + 'static>(
         &[],
         None,
     );
-    match cfg.final_logit_softcapping {
+    let logits = match cfg.final_logit_softcapping {
         Some(cap) => {
             scaled.record_named(CustomData::new(SoftcapOp::<D>::new(cap as f32)), &[], None)
         }
         None => scaled,
-    }
+    };
+    (x, logits)
 }

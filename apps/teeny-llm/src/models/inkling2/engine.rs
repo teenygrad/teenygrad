@@ -43,7 +43,7 @@ use teeny_test::model::{Feed, RuntimeModel, runtime};
 
 use super::config::Inkling2TextConfig;
 use super::kernels::attention::PastLen;
-use super::model::{LayerInputs, build_embed, build_head, build_layer, build_message_block};
+use super::model::{LayerInputs, build_embed, build_head_parts, build_layer, build_message_block};
 use super::runner::{State, argmax, checkpoint_name, plan};
 use super::session::{Action, actions, message_states};
 use super::weights::Checkpoint;
@@ -387,6 +387,18 @@ pub struct Engine<'d> {
     /// Whether `resident` holds steps `state` has not seen.
     host_stale: bool,
 }
+
+/// `INKLING2_DUMP_TAPS=<file>`: append, for every token stepped, its id and the four
+/// hidden states the speculative draft model (`mtp.safetensors`) reads from the
+/// target: the inputs of layer executions 5, 23 and 41 and the head's normed hidden
+/// state. Records are `u32` token, then `4 * hidden` `f32`, little-endian. For
+/// measuring the draft model offline; it slows every step.
+fn dump_taps() -> Option<std::path::PathBuf> {
+    std::env::var_os("INKLING2_DUMP_TAPS").filter(|v| !v.is_empty()).map(Into::into)
+}
+
+/// The layer executions whose inputs [`dump_taps`] records.
+const TAP_VISITS: [usize; 3] = [5, 23, 41];
 
 /// The most block states a token carries in [`Resident`]: far above Inkling-2-Mini's.
 const MAX_BLOCKS: usize = 64;
@@ -851,10 +863,15 @@ impl<'d> Engine<'d> {
             let head = {
                 let b = Builder::new_dyn(&[t, Some(head_states.max(1)), Some(hid)]);
                 let partial = b.input_dyn(&[t, Some(hid)]);
-                let out =
-                    build_head::<f32>(&cfg, &partial, &b.first, head_states, mup_width_multiplier);
+                let (normed, out) =
+                    build_head_parts::<f32>(&cfg, &partial, &b.first, head_states, mup_width_multiplier);
                 let g: &Graph = &b.graph.borrow();
-                stage(g, &[&out], 0)?
+                // INKLING2_DUMP_TAPS keeps the normed hidden state as a second output.
+                if dump_taps().is_some() {
+                    stage(g, &[&out, &normed], 0)?
+                } else {
+                    stage(g, &[&out], 0)?
+                }
             };
 
             drop(stage);
@@ -1073,6 +1090,9 @@ impl<'d> Engine<'d> {
         let core_end = self.cfg.loop_config.core_end;
         let mut messages: Vec<(*const f32, usize)> = Vec::new();
         let mut saved_n: Option<usize> = None;
+        let dump = dump_taps();
+        let mut visit = 0usize;
+        let mut taps: Vec<Vec<f32>> = Vec::new();
 
         for action in actions(&self.cfg) {
             match action {
@@ -1101,6 +1121,10 @@ impl<'d> Engine<'d> {
                     self.resident.n_blocks = n + 1;
                 }
                 Action::Run(step) => {
+                    if dump.is_some() && TAP_VISITS.contains(&visit) {
+                        taps.push(runtime::read_words(x, th)?);
+                    }
+                    visit += 1;
                     let r = &self.resident;
                     layer_input = x;
                     let slot = step.cache;
@@ -1173,6 +1197,27 @@ impl<'d> Engine<'d> {
         self.tokens.extend_from_slice(tokens);
         let r = &self.resident;
         let n = r.n_blocks;
+        if let Some(path) = &dump {
+            anyhow::ensure!(taps.len() == TAP_VISITS.len(), "dump: {} of the tap visits ran", taps.len());
+            self.head.set_rows(t)?;
+            let blocks = r.interleaved(&r.stack, 0, n, t, hid)?;
+            let mut outs = self.head.model.run_feeds(device, &[blocks, Feed::Device(x, th)], &self.head.outs)?;
+            let normed = outs.remove(1);
+            let logits = outs.remove(0);
+            use std::io::Write as _;
+            let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+            for (row, &tok) in tokens.iter().enumerate() {
+                f.write_all(&tok.to_le_bytes())?;
+                for tap in taps.iter().chain(std::iter::once(&normed)) {
+                    for v in &tap[row * hid..(row + 1) * hid] {
+                        f.write_all(&v.to_le_bytes())?;
+                    }
+                }
+            }
+            let vocab = logits.len() / t;
+            let rows: Vec<Vec<f32>> = logits.chunks(vocab).map(<[f32]>::to_vec).collect();
+            return Ok(if all_rows { rows } else { vec![rows[t - 1].clone()] });
+        }
         if all_rows {
             self.head.set_rows(t)?;
             let blocks = r.interleaved(&r.stack, 0, n, t, hid)?;
