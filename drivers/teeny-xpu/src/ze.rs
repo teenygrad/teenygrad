@@ -39,6 +39,16 @@ const MODULE_FORMAT_IL_SPIRV: u32 = 0;
 const QUEUE_MODE_SYNCHRONOUS: u32 = 1;
 const QUEUE_MODE_ASYNCHRONOUS: u32 = 2;
 const QUEUE_FLAG_IN_ORDER: u32 = 1 << 1;
+const STYPE_COMMAND_LIST_DESC: u32 = 0xf;
+const LIST_FLAG_IN_ORDER: u32 = 1 << 3;
+
+#[repr(C)]
+struct ListDesc {
+    stype: u32,
+    p_next: *const c_void,
+    ordinal: u32,
+    flags: u32,
+}
 
 #[repr(C)]
 struct ContextDesc {
@@ -144,6 +154,12 @@ api! {
     zeDeviceGet: fn(Handle, *mut u32, *mut Handle);
     zeContextCreate: fn(Handle, *const ContextDesc, *mut Handle);
     zeCommandListCreateImmediate: fn(Handle, Handle, *const QueueDesc, *mut Handle);
+    zeCommandQueueCreate: fn(Handle, Handle, *const QueueDesc, *mut Handle);
+    zeCommandListCreate: fn(Handle, Handle, *const ListDesc, *mut Handle);
+    zeCommandListClose: fn(Handle);
+    zeCommandListReset: fn(Handle);
+    zeCommandQueueExecuteCommandLists: fn(Handle, u32, *const Handle, Handle);
+    zeCommandQueueSynchronize: fn(Handle, u64);
     zeMemAllocShared: fn(Handle, *const DeviceAllocDesc, *const HostAllocDesc, usize, usize, Handle, *mut *mut c_void);
     zeMemFree: fn(Handle, *mut c_void);
     zeModuleCreate: fn(Handle, Handle, *const ModuleDesc, *mut Handle, *mut Handle);
@@ -179,6 +195,78 @@ pub(crate) struct Gpu {
     pending: std::sync::atomic::AtomicBool,
     /// GPU time per kernel, with `TEENY_XPU_TIMING=<file>`.
     timing: Option<std::sync::Mutex<Timing>>,
+    /// Unless `TEENY_XPU_BATCH=0` (or timing or sync mode is on): work goes into
+    /// regular command lists, each submitted to a queue once it holds that many
+    /// commands (256 by default), rather than one at a time through the immediate list.
+    batch: Option<std::sync::Mutex<Batch>>,
+}
+
+/// Regular command lists filled in turn and submitted to one in-order queue.
+struct Batch {
+    queue: Handle,
+    lists: Vec<Handle>,
+    /// The list being filled, and the commands in it.
+    current: usize,
+    appended: u32,
+    per_list: u32,
+    context: Handle,
+    device: Handle,
+}
+
+impl Batch {
+    fn list(&self) -> Handle {
+        self.lists[self.current]
+    }
+
+    /// Submits the list being filled, if it holds anything, and moves to the next.
+    fn submit(&mut self, api: &Api) -> Result<()> {
+        if self.appended == 0 {
+            return Ok(());
+        }
+        let list = self.list();
+        // Safety: a regular list of this context, submitted to its queue.
+        unsafe {
+            check((api.zeCommandListClose)(list), "zeCommandListClose")?;
+            check(
+                (api.zeCommandQueueExecuteCommandLists)(self.queue, 1, &list, std::ptr::null_mut()),
+                "zeCommandQueueExecuteCommandLists",
+            )?;
+        }
+        self.current += 1;
+        self.appended = 0;
+        if self.current == self.lists.len() {
+            self.lists.push(new_list(api, self.context, self.device)?);
+        }
+        Ok(())
+    }
+
+    /// Counts a command just appended, submitting the list once it is full.
+    fn appended(&mut self, api: &Api) -> Result<()> {
+        self.appended += 1;
+        if self.appended >= self.per_list { self.submit(api) } else { Ok(()) }
+    }
+
+    /// Submits what is left, waits for the queue, and readies every list for reuse.
+    fn finish(&mut self, api: &Api) -> Result<()> {
+        self.submit(api)?;
+        // Safety: the queue and lists are this batch's own.
+        unsafe {
+            check((api.zeCommandQueueSynchronize)(self.queue, u64::MAX), "zeCommandQueueSynchronize")?;
+            for &list in &self.lists[..self.current] {
+                check((api.zeCommandListReset)(list), "zeCommandListReset")?;
+            }
+        }
+        self.current = 0;
+        Ok(())
+    }
+}
+
+fn new_list(api: &Api, context: Handle, device: Handle) -> Result<Handle> {
+    let desc = ListDesc { stype: STYPE_COMMAND_LIST_DESC, p_next: std::ptr::null(), ordinal: 0, flags: LIST_FLAG_IN_ORDER };
+    let mut list = std::ptr::null_mut();
+    // Safety: a valid descriptor and out-pointer.
+    check(unsafe { (api.zeCommandListCreate)(context, device, &desc, &mut list) }, "zeCommandListCreate")?;
+    Ok(list)
 }
 
 /// Kernel execution times from Level Zero timestamp events.
@@ -260,7 +348,24 @@ impl Gpu {
                 Ok(file) if !file.is_empty() => Some(std::sync::Mutex::new(Timing::new(&api, context, device, file.into())?)),
                 _ => None,
             };
-            Ok(Gpu { api, context, device, list, pending: std::sync::atomic::AtomicBool::new(false), timing })
+            // Regular command lists, submitted 256 commands at a time, keep the GPU fed
+            // with less host work per launch than the immediate list (75 to 67 ms a
+            // token on Inkling-2-Mini). TEENY_XPU_BATCH=<n> changes the count; 0 uses the
+            // immediate list.
+            let per_list = std::env::var("TEENY_XPU_BATCH").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(256);
+            let sync_mode = std::env::var("TEENY_XPU_SYNC").is_ok_and(|v| v == "1");
+            let batch = match Some(per_list).filter(|_| !sync_mode) {
+                Some(n) if n > 0 && timing.is_none() => {
+                    let mut queue = std::ptr::null_mut();
+                    check((api.zeCommandQueueCreate)(context, device, &qdesc, &mut queue), "zeCommandQueueCreate")?;
+                    let first = new_list(&api, context, device)?;
+                    Some(std::sync::Mutex::new(Batch {
+                        queue, lists: vec![first], current: 0, appended: 0, per_list: n, context, device,
+                    }))
+                }
+                _ => None,
+            };
+            Ok(Gpu { api, context, device, list, pending: std::sync::atomic::AtomicBool::new(false), timing, batch })
         }
     }
 
@@ -285,6 +390,12 @@ impl Gpu {
         // Checked and cleared under the lock that launches set it under, so a launch
         // cannot slip in between another thread's check and its wait.
         let _one = GPU_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(b) = &self.batch {
+            if self.pending.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                b.lock().unwrap_or_else(std::sync::PoisonError::into_inner).finish(&self.api)?;
+            }
+            return Ok(());
+        }
         if self.pending.swap(false, std::sync::atomic::Ordering::AcqRel) {
             // Safety: the process's command list.
             check(unsafe { (self.api.zeCommandListHostSynchronize)(self.list, u64::MAX) }, "zeCommandListHostSynchronize")?;
@@ -309,7 +420,7 @@ impl Gpu {
         check(
             unsafe {
                 (self.api.zeCommandListAppendMemoryFill)(
-                    self.list,
+                    self.target(),
                     ptr.cast(),
                     (&zero as *const u32).cast(),
                     if bytes % 4 == 0 { 4 } else { 1 },
@@ -320,7 +431,8 @@ impl Gpu {
                 )
             },
             "zeCommandListAppendMemoryFill",
-        )
+        )?;
+        self.count_append()
     }
 
     /// Queues a copy of `bytes` from `src` to `dst`, in order with the launches and
@@ -335,7 +447,7 @@ impl Gpu {
         check(
             unsafe {
                 (self.api.zeCommandListAppendMemoryCopy)(
-                    self.list,
+                    self.target(),
                     dst.cast(),
                     src.cast(),
                     bytes,
@@ -345,7 +457,8 @@ impl Gpu {
                 )
             },
             "zeCommandListAppendMemoryCopy",
-        )
+        )?;
+        self.count_append()
     }
 
     /// Frees memory from [`Self::alloc`], once no queued launch can still use it.
@@ -423,9 +536,25 @@ impl Gpu {
             }
             self.pending.store(true, std::sync::atomic::Ordering::Release);
             check(
-                (self.api.zeCommandListAppendLaunchKernel)(self.list, kernel.handle, &groups, signal, 0, std::ptr::null()),
+                (self.api.zeCommandListAppendLaunchKernel)(self.target(), kernel.handle, &groups, signal, 0, std::ptr::null()),
                 "zeCommandListAppendLaunchKernel",
-            )
+            )?;
+        }
+        self.count_append()
+    }
+
+    /// The list work is appended to: the batch's current list, or the immediate one.
+    fn target(&self) -> Handle {
+        match &self.batch {
+            Some(b) => b.lock().unwrap_or_else(std::sync::PoisonError::into_inner).list(),
+            None => self.list,
+        }
+    }
+
+    fn count_append(&self) -> Result<()> {
+        match &self.batch {
+            Some(b) => b.lock().unwrap_or_else(std::sync::PoisonError::into_inner).appended(&self.api),
+            None => Ok(()),
         }
     }
 }
