@@ -397,10 +397,37 @@ impl<'d> Worker<'d> {
             d.truncate(cached);
         }
 
+        // Where to mark the prompt for the next request. A tool round's next request
+        // extends this whole prompt, so the mark goes at its end. A prompt that ends
+        // with a user's message marks where that message starts instead: the system
+        // prompt and tools before it are what the next conversation shares (a client
+        // can warm them before its user has typed anything), and a tool round after
+        // it re-reads only that message.
+        let user_id = self.chat.token_id("<|message_user|>");
+        let tool_id = self.chat.token_id("<|message_tool|>");
+        let last = |id: Option<u32>| id.and_then(|id| prompt.iter().rposition(|&t| t == id));
+        let split = match (last(user_id), last(tool_id)) {
+            (Some(u), t) if t.is_none_or(|t| u > t) && u >= cached => u,
+            _ => prompt.len(),
+        };
+
         let mut timings = Recorder::accepted_at(accepted);
         timings.begin_prompt();
         let mut logits = Vec::new();
-        for tokens in prompt[cached..].chunks(MAX_TOKENS) {
+        let chunks = prompt[cached..split]
+            .chunks(MAX_TOKENS)
+            .map(|c| (c, false))
+            .chain(std::iter::once((&prompt[split..split], true)))
+            .chain(prompt[split..].chunks(MAX_TOKENS).map(|c| (c, false)));
+        for (tokens, mark_here) in chunks {
+            if mark_here {
+                if split < prompt.len() {
+                    if let Err(e) = self.engine.mark() {
+                        eprintln!("could not mark the prompt for the next request: {e:#}");
+                    }
+                }
+                continue;
+            }
             let stepped = self.engine.step_many(device, tokens).and_then(|l| {
                 if let Some((d, _)) = self.drafter.as_mut() {
                     d.append(device, &self.engine.last_taps, tokens.len())?;
@@ -417,8 +444,10 @@ impl<'d> Worker<'d> {
             };
         }
         timings.end_prompt(prompt.len() - cached, cached);
-        if let Err(e) = self.engine.mark() {
-            eprintln!("could not mark the prompt for the next request: {e:#}");
+        if split == prompt.len() {
+            if let Err(e) = self.engine.mark() {
+                eprintln!("could not mark the prompt for the next request: {e:#}");
+            }
         }
         if started.send(Ok(())).is_err() {
             return;
