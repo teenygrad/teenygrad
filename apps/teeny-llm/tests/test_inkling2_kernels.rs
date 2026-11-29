@@ -981,7 +981,7 @@ fn run_sink_attention(c: &AttnCase, sinks: &[f32], seed: u64) -> (Vec<f32>, Vec<
         scale: (c.hd as f32).powf(-0.5),
     };
     let got = g.run(
-        SinkAttentionOp::<f32>::new(spec, past),
+        SinkAttentionOp::<f32>::new(spec, past, 1 << 20),
         &[&kn_in, &vn_in, &kc_in, &vc_in, &b_in, &s_in],
         &[&q, &kn, &vn, &kc_full, &vc_full, &bias, sinks],
         &[],
@@ -1096,7 +1096,7 @@ fn test_bias_changes_the_attention() {
         scale: (c.hd as f32).powf(-0.5),
     };
     let got = g.run(
-        SinkAttentionOp::<f32>::new(spec, past),
+        SinkAttentionOp::<f32>::new(spec, past, 1 << 20),
         &[&kn_in, &vn_in, &kc_in, &vc_in, &b_in, &s_in],
         &[&q, &kn, &vn, &kc, &vc, &bias, &sinks],
         &[],

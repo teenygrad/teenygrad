@@ -5,19 +5,24 @@
 // attention over the KV cache plus this step's keys, a relative-position bias per logit,
 // and a valueless sink logit per (token, head) that seeds the softmax.
 //
-// Grid: x = T * H, one 256-item work-group per (token, head). The 8 sub-groups take
+// Grid: x = T * H, one 1024-item work-group per (token, head). The 32 sub-groups take
 // interleaved keys, each keeping its own online softmax with lane l holding dims
-// l, l + 32, ...; the eight partial states are merged in a fixed order at the end.
+// l, l + 32, ...; the partial states are merged in a fixed order at the end. 32 of them
+// keep a long context's few (token, head) groups busy across the whole GPU.
+//
+// Cached keys sit in row j % RING (a sliding layer's cache is a ring). With QKV set the
+// cache holds int8 rows: per (token, kv head) HD / 4 words of signed bytes, then the f32
+// scale, as kv_quant writes them.
 #include <sycl/sycl.hpp>
 
 namespace syclexp = sycl::ext::oneapi::experimental;
 
-constexpr int GROUPS = 8, MAXD = 8;  // head_dim up to 32 * 8
+constexpr int GROUPS = 32, MAXD = 8;  // head_dim up to 32 * 8
 
 SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclexp::nd_range_kernel<1>))
 void sink_attention(const float *q, const float *kn, const float *vn, const float *kc, const float *vc,
-                    const float *bias, const float *sinks, float *o, int H, int KV, int KVH, int HD, int P, int LO,
-                    int W, int BSTRIDE, float scale) {
+                    const float *bias, const float *sinks, float *o, int H, int KVH, int HD, int P, int LO,
+                    int W, int BSTRIDE, int BBASE, int EXT, int RING, int QKV, float scale) {
   auto it = sycl::ext::oneapi::this_work_item::get_nd_item<1>();
   auto sgp = it.get_sub_group();
   const int pid = it.get_group(0);
@@ -27,6 +32,8 @@ void sink_attention(const float *q, const float *kn, const float *vn, const floa
   const int kvh = h / (H / KVH);
   const int qpos = P + t;
   const int kv_row = KVH * HD;
+  const int qrow = HD / 4 + 1;  // words per (token, kv head) when quantised
+  const int crow = QKV ? KVH * qrow : kv_row;
   const int nd = (HD + 31) / 32;
 
   float qv[MAXD], acc[MAXD];
@@ -40,24 +47,53 @@ void sink_attention(const float *q, const float *kn, const float *vn, const floa
   const int lo = sycl::max(LO, qpos - W + 1);
   float m_run = -1.0e30f, l_run = 0.0f;
   for (int j = lo + sg; j <= qpos; j += GROUPS) {
-    const float *kr = j < P ? kc + (size_t)j * kv_row + kvh * HD : kn + (size_t)(j - P) * kv_row + kvh * HD;
-    const float *vr = j < P ? vc + (size_t)j * kv_row + kvh * HD : vn + (size_t)(j - P) * kv_row + kvh * HD;
-    float dot = 0.0f;
+    float dot = 0.0f, kscale = 1.0f, vscale = 1.0f;
+    float vv[MAXD];
+    if (j >= P) {
+      const float *kr = kn + (size_t)(j - P) * kv_row + kvh * HD;
+      const float *vr = vn + (size_t)(j - P) * kv_row + kvh * HD;
 #pragma unroll
-    for (int i = 0; i < MAXD; i++) {
-      const int d = lane + 32 * i;
-      if (i < nd && d < HD) dot += qv[i] * kr[d];
+      for (int i = 0; i < MAXD; i++) {
+        const int d = lane + 32 * i;
+        const bool in = i < nd && d < HD;
+        if (in) dot += qv[i] * kr[d];
+        vv[i] = in ? vr[d] : 0.0f;
+      }
+    } else if (QKV) {
+      const float *krow = kc + (size_t)(j % RING) * crow + kvh * qrow;
+      const float *vrow = vc + (size_t)(j % RING) * crow + kvh * qrow;
+      const signed char *kb = reinterpret_cast<const signed char *>(krow);
+      const signed char *vb = reinterpret_cast<const signed char *>(vrow);
+      kscale = krow[HD / 4];
+      vscale = vrow[HD / 4];
+#pragma unroll
+      for (int i = 0; i < MAXD; i++) {
+        const int d = lane + 32 * i;
+        const bool in = i < nd && d < HD;
+        if (in) dot += qv[i] * (float)kb[d];
+        vv[i] = in ? (float)vb[d] : 0.0f;
+      }
+    } else {
+      const float *kr = kc + (size_t)(j % RING) * crow + kvh * HD;
+      const float *vr = vc + (size_t)(j % RING) * crow + kvh * HD;
+#pragma unroll
+      for (int i = 0; i < MAXD; i++) {
+        const int d = lane + 32 * i;
+        const bool in = i < nd && d < HD;
+        if (in) dot += qv[i] * kr[d];
+        vv[i] = in ? vr[d] : 0.0f;
+      }
     }
-    const float s = sycl::reduce_over_group(sgp, dot, sycl::plus<float>()) + bias[((size_t)t * H + h) * BSTRIDE + j];
+    // The bias holds keys from BBASE on, and is zero EXT or more keys back.
+    const float b = qpos - j < EXT ? bias[((size_t)t * H + h) * BSTRIDE + (j - BBASE)] : 0.0f;
+    const float s = sycl::reduce_over_group(sgp, dot, sycl::plus<float>()) * kscale + b;
     const float m_new = sycl::fmax(m_run, s);
     const float p = sycl::exp(s - m_new);
     const float alpha = sycl::exp(m_run - m_new);
     l_run = l_run * alpha + p;
+    const float pv = p * vscale;
 #pragma unroll
-    for (int i = 0; i < MAXD; i++) {
-      const int d = lane + 32 * i;
-      acc[i] = acc[i] * alpha + ((i < nd && d < HD) ? p * vr[d] : 0.0f);
-    }
+    for (int i = 0; i < MAXD; i++) acc[i] = acc[i] * alpha + pv * vv[i];
     m_run = m_new;
   }
 

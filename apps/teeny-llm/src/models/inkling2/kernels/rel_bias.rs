@@ -495,9 +495,20 @@ pub struct RelBiasFusedRuntimeOp {
     width: Option<usize>,
 }
 
+/// The first key the bias of a step after `past` keys holds: keys further back are
+/// `extent` or more positions from every query of the step, so their bias is zero
+/// and no column is spent on them. Shifting the columns this way keeps the bias
+/// `extent + T` wide however long the sequence grows.
+pub fn bias_base(past: usize, extent: usize) -> usize {
+    past.saturating_sub(extent.saturating_sub(1))
+}
+
 impl RelBiasFusedRuntimeOp {
+    /// The keys this step's bias rows hold, counted from [`bias_base`].
     fn kv(&self, tokens: usize) -> usize {
-        self.width.unwrap_or_else(|| self.past.get() + tokens)
+        let past = self.past.get();
+        self.width
+            .unwrap_or_else(|| past - bias_base(past, self.rel_extent) + tokens)
     }
 }
 
@@ -531,13 +542,19 @@ impl RuntimeOp for RelBiasFusedRuntimeOp {
             self.heads * self.d_rel,
             "rel bias: input width"
         );
-        // Keys further back than the extent are not written, which is right only
-        // while none exist: the row must be no wider than the extent.
-        let kv = self.kv(inputs[0].1[0]);
+        // Columns count keys from `base`; the kernel writes each query's `extent`
+        // keys back and zeroes up to a block of keys after it, which covers the row
+        // when it is at most `extent` plus a step wide. Columns of keys `extent` or
+        // more back from a later query of the step stay unwritten, and attention
+        // reads none of them.
+        let t = inputs[0].1[0];
+        let past = self.past.get();
+        let base = bias_base(past, self.rel_extent);
+        let kv = self.kv(t);
         assert!(
-            kv <= self.rel_extent,
-            "rel bias: {kv} keys exceed the {} the fused kernel covers",
-            self.rel_extent
+            kv >= past - base + t && kv <= self.rel_extent + BLOCK as usize,
+            "rel bias: a {kv}-key row cannot hold keys {base}..{} within one launch",
+            past + t
         );
         visitor.visit_ptr(inputs[0].0);
         visitor.visit_ptr(params[0]);
@@ -546,7 +563,7 @@ impl RuntimeOp for RelBiasFusedRuntimeOp {
         visitor.visit_i32(kv as i32);
         visitor.visit_i32(self.heads as i32);
         visitor.visit_i32(self.rel_extent as i32);
-        visitor.visit_i32(self.past.get() as i32);
+        visitor.visit_i32((past - base) as i32);
         visitor.visit_f32(self.threshold);
     }
 

@@ -28,6 +28,7 @@ pub mod expert_gather_nvfp4;
 pub mod expert_gemv_mxfp8;
 pub mod expert_gemv_nvfp4;
 pub mod gated_mul;
+pub mod kv_quant;
 pub mod l2_clip;
 pub mod mix;
 pub mod norm;

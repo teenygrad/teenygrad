@@ -43,8 +43,11 @@ use teeny_test::model::{Feed, RuntimeModel, runtime};
 
 use super::config::Inkling2TextConfig;
 use super::kernels::attention::PastLen;
+use super::kernels::kv_quant::{KvQuantOp, kv_quant_words};
+use super::naming::RecordNamed;
+use teeny_core::graph::CustomData;
 use super::model::{LayerInputs, build_embed, build_head_parts, build_layer, build_message_block};
-use super::runner::{State, argmax, checkpoint_name, plan};
+use super::runner::{State, argmax, cache_slots, checkpoint_name, plan, slot_layer};
 use super::session::{Action, actions, message_states};
 use super::weights::Checkpoint;
 
@@ -409,6 +412,55 @@ pub fn mtp_enabled() -> bool {
 /// The layer executions whose inputs [`dump_taps`] records.
 const TAP_VISITS: [usize; 3] = [5, 23, 41];
 
+/// Keys a cache slot of `layer` holds for a sequence of `capacity`: a sliding-window
+/// layer sees only its window, so it keeps a ring of the window plus a step, which
+/// a step's appends cannot wrap onto keys a later query still sees, even when the
+/// step is cut back to its first token ([`Engine::truncate`]).
+pub fn cache_rows(cfg: &Inkling2TextConfig, layer: usize, capacity: usize) -> usize {
+    // INKLING2_NO_RING=1 keeps whole caches, to check the rings against.
+    let no_ring = std::env::var_os("INKLING2_NO_RING").is_some_and(|v| v == "1");
+    if cfg.is_sliding(layer) && !no_ring {
+        capacity.min(cfg.sliding_window_size + MAX_TOKENS)
+    } else {
+        capacity
+    }
+}
+
+/// Whether the full-attention layers' caches hold int8 rows ([`kv_quant`]): a
+/// quarter of the memory, so a context of a million tokens fits in 17 GB, for a
+/// small change in the numbers. `INKLING2_KV8=1` or `0` decides; otherwise it is on
+/// for contexts above 128K tokens, and off below, where the f32 cache fits.
+///
+/// [`kv_quant`]: super::kernels::kv_quant
+pub fn kv8(capacity: usize) -> bool {
+    match std::env::var("INKLING2_KV8").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => capacity > 131_072,
+    }
+}
+
+/// Words a cache slot of `layer` keeps a token in: an int8 row for a full-attention
+/// layer when [`kv8`], else the f32 row.
+pub fn cache_row_words(cfg: &Inkling2TextConfig, layer: usize, capacity: usize) -> usize {
+    let (kvh, hd) = (cfg.num_key_value_heads, cfg.head_dim);
+    if kv8(capacity) && !cfg.is_sliding(layer) {
+        kv_quant_words(kvh, hd)
+    } else {
+        kvh * hd
+    }
+}
+
+/// Each cache slot's size in words.
+fn cache_words(cfg: &Inkling2TextConfig, capacity: usize) -> Vec<usize> {
+    (0..cache_slots(cfg))
+        .map(|slot| {
+            let layer = slot_layer(cfg, slot);
+            cache_rows(cfg, layer, capacity) * cache_row_words(cfg, layer, capacity)
+        })
+        .collect()
+}
+
 /// The most block states a token carries in [`Resident`]: far above Inkling-2-Mini's.
 const MAX_BLOCKS: usize = 64;
 
@@ -450,6 +502,11 @@ struct Resident<'d> {
     /// [`Engine::mark`]), with the tokens up to it.
     mark: Vec<[runtime::Buffer<'d, f32>; 4]>,
     mark_tokens: Option<Vec<u32>>,
+    /// A copy of each ring slot's keys and values at the mark: a ring overwrites
+    /// keys the marked sequence still needs once the sequence moves on past it.
+    mark_kv: Vec<Option<[runtime::Buffer<'d, f32>; 2]>>,
+    /// Whether each slot is a ring (fewer rows than the capacity).
+    ring: Vec<bool>,
     /// Zeros enough for any feed, and ones for `msg_scale`.
     zeros: runtime::Buffer<'d, f32>,
     ones: runtime::Buffer<'d, f32>,
@@ -466,7 +523,7 @@ fn copy(dst: *mut f32, src: *const f32, words: usize) -> anyhow::Result<()> {
 impl<'d> Resident<'d> {
     fn new(device: &runtime::Device<'d>, cfg: &Inkling2TextConfig, capacity: usize) -> anyhow::Result<Self> {
         use teeny_core::device::Device as _;
-        let host = State::new(cfg, capacity);
+        let host = State::with_words(cfg, &cache_words(cfg, capacity));
         let hid = cfg.hidden_size;
         let alloc = |words: usize| -> anyhow::Result<runtime::Buffer<'d, f32>> {
             let mut b = device.buffer::<f32>(words.max(1))?;
@@ -509,6 +566,21 @@ impl<'d> Resident<'d> {
             saved_x: alloc(MAX_TOKENS * hid)?,
             mark,
             mark_tokens: None,
+            mark_kv: host
+                .k
+                .iter()
+                .enumerate()
+                .map(|(slot, c)| -> anyhow::Result<_> {
+                    Ok(if cache_rows(cfg, slot_layer(cfg, slot), capacity) < capacity {
+                        Some([alloc(c.len())?, alloc(c.len())?])
+                    } else {
+                        None
+                    })
+                })
+                .collect::<anyhow::Result<_>>()?,
+            ring: (0..host.k.len())
+                .map(|slot| cache_rows(cfg, slot_layer(cfg, slot), capacity) < capacity)
+                .collect(),
             zeros: alloc(big)?,
             ones,
         })
@@ -628,6 +700,13 @@ impl<'d> Engine<'d> {
                 copy(dptr(&r.mark[slot][which]), r.window_ptr(slot, which), r.keep[which])?;
             }
         }
+        for slot in 0..r.k.len() {
+            if let Some([mk, mv]) = &r.mark_kv[slot] {
+                let words = self.state.k[slot].len();
+                copy(dptr(mk), dptr(&r.k[slot]), words)?;
+                copy(dptr(mv), dptr(&r.v[slot]), words)?;
+            }
+        }
         r.mark_tokens = Some(self.tokens.clone());
         Ok(())
     }
@@ -646,6 +725,13 @@ impl<'d> Engine<'d> {
             for which in 0..4 {
                 r.pos[slot][which] = 0;
                 copy(dptr(&r.conv[slot][which]), dptr(&r.mark[slot][which]), r.keep[which])?;
+            }
+        }
+        for slot in 0..r.k.len() {
+            if let Some([mk, mv]) = &r.mark_kv[slot] {
+                let words = self.state.k[slot].len();
+                copy(dptr(&r.k[slot]), dptr(mk), words)?;
+                copy(dptr(&r.v[slot]), dptr(mv), words)?;
             }
         }
         r.undo_start = None;
@@ -810,8 +896,10 @@ impl<'d> Engine<'d> {
                 let v_hist = b.input(&[kw, kv]);
                 let attn_hist = b.input(&[kw, hid]);
                 let mlp_hist = b.input(&[kw, hid]);
-                let k_cache = b.input(&[capacity, kv]);
-                let v_cache = b.input(&[capacity, kv]);
+                let rows = cache_rows(&cfg, layer, capacity);
+                let row_words = cache_row_words(&cfg, layer, capacity);
+                let k_cache = b.input(&[rows, row_words]);
+                let v_cache = b.input(&[rows, row_words]);
                 let msgs: Option<Vec<SymTensor>> = core
                     .contains(&layer)
                     .then(|| (0..4).map(|_| b.input_dyn(&[t, Some(hid)])).collect());
@@ -832,16 +920,24 @@ impl<'d> Engine<'d> {
                     v_cache: &v_cache,
                     messages: msg_refs,
                     msg_scale: scale.as_ref(),
-                    // One graph serves the whole sequence, so the bias has to be as wide
-                    // as the cache can ever be rather than as wide as it is today.
-                    bias_width: Some(capacity),
+                    // One graph serves the whole sequence, so the bias has a fixed width:
+                    // the keys within the relative extent of a step's queries.
+                    bias_width: Some(cfg.rel_extent - 1 + MAX_TOKENS),
                 };
                 let out = build_layer::<f32>(&cfg, layer, &inputs, past.clone());
+                // What the cache keeps of this step's keys and values: int8 rows for
+                // a long full-attention cache.
+                let (k_keep, v_keep) = if row_words != kv {
+                    let q = || CustomData::new(KvQuantOp::<f32>::new(cfg.num_key_value_heads, cfg.head_dim));
+                    (out.k.record_named(q(), &[], None), out.v.record_named(q(), &[], None))
+                } else {
+                    (out.k.clone(), out.v.clone())
+                };
                 let g: &Graph = &b.graph.borrow();
                 let outs = [
                     &out.out,
-                    &out.k,
-                    &out.v,
+                    &k_keep,
+                    &v_keep,
                     &out.conv_in[0],
                     &out.conv_in[1],
                     &out.conv_in[2],
@@ -949,7 +1045,7 @@ impl<'d> Engine<'d> {
             }
             std::fs::write(path, text)?;
         }
-        let state = State::new(&cfg, capacity);
+        let state = State::with_words(&cfg, &cache_words(&cfg, capacity));
         let resident = Resident::new(device, &cfg, capacity)?;
         Ok(Self {
             cfg,
@@ -1039,9 +1135,9 @@ impl<'d> Engine<'d> {
             return Ok(());
         }
         let kv = self.cfg.num_key_value_heads * self.cfg.head_dim;
-        let rows = self.state.len * kv;
         let dev = &self.resident;
         for slot in 0..self.state.k.len() {
+            let rows = (self.state.len * kv).min(self.state.k[slot].len());
             self.state.k[slot][..rows].copy_from_slice(&runtime::read_words(dptr(&dev.k[slot]), rows)?);
             self.state.v[slot][..rows].copy_from_slice(&runtime::read_words(dptr(&dev.v[slot]), rows)?);
             for which in 0..4 {
@@ -1058,8 +1154,8 @@ impl<'d> Engine<'d> {
     fn push(&mut self) -> anyhow::Result<()> {
         use teeny_core::device::buffer::Buffer as _;
         let kv = self.cfg.num_key_value_heads * self.cfg.head_dim;
-        let rows = self.state.len * kv;
         for slot in 0..self.state.k.len() {
+            let rows = (self.state.len * kv).min(self.state.k[slot].len());
             self.resident.k[slot].to_device(&self.state.k[slot][..rows])?;
             self.resident.v[slot].to_device(&self.state.v[slot][..rows])?;
             for which in 0..4 {
@@ -1187,11 +1283,21 @@ impl<'d> Engine<'d> {
                     }
                     let out = self.layers[step.layer].run_device(device, &feeds)?;
                     // Outputs: x, then the new keys and values, then the four windows' rows.
-                    let at = self.state.len * kv;
-                    anyhow::ensure!(at + out[1].1 <= cap, "slot {slot} is full");
-                    // Safety: inside the caches, checked above.
-                    copy(unsafe { dptr(&self.resident.k[slot]).add(at) }, out[1].0, out[1].1)?;
-                    copy(unsafe { dptr(&self.resident.v[slot]).add(at) }, out[2].0, out[2].1)?;
+                    // Row `len % rows`: a ring slot wraps, in two copies when the step
+                    // straddles its end.
+                    // Words a token's row takes in this slot: f32 or int8.
+                    let words = out[1].1;
+                    let at = self.state.len * (words / t);
+                    anyhow::ensure!(self.resident.ring[slot] || at + words <= cap, "slot {slot} is full");
+                    let at = at % cap;
+                    let first = words.min(cap - at);
+                    for (buf, src) in [(&self.resident.k[slot], out[1].0), (&self.resident.v[slot], out[2].0)] {
+                        // Safety: inside the caches, by the split above.
+                        copy(unsafe { dptr(buf).add(at) }, src, first)?;
+                        if first < words {
+                            copy(dptr(buf), unsafe { src.add(first) }, words - first)?;
+                        }
+                    }
                     for which in 0..4 {
                         let (p, len) = out[3 + which];
                         self.resident.roll_conv(slot, which, p, len)?;

@@ -113,9 +113,10 @@ impl Model {
                 display_name: "Inkling-2-Mini",
                 architecture: "Inkling-2 (looped MoE)",
                 nominal_parameters: 22_000_000_000,
-                // The engine's attention covers the sliding window, within which every
-                // layer sees the whole conversation; the model itself was trained longer.
-                context_length: 1024,
+                // max_position_embeddings. The sliding-window layers keep a ring of
+                // their window and the full-attention ones every key (int8 past 128K),
+                // so a million tokens fit in about 17 GB beside the weights.
+                context_length: 1_048_576,
                 hf_repo: "thinkingmachines/Inkling-2-Mini",
                 license: "see the model card",
             },

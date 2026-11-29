@@ -507,7 +507,7 @@ pub fn build_attention<D: FloatBytes + Send + Sync + 'static>(
         scale: (hd as f32).powf(-0.5),
     };
     let attn = q.record_named(
-        CustomData::new(SinkAttentionOp::<D>::new(spec, past_len)),
+        CustomData::new(SinkAttentionOp::<D>::new(spec, past_len, cfg.rel_extent)),
         &[&k, &v, k_cache, v_cache, &bias, &sinks],
         None,
     );

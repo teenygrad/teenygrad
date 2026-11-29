@@ -44,8 +44,11 @@
 //! ```
 //!
 //! **Layout**: `q` `[T, H * HD]`; `k_new`, `v_new` `[T, KVH * HD]`; `k_cache`,
-//! `v_cache` `[S, KVH * HD]` with rows `0 .. P` valid; `bias` `[T * H, KV]` with
-//! `KV = P + T`; `sinks` `[T, H]`; output `[T, H * HD]`.
+//! `v_cache` `[S, KVH * HD]`, key `j` in row `j % S` (a sliding-window layer keeps
+//! only a ring of `S >= window + T` rows; a full layer's `S` exceeds every key);
+//! `bias` `[T * H, BSTRIDE]` with key `j` in column `j - BBASE`, and zero bias for a
+//! key `EXT` or more positions back (see [`super::rel_bias`]); `sinks` `[T, H]`;
+//! output `[T, H * HD]`.
 
 use teeny_core::dtype::{AddOffsets, Comparison, Float, Tensor};
 use teeny_macros::kernel;
@@ -65,13 +68,16 @@ pub fn sink_attention_forward<T: Triton, D: Float, const BLOCK: i32>(
     sink_ptr: InPtr<T::Pointer<D>>,
     o_ptr: OutPtr<T::Pointer<D>>,
     H: i32,
-    KV: i32,
     KVH: i32,
     HD: i32,
     P: i32,
     LO: i32,
     W: i32,
     BSTRIDE: i32,
+    BBASE: i32,
+    EXT: i32,
+    RING: i32,
+    QKV: i32,
     scale: f32,
 ) where
     T: Triton<I32Tensor = <T as Triton>::Tensor<i32>>,
@@ -138,7 +144,9 @@ pub fn sink_attention_forward<T: Triton, D: Float, const BLOCK: i32>(
         let jt = izero + j;
         let from_cache = jt.lt(P);
         let from_new = jt.ge(P);
-        let jc = T::minimum(jt, izero + (P - 1));
+        // The cache row: keys wrap around a ring of RING rows.
+        let jcs = j - (j / RING) * RING;
+        let jc = izero + jcs;
         let jn = T::maximum(jt + (-P), izero);
         let k = T::load(
             kc_ptr.add_offsets(d + jc * kv_row + kvh * HD),
@@ -178,9 +186,13 @@ pub fn sink_attention_forward<T: Triton, D: Float, const BLOCK: i32>(
             None,
             false,
         );
+        // Bias column j - BBASE, zero for a key EXT or more back (whose column the
+        // bias kernel did not write).
+        let near = (ione + (qpos - j)).lt(EXT);
+        let jb = T::maximum(ione + (j - BBASE), ione * 0);
         let bj = T::load(
-            bias_ptr.add_offsets(ione + ((t * H + h) * BSTRIDE + j)),
-            None,
+            bias_ptr.add_offsets(jb + (t * H + h) * BSTRIDE),
+            Some(near),
             Some(zero1),
             &[],
             None,
@@ -228,12 +240,14 @@ pub use crate::kernels::attention::{AttentionSpec, PastLen};
 pub struct SinkAttentionOp<D: FloatBytes + Send + Sync + 'static> {
     spec: AttentionSpec,
     past: PastLen,
+    rel_extent: usize,
     _phantom: PhantomData<D>,
 }
 
 impl<D: FloatBytes + Send + Sync + 'static> SinkAttentionOp<D> {
-    /// Creates the op, reading the past length from `past` at each launch.
-    pub fn new(spec: AttentionSpec, past: PastLen) -> Self {
+    /// Creates the op, reading the past length from `past` at each launch. The bias
+    /// is [`super::rel_bias::RelBiasFusedOp`]'s, reaching `rel_extent` keys back.
+    pub fn new(spec: AttentionSpec, past: PastLen, rel_extent: usize) -> Self {
         assert!(
             spec.heads.is_multiple_of(spec.kv_heads),
             "attention: {} heads not a multiple of {} kv heads",
@@ -243,6 +257,7 @@ impl<D: FloatBytes + Send + Sync + 'static> SinkAttentionOp<D> {
         Self {
             spec,
             past,
+            rel_extent,
             _phantom: PhantomData,
         }
     }
@@ -271,6 +286,7 @@ impl<D: FloatBytes + Send + Sync + 'static> CustomOp for SinkAttentionOp<D> {
             Arc::new(SinkAttentionRuntimeOp::<D> {
                 spec: self.spec,
                 past: self.past.clone(),
+                rel_extent: self.rel_extent,
                 _phantom: PhantomData,
             }),
         ))
@@ -281,6 +297,7 @@ impl<D: FloatBytes + Send + Sync + 'static> CustomOp for SinkAttentionOp<D> {
 pub struct SinkAttentionRuntimeOp<D: FloatBytes + Send + Sync + 'static> {
     spec: AttentionSpec,
     past: PastLen,
+    rel_extent: usize,
     _phantom: PhantomData<D>,
 }
 
@@ -305,28 +322,27 @@ impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for SinkAttentionRuntimeOp
         let s = &self.spec;
         let past = self.past.get();
         let cache_rows = inputs[3].1[0];
+        let t = output_shape[0];
+        // A cache shorter than the sequence is a ring: it must hold every key the
+        // window can see plus this step's.
         assert!(
-            past <= cache_rows,
+            past <= cache_rows || s.window.is_some_and(|w| w + t <= cache_rows),
             "attention: past length {past} exceeds the {cache_rows}-row KV cache"
         );
-        // The bias may be wider than the keys in play: a graph reused across a whole
-        // sequence pins its width to the cache capacity, since the runtime resolves
-        // output shapes once at compile time. Its extra columns are zero, so only the
-        // row stride differs from the number of keys.
+        // The bias covers keys from `base` on: the ones within its extent of some
+        // query of this step (see the rel bias op, which shifts the same way).
+        let base = super::rel_bias::bias_base(past, self.rel_extent);
         let bias_stride = inputs[5].1[1];
-        let kv = past + output_shape[0];
+        let kv = past + t;
         assert!(
-            bias_stride >= kv,
-            "attention: a bias of {bias_stride} keys per row cannot cover {past} cached \
-             plus {} new",
-            output_shape[0]
+            bias_stride >= kv - base,
+            "attention: a bias of {bias_stride} keys per row cannot cover keys {base}..{kv}"
         );
         for (ptr, _) in &inputs[..7] {
             visitor.visit_ptr(*ptr);
         }
         visitor.visit_ptr(output);
         visitor.visit_i32(s.heads as i32);
-        visitor.visit_i32(kv as i32);
         visitor.visit_i32(s.kv_heads as i32);
         visitor.visit_i32(s.head_dim as i32);
         visitor.visit_i32(past as i32);
@@ -340,6 +356,13 @@ impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for SinkAttentionRuntimeOp
         visitor.visit_i32((past as i64 - window as i64 + 1).max(0) as i32);
         visitor.visit_i32(window);
         visitor.visit_i32(bias_stride as i32);
+        visitor.visit_i32(base as i32);
+        visitor.visit_i32(self.rel_extent as i32);
+        visitor.visit_i32(cache_rows as i32);
+        // A cache narrower than a row of keys holds int8 rows (`super::kv_quant`),
+        // which only the SYCL kernel reads.
+        let quantised = inputs[3].1[1] != s.kv_heads * s.head_dim;
+        visitor.visit_i32(i32::from(quantised));
         visitor.visit_f32(s.scale);
     }
 

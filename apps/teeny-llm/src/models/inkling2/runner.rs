@@ -166,6 +166,16 @@ pub fn cache_slots(cfg: &Inkling2TextConfig) -> usize {
     cfg.num_hidden_layers + (l.num_passes - 1) * (l.core_end - l.core_start)
 }
 
+/// The layer whose keys and values cache slot `slot` holds (see [`plan`]).
+pub fn slot_layer(cfg: &Inkling2TextConfig, slot: usize) -> usize {
+    let l = &cfg.loop_config;
+    if slot < cfg.num_hidden_layers {
+        slot
+    } else {
+        l.core_start + (slot - cfg.num_hidden_layers) % (l.core_end - l.core_start)
+    }
+}
+
 /// The checkpoint tensor a graph slot loads from, for the slots whose names differ.
 ///
 /// Most match exactly. These do not, because `Linear4Op` always names its parameter
@@ -443,12 +453,27 @@ pub struct State {
 impl State {
     /// Empty state for a sequence of at most `capacity` tokens.
     pub fn new(cfg: &Inkling2TextConfig, capacity: usize) -> Self {
+        Self::with_rows(cfg, &vec![capacity; cache_slots(cfg)])
+    }
+
+    /// [`Self::new`] with each cache slot `rows[slot]` keys long: a sliding-window
+    /// layer's slot can be a ring shorter than the sequence.
+    pub fn with_rows(cfg: &Inkling2TextConfig, rows: &[usize]) -> Self {
+        let kv_row = cfg.num_key_value_heads * cfg.head_dim;
+        let words: Vec<usize> = rows.iter().map(|r| r * kv_row).collect();
+        Self::with_words(cfg, &words)
+    }
+
+    /// [`Self::with_rows`] by each slot's whole size in words, for slots whose rows
+    /// are packed (an int8 cache, `kernels::kv_quant`).
+    pub fn with_words(cfg: &Inkling2TextConfig, words: &[usize]) -> Self {
         let slots = cache_slots(cfg);
+        assert_eq!(words.len(), slots, "one size per cache slot");
         let kv_row = cfg.num_key_value_heads * cfg.head_dim;
         let conv_rows = cfg.sconv_kernel_size - 1;
         Self {
-            k: vec![vec![0.0; capacity * kv_row]; slots],
-            v: vec![vec![0.0; capacity * kv_row]; slots],
+            k: words.iter().map(|&w| vec![0.0; w]).collect(),
+            v: words.iter().map(|&w| vec![0.0; w]).collect(),
             len: 0,
             conv: (0..slots)
                 .map(|_| {
