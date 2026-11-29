@@ -366,6 +366,178 @@ pub fn controller_apply_forward<T: Triton, D: Float, const BLOCK: i32>(
     );
 }
 
+/// [`controller_apply_forward`] blended into its own input by `s`, the loop's
+/// `msg_scale`: `out = (1 - s) * h + s * apply`, which is what `message_mix` computed
+/// from the apply's output, in the same order, one launch instead of three (the
+/// apply, the identity scale that gave the mix its second gate, and the mix).
+///
+/// Grid: `[ceil(HID / BLOCK), T]`.
+#[allow(clippy::multiple_bound_locations)]
+#[kernel]
+pub fn controller_apply_blend_forward<T: Triton, D: Float, const BLOCK: i32>(
+    h_ptr: InPtr<T::Pointer<D>>,
+    m_ptr: InPtr<T::Pointer<D>>,
+    g_ptr: InPtr<T::Pointer<D>>,
+    s_ptr: InPtr<T::Pointer<D>>,
+    wf_ptr: InPtr<T::Pointer<D>>,
+    wg_ptr: InPtr<T::Pointer<D>>,
+    y_ptr: OutPtr<T::Pointer<D>>,
+    HID: i32,
+    RANK: i32,
+) where
+    T: Triton<I32Tensor = <T as Triton>::Tensor<i32>>,
+    T::I32Tensor: Tensor<i32, 1>,
+    T::I32Tensor: core::ops::Add<i32, Output = T::I32Tensor>,
+    T::I32Tensor: core::ops::Mul<i32, Output = T::I32Tensor>,
+    T::I32Tensor: core::ops::BitAnd<i32, Output = T::I32Tensor>,
+    T::I32Tensor: core::ops::Shl<i32, Output = T::I32Tensor>,
+    T::I32Tensor: Comparison<i32, BoolTensor = T::BoolTensor>,
+    T::Pointer<D>: AddOffsets<i32, 1, T::I32Tensor, Output = T::Tensor<T::Pointer<D>>>,
+{
+    let c = T::arange(0, BLOCK) + T::program_id(Axis::X) * BLOCK;
+    let t = T::program_id(Axis::Y);
+    let cm = c.lt(HID);
+    let zeros = T::zeros::<D>(&[BLOCK]);
+    let half = RANK / 2;
+    let mut f = T::zeros::<D>(&[BLOCK]);
+    let mut a = T::zeros::<D>(&[BLOCK]);
+    for j in 0..half {
+        // g[t, j] and g[t, j + RANK / 2], the two columns word j of a row holds.
+        let g0 = T::load(
+            g_ptr.add_offsets(T::zeros::<i32>(&[BLOCK]) + (t * RANK + j)),
+            None,
+            None,
+            &[],
+            None,
+            None,
+            None,
+            false,
+        );
+        let g1 = T::load(
+            g_ptr.add_offsets(T::zeros::<i32>(&[BLOCK]) + (t * RANK + j + half)),
+            None,
+            None,
+            &[],
+            None,
+            None,
+            None,
+            false,
+        );
+        let wf = T::cast::<D, i32>(
+            T::load(
+                wf_ptr.add_offsets(c * half + j),
+                Some(cm),
+                Some(zeros),
+                &[],
+                None,
+                None,
+                None,
+                false,
+            ),
+            None,
+            true,
+        );
+        f = f
+            + T::cast::<i32, D>(wf << 16, None, true) * g0
+            + T::cast::<i32, D>(wf & -65536, None, true) * g1;
+        let wg = T::cast::<D, i32>(
+            T::load(
+                wg_ptr.add_offsets(c * half + j),
+                Some(cm),
+                Some(zeros),
+                &[],
+                None,
+                None,
+                None,
+                false,
+            ),
+            None,
+            true,
+        );
+        a = a
+            + T::cast::<i32, D>(wg << 16, None, true) * g0
+            + T::cast::<i32, D>(wg & -65536, None, true) * g1;
+    }
+
+    // tanh(x) = 2 / (1 + exp(-2x)) - 1, with exp(-2x) in lane as softcap computes
+    // it (range reduction to 2^n and a degree-6 polynomial, the argument clamped to
+    // [-87, 88]); `gated_mul` documents the method.
+    let one = T::full(&[BLOCK], D::from_f64(1.0));
+    let two = T::full(&[BLOCK], D::from_f64(2.0));
+    let lo = T::full(&[BLOCK], D::from_f64(-87.0));
+    let hiclamp = T::full(&[BLOCK], D::from_f64(88.0));
+    let log2e = T::full(&[BLOCK], D::from_f64(1.442_695_040_888_963_4));
+    let magic = T::full(&[BLOCK], D::from_f64(12_582_912.0)); // 1.5 * 2^23
+    let c0 = T::full(&[BLOCK], D::from_f64(0.000_154_035_303_933_816_09));
+    let c1 = T::full(&[BLOCK], D::from_f64(0.001_333_355_814_642_844_3));
+    let c2 = T::full(&[BLOCK], D::from_f64(0.009_618_129_107_628_477));
+    let c3 = T::full(&[BLOCK], D::from_f64(0.055_504_108_664_821_58));
+    let c4 = T::full(&[BLOCK], D::from_f64(0.240_226_506_959_100_7));
+    let c5 = T::full(&[BLOCK], D::from_f64(0.693_147_180_559_945_3));
+
+    let af = zeros - two * f;
+    let af = T::where_(T::lt(af, lo), lo, af);
+    let af = T::where_(T::gt(af, hiclamp), hiclamp, af);
+    let yf = af * log2e;
+    let rf = (yf + magic) - magic;
+    let ff = yf - rf;
+    let pf = ((((((c0 * ff + c1) * ff + c2) * ff + c3) * ff + c4) * ff + c5) * ff) + one;
+    let nf = T::cast::<D, i32>(rf, None, false);
+    let ef = pf * T::cast::<i32, D>((nf + 127) * 8_388_608, None, true);
+    let tf = two / (one + ef) - one;
+
+    let aa = zeros - two * a;
+    let aa = T::where_(T::lt(aa, lo), lo, aa);
+    let aa = T::where_(T::gt(aa, hiclamp), hiclamp, aa);
+    let ya = aa * log2e;
+    let ra = (ya + magic) - magic;
+    let fa = ya - ra;
+    let pa = ((((((c0 * fa + c1) * fa + c2) * fa + c3) * fa + c4) * fa + c5) * fa) + one;
+    let na = T::cast::<D, i32>(ra, None, false);
+    let ea = pa * T::cast::<i32, D>((na + 127) * 8_388_608, None, true);
+    let ta = two / (one + ea) - one;
+
+    let h = T::load(
+        h_ptr.add_offsets(c + t * HID),
+        Some(cm),
+        Some(zeros),
+        &[],
+        None,
+        None,
+        None,
+        false,
+    );
+    let m = T::load(
+        m_ptr.add_offsets(c + t * HID),
+        Some(cm),
+        Some(zeros),
+        &[],
+        None,
+        None,
+        None,
+        false,
+    );
+    let sc = T::load(
+        s_ptr.add_offsets(c + t * HID),
+        Some(cm),
+        Some(zeros),
+        &[],
+        None,
+        None,
+        None,
+        false,
+    );
+    let applied = (one - tf) * h + ta * m;
+    T::store(
+        y_ptr.add_offsets(c + t * HID),
+        (one - sc) * h + sc * applied,
+        Some(cm),
+        &[],
+        None,
+        None,
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Graph-level ops
 // ---------------------------------------------------------------------------
@@ -513,6 +685,8 @@ pub struct ControllerApplyOp<D: FloatBytes + Send + Sync + 'static> {
     pub hid: usize,
     /// `gate_rank`, even.
     pub rank: usize,
+    /// Takes a fourth input `s` (`[T, hidden]`) and returns `(1 - s) * hidden + s * out`.
+    pub blend: bool,
     _phantom: PhantomData<D>,
 }
 
@@ -526,8 +700,14 @@ impl<D: FloatBytes + Send + Sync + 'static> ControllerApplyOp<D> {
         Self {
             hid,
             rank,
+            blend: false,
             _phantom: PhantomData,
         }
+    }
+
+    /// The op with the blend input: see [`controller_apply_blend_forward`].
+    pub fn blended(hid: usize, rank: usize) -> Self {
+        Self { blend: true, ..Self::new(hid, rank) }
     }
 }
 
@@ -545,14 +725,19 @@ impl<D: FloatBytes + Send + Sync + 'static> CustomOp for ControllerApplyOp<D> {
     }
 
     fn lower(&self) -> Option<(String, String, String, Arc<dyn RuntimeOp>)> {
-        let kernel = ControllerApplyForward::<D>::new(APPLY_BLOCK);
+        let (name, source) = if self.blend {
+            ("controller_apply_blend_forward", ControllerApplyBlendForward::<D>::new(APPLY_BLOCK).source)
+        } else {
+            ("controller_apply_forward", ControllerApplyForward::<D>::new(APPLY_BLOCK).source)
+        };
         Some((
-            "controller_apply_forward".to_string(),
-            kernel.source,
+            name.to_string(),
+            source,
             "entry_point".to_string(),
             Arc::new(ControllerApplyRuntimeOp::<D> {
                 hid: self.hid,
                 rank: self.rank,
+                blend: self.blend,
                 _phantom: PhantomData,
             }),
         ))
@@ -563,6 +748,7 @@ impl<D: FloatBytes + Send + Sync + 'static> CustomOp for ControllerApplyOp<D> {
 pub struct ControllerApplyRuntimeOp<D: FloatBytes + Send + Sync + 'static> {
     hid: usize,
     rank: usize,
+    blend: bool,
     _phantom: PhantomData<D>,
 }
 
@@ -574,7 +760,7 @@ impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for ControllerApplyRuntime
     }
 
     fn n_activation_inputs(&self) -> usize {
-        3
+        if self.blend { 4 } else { 3 }
     }
 
     fn param_shapes(&self, _input_shapes: &[&[usize]], _output_shape: &[usize]) -> Vec<Vec<usize>> {
@@ -599,6 +785,10 @@ impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for ControllerApplyRuntime
         visitor.visit_ptr(inputs[0].0);
         visitor.visit_ptr(inputs[1].0);
         visitor.visit_ptr(inputs[2].0);
+        if self.blend {
+            assert_eq!(inputs[3].1, inputs[0].1, "controller apply: blend shape");
+            visitor.visit_ptr(inputs[3].0);
+        }
         visitor.visit_ptr(params[0]);
         visitor.visit_ptr(params[1]);
         visitor.visit_ptr(output);

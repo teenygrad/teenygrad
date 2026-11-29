@@ -60,7 +60,6 @@ use super::kernels::{
     expert_gemv_nvfp4::{ExpertGemvNvfp4Op, QuantRowsQ8Op},
     gated_mul::GatedMulOp,
     l2_clip::ScaledL2ClipOp,
-    mix::MessageMixOp,
     norm::{RmsNormOp, UnweightedRmsNormOp},
     rel_bias::RelBiasFusedOp,
     router::TopKRouterOp,
@@ -709,6 +708,7 @@ pub fn build_controller<D: FloatBytes + Send + Sync + 'static>(
     which: &str,
     hidden: &SymTensor,
     message: &SymTensor,
+    blend: Option<&SymTensor>,
 ) -> SymTensor {
     let _c = name_scope("controllers");
     let _w = name_scope(which);
@@ -723,11 +723,20 @@ pub fn build_controller<D: FloatBytes + Send + Sync + 'static>(
         &[message],
         None,
     );
-    hidden.record_named(
-        CustomData::new(ControllerApplyOp::<D>::new(hid, rank)),
-        &[message, &g],
-        None,
-    )
+    // With `blend` (the loop's `msg_scale`) the apply also mixes its output back into
+    // `hidden`, `(1 - s) * hidden + s * out`, in the same launch.
+    match blend {
+        Some(s) => hidden.record_named(
+            CustomData::new(ControllerApplyOp::<D>::blended(hid, rank)),
+            &[message, &g, s],
+            None,
+        ),
+        None => hidden.record_named(
+            CustomData::new(ControllerApplyOp::<D>::new(hid, rank)),
+            &[message, &g],
+            None,
+        ),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -857,19 +866,6 @@ pub fn build_layer<D: FloatBytes + Send + Sync + 'static>(
         }
     };
 
-    // `lerp(a, b, s)` as `(1 - s) * a + s * b`, which is exactly what the controller's
-    // own combine kernel computes when both of its gates are the same tensor.
-    // The combine takes four distinct inputs. Recording `s` twice would give the node
-    // the same edge twice and it would arrive with three, so the second gate is a
-    // separate node: an identity scale, one elementwise pass over `hidden` floats.
-    let lerp = |a: &SymTensor, b: &SymTensor, s: &SymTensor| {
-        let s2 = s.record_named(CustomData::new(ScaleOp::<D>::new(1.0)), &[], None);
-        a.record_named(
-            CustomData::new(MessageMixOp::<D>::default()),
-            &[b, s, &s2],
-            None,
-        )
-    };
     let gated: Vec<SymTensor> = match inputs.messages {
         None => qkv,
         // The checkpoint names the query controller `attn`, not `q`.
@@ -877,11 +873,7 @@ pub fn build_layer<D: FloatBytes + Send + Sync + 'static>(
             .iter()
             .enumerate()
             .map(|(i, which)| {
-                let g = build_controller::<D>(cfg, which, &qkv[i], msgs[i]);
-                match inputs.msg_scale {
-                    Some(s) => lerp(&qkv[i], &g, s),
-                    None => g,
-                }
+                build_controller::<D>(cfg, which, &qkv[i], msgs[i], inputs.msg_scale)
             })
             .collect(),
     };
@@ -938,11 +930,7 @@ pub fn build_layer<D: FloatBytes + Send + Sync + 'static>(
     let m = match inputs.messages {
         None => m,
         Some(msgs) => {
-            let g = build_controller::<D>(cfg, "mlp", &m, msgs[3]);
-            match inputs.msg_scale {
-                Some(s) => lerp(&m, &g, s),
-                None => g,
-            }
+            build_controller::<D>(cfg, "mlp", &m, msgs[3], inputs.msg_scale)
         }
     };
     let m = build_norm::<D>("mlp_norm", &m, hid);
