@@ -161,6 +161,25 @@ FXGraph (traced computation) → Compiler → Backends (LLVM/ndarray/Triton)
 
 Before making any edit, check the current branch (`git branch --show-current`). If it is `main`, create and switch to an appropriate branch first. Changes reach `main` only through a reviewed pull request. This is enforced by a `PreToolUse` hook in `.claude/settings.json`, which blocks file edits while the default branch is checked out.
 
+## Session Completion
+
+When ending a work session, work is not complete until it has been pushed. Before finishing:
+
+1. **File follow-up issues** in Linear for anything that still needs doing.
+2. **Run quality gates** if code changed: tests, linters, builds.
+3. **Update issue status** in Linear: close finished work, update in-progress items.
+4. **Push to the remote:**
+   ```bash
+   git pull --rebase
+   git push
+   git status  # must show "up to date with origin"
+   ```
+5. **Verify** that all changes are committed and pushed, then hand off with enough context for the next session.
+
+- Never stop before pushing; that leaves work stranded locally.
+- Don't end with "ready to push when you are": push it yourself.
+- If the push fails, resolve the problem and retry until it succeeds.
+
 ## Contributing
 
 Contributions require a signed CLA. All contributions need an issue and a pull request with appropriate reviewers.
