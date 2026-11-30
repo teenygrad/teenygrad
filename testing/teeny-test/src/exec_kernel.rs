@@ -44,3 +44,35 @@ impl Kernel for ExecKernel<'_> {
         self.0.forward_kernel_entry_point().to_string()
     }
 }
+
+/// A Triton kernel given as a name and source: an op's alternate kernel
+/// ([`teeny_core::model::RuntimeOp::alternate_kernel`]), entered at `entry_point` as the
+/// op's own is.
+pub struct SourceKernel {
+    pub name: String,
+    pub source: String,
+}
+
+impl Kernel for SourceKernel {
+    type Args<'b> = ();
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn source(&self) -> &str {
+        &self.source
+    }
+
+    fn kernel_source(&self) -> &str {
+        &self.source
+    }
+
+    fn entry_point_source(&self) -> &str {
+        ""
+    }
+
+    fn entry_point_name(&self) -> String {
+        "entry_point".to_string()
+    }
+}

@@ -2560,6 +2560,57 @@ fn test_nvfp4_gemv_matches_the_integer_host_reference() {
     assert!(want.iter().any(|v| v.abs() > 1e-3), "non-trivial output");
 }
 
+/// A chunk of prompt: more rows than one token's slots, which on CUDA takes the
+/// batched kernel, with each expert routed several slots across the tokens, and the
+/// same exact integer reference as one token.
+#[test]
+fn test_nvfp4_projection_of_a_prompt_chunk_matches_the_integer_reference() {
+    let (t, e, n, k, top_k) = (12usize, 3usize, 64usize, 64usize, 2usize);
+    let (words, w, scales, flat) = nvfp4_case(e, n, k, 403);
+    let x = values(t * k, 404);
+    // Two distinct experts a token, every expert used by several tokens.
+    let ids: Vec<usize> = (0..t).flat_map(|tok| [tok % e, (tok + 1) % e]).collect();
+    let got = run_gemv_nvfp4(
+        &x,
+        &packed_router_ids(&ids, t, top_k),
+        &words,
+        &scales,
+        (t, e, n, k, top_k),
+    );
+
+    let xq = host_q8_rows(&x, k);
+    let stride = k + k / 16;
+    let mut want = vec![0.0f32; t * top_k * n];
+    for tok in 0..t {
+        for slot in 0..top_k {
+            let ex = ids[tok * top_k + slot];
+            for row in 0..n {
+                let r = ex * n + row;
+                let mut acc = 0.0f64;
+                for b in 0..k / 16 {
+                    let isum: i64 = (0..16)
+                        .map(|i| {
+                            let col = b * 16 + i;
+                            let sc = flat[r * k / 16 + b];
+                            let w2 = if sc == 0.0 {
+                                0
+                            } else {
+                                (w[r * k + col] / sc * 2.0).round() as i64
+                            };
+                            w2 * xq[tok * stride + col] as i64
+                        })
+                        .sum();
+                    acc += isum as f64
+                        * (flat[r * k / 16 + b] * 0.5) as f64
+                        * xq[tok * stride + k + b] as f64;
+                }
+                want[(tok * top_k + slot) * n + row] = acc as f32;
+            }
+        }
+    }
+    assert_close("integer nvfp4 projection, prompt chunk", &got, &want, 1e-5);
+}
+
 /// Against the f32 gather on the same weights, the only difference is the int8
 /// rounding of the activations: at most half a step of 1/127 of each block's
 /// largest value, summed over the row.

@@ -414,6 +414,8 @@ struct Node<'a> {
 }
 
 struct NodeOp<'a> {
+    /// The op's name, for the profile.
+    kind: String,
     program: Rc<Program<'static, PackedKernel>>,
     /// The op's alternate library, for launches it prefers it for.
     alternate: Option<Rc<Program<'static, PackedKernel>>>,
@@ -588,7 +590,15 @@ impl<'a> RuntimeModel<'a> {
             }
             let alternate = match runtime_op.alternate_native_library() {
                 Some(lib) => Some(loaded_program(&lib.to_string_lossy())?),
-                None => None,
+                None => match runtime_op.alternate_kernel() {
+                    Some((name, source)) => {
+                        let kernel = crate::exec_kernel::SourceKernel { name, source };
+                        let path = teeny_runtime::compile_kernel(&kernel, target, force, false)
+                            .with_context(|| format!("compiling node {idx}'s alternate ({})", op.name()))?;
+                        Some(loaded_program(&path)?)
+                    }
+                    None => None,
+                },
             };
             Self::profile_add("\0compile:program", t_program.elapsed());
 
@@ -637,6 +647,7 @@ impl<'a> RuntimeModel<'a> {
             nodes[idx] = Some(Node {
                 op: Some(NodeOp {
                     zero_output: padded.is_some() || !runtime_op.writes_whole_output(),
+                    kind: op.name().to_string(),
                     program,
                     alternate,
                     runtime_op,
@@ -1219,7 +1230,10 @@ fn profile_add(name: &str, elapsed: std::time::Duration) {
             }
             if self.profile {
                 let name = self.node_name(idx).unwrap_or("unnamed");
-                Self::profile_add(name, started.elapsed());
+                // The op's type too: nodes of one name can run different kernels
+                // (one layer's experts in NVFP4, another's in MXFP8).
+                let kind = self.nodes[idx].op.as_ref().map_or("input", |op| op.kind.as_str());
+                Self::profile_add(&format!("{name} [{kind}]"), started.elapsed());
             }
             if self.trace {
                 eprintln!(

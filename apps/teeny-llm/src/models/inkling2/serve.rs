@@ -302,22 +302,47 @@ struct Worker<'d> {
     /// The speculative draft model, when `INKLING2_MTP` names `mtp.safetensors`,
     /// and how many tokens it drafts a step (`INKLING2_MTP_DRAFTS`, 3).
     drafter: Option<(Drafter<'d>, usize)>,
-    /// The marked prompt last saved to [`prefix_file`], or loaded from it.
-    saved: Option<Vec<u32>>,
+    /// The saved prompts ([`prefix_dir`]), most recently used first: each one's tokens
+    /// and file.
+    saved: Vec<(Vec<u32>, std::path::PathBuf)>,
     /// What a saved prefix must have been made with: the model, the context and the
     /// draft model.
     fingerprint: String,
 }
 
-/// Where the marked prompt is kept across restarts (`INKLING2_PREFIX_CACHE`, else
-/// `~/.cache/inkling2/prefix.bin`; empty turns it off). A client's system prompt and
-/// tools take minutes to read, and they are the same every run.
-fn prefix_file() -> Option<std::path::PathBuf> {
+/// Where marked prompts are kept across requests and restarts: one file each in
+/// `INKLING2_PREFIX_CACHE` (a directory; empty turns it off), else
+/// `~/.cache/inkling2/prefixes`. A client's system prompt and tools take minutes to
+/// read, and they are the same every run; a coding agent has several (OpenCode titles
+/// each session with a prompt of its own, and each project adds its instructions).
+fn prefix_dir() -> Option<std::path::PathBuf> {
     match std::env::var_os("INKLING2_PREFIX_CACHE") {
         Some(v) if v.is_empty() => None,
         Some(v) => Some(v.into()),
-        None => std::env::var_os("HOME").map(|h| std::path::Path::new(&h).join(".cache/inkling2/prefix.bin")),
+        None => std::env::var_os("HOME").map(|h| std::path::Path::new(&h).join(".cache/inkling2/prefixes")),
     }
+}
+
+/// The single saved prompt earlier servers kept, read as one more entry.
+fn legacy_prefix_file() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME").map(|h| std::path::Path::new(&h).join(".cache/inkling2/prefix.bin"))
+}
+
+/// How many saved prompts are kept (`INKLING2_PREFIX_ENTRIES`, 8): the least recently
+/// used goes. An entry is about 0.6 GB for a 13K-token prompt.
+fn prefix_entries() -> usize {
+    std::env::var("INKLING2_PREFIX_ENTRIES").ok().and_then(|v| v.parse().ok()).unwrap_or(8).max(1)
+}
+
+/// A file name for a prompt's tokens: their FNV-1a hash.
+fn prefix_name(tokens: &[u32]) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for t in tokens {
+        for b in t.to_le_bytes() {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    format!("{h:016x}.bin")
 }
 
 const PREFIX_MAGIC: &[u8; 8] = b"INKPFX01";
@@ -387,13 +412,18 @@ impl<'d> Worker<'d> {
             engine,
             capacity,
             drafter,
-            saved: None,
+            saved: Vec::new(),
             fingerprint,
         };
-        if let Some(path) = prefix_file().filter(|p| p.exists()) {
+        worker.index_prefixes();
+        if let Some((_, path)) = worker.saved.first().cloned() {
             let t = std::time::Instant::now();
             match worker.load_prefix(&path) {
-                Ok(n) => options.report(&format!("took up the saved prompt, {n} tokens, in {:.1} s", t.elapsed().as_secs_f64())),
+                Ok(n) => options.report(&format!(
+                    "took up the latest of {} saved prompts, {n} tokens, in {:.1} s",
+                    worker.saved.len(),
+                    t.elapsed().as_secs_f64()
+                )),
                 Err(e) => {
                     worker.engine.reset();
                     if let Some((d, _)) = worker.drafter.as_mut() {
@@ -406,20 +436,71 @@ impl<'d> Worker<'d> {
         Ok(worker)
     }
 
-    /// Writes the marked prompt to [`prefix_file`], when it was marked where a user's
-    /// message starts and is not the one saved already.
+    /// Finds the saved prompts made with this model, context and draft model, most
+    /// recently used first, by reading each file's header.
+    fn index_prefixes(&mut self) {
+        let mut found: Vec<(std::time::SystemTime, Vec<u32>, std::path::PathBuf)> = Vec::new();
+        let dir_files = prefix_dir()
+            .and_then(|d| std::fs::read_dir(d).ok())
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "bin"));
+        for path in dir_files.chain(legacy_prefix_file().filter(|p| p.exists())) {
+            let used = std::fs::metadata(&path).and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+            match self.prefix_tokens(&path) {
+                Ok(tokens) if !found.iter().any(|(_, t, _)| *t == tokens) => found.push((used, tokens, path)),
+                Ok(_) => {}
+                Err(e) => eprintln!("skipping the saved prompt {}: {e:#}", path.display()),
+            }
+        }
+        found.sort_by(|a, b| b.0.cmp(&a.0));
+        self.saved = found.into_iter().map(|(_, t, p)| (t, p)).collect();
+    }
+
+    /// The tokens a saved prompt holds, from its header, if it was made with this
+    /// model, context and draft model.
+    fn prefix_tokens(&self, path: &std::path::Path) -> anyhow::Result<Vec<u32>> {
+        use std::io::Read as _;
+        let mut r = std::io::BufReader::new(std::fs::File::open(path)?);
+        let mut magic = [0u8; 8];
+        r.read_exact(&mut magic)?;
+        anyhow::ensure!(&magic == PREFIX_MAGIC, "not a saved prompt");
+        let mut u64b = [0u8; 8];
+        r.read_exact(&mut u64b)?;
+        let mut fp = vec![0u8; u64::from_le_bytes(u64b) as usize];
+        r.read_exact(&mut fp)?;
+        anyhow::ensure!(fp == self.fingerprint.as_bytes(), "saved with another model, context or draft model");
+        r.read_exact(&mut u64b)?;
+        let mut tb = vec![0u8; u64::from_le_bytes(u64b) as usize * 4];
+        r.read_exact(&mut tb)?;
+        Ok(tb.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect())
+    }
+
+    /// Moves the saved prompt at `i` to the front, as the most recently used, and its
+    /// file's time with it, which is what a restart orders them by.
+    fn touch_prefix(&mut self, i: usize) {
+        let entry = self.saved.remove(i);
+        if let Ok(f) = std::fs::File::options().write(true).open(&entry.1) {
+            let _ = f.set_modified(std::time::SystemTime::now());
+        }
+        self.saved.insert(0, entry);
+    }
+
+    /// Writes the marked prompt to a file of its own in [`prefix_dir`], when it was
+    /// marked where a user's message starts and is not saved already, and drops the
+    /// least recently used beyond [`prefix_entries`].
     fn save_prefix(&mut self) {
-        let (Some(path), Some(tokens)) = (prefix_file(), self.engine.marked()) else {
+        let (Some(dir), Some(tokens)) = (prefix_dir(), self.engine.marked()) else {
             return;
         };
         let user_id = self.chat.token_id("<|message_user|>");
-        if self.saved.as_deref() == Some(tokens) || tokens.is_empty() || user_id.is_none_or(|u| tokens.contains(&u)) {
+        if tokens.is_empty() || user_id.is_none_or(|u| tokens.contains(&u)) {
             return;
         }
-        // A shorter prompt that does not extend the saved one does not replace it: a
-        // client's side requests (OpenCode titles each session with a small prompt of
-        // its own) would otherwise evict its long system prompt every time.
-        if self.saved.as_deref().is_some_and(|s| s.len() > tokens.len() && !tokens.starts_with(s)) {
+        if let Some(i) = self.saved.iter().position(|(t, _)| t == tokens) {
+            self.touch_prefix(i);
             return;
         }
         let tokens = tokens.to_vec();
@@ -427,11 +508,10 @@ impl<'d> Worker<'d> {
         if self.drafter.as_ref().is_some_and(|(d, _)| d.len() < n) {
             return;
         }
+        let path = dir.join(prefix_name(&tokens));
         let t = std::time::Instant::now();
         let write = || -> anyhow::Result<()> {
-            if let Some(dir) = path.parent() {
-                std::fs::create_dir_all(dir)?;
-            }
+            std::fs::create_dir_all(&dir)?;
             let tmp = path.with_extension("tmp");
             let mut w = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
             use std::io::Write as _;
@@ -454,7 +534,12 @@ impl<'d> Worker<'d> {
         match write() {
             Ok(()) => {
                 eprintln!("saved the {n}-token prompt to {} in {:.1} s", path.display(), t.elapsed().as_secs_f64());
-                self.saved = Some(tokens);
+                self.saved.insert(0, (tokens, path));
+                while self.saved.len() > prefix_entries() {
+                    if let Some((_, old)) = self.saved.pop() {
+                        let _ = std::fs::remove_file(&old);
+                    }
+                }
             }
             Err(e) => eprintln!("could not save the prompt to {}: {e:#}", path.display()),
         }
@@ -481,7 +566,6 @@ impl<'d> Worker<'d> {
         if let Some((d, _)) = self.drafter.as_mut() {
             d.load_context(n, &mut r)?;
         }
-        self.saved = Some(tokens);
         Ok(n)
     }
 
@@ -512,20 +596,26 @@ impl<'d> Worker<'d> {
         if !extends(&self.engine.tokens) {
             let back = self.engine.marked().is_some_and(|m| extends(m));
             if !back || self.engine.rewind_to_mark().is_err() {
-                // The saved prompt, when this one extends it but another request has
-                // been read since: loading it is a fraction of a second, reading it
-                // again minutes for a coding agent's system prompt and tools.
-                let disk = prefix_file()
-                    .filter(|p| p.exists() && self.saved.as_deref().is_some_and(|s| extends(s)));
-                let loaded = disk.is_some_and(|path| {
+                // The longest saved prompt this one extends: loading it is a fraction
+                // of a second, reading it again minutes for a coding agent's system
+                // prompt and tools.
+                let best = self
+                    .saved
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (t, _))| extends(t))
+                    .max_by_key(|(_, (t, _))| t.len())
+                    .map(|(i, (_, p))| (i, p.clone()));
+                let loaded = best.is_some_and(|(i, path)| {
                     let t = std::time::Instant::now();
                     match self.load_prefix(&path) {
                         Ok(n) => {
-                            eprintln!("took up the saved {n}-token prompt again in {:.1} s", t.elapsed().as_secs_f64());
+                            eprintln!("took up a saved {n}-token prompt in {:.1} s", t.elapsed().as_secs_f64());
+                            self.touch_prefix(i);
                             true
                         }
                         Err(e) => {
-                            eprintln!("could not take up the saved prompt: {e:#}");
+                            eprintln!("could not take up the saved prompt {}: {e:#}", path.display());
                             false
                         }
                     }
@@ -574,16 +664,49 @@ impl<'d> Worker<'d> {
         let mut timings = Recorder::accepted_at(accepted);
         timings.begin_prompt();
         let mut logits = Vec::new();
-        let chunks = prompt[cached..split]
+        // The system prompt alone, where user messages come before the last one, is
+        // marked and saved on the way: the next request with that system prompt takes
+        // it up even though its messages differ. OpenCode's session titles send a
+        // fixed instruction as a user message before the user's own, so their system
+        // prompt, the same every session, was read afresh each time.
+        let first_user = user_id.and_then(|id| prompt.iter().position(|&t| t == id));
+        let head = first_user.filter(|&f| {
+            f > cached && f < split && !self.saved.iter().any(|(t, _)| t.as_slice() == &prompt[..f])
+        });
+        let head_at = head.unwrap_or(cached);
+        // Each chunk of tokens to run, or a point to mark: `Head` where the system
+        // prompt ends (saved only), `Split` for the next request.
+        #[derive(PartialEq)]
+        enum Point {
+            Run,
+            Head,
+            Split,
+        }
+        let chunks = prompt[cached..head_at]
             .chunks(MAX_TOKENS)
-            .map(|c| (c, false))
-            .chain(std::iter::once((&prompt[split..split], true)))
-            .chain(prompt[split..].chunks(MAX_TOKENS).map(|c| (c, false)));
-        for (tokens, mark_here) in chunks {
-            if mark_here {
+            .map(|c| (c, Point::Run))
+            .chain(std::iter::once((&prompt[head_at..head_at], Point::Head)))
+            .chain(prompt[head_at..split].chunks(MAX_TOKENS).map(|c| (c, Point::Run)))
+            .chain(std::iter::once((&prompt[split..split], Point::Split)))
+            .chain(prompt[split..].chunks(MAX_TOKENS).map(|c| (c, Point::Run)));
+        for (tokens, point) in chunks {
+            if point == Point::Head {
+                if head.is_some() {
+                    match self.engine.mark() {
+                        Ok(()) => self.save_prefix(),
+                        Err(e) => eprintln!("could not mark the system prompt: {e:#}"),
+                    }
+                }
+                continue;
+            }
+            if point == Point::Split {
                 if split < prompt.len() {
-                    if let Err(e) = self.engine.mark() {
-                        eprintln!("could not mark the prompt for the next request: {e:#}");
+                    match self.engine.mark() {
+                        // Saved as soon as it is marked, not when the reply is done: a
+                        // client may close the stream before then (OpenCode does, for
+                        // the title of a session), and the saved prompt is this state.
+                        Ok(()) => self.save_prefix(),
+                        Err(e) => eprintln!("could not mark the prompt for the next request: {e:#}"),
                     }
                 }
                 continue;

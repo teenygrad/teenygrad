@@ -171,7 +171,16 @@ pub trait RuntimeOp: Send + Sync {
         None
     }
 
-    /// Whether a launch with this output shape uses [`Self::alternate_native_library`].
+    /// A second Triton kernel, `(name, source)`, compiled like the op's own and used
+    /// in its place where [`Self::prefer_alternate`] says, with the same parameters and
+    /// grid. The compiled counterpart of [`Self::alternate_native_library`], which takes
+    /// precedence. `None` (the default) has only the one.
+    fn alternate_kernel(&self) -> Option<(String, String)> {
+        None
+    }
+
+    /// Whether a launch with this output shape uses the alternate kernel
+    /// ([`Self::alternate_native_library`] or [`Self::alternate_kernel`]).
     fn prefer_alternate(&self, _output_shape: &[usize]) -> bool {
         false
     }
