@@ -1063,8 +1063,10 @@ fn test_layer_zero_runs_on_real_weights() {
     let reference = std::path::Path::new("/tmp/claude-ref-layer0.bin");
     if let Ok(bytes) = std::fs::read(reference) {
         let want: Vec<f32> = bytes
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f32::from_le_bytes(c))
             .collect();
         assert_eq!(want.len(), got.len(), "reference length");
         let worst = got
@@ -1506,15 +1508,17 @@ fn test_layer_stages_against_the_reference() {
         let path = format!("{stem}{suffix}");
         std::fs::read(&path)
             .unwrap_or_else(|e| panic!("{path}: {e} (run scripts/inkling2-ref-layer.py {n})"))
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f32::from_le_bytes(c))
             .collect()
     };
 
     let x = load(".in.bin");
     let blocks = load(".blocks.bin");
     let n_states = blocks.len() / hid;
-    let boundary = n % cfg.n_layers_per_attn_res_block == 0;
+    let boundary = n.is_multiple_of(cfg.n_layers_per_attn_res_block);
     // At a boundary the layer appends its own input before the MLP's residual.
     let mlp_blocks: Vec<f32> = if boundary {
         blocks.iter().chain(x.iter()).copied().collect()
@@ -1633,8 +1637,10 @@ fn test_layer_zero_query_and_bias_against_the_reference() {
     let load = |name: &str| -> Vec<f32> {
         std::fs::read(name)
             .unwrap_or_else(|e| panic!("{name}: {e}"))
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f32::from_le_bytes(c))
             .collect()
     };
     let normed = load("/tmp/claude-ref-layer0.attn_norm.bin");
@@ -1707,8 +1713,10 @@ fn test_one_token_logits_against_the_reference() {
         std::env::var("INKLING2_REF_BIN").unwrap_or_else(|_| "/tmp/claude-ref-full.bin".into());
     let want: Vec<f32> = std::fs::read(&ref_path)
         .unwrap_or_else(|e| panic!("{ref_path}: {e} (run scripts/inkling2-ref-full.py)"))
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| f32::from_le_bytes(c))
         .collect();
 
     // INKLING2_REF_TOKENS steps a whole sequence, one token at a time, and compares
@@ -1734,13 +1742,17 @@ fn test_one_token_logits_against_the_reference() {
         && let Ok(bytes) = std::fs::read("/tmp/claude-ref-full.trace.bin")
     {
         let want_trace: Vec<f32> = bytes
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f32::from_le_bytes(c))
             .collect();
         let mine_trace: Vec<f32> = std::fs::read("/tmp/claude-mine.trace.bin")
             .expect("INKLING2_TRACE should have written /tmp/claude-mine.trace.bin")
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f32::from_le_bytes(c))
             .collect();
         let hid = cfg.hidden_size;
         let n = (want_trace.len() / hid).min(mine_trace.len() / hid);

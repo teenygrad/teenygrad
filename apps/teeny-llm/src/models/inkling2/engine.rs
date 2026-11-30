@@ -288,12 +288,6 @@ struct Builder {
 }
 
 impl Builder {
-    fn new(shape: &[usize]) -> Self {
-        let (first, graph) =
-            SymTensor::input(DtypeRepr::F32, shape.iter().map(|&d| Some(d)).collect());
-        Self { graph, first }
-    }
-
     /// A graph whose first input is `shape`, `None` for a dimension that follows the
     /// row count: the token count, for a graph that runs on several tokens at once.
     fn new_dyn(shape: &[Option<usize>]) -> Self {
@@ -536,8 +530,7 @@ impl<'d> Engine<'d> {
             };
 
             let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
-            for layer in 0..cfg.num_hidden_layers {
-                let n_states = blocks[layer];
+            for (layer, &n_states) in blocks.iter().enumerate().take(cfg.num_hidden_layers) {
                 let b = Builder::new_dyn(&[t, Some(hid)]);
                 let boundary = layer % cfg.n_layers_per_attn_res_block == 0;
                 let mlp_states = n_states + usize::from(boundary);

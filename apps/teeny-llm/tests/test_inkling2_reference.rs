@@ -83,8 +83,10 @@ impl Fixture {
         let json = std::fs::read_to_string(dir.join("inkling2-reference.json"))
             .expect("fixtures/reference/inkling2-reference.json");
         let data: Vec<f32> = bin
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f32::from_le_bytes(c))
             .collect();
 
         // A tiny hand parser: the manifest is a flat object of objects of numbers and

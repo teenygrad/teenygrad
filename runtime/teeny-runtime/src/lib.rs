@@ -48,7 +48,9 @@ mod backend {
     pub type Buffer<'a, N> = teeny_cuda::device::buffer::CudaBuffer<'a, N>;
 
     /// A buffer's storage as host memory, which a CUDA buffer is not.
-    pub fn host_slice<'b, N: teeny_core::dtype::Num>(_buf: &'b mut Buffer<'_, N>) -> Option<&'b mut [N]> {
+    pub fn host_slice<'b, N: teeny_core::dtype::Num>(
+        _buf: &'b mut Buffer<'_, N>,
+    ) -> Option<&'b mut [N]> {
         None
     }
     /// The compiled-in backend's [`teeny_core::device::LaunchConfig`] type.
@@ -173,7 +175,9 @@ mod backend {
 
     /// A buffer's storage as host memory the caller can write: a RISC-V buffer is
     /// host memory whether the kernels run natively or under qemu.
-    pub fn host_slice<'b, N: teeny_core::dtype::Num>(buf: &'b mut Buffer<'_, N>) -> Option<&'b mut [N]> {
+    pub fn host_slice<'b, N: teeny_core::dtype::Num>(
+        buf: &'b mut Buffer<'_, N>,
+    ) -> Option<&'b mut [N]> {
         // Safety: the buffer owns `count()` contiguous elements at this pointer, and
         // the exclusive borrow of `buf` keeps anything else from touching them.
         Some(unsafe { std::slice::from_raw_parts_mut(buf.as_device_ptr(), buf.count()) })
@@ -265,9 +269,8 @@ mod backend {
 
 pub use backend::{
     BACKEND_NAME, Buffer, Context, Device, HOST_MEMORY, LaunchConfig, Program, Target,
-    compile_kernel,
-    default_target, host_slice, launch_config, launch_config_custom, launch_config_grid,
-    launch_config_with_grid, load_program, reference_target,
+    compile_kernel, default_target, host_slice, launch_config, launch_config_custom,
+    launch_config_grid, launch_config_with_grid, load_program, reference_target,
 };
 
 /// Opens the compiled-in backend's [`Context`], and opens its first listed device.

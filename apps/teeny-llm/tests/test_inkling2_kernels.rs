@@ -45,7 +45,6 @@ use teeny_llm::models::inkling2::kernels::{
     expert_gemv_mxfp8::ExpertGemvMxfp8Op,
     expert_gemv_nvfp4::{
         ExpertGemvNvfp4Op, QuantRowsQ8Op, ROWS, byte_scale_rows, interleave_row_bytes,
-        interleave_rows,
     },
     gated_mul::GatedMulOp,
     l2_clip::{L2ClipOp, ScaledL2ClipOp},

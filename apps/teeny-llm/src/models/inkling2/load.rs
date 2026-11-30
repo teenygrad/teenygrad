@@ -289,10 +289,10 @@ pub fn read_shared<'a>(
         .zip(shapes)
         .map(|((slot, src), declared)| {
             let want: usize = declared.iter().product();
-            if let Some(slice) = stored_as_is(ck, &src).and_then(|n| ck.f32_slice(&n)) {
-                if slice.len() == want {
-                    return Ok((slot, Cow::Borrowed(slice)));
-                }
+            if let Some(slice) = stored_as_is(ck, &src).and_then(|n| ck.f32_slice(&n))
+                && slice.len() == want
+            {
+                return Ok((slot, Cow::Borrowed(slice)));
             }
             if private.is_none() {
                 *private = Some(Checkpoint::open(ck.dir())?);
@@ -478,7 +478,7 @@ fn read_source(
 /// The expert and row counts of a slot declared `[experts, rows, _]`.
 fn expert_rows(slot: &str, declared: &[usize]) -> anyhow::Result<(usize, usize)> {
     anyhow::ensure!(
-        declared.len() == 3 && declared[0] > 0 && declared[1] % ROWS == 0,
+        declared.len() == 3 && declared[0] > 0 && declared[1].is_multiple_of(ROWS),
         "slot {slot} is declared {declared:?}, expected [experts, rows, _] with rows a \
          multiple of {ROWS}"
     );

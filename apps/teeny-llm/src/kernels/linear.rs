@@ -595,7 +595,7 @@ impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for Linear4RuntimeOp<D> {
 /// Fails if a value is not exactly a bf16, so a weight that was really f32 is
 /// never silently rounded.
 pub fn pack_bf16_halves(values: &[f32], rows: usize, cols: usize) -> Result<Vec<f32>, String> {
-    if cols % 2 != 0 || values.len() != rows * cols {
+    if !cols.is_multiple_of(2) || values.len() != rows * cols {
         return Err(format!(
             "bf16 packing: {} values are not {rows} rows of an even {cols}",
             values.len()
@@ -1002,7 +1002,7 @@ pub fn linear_lanes_bf16_forward<T: Triton, D: Float, const LANES: i32>(
 /// blocks [`linear_lanes_bf16_forward`] reads, so a step down `K` is one contiguous
 /// load.
 pub fn interleave_lanes(packed: &[f32], n: usize, words: usize) -> Result<Vec<f32>, String> {
-    if n % LANES != 0 || packed.len() != n * words {
+    if !n.is_multiple_of(LANES) || packed.len() != n * words {
         return Err(format!(
             "lanes interleave: {} words are not {n} rows (a multiple of {LANES}) of {words}",
             packed.len()
@@ -1345,7 +1345,7 @@ pub fn linear_lanes_i8_forward<T: Triton, D: Float, const LANES: i32>(
 /// `q + 128` in the `[n / I8_LANES][k][I8_LANES]` byte order, four bytes to a word, then
 /// the `n` scales.
 pub fn quantize_lanes_i8(values: &[f32], n: usize, k: usize) -> Result<Vec<f32>, String> {
-    if n % I8_LANES != 0 || k % 4 != 0 || values.len() != n * k {
+    if !n.is_multiple_of(I8_LANES) || !k.is_multiple_of(4) || values.len() != n * k {
         return Err(format!(
             "int8 lanes: {} values are not {n} rows (a multiple of {I8_LANES}) of {k} (a multiple of 4)",
             values.len()
@@ -1364,8 +1364,10 @@ pub fn quantize_lanes_i8(values: &[f32], n: usize, k: usize) -> Result<Vec<f32>,
         scales.push(scale);
     }
     let mut out: Vec<f32> = bytes
-        .chunks_exact(4)
-        .map(|b| f32::from_bits(u32::from_le_bytes([b[0], b[1], b[2], b[3]])))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&b| f32::from_bits(u32::from_le_bytes(b)))
         .collect();
     out.extend(scales);
     Ok(out)

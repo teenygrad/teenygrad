@@ -230,8 +230,8 @@ mod launcher {
     use std::time::Duration;
 
     use super::{Frame, STACK_SLOTS, SlotCollector};
-    use crate::spin_pool::SpinPool;
     use crate::runtime::KernelLibrary;
+    use crate::spin_pool::SpinPool;
 
     /// Every kernel entry point, called with all eight `a` registers, all eight `fa` registers
     /// and [`STACK_SLOTS`] stack slots filled from a [`Frame`].
@@ -288,7 +288,13 @@ mod launcher {
         /// on first use.
         fn entry(&self, path: &Path, name: &str) -> Result<Entry> {
             let key = (path.to_path_buf(), name.to_string());
-            if let Some(entry) = self.0.lock().unwrap_or_else(PoisonError::into_inner).entries.get(&key) {
+            if let Some(entry) = self
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entries
+                .get(&key)
+            {
                 return Ok(*entry);
             }
             let library = self.get(path)?;
@@ -312,7 +318,9 @@ mod launcher {
             }
             load_libm()?;
             let library = Arc::new(KernelLibrary::load(path)?);
-            loaded.libraries.insert(path.to_path_buf(), Arc::clone(&library));
+            loaded
+                .libraries
+                .insert(path.to_path_buf(), Arc::clone(&library));
             Ok(library)
         }
     }
@@ -441,7 +449,11 @@ mod launcher {
         let total = gx * gy * gz;
         let a100 = runs_on_a100(entry_point);
         let pool = if a100 { a100_pool() } else { pool() };
-        let threads = if a100 { pool.workers() as u64 } else { (pool.threads() as u64).min(total).max(1) };
+        let threads = if a100 {
+            pool.workers() as u64
+        } else {
+            (pool.threads() as u64).min(total).max(1)
+        };
         let next = AtomicU64::new(0);
         let run = || {
             let mut frame = frame.clone();

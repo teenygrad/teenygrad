@@ -54,6 +54,8 @@ use teeny_triton::triton::*;
 /// The attention above.
 #[allow(clippy::multiple_bound_locations)]
 #[allow(clippy::too_many_arguments)]
+// `KV` is unused but stays: it is part of the kernel's launch arguments.
+#[allow(unused_variables)]
 #[kernel]
 pub fn sink_attention_forward<T: Triton, D: Float, const BLOCK: i32>(
     q_ptr: InPtr<T::Pointer<D>>,

@@ -371,8 +371,11 @@ impl Compiler for LlvmCompiler {
                     cmd.arg(format!("-Ctarget-cpu={cpu}"));
                 }
                 if !self.target_features.is_empty() {
-                    let features: Vec<String> =
-                        self.target_features.iter().map(|f| format!("+{f}")).collect();
+                    let features: Vec<String> = self
+                        .target_features
+                        .iter()
+                        .map(|f| format!("+{f}"))
+                        .collect();
                     cmd.arg(format!("-Ctarget-feature={}", features.join(",")));
                 }
                 if let Some(ptx_version) = self.ptx_version {

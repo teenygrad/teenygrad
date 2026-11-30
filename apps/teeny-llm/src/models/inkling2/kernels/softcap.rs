@@ -32,6 +32,9 @@ use teeny_triton::triton::*;
 
 /// The softcap above.
 #[allow(clippy::multiple_bound_locations)]
+// The exp polynomial's constants stay literals: teenyc's no_core build cannot resolve
+// `core::f64::consts`, and they keep the digits they were fitted with.
+#[allow(clippy::approx_constant, clippy::excessive_precision)]
 #[kernel]
 pub fn softcap_forward<T: Triton, D: Float, const BLOCK: i32>(
     x_ptr: InPtr<T::Pointer<D>>,

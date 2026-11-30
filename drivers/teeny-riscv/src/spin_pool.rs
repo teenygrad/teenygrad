@@ -75,7 +75,11 @@ pub struct SpinPool {
 impl SpinPool {
     /// A pool of `threads` threads counting the caller, so `threads - 1` workers.
     /// `start` runs first on each worker, with its index.
-    pub fn new(threads: usize, spin: Duration, start: impl Fn(usize) + Send + Sync + 'static) -> Self {
+    pub fn new(
+        threads: usize,
+        spin: Duration,
+        start: impl Fn(usize) + Send + Sync + 'static,
+    ) -> Self {
         let shared = Arc::new(Shared {
             epoch: AtomicU64::new(0),
             job: Mutex::new(None),
@@ -146,7 +150,10 @@ impl SpinPool {
     /// For a pool whose workers sit on other cores than the caller -- the K3's A100
     /// cores, whose matrix instructions the X100 core launching the job cannot run.
     pub fn run_on_workers(&self, job: &(dyn Fn() + Sync)) {
-        assert!(!self.workers.is_empty(), "a pool with no workers cannot run a job on them");
+        assert!(
+            !self.workers.is_empty(),
+            "a pool with no workers cannot run a job on them"
+        );
         let _one_job = self.running.lock().unwrap_or_else(PoisonError::into_inner);
         let shared = &self.shared;
         let ptr: *const (dyn Fn() + Sync + 'static) =
@@ -174,7 +181,11 @@ impl Drop for SpinPool {
         self.shared.shutdown.store(true, Ordering::SeqCst);
         self.shared.epoch.fetch_add(1, Ordering::SeqCst);
         {
-            let _guard = self.shared.lock.lock().unwrap_or_else(PoisonError::into_inner);
+            let _guard = self
+                .shared
+                .lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             self.shared.wake.notify_all();
         }
         for worker in self.workers.drain(..) {
@@ -199,7 +210,7 @@ fn worker(shared: &Shared) {
             std::hint::spin_loop();
             polls = polls.wrapping_add(1);
             // Reading the clock every poll would cost more than the poll.
-            if polls % 1024 == 0 && spun_from.elapsed() >= shared.spin {
+            if polls.is_multiple_of(1024) && spun_from.elapsed() >= shared.spin {
                 let guard = shared.lock.lock().unwrap_or_else(PoisonError::into_inner);
                 shared.sleepers.fetch_add(1, Ordering::SeqCst);
                 // The epoch is re-read under the lock, after counting this worker as

@@ -37,9 +37,9 @@ pub mod errors;
 mod native;
 // Used by the native launcher, which exists only on riscv64; built everywhere so its
 // tests run on any host.
-#[cfg_attr(not(target_arch = "riscv64"), allow(dead_code))]
-mod spin_pool;
 #[cfg(all(feature = "qemu", not(target_arch = "riscv64")))]
 mod qemu;
 /// Loading and calling a compiled kernel's shared library.
 pub mod runtime;
+#[cfg_attr(not(target_arch = "riscv64"), allow(dead_code))]
+mod spin_pool;
