@@ -252,8 +252,10 @@ async fn main() -> anyhow::Result<()> {
     #[cfg(feature = "llm")]
     let loading = async {
         load_models(&args, &engine, &events).await?;
+        // Loaded: never finish, so `select!` keeps serving until the server stops.
         std::future::pending::<anyhow::Result<()>>().await
     };
+    // Nothing to load: a branch that never finishes, so only the server ends `select!`.
     #[cfg(not(feature = "llm"))]
     let loading = std::future::pending::<anyhow::Result<()>>();
     tokio::select! {
