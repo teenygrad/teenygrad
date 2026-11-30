@@ -85,6 +85,8 @@ pub fn sink_attention_forward<T: Triton, D: Float, const BLOCK: i32>(
     T::I32Tensor: core::ops::Add<i32, Output = T::I32Tensor>,
     T::I32Tensor: core::ops::Mul<i32, Output = T::I32Tensor>,
     T::I32Tensor: core::ops::Add<T::I32Tensor, Output = T::I32Tensor>,
+    T::I32Tensor: core::ops::BitAnd<i32, Output = T::I32Tensor>,
+    T::I32Tensor: core::ops::Shl<i32, Output = T::I32Tensor>,
     T::I32Tensor: Comparison<i32, BoolTensor = T::BoolTensor>,
     T::Pointer<D>: AddOffsets<i32, 1, T::I32Tensor, Output = T::Tensor<T::Pointer<D>>>,
 {
@@ -118,6 +120,18 @@ pub fn sink_attention_forward<T: Triton, D: Float, const BLOCK: i32>(
     let ione = T::zeros::<i32>(&[1]);
     let izero = T::zeros::<i32>(&[BLOCK]);
 
+    // With QKV = 2 the cache holds bf16 pairs (`super::kv_pack16`): a row is
+    // `kv_row / 2` words, element `e` in the high half of word `e` for the row's first
+    // half and in the low half of word `e - kv_row / 2` for its second. `packed` is 1
+    // then and 0 for f32, so the f32 offsets and values are unchanged.
+    let packed = QKV / 2;
+    let half = kv_row / 2;
+    let crow = kv_row - half * packed;
+    let e = d + kvh * HD;
+    let upper = e.lt(half);
+    let in_row = e * (1 - packed) + T::where_(upper, e, e + (-half)) * packed;
+    let is_packed = (izero + packed).eq(1);
+
     // Online softmax with a one-element running max and sum: one exp per key, not one
     // per lane.
     // The sink is a key with a zero value vector, so it simply seeds the running
@@ -148,8 +162,8 @@ pub fn sink_attention_forward<T: Triton, D: Float, const BLOCK: i32>(
         let jcs = j - (j / RING) * RING;
         let jc = izero + jcs;
         let jn = T::maximum(jt + (-P), izero);
-        let k = T::load(
-            kc_ptr.add_offsets(d + jc * kv_row + kvh * HD),
+        let kraw = T::load(
+            kc_ptr.add_offsets(in_row + jc * crow),
             Some(from_cache),
             Some(zeros),
             &[],
@@ -157,18 +171,22 @@ pub fn sink_attention_forward<T: Triton, D: Float, const BLOCK: i32>(
             None,
             None,
             false,
-        ) + T::load(
-            kn_ptr.add_offsets(d + jn * kv_row + kvh * HD),
-            Some(from_new),
-            Some(zeros),
-            &[],
-            None,
-            None,
-            None,
-            false,
         );
-        let v = T::load(
-            vc_ptr.add_offsets(d + jc * kv_row + kvh * HD),
+        let kbits = T::cast::<D, i32>(kraw, None, true);
+        let kwide = T::cast::<i32, D>(T::where_(upper, kbits & -65536, kbits << 16), None, true);
+        let k = T::where_(is_packed, kwide, kraw)
+            + T::load(
+                kn_ptr.add_offsets(d + jn * kv_row + kvh * HD),
+                Some(from_new),
+                Some(zeros),
+                &[],
+                None,
+                None,
+                None,
+                false,
+            );
+        let vraw = T::load(
+            vc_ptr.add_offsets(in_row + jc * crow),
             Some(from_cache),
             Some(zeros),
             &[],
@@ -176,16 +194,20 @@ pub fn sink_attention_forward<T: Triton, D: Float, const BLOCK: i32>(
             None,
             None,
             false,
-        ) + T::load(
-            vn_ptr.add_offsets(d + jn * kv_row + kvh * HD),
-            Some(from_new),
-            Some(zeros),
-            &[],
-            None,
-            None,
-            None,
-            false,
         );
+        let vbits = T::cast::<D, i32>(vraw, None, true);
+        let vwide = T::cast::<i32, D>(T::where_(upper, vbits & -65536, vbits << 16), None, true);
+        let v = T::where_(is_packed, vwide, vraw)
+            + T::load(
+                vn_ptr.add_offsets(d + jn * kv_row + kvh * HD),
+                Some(from_new),
+                Some(zeros),
+                &[],
+                None,
+                None,
+                None,
+                false,
+            );
         // Bias column j - BBASE, zero for a key EXT or more back (whose column the
         // bias kernel did not write).
         let near = (ione + (qpos - j)).lt(EXT);
@@ -219,6 +241,200 @@ pub fn sink_attention_forward<T: Triton, D: Float, const BLOCK: i32>(
     );
 }
 
+/// [`sink_attention_forward`] shaped for a GPU: the same arguments, grid and result,
+/// taking `KB` keys per trip of the loop rather than one.
+///
+/// The one-key loop serialises a long context: a full-attention head at 4K keys made
+/// 4K dependent trips, and decode slowed from 25 to 13 tokens a second on an RTX 5070
+/// Ti. Here a trip loads `KB` keys' rows as one `[KB, BLOCK]` tile, takes their scores
+/// with a reshape and a sum over the head dimension, and folds the block into the
+/// online softmax at once. Keys a query does not see (after it, or outside its window)
+/// score -1e30 and so take no weight; their row indices are clamped so every load stays
+/// in bounds. `BLOCK` must equal `HD` (a power of two).
+#[allow(clippy::multiple_bound_locations)]
+#[allow(clippy::too_many_arguments)]
+#[kernel]
+pub fn sink_attention_tiled_forward<T: Triton, D: Float, const BLOCK: i32, const KB: i32>(
+    q_ptr: InPtr<T::Pointer<D>>,
+    kn_ptr: InPtr<T::Pointer<D>>,
+    vn_ptr: InPtr<T::Pointer<D>>,
+    kc_ptr: InPtr<T::Pointer<D>>,
+    vc_ptr: InPtr<T::Pointer<D>>,
+    bias_ptr: InPtr<T::Pointer<D>>,
+    sink_ptr: InPtr<T::Pointer<D>>,
+    o_ptr: OutPtr<T::Pointer<D>>,
+    H: i32,
+    KVH: i32,
+    HD: i32,
+    P: i32,
+    LO: i32,
+    W: i32,
+    BSTRIDE: i32,
+    BBASE: i32,
+    EXT: i32,
+    RING: i32,
+    QKV: i32,
+    scale: f32,
+) where
+    T: Triton<I32Tensor = <T as Triton>::Tensor<i32>>,
+    T::I32Tensor: Tensor<i32, 1>,
+    T::I32Tensor: core::ops::Add<i32, Output = T::I32Tensor>,
+    T::I32Tensor: core::ops::Mul<i32, Output = T::I32Tensor>,
+    T::I32Tensor: core::ops::Div<i32, Output = T::I32Tensor>,
+    T::I32Tensor: core::ops::Add<T::I32Tensor, Output = T::I32Tensor>,
+    T::I32Tensor: core::ops::Sub<T::I32Tensor, Output = T::I32Tensor>,
+    T::I32Tensor: core::ops::BitAnd<i32, Output = T::I32Tensor>,
+    T::I32Tensor: core::ops::Shl<i32, Output = T::I32Tensor>,
+    T::I32Tensor: Comparison<i32, BoolTensor = T::BoolTensor>,
+    T::Pointer<D>: AddOffsets<i32, 1, T::I32Tensor, Output = T::Tensor<T::Pointer<D>>>,
+{
+    let pid = T::program_id(Axis::X);
+    let t = pid / H;
+    let h = pid % H;
+    let kvh = h / (H / KVH);
+    let qpos = P + t;
+    let kv_row = KVH * HD;
+    let first = qpos - W;
+
+    // The query, and the same broadcast over a tile's KB keys.
+    let d = T::arange(0, BLOCK);
+    let q = T::load(
+        q_ptr.add_offsets(d + (t * H + h) * HD),
+        None,
+        None,
+        &[],
+        None,
+        None,
+        None,
+        false,
+    ) * T::full(&[BLOCK], D::from_f64(scale as f64));
+    let q2 = T::broadcast_to(T::expand_dims(q, 0), &[KB, BLOCK]);
+
+    // A tile's elements: key kj = e / BLOCK of the tile, dimension dd of it.
+    let e = T::arange(0, KB * BLOCK);
+    let kj = e / BLOCK;
+    let dd = e - kj * BLOCK;
+    let kk = T::arange(0, KB);
+    let ezero = T::zeros::<i32>(&[KB * BLOCK]);
+    let kzero = T::zeros::<i32>(&[KB]);
+    let tile_zeros = T::zeros::<D>(&[KB * BLOCK]);
+
+    // Cached rows as f32 or bf16 pairs; see `sink_attention_forward`.
+    let packed = QKV / 2;
+    let half = kv_row / 2;
+    let crow = kv_row - half * packed;
+    let er = dd + kvh * HD;
+    let upper = er.lt(half);
+    let in_row = er * (1 - packed) + T::where_(upper, er, er + (-half)) * packed;
+    let is_packed = (ezero + packed).eq(1);
+
+    let sink = T::load(
+        sink_ptr.add_offsets(T::zeros::<i32>(&[1]) + (t * H + h)),
+        None,
+        None,
+        &[],
+        None,
+        None,
+        None,
+        false,
+    );
+    let mut m_run = sink;
+    let mut l_run = T::full(&[1], D::from_f64(1.0));
+    let mut acc = T::zeros::<D>(&[BLOCK]);
+    let unseen = T::full(&[KB], D::from_f64(-1.0e30));
+    let bzero = T::zeros::<D>(&[KB]);
+
+    for bk in 0..((qpos + 1 - LO + KB - 1) / KB) {
+        let j0 = LO + bk * KB;
+        // Per element of the tile: its key, where that key's row is.
+        let j = kj + j0;
+        let from_cache = j.lt(P);
+        let from_new = j.ge(P);
+        let jc = j - (j / RING) * RING;
+        // A key after the query reads the step's last row instead; it is masked below.
+        let jn = T::minimum(T::maximum(j + (-P), ezero), ezero + t);
+        let kc = T::load(
+            kc_ptr.add_offsets(in_row + jc * crow),
+            Some(from_cache),
+            Some(tile_zeros),
+            &[],
+            None,
+            None,
+            None,
+            false,
+        );
+        let kcb = T::cast::<D, i32>(kc, None, true);
+        let kcw = T::cast::<i32, D>(T::where_(upper, kcb & -65536, kcb << 16), None, true);
+        let k = T::where_(is_packed, kcw, kc)
+            + T::load(
+                kn_ptr.add_offsets(dd + jn * kv_row + kvh * HD),
+                Some(from_new),
+                Some(tile_zeros),
+                &[],
+                None,
+                None,
+                None,
+                false,
+            );
+        let vc = T::load(
+            vc_ptr.add_offsets(in_row + jc * crow),
+            Some(from_cache),
+            Some(tile_zeros),
+            &[],
+            None,
+            None,
+            None,
+            false,
+        );
+        let vcb = T::cast::<D, i32>(vc, None, true);
+        let vcw = T::cast::<i32, D>(T::where_(upper, vcb & -65536, vcb << 16), None, true);
+        let v = T::where_(is_packed, vcw, vc)
+            + T::load(
+                vn_ptr.add_offsets(dd + jn * kv_row + kvh * HD),
+                Some(from_new),
+                Some(tile_zeros),
+                &[],
+                None,
+                None,
+                None,
+                false,
+            );
+
+        // Per key of the tile: its bias (zero `EXT` or more back) and whether it counts.
+        let jk = kk + j0;
+        let near = jk.gt(qpos - EXT);
+        let jb = T::minimum(T::maximum(jk + (-BBASE), kzero), kzero + (qpos - BBASE));
+        let bias = T::load(
+            bias_ptr.add_offsets(jb + (t * H + h) * BSTRIDE),
+            Some(near),
+            Some(bzero),
+            &[],
+            None,
+            None,
+            None,
+            false,
+        );
+        let s = T::sum(T::reshape(k, &[KB, BLOCK], false) * q2, Some(1), false) + bias;
+        let s = T::where_(jk.gt(first), T::where_(jk.le(qpos), s, unseen), unseen);
+        let m_new = T::maximum(m_run, T::max(s, Some(0), true));
+        let p = T::exp(s - m_new);
+        let alpha = T::exp(m_run - m_new);
+        l_run = l_run * alpha + T::sum(p, Some(0), true);
+        let pv = T::broadcast_to(T::expand_dims(p, 1), &[KB, BLOCK])
+            * T::reshape(v, &[KB, BLOCK], false);
+        acc = acc * T::broadcast_to(alpha, &[BLOCK]) + T::sum(pv, Some(0), false);
+        m_run = m_new;
+    }
+    T::store(
+        o_ptr.add_offsets(d + (t * H + h) * HD),
+        acc / T::broadcast_to(l_run, &[BLOCK]),
+        None,
+        &[],
+        None,
+        None,
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Graph-level op
 // ---------------------------------------------------------------------------
@@ -230,6 +446,9 @@ use teeny_core::device::program::ArgVisitor;
 use teeny_core::dtype::FloatBytes;
 use teeny_core::graph::{CustomOp, Shape};
 use teeny_core::model::{RawPtr, RuntimeOp};
+
+/// Keys [`sink_attention_tiled_forward`] takes per trip.
+pub const ATTENTION_TILE_KEYS: i32 = 16;
 
 // The geometry and the shared past-length cell come from the common kernel: only
 // the bias and the sink differ here.
@@ -278,10 +497,23 @@ impl<D: FloatBytes + Send + Sync + 'static> CustomOp for SinkAttentionOp<D> {
 
     fn lower(&self) -> Option<(String, String, String, Arc<dyn RuntimeOp>)> {
         let block = self.spec.head_dim.next_power_of_two() as i32;
-        let kernel = SinkAttentionForward::<D>::new(block);
+        // The tiled kernel on CUDA, when the head fills its lanes exactly.
+        let tiled =
+            crate::kernels::linear::cuda_tiled_linears() && self.spec.head_dim.is_power_of_two();
+        let (name, source) = if tiled {
+            (
+                "sink_attention_tiled_forward",
+                SinkAttentionTiledForward::<D>::new(block, ATTENTION_TILE_KEYS).source,
+            )
+        } else {
+            (
+                "sink_attention_forward",
+                SinkAttentionForward::<D>::new(block).source,
+            )
+        };
         Some((
-            "sink_attention_forward".to_string(),
-            kernel.source,
+            name.to_string(),
+            source,
             "entry_point".to_string(),
             Arc::new(SinkAttentionRuntimeOp::<D> {
                 spec: self.spec,
@@ -359,10 +591,19 @@ impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for SinkAttentionRuntimeOp
         visitor.visit_i32(base as i32);
         visitor.visit_i32(self.rel_extent as i32);
         visitor.visit_i32(cache_rows as i32);
-        // A cache narrower than a row of keys holds int8 rows (`super::kv_quant`),
-        // which only the SYCL kernel reads.
-        let quantised = inputs[3].1[1] != s.kv_heads * s.head_dim;
-        visitor.visit_i32(i32::from(quantised));
+        // A cache narrower than a row of keys holds packed rows: bf16 pairs
+        // (`super::kv_pack16`, 2), which this kernel reads, or int8 rows
+        // (`super::kv_quant`, 1), which only the SYCL kernel reads.
+        let row = s.kv_heads * s.head_dim;
+        let width = inputs[3].1[1];
+        let qkv = if width == row {
+            0
+        } else if width == super::kv_pack16::kv_pack16_words(s.kv_heads, s.head_dim) {
+            2
+        } else {
+            1
+        };
+        visitor.visit_i32(qkv);
         visitor.visit_f32(s.scale);
     }
 

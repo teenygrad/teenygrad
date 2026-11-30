@@ -50,6 +50,7 @@ use teeny_llm::models::inkling2::kernels::{
         interleave_rows,
     },
     gated_mul::GatedMulOp,
+    kv_pack16::{KvPack16Op, kv_pack16_words, pack16_rows},
     l2_clip::{L2ClipOp, ScaledL2ClipOp},
     mix::MessageMixOp,
     norm::{RmsNormOp, UnweightedRmsNormOp},
@@ -1021,6 +1022,167 @@ fn test_sink_attention_respects_the_sliding_window() {
     assert_close("sink attention windowed", &got, &want, 1e-4);
 }
 
+/// More keys than the tiled kernel takes per trip, so several trips and a partial last
+/// one, with queries of one step seeing different numbers of keys.
+#[test]
+fn test_sink_attention_matches_the_reference_over_many_keys() {
+    let c = AttnCase {
+        t: 3,
+        h: 4,
+        kvh: 2,
+        hd: 16,
+        past: 40,
+        cache: 64,
+        window: None,
+    };
+    let sinks = values(c.t * c.h, 104);
+    let (got, want) = run_sink_attention(&c, &sinks, 103);
+    assert_close("sink attention, many keys", &got, &want, 1e-4);
+}
+
+/// A window that starts partway through a trip of keys, for queries a step apart.
+#[test]
+fn test_sink_attention_window_cuts_a_trip_of_keys() {
+    let c = AttnCase {
+        t: 3,
+        h: 2,
+        kvh: 1,
+        hd: 8,
+        past: 37,
+        cache: 48,
+        window: Some(20),
+    };
+    let sinks = values(c.t * c.h, 106);
+    let (got, want) = run_sink_attention(&c, &sinks, 105);
+    assert_close("sink attention, window across trips", &got, &want, 1e-4);
+}
+
+/// A graph compiled for several rows, run first on fewer and then on all of them,
+/// with its input copied in each time: the input's buffer, made at its first copy,
+/// must hold the most rows the graph was compiled for, not the rows of that run.
+#[test]
+fn test_an_input_copied_first_short_then_full_fits() {
+    let (rows, width) = (4usize, 64usize);
+    let (first, graph) = SymTensor::input(DtypeRepr::F32, vec![None, Some(width)]);
+    let out = {
+        let _scope = name_scope("op");
+        first.record_named(CustomData::new(SoftcapOp::<f32>::new(4.0)), &[], None)
+    };
+    let graph: &Graph = &graph.borrow();
+    let lowering = TritonLowering::new();
+    let (_, graph_to_dag) = lowering
+        .lower_with_mapping(graph, LoweringMode::Inference)
+        .expect("lowering the one-op graph");
+    let device = runtime::open().expect("opening the device");
+    let target = runtime::default_target(&device).expect("the device's target");
+    let mut model = RuntimeModel::compile(&device, graph, &lowering, LoweringMode::Inference, &target, rows, false)
+        .expect("compiling the op through teenyc");
+    let outs = [graph_to_dag[out.node_id]];
+    let x = values(rows * width, 107);
+    let want: Vec<f32> = x.iter().map(|v| (v / 4.0).tanh() * 4.0).collect();
+    model.set_rows(1).expect("one row");
+    let got = model.run(&device, &[&x[..width]], &outs).expect("running one row").remove(0);
+    assert_close("first row", &got, &want[..width], 1e-5);
+    model.set_rows(rows).expect("all rows");
+    let got = model.run(&device, &[&x], &outs).expect("running all rows").remove(0);
+    assert_close("all rows", &got, &want, 1e-5);
+}
+
+/// [`pack16_rows`] undone: each packed row back to `row` floats.
+fn unpack16_rows(packed: &[f32], row: usize) -> Vec<f32> {
+    let half = row / 2;
+    packed
+        .chunks(half)
+        .flat_map(|w| {
+            let hi = w.iter().map(|x| f32::from_bits(x.to_bits() & 0xFFFF_0000));
+            let lo = w.iter().map(|x| f32::from_bits(x.to_bits() << 16));
+            hi.chain(lo).collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+#[test]
+fn test_kv_pack16_matches_the_host_packing() {
+    let (rows, kvh, hd) = (5, 2, 16);
+    let row = kvh * hd;
+    // Values that round both ways, and exact ties, as well as ordinary ones.
+    let mut x = values(rows * row, 95);
+    x[0] = f32::from_bits(0x3F80_8000); // a tie, rounds to even (down)
+    x[1] = f32::from_bits(0x3F81_8000); // a tie, rounds to even (up)
+    x[2] = -1.0e-3;
+    let g = OneOp::new(&[rows, row]);
+    let got = g.run(KvPack16Op::<f32>::new(kvh, hd), &[], &[&x], &[]);
+    let want = pack16_rows(&x, row);
+    assert_eq!(got.len(), rows * kv_pack16_words(kvh, hd));
+    let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+    assert_eq!(bits(&got), bits(&want), "packed words");
+    // Packing keeps each value to bf16's precision.
+    assert_close("round trip", &unpack16_rows(&got, row), &x, 1.0 / 128.0);
+}
+
+/// A cache of bf16 pairs gives what an f32 cache holding the same rounded values
+/// gives: the kernel widens every value exactly.
+#[test]
+fn test_sink_attention_reads_a_bf16_cache() {
+    let c = AttnCase {
+        t: 2,
+        h: 4,
+        kvh: 2,
+        hd: 16,
+        past: 7,
+        cache: 16,
+        window: None,
+    };
+    let row = c.kvh * c.hd;
+    let kv = c.past + c.t;
+    let q = values(c.t * c.h * c.hd, 96);
+    let kn = values(c.t * row, 97);
+    let vn = values(c.t * row, 98);
+    let kc = pack16_rows(&values(c.cache * row, 99), row);
+    let vc = pack16_rows(&values(c.cache * row, 100), row);
+    let bias = values(c.t * c.h * kv, 101);
+    let sinks = values(c.t * c.h, 102);
+    let want = sink_attention_reference(
+        &q,
+        &unpack16_rows(&kc, row),
+        &unpack16_rows(&vc, row),
+        &kn,
+        &vn,
+        &bias,
+        &sinks,
+        c.t,
+        c.h,
+        c.kvh,
+        c.hd,
+        c.past,
+        c.window,
+    );
+
+    let g = OneOp::new(&[c.t, c.h * c.hd]);
+    let kn_in = g.input(&[c.t, row]);
+    let vn_in = g.input(&[c.t, row]);
+    let kc_in = g.input(&[c.cache, row / 2]);
+    let vc_in = g.input(&[c.cache, row / 2]);
+    let b_in = g.input(&[c.t * c.h, kv]);
+    let s_in = g.input(&[c.t, c.h]);
+    let past = PastLen::default();
+    past.set(c.past);
+    let spec = AttentionSpec {
+        heads: c.h,
+        kv_heads: c.kvh,
+        head_dim: c.hd,
+        window: c.window,
+        scale: (c.hd as f32).powf(-0.5),
+    };
+    let got = g.run(
+        SinkAttentionOp::<f32>::new(spec, past, 1 << 20),
+        &[&kn_in, &vn_in, &kc_in, &vc_in, &b_in, &s_in],
+        &[&q, &kn, &vn, &kc, &vc, &bias, &sinks],
+        &[],
+    );
+    assert_close("sink attention over bf16", &got, &want, 1e-4);
+}
+
 /// A very negative sink takes almost no mass, so the output matches ordinary
 /// attention; a very positive one takes nearly all of it and the output collapses
 /// towards zero. This is the sink's whole purpose and it must be visible.
@@ -1739,7 +1901,7 @@ fn post_heads(y: &[f32], hd: usize, post: Post) -> Vec<f32> {
             let f = match post {
                 Post::L2Clip { threshold, .. } => (threshold / (ss.sqrt() + 1e-6)).min(1.0),
                 Post::Rms { .. } => 1.0 / (ss / hd as f32 + 1e-6).sqrt(),
-                Post::None => 1.0,
+                Post::None | Post::Residual => 1.0,
             };
             h.iter().map(move |v| v * f).collect::<Vec<_>>()
         })

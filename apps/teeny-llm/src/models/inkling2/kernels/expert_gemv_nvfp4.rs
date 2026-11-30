@@ -299,6 +299,225 @@ pub fn expert_gemv_nvfp4_forward<T: Triton, D: Float, const ROWS: i32>(
     }
 }
 
+/// [`expert_gemv_nvfp4_forward`] shaped for a GPU: the same arguments, layout and
+/// grid, reading `BB` scale blocks of every row at once.
+///
+/// The CPU kernel takes a row block's weights a byte column at a time with two scalar
+/// activation loads each, which a GPU spends waiting on loads in turn (about 200 us a
+/// projection on an RTX 5070 Ti). In the `[byte][row]` layout `BB` blocks of 8 bytes
+/// for all [`ROWS`] rows are one contiguous run, so they load together; the E2M1
+/// codes decode arithmetically rather than through a table, and each block's integer
+/// dot product is summed exactly (small integers in f32) before its scales multiply
+/// it, as in the CPU kernel. Only the order the blocks are added in differs.
+///
+/// `K / 16` must be a multiple of `BB`.
+#[allow(clippy::multiple_bound_locations)]
+#[kernel]
+pub fn expert_gemv_nvfp4_tiled_forward<T: Triton, D: Float, const ROWS: i32, const BB: i32>(
+    xq_ptr: InPtr<T::Pointer<f32>>,
+    w_ptr: InPtr<T::Pointer<u8>>,
+    s_ptr: InPtr<T::Pointer<u8>>,
+    es_ptr: InPtr<T::Pointer<D>>,
+    ids_ptr: InPtr<T::Pointer<f32>>,
+    y_ptr: OutPtr<T::Pointer<D>>,
+    N: i32,
+    K: i32,
+    TOP_K: i32,
+    IDS_STRIDE: i32,
+    IDS_OFFSET: i32,
+    X_STRIDE: i32,
+    SLOTS: i32,
+    ES_OFFSET: i32,
+) where
+    T: Triton<I32Tensor = <T as Triton>::Tensor<i32>>,
+    T::I32Tensor: Tensor<i32, 1>,
+    T::I32Tensor: core::ops::Add<i32, Output = T::I32Tensor>,
+    T::I32Tensor: core::ops::Add<T::I32Tensor, Output = T::I32Tensor>,
+    T::I32Tensor: core::ops::Sub<T::I32Tensor, Output = T::I32Tensor>,
+    T::I32Tensor: core::ops::Mul<i32, Output = T::I32Tensor>,
+    T::I32Tensor: core::ops::Div<i32, Output = T::I32Tensor>,
+    T::I32Tensor: core::ops::BitAnd<i32, Output = T::I32Tensor>,
+    T::I32Tensor: core::ops::Shr<i32, Output = T::I32Tensor>,
+    T::I32Tensor: core::ops::Shl<i32, Output = T::I32Tensor>,
+    T::I32Tensor: Comparison<i32, BoolTensor = T::BoolTensor>,
+    T::Pointer<D>: AddOffsets<i32, 1, T::I32Tensor, Output = T::Tensor<T::Pointer<D>>>,
+    T::Pointer<f32>: AddOffsets<i32, 1, T::I32Tensor, Output = T::Tensor<T::Pointer<f32>>>,
+    T::Pointer<u8>: AddOffsets<i32, 1, T::I32Tensor, Output = T::Tensor<T::Pointer<u8>>>,
+{
+    let rb = T::program_id(Axis::X);
+    let slot = T::program_id(Axis::Y);
+    let token = slot / TOP_K;
+    let which = slot - token * TOP_K;
+    let expert = T::load_scalar_f32_as_i32(ids_ptr, token * IDS_STRIDE + IDS_OFFSET + which);
+
+    // As in the CPU kernel: the first slot routed to an expert computes every slot
+    // routed to it, so a batch reads the expert's weights once.
+    let mut first = 1;
+    for earlier in 0..slot {
+        let t = earlier / TOP_K;
+        let id =
+            T::load_scalar_f32_as_i32(ids_ptr, t * IDS_STRIDE + IDS_OFFSET + (earlier - t * TOP_K));
+        if id == expert {
+            first = 0;
+        }
+    }
+
+    if first == 1 {
+        let lanes = T::arange(0, ROWS);
+        let es = T::load(
+            es_ptr.add_offsets(T::zeros::<i32>(&[ROWS]) + (ES_OFFSET + expert)),
+            None,
+            None,
+            &[],
+            None,
+            None,
+            None,
+            false,
+        );
+        let es2 = T::broadcast_to(T::expand_dims(es, 0), &[BB, ROWS]);
+        // A tile: BB blocks of 8 bytes for every row, byte-major. Element i is byte
+        // i / ROWS of the tile, of row i % ROWS.
+        let idx = T::arange(0, BB * 8 * ROWS);
+        let jt = idx / ROWS;
+        // The scales of a tile: block-major, one per (block, row).
+        let sidx = T::arange(0, BB * ROWS);
+        let bt = sidx / ROWS;
+        let sub9 = T::full(&[BB * ROWS], D::from_f64(0.001_953_125));
+        let izero = T::zeros::<i32>(&[BB * 8 * ROWS]);
+
+        let bytes_per_row = K / 2;
+        let blocks = K / 16;
+        let row_block = expert * (N / ROWS) + rb;
+        let wbase = row_block * bytes_per_row * ROWS;
+        let sbase = row_block * blocks * ROWS;
+        for s in slot..SLOTS {
+            let st = s / TOP_K;
+            let sid =
+                T::load_scalar_f32_as_i32(ids_ptr, st * IDS_STRIDE + IDS_OFFSET + (s - st * TOP_K));
+            if sid == expert {
+                let xbase = st * X_STRIDE;
+                let mut acc = T::zeros::<D>(&[ROWS]);
+                for bk in 0..(blocks / BB) {
+                    let b0 = bk * BB;
+                    let byte = T::cast::<u8, i32>(
+                        T::load(
+                            w_ptr.add_offsets(idx + (wbase + b0 * 8 * ROWS)),
+                            None,
+                            None,
+                            &[],
+                            None,
+                            None,
+                            None,
+                            false,
+                        ),
+                        None,
+                        false,
+                    );
+                    // E2M1 times two, by code: sign (c >> 3), exponent e and mantissa
+                    // m in the low three bits; e == 0 is m, otherwise (2 + m) << (e - 1).
+                    let lo = byte & 15;
+                    let lrest = lo & 7;
+                    let le = lrest >> 1;
+                    let lm = lrest & 1;
+                    let lmag = T::where_(
+                        le.eq(0),
+                        lm,
+                        T::where_(le.eq(1), lm + 2, T::where_(le.eq(2), (lm + 2) * 2, (lm + 2) * 4)),
+                    );
+                    let wl = T::where_((lo >> 3).eq(1), izero - lmag, lmag);
+                    let hi = (byte >> 4) & 15;
+                    let hrest = hi & 7;
+                    let he = hrest >> 1;
+                    let hm = hrest & 1;
+                    let hmag = T::where_(
+                        he.eq(0),
+                        hm,
+                        T::where_(he.eq(1), hm + 2, T::where_(he.eq(2), (hm + 2) * 2, (hm + 2) * 4)),
+                    );
+                    let wh = T::where_((hi >> 3).eq(1), izero - hmag, hmag);
+                    // Byte j holds elements 2j (low nibble) and 2j + 1 (high nibble).
+                    let x0 = T::load(
+                        xq_ptr.add_offsets(jt * 2 + (xbase + b0 * 16)),
+                        None,
+                        None,
+                        &[],
+                        None,
+                        None,
+                        None,
+                        false,
+                    );
+                    let x1 = T::load(
+                        xq_ptr.add_offsets(jt * 2 + (xbase + b0 * 16 + 1)),
+                        None,
+                        None,
+                        &[],
+                        None,
+                        None,
+                        None,
+                        false,
+                    );
+                    let prod = T::cast::<i32, f32>(wl, None, false) * x0
+                        + T::cast::<i32, f32>(wh, None, false) * x1;
+                    // Each block's dot product, exact: at most 16 * 12 * 127 in size.
+                    let dots = T::cast::<f32, D>(
+                        T::sum(T::reshape(prod, &[BB, 8, ROWS], false), Some(1), false),
+                        None,
+                        false,
+                    );
+                    let sb = T::cast::<u8, i32>(
+                        T::load(
+                            s_ptr.add_offsets(sidx + (sbase + b0 * ROWS)),
+                            None,
+                            None,
+                            &[],
+                            None,
+                            None,
+                            None,
+                            false,
+                        ),
+                        None,
+                        false,
+                    ) & 0x7F;
+                    let ws = T::where_(
+                        sb.lt(8),
+                        T::cast::<i32, D>(sb, None, false) * sub9,
+                        T::cast::<i32, D>((sb + 960) << 20, None, true),
+                    );
+                    let xs = T::load(
+                        xq_ptr.add_offsets(bt + (xbase + K + b0)),
+                        None,
+                        None,
+                        &[],
+                        None,
+                        None,
+                        None,
+                        false,
+                    );
+                    let scaled = dots
+                        * (T::reshape(ws, &[BB, ROWS], false) * es2)
+                        * T::reshape(T::cast::<f32, D>(xs, None, false), &[BB, ROWS], false);
+                    acc = acc + T::sum(scaled, Some(0), false);
+                }
+                T::store(
+                    y_ptr.add_offsets(lanes + (s * N + rb * ROWS)),
+                    acc,
+                    None,
+                    &[],
+                    None,
+                    None,
+                );
+            }
+        }
+    }
+}
+
+/// The scale blocks [`expert_gemv_nvfp4_tiled_forward`] reads at once for `k` inputs:
+/// the largest power of two up to 8 that divides `k / 16`.
+pub fn nvfp4_tile_blocks(k: usize) -> usize {
+    let blocks = k / QBLOCK;
+    [8, 4, 2, 1].into_iter().find(|bb| blocks.is_multiple_of(*bb)).unwrap_or(1)
+}
+
 /// [`expert_gemv_nvfp4_forward`] with each 16-element block as one int8 `T::dot`,
 /// for targets whose teenyc lowers that to VNNI (`vpdpbusd`).
 ///
@@ -846,6 +1065,12 @@ impl<D: FloatBytes + Send + Sync + 'static> CustomOp for ExpertGemvNvfp4Op<D> {
             (
                 "expert_gemv_nvfp4_vnni_forward",
                 ExpertGemvNvfp4VnniForward::<D>::new(ROWS as i32).source,
+            )
+        } else if crate::kernels::linear::cuda_tiled_linears() {
+            (
+                "expert_gemv_nvfp4_tiled_forward",
+                ExpertGemvNvfp4TiledForward::<D>::new(ROWS as i32, nvfp4_tile_blocks(self.k) as i32)
+                    .source,
             )
         } else {
             (

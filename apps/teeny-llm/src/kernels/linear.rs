@@ -1154,6 +1154,109 @@ pub fn int8_name(weight: &str) -> String {
     format!("{weight}.i8x{I8_LANES}")
 }
 
+/// [`linear_lanes_i8_forward`] shaped for a GPU: the same weights and result, one
+/// program per `LANES` outputs of one row, reading `KB` rows of `K` at once.
+///
+/// The CPU kernel walks `K` one element at a time, a load of `LANES` bytes each, which
+/// a CPU's caches and prefetchers turn into a stream but which leaves a GPU waiting on
+/// every load in turn: a 3072 x 2304 projection took 220 us on an RTX 5070 Ti, whose
+/// memory reads its 7 MB in 8. Here `KB` consecutive `K` rows of a lane block are one
+/// contiguous run of `KB * LANES` bytes, loaded at once and summed over `K` with a
+/// reshape, so a program makes `K / KB` trips rather than `K`.
+///
+/// `K` must be a multiple of `KB`. Grid: `(N / LANES, M)`.
+#[allow(clippy::multiple_bound_locations)]
+#[kernel]
+pub fn linear_lanes_i8_tiled_forward<T: Triton, D: Float, const LANES: i32, const KB: i32>(
+    x_ptr: InPtr<T::Pointer<D>>,
+    w_ptr: InPtr<T::Pointer<u8>>,
+    s_ptr: InPtr<T::Pointer<D>>,
+    y_ptr: OutPtr<T::Pointer<D>>,
+    M: i32,
+    N: i32,
+    K: i32,
+) where
+    T: Triton<I32Tensor = <T as Triton>::Tensor<i32>>,
+    T::I32Tensor: Tensor<i32, 1>,
+    T::I32Tensor: core::ops::Add<i32, Output = T::I32Tensor>,
+    T::I32Tensor: core::ops::Sub<i32, Output = T::I32Tensor>,
+    T::I32Tensor: core::ops::Div<i32, Output = T::I32Tensor>,
+    T::Pointer<D>: AddOffsets<i32, 1, T::I32Tensor, Output = T::Tensor<T::Pointer<D>>>,
+    T::Pointer<u8>: AddOffsets<i32, 1, T::I32Tensor, Output = T::Tensor<T::Pointer<u8>>>,
+{
+    let nb = T::program_id(Axis::X);
+    let m = T::program_id(Axis::Y);
+    let lanes = T::arange(0, LANES);
+    let idx = T::arange(0, KB * LANES);
+    // The K row each element of a tile belongs to.
+    let kk = idx / LANES;
+    let wbase = nb * K * LANES;
+    let col = nb * LANES;
+    let scale = T::load(
+        s_ptr.add_offsets(lanes + (N * K / 4 + col)),
+        None,
+        None,
+        &[],
+        None,
+        None,
+        None,
+        false,
+    );
+    let mut acc = T::zeros::<D>(&[LANES]);
+    for kt in 0..(K / KB) {
+        let k0 = kt * KB;
+        let q = T::cast::<i32, D>(
+            T::cast::<u8, i32>(
+                T::load(
+                    w_ptr.add_offsets(idx + (wbase + k0 * LANES)),
+                    None,
+                    None,
+                    &[],
+                    None,
+                    None,
+                    None,
+                    false,
+                ),
+                None,
+                false,
+            ) - 128,
+            None,
+            false,
+        );
+        let xv = T::load(
+            x_ptr.add_offsets(kk + (m * K + k0)),
+            None,
+            None,
+            &[],
+            None,
+            None,
+            None,
+            false,
+        );
+        acc = acc + T::sum(T::reshape(q * xv, &[KB, LANES], false), Some(0), false);
+    }
+    T::store(
+        y_ptr.add_offsets(lanes + (m * N + col)),
+        acc * scale,
+        None,
+        &[],
+        None,
+        None,
+    );
+}
+
+/// Whether [`LinearLanesI8Op`] runs [`linear_lanes_i8_tiled_forward`]: on CUDA, unless
+/// `INKLING2_CUDA_TILED=0`.
+pub fn cuda_tiled_linears() -> bool {
+    cfg!(feature = "cuda") && std::env::var("INKLING2_CUDA_TILED").map_or(true, |v| v != "0")
+}
+
+/// The `K` rows [`linear_lanes_i8_tiled_forward`] reads at once for `k` inputs: the
+/// largest power of two up to 64 that divides `k`.
+pub fn i8_tile_rows(k: usize) -> usize {
+    (0..=6).rev().map(|p| 1usize << p).find(|kb| k.is_multiple_of(*kb)).unwrap_or(1)
+}
+
 /// [`linear_lanes_bf16_forward`] on int8 weights with one f32 scale per output.
 ///
 /// Decode reads every linear weight once per token and runs at memory bandwidth,
@@ -2133,7 +2236,13 @@ impl<D: FloatBytes + Send + Sync + 'static> CustomOp for LinearLanesI8Op<D> {
     }
 
     fn lower(&self) -> Option<(String, String, String, Arc<dyn RuntimeOp>)> {
-        let (name, source) = if signed_i8_linears() {
+        let tiled = cuda_tiled_linears().then(|| i8_tile_rows(self.k));
+        let (name, source) = if let Some(kb) = tiled {
+            (
+                "linear_lanes_i8_tiled_forward",
+                LinearLanesI8TiledForward::<D>::new(I8_LANES as i32, kb as i32).source,
+            )
+        } else if signed_i8_linears() {
             (
                 "linear_lanes_i8_signed_forward",
                 LinearLanesI8SignedForward::<D>::new(I8_LANES as i32).source,
@@ -2151,6 +2260,7 @@ impl<D: FloatBytes + Send + Sync + 'static> CustomOp for LinearLanesI8Op<D> {
             Arc::new(LinearLanesI8RuntimeOp::<D> {
                 k: self.k,
                 n: self.n,
+                tiled: tiled.is_some(),
                 _phantom: PhantomData,
             }),
         ))
@@ -2161,6 +2271,8 @@ impl<D: FloatBytes + Send + Sync + 'static> CustomOp for LinearLanesI8Op<D> {
 pub struct LinearLanesI8RuntimeOp<D: FloatBytes + Send + Sync + 'static> {
     k: usize,
     n: usize,
+    /// Whether the kernel is [`linear_lanes_i8_tiled_forward`], a program per row.
+    tiled: bool,
     _phantom: PhantomData<D>,
 }
 
@@ -2197,11 +2309,18 @@ impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for LinearLanesI8RuntimeOp
     }
 
     fn grid(&self, output_shape: &[usize]) -> [u32; 3] {
-        [
-            (self.n / I8_LANES) as u32,
-            output_shape[0].div_ceil(ROW_TILE) as u32,
-            1,
-        ]
+        let rows = if self.tiled {
+            output_shape[0]
+        } else {
+            output_shape[0].div_ceil(ROW_TILE)
+        };
+        [(self.n / I8_LANES) as u32, rows as u32, 1]
+    }
+
+    /// The tiled kernel stores every output, so nothing needs zeroing first.
+    #[cfg(not(all(feature = "xpu", not(feature = "x86"))))]
+    fn writes_whole_output(&self) -> bool {
+        self.tiled
     }
 
     /// On an Intel GPU, teeny-xpu's SYCL int8 linear: the same parameters and grid, on
