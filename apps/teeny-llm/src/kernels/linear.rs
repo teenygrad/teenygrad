@@ -1254,7 +1254,7 @@ pub fn cuda_tiled_linears() -> bool {
 /// The `K` rows [`linear_lanes_i8_tiled_forward`] reads at once for `k` inputs: the
 /// largest power of two up to 64 that divides `k`.
 pub fn i8_tile_rows(k: usize) -> usize {
-    (0..=6).rev().map(|p| 1usize << p).find(|kb| k.is_multiple_of(*kb)).unwrap_or(1)
+    (0..=8).rev().map(|p| 1usize << p).find(|kb| k.is_multiple_of(*kb)).unwrap_or(1)
 }
 
 /// [`linear_lanes_bf16_forward`] on int8 weights with one f32 scale per output.

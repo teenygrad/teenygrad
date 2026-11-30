@@ -302,6 +302,28 @@ impl<'a> CudaDevice<'a> {
     }
 }
 
+/// Whether launches are timed: `TEENY_CUDA_LAUNCH_TIMING=1` prints, every 20000
+/// launches, the mean host time packing arguments, setting the shared-memory
+/// attribute and in `cuLaunchKernel`.
+fn launch_timing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TEENY_CUDA_LAUNCH_TIMING").is_ok_and(|v| v == "1"))
+}
+
+fn record_launch(pack: std::time::Duration, attr: std::time::Duration, launch: std::time::Duration) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static N: AtomicU64 = AtomicU64::new(0);
+    static NS: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+    for (slot, d) in NS.iter().zip([pack, attr, launch]) {
+        slot.fetch_add(d.as_nanos() as u64, Relaxed);
+    }
+    let n = N.fetch_add(1, Relaxed) + 1;
+    if n.is_multiple_of(20_000) {
+        let us = |i: usize| NS[i].swap(0, Relaxed) as f64 / 20_000.0 / 1e3;
+        eprintln!("cuda launch: pack {:.2} us, attribute {:.2} us, cuLaunchKernel {:.2} us", us(0), us(1), us(2));
+    }
+}
+
 /// Whether every launch waits for its kernel: `TEENY_CUDA_SYNC=1`, for debugging.
 fn sync_every_launch() -> bool {
     static SYNC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -393,6 +415,8 @@ impl<'a> Device<'a> for CudaDevice<'a> {
         cfg: &Self::LaunchConfig,
         args: K::Args<'a>,
     ) -> teeny_core::errors::Result<()> {
+        let timing = launch_timing();
+        let t0 = timing.then(std::time::Instant::now);
         let mut packer = CudaArgPacker::new();
         args.visit_args(&mut packer);
         packer.check_pointer_alignment()?;
@@ -421,7 +445,9 @@ impl<'a> Device<'a> for CudaDevice<'a> {
         // remain live for the entire duration of `cuLaunchKernel`.
         let mut ptrs = packer.as_ptrs();
 
+        let t1 = timing.then(std::time::Instant::now);
         Self::ensure_dynamic_shared(program.function, program.metadata.shared)?;
+        let t2 = timing.then(std::time::Instant::now);
 
         let status = unsafe {
             cuda::cuLaunchKernel(
@@ -438,6 +464,9 @@ impl<'a> Device<'a> for CudaDevice<'a> {
                 std::ptr::null_mut(), // extra
             )
         };
+        if let (Some(t0), Some(t1), Some(t2)) = (t0, t1, t2) {
+            record_launch(t1 - t0, t2 - t1, t2.elapsed());
+        }
 
         if status != cuda::cudaError_enum_CUDA_SUCCESS {
             return Err(Error::from_cuda_error(status).into());

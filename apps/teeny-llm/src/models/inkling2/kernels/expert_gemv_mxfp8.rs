@@ -156,6 +156,125 @@ pub fn expert_gemv_mxfp8_forward<T: Triton, D: Float, const ROWS: i32>(
     );
 }
 
+/// [`expert_gemv_mxfp8_forward`] shaped for a GPU: the same arguments, grid and
+/// result, reading `BB` scale blocks of every row per trip.
+///
+/// The CPU kernel takes one byte column and one scalar activation per step, 2304
+/// dependent steps a program: 466 us a projection on an RTX 5070 Ti, a seventh of
+/// a decode step for four of the 24 layers. In the `[k][row]` layout `BB` blocks of
+/// 32 `k` for all [`ROWS`] rows are one contiguous run, loaded at once, decoded as
+/// before, and summed per block with a reshape before the block's scale.
+///
+/// `K / 32` must be a multiple of `BB`.
+#[allow(clippy::multiple_bound_locations)]
+#[kernel]
+pub fn expert_gemv_mxfp8_tiled_forward<T: Triton, D: Float, const ROWS: i32, const BB: i32>(
+    x_ptr: InPtr<T::Pointer<D>>,
+    w_ptr: InPtr<T::Pointer<u8>>,
+    s_ptr: InPtr<T::Pointer<u8>>,
+    ids_ptr: InPtr<T::Pointer<f32>>,
+    y_ptr: OutPtr<T::Pointer<D>>,
+    N: i32,
+    K: i32,
+    TOP_K: i32,
+    IDS_STRIDE: i32,
+    IDS_OFFSET: i32,
+) where
+    T: Triton<I32Tensor = <T as Triton>::Tensor<i32>>,
+    T::I32Tensor: Tensor<i32, 1>,
+    T::I32Tensor: core::ops::Add<i32, Output = T::I32Tensor>,
+    T::I32Tensor: core::ops::Div<i32, Output = T::I32Tensor>,
+    T::I32Tensor: core::ops::BitAnd<i32, Output = T::I32Tensor>,
+    T::I32Tensor: core::ops::Shl<i32, Output = T::I32Tensor>,
+    T::I32Tensor: Comparison<i32, BoolTensor = T::BoolTensor>,
+    T::Pointer<D>: AddOffsets<i32, 1, T::I32Tensor, Output = T::Tensor<T::Pointer<D>>>,
+    T::Pointer<u8>: AddOffsets<i32, 1, T::I32Tensor, Output = T::Tensor<T::Pointer<u8>>>,
+{
+    let rb = T::program_id(Axis::X);
+    let slot = T::program_id(Axis::Y);
+    let token = slot / TOP_K;
+    let which = slot - token * TOP_K;
+    let expert = T::load_scalar_f32_as_i32(ids_ptr, token * IDS_STRIDE + IDS_OFFSET + which);
+    let lanes = T::arange(0, ROWS);
+    // A tile: element i is k i / ROWS of the tile, of row i % ROWS.
+    let idx = T::arange(0, BB * 32 * ROWS);
+    let kt = idx / ROWS;
+    let tzeros = T::zeros::<D>(&[BB * 32 * ROWS]);
+    let sub9 = T::full(&[BB * 32 * ROWS], D::from_f64(0.001_953_125));
+    // A tile's scales: block-major, one per (block, row).
+    let sidx = T::arange(0, BB * ROWS);
+    let tiny = T::full(&[BB * ROWS], D::from_f64(5.877_471_754_111_438e-39));
+    let blocks = K / 32;
+    let row_block = expert * (N / ROWS) + rb;
+    let wbase = row_block * K * ROWS;
+    let sbase = row_block * blocks * ROWS;
+    let xbase = token * K;
+    let mut acc = T::zeros::<D>(&[ROWS]);
+    for bk in 0..(blocks / BB) {
+        let k0 = bk * BB * 32;
+        let byte = T::cast::<u8, i32>(
+            T::load(
+                w_ptr.add_offsets(idx + (wbase + k0 * ROWS)),
+                None,
+                None,
+                &[],
+                None,
+                None,
+                None,
+                false,
+            ),
+            None,
+            false,
+        );
+        let rest = byte & 0x7F;
+        let normal = T::cast::<i32, D>((rest + 960) << 20, None, true);
+        let mag = T::where_(rest.lt(8), T::cast::<i32, D>(rest, None, false) * sub9, normal);
+        let w = T::where_(byte.gt(127), tzeros - mag, mag);
+        let xk = T::load(
+            x_ptr.add_offsets(kt + (xbase + k0)),
+            None,
+            None,
+            &[],
+            None,
+            None,
+            None,
+            false,
+        );
+        let bsum = T::sum(T::reshape(w * xk, &[BB, 32, ROWS], false), Some(1), false);
+        let s = T::cast::<u8, i32>(
+            T::load(
+                s_ptr.add_offsets(sidx + (sbase + bk * BB * ROWS)),
+                None,
+                None,
+                &[],
+                None,
+                None,
+                None,
+                false,
+            ),
+            None,
+            false,
+        );
+        let scale = T::where_(s.eq(0), tiny, T::cast::<i32, D>(s << 23, None, true));
+        acc = acc + T::sum(bsum * T::reshape(scale, &[BB, ROWS], false), Some(0), false);
+    }
+    T::store(
+        y_ptr.add_offsets(lanes + (slot * N + rb * ROWS)),
+        acc,
+        None,
+        &[],
+        None,
+        None,
+    );
+}
+
+/// The scale blocks [`expert_gemv_mxfp8_tiled_forward`] reads at once for `k`
+/// inputs: the largest power of two up to 8 that divides `k / 32`.
+pub fn mxfp8_tile_blocks(k: usize) -> usize {
+    let blocks = k / SBLOCK;
+    [8, 4, 2, 1].into_iter().find(|bb| blocks.is_multiple_of(*bb)).unwrap_or(1)
+}
+
 // ---------------------------------------------------------------------------
 // Graph-level op
 // ---------------------------------------------------------------------------
@@ -225,10 +344,17 @@ impl<D: FloatBytes + Send + Sync + 'static> CustomOp for ExpertGemvMxfp8Op<D> {
     }
 
     fn lower(&self) -> Option<(String, String, String, Arc<dyn RuntimeOp>)> {
-        let kernel = ExpertGemvMxfp8Forward::<D>::new(ROWS as i32);
+        let (name, source) = if crate::kernels::linear::cuda_tiled_linears() {
+            (
+                "expert_gemv_mxfp8_tiled_forward",
+                ExpertGemvMxfp8TiledForward::<D>::new(ROWS as i32, mxfp8_tile_blocks(self.k) as i32).source,
+            )
+        } else {
+            ("expert_gemv_mxfp8_forward", ExpertGemvMxfp8Forward::<D>::new(ROWS as i32).source)
+        };
         Some((
-            "expert_gemv_mxfp8_forward".to_string(),
-            kernel.source,
+            name.to_string(),
+            source,
             "entry_point".to_string(),
             Arc::new(ExpertGemvMxfp8RuntimeOp::<D> {
                 experts: self.experts,

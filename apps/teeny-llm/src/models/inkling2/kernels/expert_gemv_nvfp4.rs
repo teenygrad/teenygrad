@@ -770,10 +770,10 @@ pub const GEMM_GROUPS: usize = 4;
 pub const GEMM_ROUTED: usize = 512;
 
 /// The scale blocks [`expert_gemv_nvfp4_tiled_forward`] reads at once for `k` inputs:
-/// the largest power of two up to 8 that divides `k / 16`.
+/// the largest power of two up to 16 that divides `k / 16`.
 pub fn nvfp4_tile_blocks(k: usize) -> usize {
     let blocks = k / QBLOCK;
-    [8, 4, 2, 1].into_iter().find(|bb| blocks.is_multiple_of(*bb)).unwrap_or(1)
+    [16, 8, 4, 2, 1].into_iter().find(|bb| blocks.is_multiple_of(*bb)).unwrap_or(1)
 }
 
 /// [`expert_gemv_nvfp4_forward`] with each 16-element block as one int8 `T::dot`,

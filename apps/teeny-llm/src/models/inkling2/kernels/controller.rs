@@ -598,7 +598,10 @@ impl<D: FloatBytes + Send + Sync + 'static> CustomOp for ControllerDownOp<D> {
     }
 
     fn lower(&self) -> Option<(String, String, String, Arc<dyn RuntimeOp>)> {
-        let kernel = ControllerDownForward::<D>::new(DOWN_BLOCK);
+        // A GPU takes the whole width in a few wide trips: with 32 a program made 72
+        // dependent trips, and rank 64 is only 16 programs a token.
+        let block = if crate::kernels::linear::cuda_tiled_linears() { 1024 } else { DOWN_BLOCK };
+        let kernel = ControllerDownForward::<D>::new(block);
         Some((
             "controller_down_forward".to_string(),
             kernel.source,
