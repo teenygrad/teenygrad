@@ -54,7 +54,7 @@ fn padded(m: usize) -> usize {
 /// symmetric int8 per output row (`scale = max |w| / 127`), in
 /// `[n / 8][k / 16][8][16]` order, four bytes to a word, then the `n` scales.
 pub fn quantize_ime_i8(values: &[f32], n: usize, k: usize) -> Result<Vec<f32>, String> {
-    if n % TILE != 0 || k % K_MULTIPLE != 0 || values.len() != n * k {
+    if !n.is_multiple_of(TILE) || !k.is_multiple_of(K_MULTIPLE) || values.len() != n * k {
         return Err(format!(
             "ime int8: {} values are not {n} rows (a multiple of {TILE}) of {k} (a multiple of {K_MULTIPLE})",
             values.len()
@@ -75,8 +75,10 @@ pub fn quantize_ime_i8(values: &[f32], n: usize, k: usize) -> Result<Vec<f32>, S
         scales.push(if max > 0.0 { scale } else { 0.0 });
     }
     let mut out: Vec<f32> = bytes
-        .chunks_exact(4)
-        .map(|b| f32::from_bits(u32::from_le_bytes([b[0], b[1], b[2], b[3]])))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&b| f32::from_bits(u32::from_le_bytes(b)))
         .collect();
     out.extend(scales);
     Ok(out)
@@ -142,8 +144,9 @@ impl RuntimeOp for QuantPackI8RuntimeOp {
         1
     }
 
-    fn native_library(&self) -> Option<std::path::PathBuf> {
-        Some(super::native::library("quant_pack_i8").unwrap_or_else(|e| panic!("{e:#}")))
+    fn native_library(&self) -> Option<String> {
+        let path = super::native::library("quant_pack_i8").unwrap_or_else(|e| panic!("{e:#}"));
+        Some(path.to_string_lossy().into_owned())
     }
 
     fn compute_concrete_output_shape(
@@ -252,8 +255,9 @@ impl RuntimeOp for LinearImeRuntimeOp {
         2
     }
 
-    fn native_library(&self) -> Option<std::path::PathBuf> {
-        Some(super::native::library("linear_ime").unwrap_or_else(|e| panic!("{e:#}")))
+    fn native_library(&self) -> Option<String> {
+        let path = super::native::library("linear_ime").unwrap_or_else(|e| panic!("{e:#}"));
+        Some(path.to_string_lossy().into_owned())
     }
 
     fn compute_concrete_output_shape(

@@ -169,7 +169,11 @@ fn resolve_shape(shape: &Shape, batch_size: usize) -> Vec<usize> {
 /// shapes. Filling unknowns with `rows` node by node instead would be wrong for any
 /// op downstream of one whose row count is not the input's -- a linear after a
 /// regroup to `rows * heads`, say, would get `rows`.
-fn concrete_dag_shapes(graph: &Graph, graph_to_dag: &[usize], rows: usize) -> HashMap<usize, Vec<usize>> {
+fn concrete_dag_shapes(
+    graph: &Graph,
+    graph_to_dag: &[usize],
+    rows: usize,
+) -> HashMap<usize, Vec<usize>> {
     let mut shapes: Vec<Shape> = Vec::with_capacity(graph.nodes.len());
     for node in &graph.nodes {
         let shape = if node.inputs.is_empty() {
@@ -455,7 +459,8 @@ fn loaded_program(path: &str) -> Result<Rc<Program<'static, PackedKernel>>> {
         return Ok(p);
     }
     let p = Rc::new(
-        teeny_runtime::load_program::<PackedKernel>(path).with_context(|| format!("loading {path}"))?,
+        teeny_runtime::load_program::<PackedKernel>(path)
+            .with_context(|| format!("loading {path}"))?,
     );
     PROGRAMS.with(|m| m.borrow_mut().insert(path.to_string(), Rc::clone(&p)));
     Ok(p)
@@ -471,8 +476,12 @@ impl<'a> RuntimeModel<'a> {
             .iter()
             .filter_map(|&idx| {
                 let op = self.nodes[idx].op.as_ref()?;
-                let name = self.names.get(&idx).cloned().unwrap_or_else(|| format!("#{idx}"));
-                let lib = op.runtime_op.native_library().map(|p| p.to_string_lossy().into_owned());
+                let name = self
+                    .names
+                    .get(&idx)
+                    .cloned()
+                    .unwrap_or_else(|| format!("#{idx}"));
+                let lib = op.runtime_op.native_library();
                 Some((idx, name, self.parents[idx].clone(), lib))
             })
             .collect()
@@ -556,7 +565,7 @@ impl<'a> RuntimeModel<'a> {
             );
             let t_lookup = Instant::now();
             let path = match runtime_op.native_library() {
-                Some(lib) => lib.to_string_lossy().into_owned(),
+                Some(lib) => lib,
                 None => teeny_runtime::compile_kernel(&ExecKernel(op), target, force, false)
                     .with_context(|| format!("compiling node {idx} ({})", op.name()))?,
             };
@@ -661,7 +670,9 @@ impl<'a> RuntimeModel<'a> {
         self.topo
             .iter()
             .map(|&i| {
-                let name = self.node_name(i).map_or_else(|| format!("#{i}"), str::to_string);
+                let name = self
+                    .node_name(i)
+                    .map_or_else(|| format!("#{i}"), str::to_string);
                 (name, self.nodes[i].output_shape.clone())
             })
             .collect()
@@ -710,9 +721,13 @@ impl<'a> RuntimeModel<'a> {
             let shape = match &node.op {
                 None => raw,
                 Some(op) => {
-                    let parent_shapes: Vec<&[usize]> =
-                        self.parents[idx].iter().map(|&p| shapes[p].as_slice()).collect();
-                    let shape = op.runtime_op.compute_concrete_output_shape(&parent_shapes, &raw);
+                    let parent_shapes: Vec<&[usize]> = self.parents[idx]
+                        .iter()
+                        .map(|&p| shapes[p].as_slice())
+                        .collect();
+                    let shape = op
+                        .runtime_op
+                        .compute_concrete_output_shape(&parent_shapes, &raw);
                     ensure!(
                         op.runtime_op.param_shapes(&parent_shapes, &shape) == op.param_shapes,
                         "node {idx}'s parameters change shape with the row count, so it \
@@ -902,7 +917,11 @@ impl<'a> RuntimeModel<'a> {
     /// buffers in host memory ([`teeny_runtime::host_slice`]): a loader can then fill
     /// it in place, from any thread, instead of handing values to
     /// [`Self::load_param_f32`].
-    pub fn param_host_slice(&mut self, node_idx: usize, param_idx: usize) -> Result<Option<&mut [f32]>> {
+    pub fn param_host_slice(
+        &mut self,
+        node_idx: usize,
+        param_idx: usize,
+    ) -> Result<Option<&mut [f32]>> {
         let op = self.nodes[node_idx]
             .op
             .as_mut()
@@ -993,33 +1012,34 @@ impl<'a> RuntimeModel<'a> {
     }
 
     /// Accumulates time per node name across every model in the process, for
-/// `TEENY_RUNTIME_PROFILE=<file>`: no per-launch output, so it measures what it
-/// times. Written to the file whenever a model is dropped, so the last write holds
-/// the whole run.
-fn profile_add(name: &str, elapsed: std::time::Duration) {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    static PROFILE: OnceLock<Mutex<HashMap<String, (u64, std::time::Duration)>>> = OnceLock::new();
-    let mut map = PROFILE
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if name == "\0dump" {
-        if let Some(path) = std::env::var_os("TEENY_RUNTIME_PROFILE") {
-            let mut rows: Vec<_> = map.iter().collect();
-            rows.sort_by(|a, b| b.1.1.cmp(&a.1.1));
-            let text: String = rows
-                .iter()
-                .map(|(k, (n, d))| format!("{:.3}\t{}\t{}\n", d.as_secs_f64() * 1e3, n, k))
-                .collect();
-            let _ = std::fs::write(path, text);
+    /// `TEENY_RUNTIME_PROFILE=<file>`: no per-launch output, so it measures what it
+    /// times. Written to the file whenever a model is dropped, so the last write holds
+    /// the whole run.
+    fn profile_add(name: &str, elapsed: std::time::Duration) {
+        use std::collections::HashMap;
+        use std::sync::{Mutex, OnceLock};
+        static PROFILE: OnceLock<Mutex<HashMap<String, (u64, std::time::Duration)>>> =
+            OnceLock::new();
+        let mut map = PROFILE
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if name == "\0dump" {
+            if let Some(path) = std::env::var_os("TEENY_RUNTIME_PROFILE") {
+                let mut rows: Vec<_> = map.iter().collect();
+                rows.sort_by_key(|r| std::cmp::Reverse(r.1.1));
+                let text: String = rows
+                    .iter()
+                    .map(|(k, (n, d))| format!("{:.3}\t{}\t{}\n", d.as_secs_f64() * 1e3, n, k))
+                    .collect();
+                let _ = std::fs::write(path, text);
+            }
+            return;
         }
-        return;
+        let e = map.entry(name.to_string()).or_default();
+        e.0 += 1;
+        e.1 += elapsed;
     }
-    let e = map.entry(name.to_string()).or_default();
-    e.0 += 1;
-    e.1 += elapsed;
-}
 
     /// [`Self::run_feeds`] with every input copied.
     pub fn run(

@@ -158,8 +158,9 @@ pub trait RuntimeOp: Send + Sync {
     /// A prebuilt kernel library to launch instead of compiling the op's kernel
     /// source: for kernels the kernel compiler cannot express, such as ones using a
     /// vendor's matrix instructions. The library exports one `*_entry_point`, with the
-    /// same calling convention as a compiled kernel's. `None` (the default) compiles.
-    fn native_library(&self) -> Option<std::path::PathBuf> {
+    /// same calling convention as a compiled kernel's, and is named by its path (a string,
+    /// since the crate is `no_std` without its `std` feature). `None` (the default) compiles.
+    fn native_library(&self) -> Option<alloc::string::String> {
         None
     }
 
