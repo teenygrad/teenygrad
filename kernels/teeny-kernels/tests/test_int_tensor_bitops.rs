@@ -154,7 +154,7 @@ mod execution {
     }
 
     /// Launches the `$kernel` kernel over the words `$x` (as f32) and returns its `$n_out`
-    /// outputs, one launch lane per output.
+    /// outputs, one launch lane per output, in programs of `BLOCK_SIZE` lanes.
     macro_rules! launch {
         ($kernel:ty, $x:expr, $n_out:expr) => {{
             let device = teeny_runtime::open()?;
@@ -167,7 +167,11 @@ mod execution {
             let target = teeny_runtime::default_target(&device)?;
             let path = teeny_runtime::compile_kernel(&kernel, &target, true, false)?;
             let program = teeny_runtime::load_program::<$kernel>(&path)?;
-            let cfg = teeny_runtime::launch_config(n_out, &program);
+            // One program per `BLOCK_SIZE` outputs. Not `launch_config`: on CUDA it sizes the
+            // grid by threads per block (128 here), which assumes each program covers at least
+            // that many elements, so with 64-lane blocks only half the outputs were written.
+            let programs = n_out.div_ceil(BLOCK_SIZE as usize);
+            let cfg = teeny_runtime::launch_config_with_grid(programs, &program);
             device.launch(
                 &program,
                 &cfg,
