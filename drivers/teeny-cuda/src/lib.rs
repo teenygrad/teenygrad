@@ -33,6 +33,8 @@ pub mod device;
 pub mod errors;
 /// Loaded-model execution.
 pub mod model;
+
+pub mod native;
 /// CUDA runtime abstraction (streams, memory, launches).
 pub mod runtime;
 

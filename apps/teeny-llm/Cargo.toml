@@ -48,7 +48,7 @@ inkling2 = [
 # feature; on its own it builds the kernels without any model.
 kernels = ["dep:teeny-core", "dep:teeny-kvcache", "dep:teeny-macros", "dep:teeny-triton"]
 # The backend models compile and run on. Pick one, with a model feature.
-cuda = ["teeny-test?/cuda", "teeny-kernels?/cuda"]
+cuda = ["teeny-test?/cuda", "teeny-kernels?/cuda", "dep:teeny-cuda"]
 riscv = ["teeny-test?/riscv", "teeny-kernels?/riscv"]
 qemu = ["riscv", "teeny-test?/qemu", "teeny-kernels?/qemu"]
 # x86-64 CPU, natively (teeny-x86): `--no-default-features --features inkling2,x86`.
@@ -58,6 +58,7 @@ xpu = ["teeny-test?/xpu", "teeny-kernels?/xpu", "dep:teeny-xpu"]
 
 [dependencies]
 teeny-xpu = { workspace = true, optional = true }
+teeny-cuda = { workspace = true, optional = true }
 futures = { workspace = true }
 # PNG encoding and decoding for the images API (pure Rust).
 serde_json = { workspace = true }

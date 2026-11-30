@@ -1353,6 +1353,23 @@ pub struct ExpertGemvNvfp4RuntimeOp<D: FloatBytes + Send + Sync + 'static> {
 const PROMPT_ROWS: usize = 8;
 
 impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for ExpertGemvNvfp4RuntimeOp<D> {
+    /// On CUDA, teeny-cuda's hand-written kernel (`native/expert_gemv_nvfp4.cu`): the
+    /// tiled kernel's arguments and grid, decoding four codes with three byte permutes
+    /// and multiplying them in one dp4a. `INKLING2_CUDA_NATIVE=0` keeps Triton's.
+    #[cfg(feature = "cuda")]
+    fn native_library(&self) -> Option<std::path::PathBuf> {
+        if !self.lists || std::env::var("INKLING2_CUDA_NATIVE").is_ok_and(|v| v == "0") {
+            return None;
+        }
+        match teeny_cuda::native::kernel("expert_gemv_nvfp4") {
+            Ok(path) => Some(path),
+            Err(e) => {
+                eprintln!("expert_gemv_nvfp4: {e:#}; using Triton's");
+                None
+            }
+        }
+    }
+
     fn alternate_kernel(&self) -> Option<(String, String)> {
         self.gemm.then(|| {
             (

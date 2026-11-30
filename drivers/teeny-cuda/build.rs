@@ -3,7 +3,47 @@ extern crate bindgen;
 use std::env;
 use std::path::PathBuf;
 
+/// Compiles each `native/*.cu` to PTX in `OUT_DIR`, for [`teeny_cuda::native`]: hand-
+/// written kernels an op may run in place of its Triton one. Each file's kernel is
+/// the `extern "C"` entry `<file stem>_native`, of 128 threads. Without nvcc the
+/// kernels are left out, with a warning, and the ops keep their Triton kernels.
+fn build_native_kernels(out: &std::path::Path) {
+    println!("cargo:rerun-if-changed=native");
+    let nvcc = env::var("NVCC").unwrap_or_else(|_| "/usr/local/cuda/bin/nvcc".to_string());
+    let Ok(entries) = std::fs::read_dir("native") else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let src = entry.path();
+        if src.extension().is_none_or(|e| e != "cu") {
+            continue;
+        }
+        println!("cargo:rerun-if-changed={}", src.display());
+        let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_string();
+        let raw = out.join(format!("{stem}.raw.ptx"));
+        // compute_80 PTX, which the driver compiles for the GPU at load; no fast math,
+        // so the arithmetic is what the source says.
+        let status = std::process::Command::new(&nvcc)
+            .args(["-ptx", "-arch=compute_80", "-O3", "-o"])
+            .arg(&raw)
+            .arg(&src)
+            .status();
+        match status {
+            Ok(s) if s.success() => {
+                let ptx = std::fs::read_to_string(&raw).expect("reading nvcc's PTX");
+                let meta = format!("// meta:name={stem}_native\n// meta:num_warps=4\n// meta:shared=0\n");
+                std::fs::write(out.join(format!("{stem}.ptx")), meta + &ptx).expect("writing the PTX");
+            }
+            other => println!(
+                "cargo:warning=native CUDA kernel {} not built ({other:?}); its op keeps the Triton kernel",
+                src.display()
+            ),
+        }
+    }
+}
+
 fn main() {
+    build_native_kernels(&PathBuf::from(env::var("OUT_DIR").unwrap()));
     let cuda_include_dir =
         env::var("CUDA_INCLUDE_DIR").unwrap_or_else(|_| "/usr/local/cuda/include".to_string());
     let cuda_lib_dir =
