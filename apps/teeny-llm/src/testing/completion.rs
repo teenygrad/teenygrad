@@ -18,11 +18,11 @@
 
 use futures::future::BoxFuture;
 
-use super::{
+use crate::chat::SamplingSupport;
+use crate::completion::{
     CompletionCapabilities, CompletionEvent, CompletionFinishReason, CompletionLogprob,
     CompletionModel, CompletionPrompt, CompletionRequest, CompletionStream,
 };
-use crate::chat::SamplingSupport;
 use crate::{ModelInfo, Result, Usage};
 
 /// A completion model without weights: it "continues" each prompt by repeating it, word by
@@ -58,7 +58,7 @@ impl CompletionModel for EchoCompletionModel {
             echo: true,
             max_best_of: 1,
             max_choices: 4,
-            max_logprobs: Some(super::MAX_LOGPROBS),
+            max_logprobs: Some(crate::completion::MAX_LOGPROBS),
             sampling: SamplingSupport::default(),
             stop_strings: true,
             token_prompts: true,
@@ -156,7 +156,7 @@ mod tests {
     use crate::chat::Sampling;
     use crate::completion::{collect, validate};
 
-    async fn run(request: CompletionRequest) -> super::super::Completion {
+    async fn run(request: CompletionRequest) -> crate::completion::Completion {
         let m = EchoCompletionModel;
         validate(EchoCompletionModel::MODEL_ID, &m.capabilities(), &request).unwrap();
         let n = request.prompts.len() * request.n as usize;

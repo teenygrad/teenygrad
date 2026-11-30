@@ -21,15 +21,12 @@
 //! answers a [`CompletionRequest`] with a [`CompletionStream`] of [`CompletionEvent`]s.
 //! [`validate`] checks each request first, refusing what the model cannot do (`echo`,
 //! `suffix`, `best_of`, log probabilities) by parameter. [`collect`] puts a stream together
-//! into a [`Completion`]. [`EchoCompletionModel`] is the reference implementation.
+//! into a [`Completion`]. [`EchoCompletionModel`](crate::testing::EchoCompletionModel) is the
+//! reference implementation.
 //!
 //! Chat models do not serve completions through their chat template: continuing raw text
 //! is a different contract, and wrapping a prompt in a template a client did not ask for
 //! would answer something else. Completions come only from models that declare this trait.
-
-mod echo;
-
-pub use echo::EchoCompletionModel;
 
 use std::pin::Pin;
 

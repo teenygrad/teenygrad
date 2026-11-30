@@ -516,7 +516,8 @@ impl Engine for ModelEngine {
 #[cfg(all(test, feature = "llm"))]
 mod tests {
     use super::*;
-    use teeny_llm::chat::{EchoChatModel, Message, collect};
+    use teeny_llm::chat::{Message, collect};
+    use teeny_llm::testing::EchoChatModel;
 
     fn echo() -> LoadedModel {
         LoadedModel::from_chat(Arc::new(EchoChatModel))
@@ -570,7 +571,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_model_engine_serves_embeddings_from_an_embedding_model() {
-        use teeny_llm::embedding::{EchoEmbeddingModel, EmbeddingInput};
+        use teeny_llm::embedding::EmbeddingInput;
+        use teeny_llm::testing::EchoEmbeddingModel;
         let e = ModelEngine::new([
             echo(),
             LoadedModel::from_embedding(Arc::new(EchoEmbeddingModel)),

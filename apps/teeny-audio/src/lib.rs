@@ -18,7 +18,7 @@
 //!
 //! One module per API, each with its request and response types, the capabilities a model
 //! declares, `validate` (refusing what a model cannot do, by parameter), the trait models
-//! implement, and an echo model as its reference implementation:
+//! implement, with an echo model in [`testing`] as its reference implementation:
 //!
 //! - [`transcription`]: speech to text ([`transcription::TranscriptionModel`]), and
 //!   translation into English;
@@ -34,6 +34,7 @@
 pub mod codec;
 mod error;
 pub mod speech;
+pub mod testing;
 pub mod transcription;
 
 pub use codec::{AudioContainer, AudioEncoding, Pcm};

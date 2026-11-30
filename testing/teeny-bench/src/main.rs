@@ -22,7 +22,7 @@ use std::time::Instant;
 use anyhow::Context;
 use clap::{Parser, ValueEnum};
 use teeny_bench::{ApiTarget, LocalTarget, Target, Test, Workload};
-use teeny_llm::chat::EchoChatModel;
+use teeny_llm::testing::EchoChatModel;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum Output {

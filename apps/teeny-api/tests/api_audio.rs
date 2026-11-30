@@ -25,8 +25,7 @@ use common::{BARE, post, spawn_server as spawn_with};
 use serde_json::{Value, json};
 use teeny_api::ServedModel;
 use teeny_audio::codec::{Pcm, encode_wav};
-use teeny_audio::speech::EchoSpeechModel;
-use teeny_audio::transcription::EchoTranscriptionModel;
+use teeny_audio::testing::{EchoSpeechModel, EchoTranscriptionModel};
 
 const TRANSCRIBE: &str = EchoTranscriptionModel::MODEL_ID;
 

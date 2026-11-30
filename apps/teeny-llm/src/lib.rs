@@ -44,6 +44,7 @@ mod types;
 pub mod kernels;
 pub mod models;
 pub mod moderation;
+pub mod testing;
 pub mod timings;
 
 pub use embedding::Embeddings;

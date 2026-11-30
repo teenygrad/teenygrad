@@ -14,7 +14,8 @@
  * limitations under the License.
  */
 
-//! [`EchoImageModel`], the reference [`ImageModel`].
+//! An image model without weights, for testing and for trying the API: [`EchoImageModel`],
+//! the reference [`ImageModel`]. `teeny-api --echo` serves it (with its `image` feature).
 
 use futures::future::BoxFuture;
 

@@ -24,11 +24,10 @@ use std::sync::Arc;
 use common::{post, spawn_server as spawn_with, sse_payloads};
 use serde_json::{Value, json};
 use teeny_api::ServedModel;
-use teeny_llm::chat::EchoChatModel;
-use teeny_llm::completion::EchoCompletionModel;
-use teeny_llm::embedding::EchoEmbeddingModel;
 use teeny_llm::models::LoadedModel;
-use teeny_llm::moderation::EchoModerationModel;
+use teeny_llm::testing::{
+    EchoChatModel, EchoCompletionModel, EchoEmbeddingModel, EchoModerationModel,
+};
 
 const ECHO: &str = EchoChatModel::MODEL_ID;
 

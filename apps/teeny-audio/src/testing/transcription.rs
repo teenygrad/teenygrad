@@ -18,12 +18,12 @@
 
 use futures::future::BoxFuture;
 
-use super::{
+use crate::codec::Pcm;
+use crate::transcription::{
     Segment, Timestamps, Transcription, TranscriptionCapabilities, TranscriptionEvent,
     TranscriptionModel, TranscriptionRequest, TranscriptionStream, TranscriptionTask,
     TranscriptionUsage, Word,
 };
-use crate::codec::Pcm;
 use crate::{ModelInfo, Result};
 
 /// A transcription model without weights: it hears no words, and "transcribes" a

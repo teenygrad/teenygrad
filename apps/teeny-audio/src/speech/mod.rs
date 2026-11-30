@@ -20,11 +20,7 @@
 //! the input as mono samples at its own rate ([`SpeechStream`]). Encoding them into the
 //! requested format is shared ([`encode_stream`], over [`crate::codec`]), so no model
 //! repeats it; [`validate`] refuses what the model cannot do first.
-//! [`EchoSpeechModel`] is the reference implementation.
-
-mod echo;
-
-pub use echo::EchoSpeechModel;
+//! [`EchoSpeechModel`](crate::testing::EchoSpeechModel) is the reference implementation.
 
 use std::pin::Pin;
 

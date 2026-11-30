@@ -18,7 +18,7 @@
 
 use futures::future::BoxFuture;
 
-use super::{
+use crate::moderation::{
     CategoryScore, Modality, Moderation, ModerationCapabilities, ModerationCategory,
     ModerationModel, ModerationPart, ModerationRequest, ModerationResult,
 };

@@ -21,13 +21,13 @@
 //! [`ChatStream`] of [`ChatEvent`]s. [`validate`] checks each request against the model's
 //! capabilities first, so what a model cannot do is refused with an error naming the
 //! parameter rather than ignored. [`collect`] puts a stream together into a
-//! [`ChatCompletion`]. [`EchoChatModel`] is the reference implementation.
+//! [`ChatCompletion`]. [`EchoChatModel`](crate::testing::EchoChatModel) is the reference
+//! implementation.
 //!
 //! These types carry no wire format: frontends map their own (the server's OpenAI JSON)
 //! onto them.
 
 mod capabilities;
-mod echo;
 mod model;
 mod request;
 mod response;
@@ -36,7 +36,6 @@ pub use capabilities::{
     Capabilities, InputModalities, MAX_STOP_STRINGS, MAX_TOP_LOGPROBS, SamplingSupport,
     StructuredOutput, ToolSupport, validate,
 };
-pub use echo::EchoChatModel;
 pub use model::ChatModel;
 pub use request::{
     AllowedMode, AssistantMessage, AudioFormat, AudioOutput, AudioReply, ChatRequest, ContentPart,

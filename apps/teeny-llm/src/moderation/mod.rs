@@ -19,11 +19,7 @@
 //! A model implements [`ModerationModel`]: it declares its [`ModerationCapabilities`]
 //! (the [`ModerationCategory`]s it scores, and the input it reads) and classifies each
 //! input of a [`ModerationRequest`]; [`validate`] refuses what it cannot do first.
-//! [`EchoModerationModel`] is the reference implementation.
-
-mod echo;
-
-pub use echo::EchoModerationModel;
+//! [`EchoModerationModel`](crate::testing::EchoModerationModel) is the reference implementation.
 
 use futures::future::BoxFuture;
 

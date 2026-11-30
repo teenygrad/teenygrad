@@ -145,8 +145,8 @@ async fn test_events_carry_what_the_server_publishes_to_every_subscriber() {
 #[cfg(feature = "llm")]
 #[tokio::test]
 async fn test_events_report_each_generations_timings() {
-    use teeny_llm::chat::EchoChatModel;
     use teeny_llm::models::LoadedModel;
+    use teeny_llm::testing::EchoChatModel;
 
     let echo = ServedModel::from(LoadedModel::from_chat(Arc::new(EchoChatModel)));
     let (base, _events) = spawn_with_events(vec![echo]).await;

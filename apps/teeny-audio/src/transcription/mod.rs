@@ -22,11 +22,8 @@
 //! The recording is decoded, mixed to mono and resampled to the model's rate by the
 //! server (with [`crate::codec`]), so no model repeats that; [`validate`] refuses what the
 //! model cannot do first. Translation is the same call with English output.
-//! [`EchoTranscriptionModel`] is the reference implementation.
-
-mod echo;
-
-pub use echo::EchoTranscriptionModel;
+//! [`EchoTranscriptionModel`](crate::testing::EchoTranscriptionModel) is the reference
+//! implementation.
 
 use std::pin::Pin;
 

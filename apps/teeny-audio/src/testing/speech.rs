@@ -18,7 +18,7 @@
 
 use futures::future::BoxFuture;
 
-use super::{
+use crate::speech::{
     SpeechCapabilities, SpeechEvent, SpeechModel, SpeechRequest, SpeechStream, SpeechUsage,
 };
 use crate::{ModelInfo, Result};
@@ -51,7 +51,7 @@ impl SpeechModel for EchoSpeechModel {
     fn capabilities(&self) -> SpeechCapabilities {
         SpeechCapabilities {
             voices: Self::VOICES.iter().map(|v| (*v).to_owned()).collect(),
-            speed: super::SPEED_RANGE,
+            speed: crate::speech::SPEED_RANGE,
             instructions: true,
             streaming: true,
             max_input_chars: 4096,

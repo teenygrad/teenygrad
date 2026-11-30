@@ -18,7 +18,7 @@
 
 use futures::future::BoxFuture;
 
-use super::{
+use crate::embedding::{
     EmbeddingCapabilities, EmbeddingInput, EmbeddingModel, EmbeddingRequest, Embeddings, Pooling,
     truncate_normalized,
 };

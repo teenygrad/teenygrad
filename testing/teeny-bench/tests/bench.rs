@@ -19,8 +19,8 @@
 use std::sync::Arc;
 
 use teeny_bench::{ApiTarget, LocalTarget, Test, Workload};
-use teeny_llm::chat::EchoChatModel;
 use teeny_llm::models::LoadedModel;
+use teeny_llm::testing::EchoChatModel;
 
 fn workload() -> Workload {
     Workload {

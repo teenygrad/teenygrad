@@ -19,10 +19,10 @@
 use futures::future::BoxFuture;
 use serde_json::json;
 
-use super::capabilities::{Capabilities, ToolSupport};
-use super::model::ChatModel;
-use super::request::{AllowedMode, ChatRequest, ContentPart, Message, ToolCallKind, ToolChoice};
-use super::response::{ChatEvent, ChatFinishReason, ChatStream, ChatUsage, Delta, ToolCallDelta};
+use crate::chat::{
+    AllowedMode, Capabilities, ChatEvent, ChatFinishReason, ChatModel, ChatRequest, ChatStream,
+    ChatUsage, ContentPart, Delta, Message, ToolCallDelta, ToolCallKind, ToolChoice, ToolSupport,
+};
 use crate::{Error, ModelInfo, Result};
 
 /// A chat model that answers with the conversation's last user message, word by word.
@@ -134,8 +134,8 @@ impl ChatModel for EchoChatModel {
                     let kind = request.tools.iter().find(|t| t.name == name).map_or(
                         ToolCallKind::Function,
                         |t| match t.kind {
-                            super::request::ToolKind::Function { .. } => ToolCallKind::Function,
-                            super::request::ToolKind::Custom { .. } => ToolCallKind::Custom,
+                            crate::chat::ToolKind::Function { .. } => ToolCallKind::Function,
+                            crate::chat::ToolKind::Custom { .. } => ToolCallKind::Custom,
                         },
                     );
                     let input = match kind {
@@ -228,7 +228,7 @@ impl ChatModel for EchoChatModel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chat::request::{Sampling, Tool, ToolKind};
+    use crate::chat::{Sampling, Tool, ToolKind};
 
     fn model() -> Box<dyn ChatModel> {
         Box::new(EchoChatModel)

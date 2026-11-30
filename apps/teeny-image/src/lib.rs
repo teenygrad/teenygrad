@@ -21,17 +21,17 @@
 //! [`Rgba`] pixels ([`ImageStream`]), from the decoded [`ImageInputs`] of an edit or a
 //! variation. Decoding uploads and encoding results ([`decode`], [`encode`],
 //! [`encode_stream`]) are shared, so no model repeats them; [`validate`] refuses what the
-//! model cannot do first. [`EchoImageModel`] is the reference implementation.
+//! model cannot do first. [`EchoImageModel`](testing::EchoImageModel) is the reference
+//! implementation.
 //!
 //! PNG is decoded and encoded so far; JPEG and WebP are refused by name. Nothing here knows
 //! about HTTP: [`teeny-api`] serves the API with its `image` feature.
 //!
 //! [`teeny-api`]: https://docs.teenygrad.org/api/teenygrad/teeny_api/
 
-mod echo;
 mod error;
+pub mod testing;
 
-pub use echo::EchoImageModel;
 pub use error::{Error, Result};
 
 use std::pin::Pin;

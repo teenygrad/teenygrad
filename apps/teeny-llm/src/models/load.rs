@@ -265,7 +265,7 @@ impl Model {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chat::EchoChatModel;
+    use crate::testing::EchoChatModel;
 
     #[test]
     fn test_loaded_model_from_chat_takes_its_info() {

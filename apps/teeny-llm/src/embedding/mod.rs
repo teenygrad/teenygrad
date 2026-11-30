@@ -21,12 +21,8 @@
 //! [`EmbeddingCapabilities`] and answers an [`EmbeddingRequest`] with [`Embeddings`], one
 //! vector per input. [`validate`] checks each request against the capabilities first, so
 //! what a model cannot do (token-id input, reduced dimensions, a batch too large) is
-//! refused with an error naming the parameter. [`EchoEmbeddingModel`] is the reference
-//! implementation.
-
-mod echo;
-
-pub use echo::EchoEmbeddingModel;
+//! refused with an error naming the parameter.
+//! [`EchoEmbeddingModel`](crate::testing::EchoEmbeddingModel) is the reference implementation.
 
 use futures::future::BoxFuture;
 

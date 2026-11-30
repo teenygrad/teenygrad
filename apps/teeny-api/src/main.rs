@@ -25,16 +25,13 @@ use clap::Parser;
 use teeny_api::ServerEvent;
 use teeny_api::{Engine, Events, ModelEngine, ServedModel};
 #[cfg(feature = "audio")]
-use teeny_audio::{speech::EchoSpeechModel, transcription::EchoTranscriptionModel};
+use teeny_audio::testing::{EchoSpeechModel, EchoTranscriptionModel};
 #[cfg(feature = "image")]
-use teeny_image::EchoImageModel;
+use teeny_image::testing::EchoImageModel;
 #[cfg(feature = "llm")]
 use teeny_llm::{
-    chat::EchoChatModel,
-    completion::EchoCompletionModel,
-    embedding::EchoEmbeddingModel,
     models::{LoadOptions, LoadedModel, Model},
-    moderation::EchoModerationModel,
+    testing::{EchoChatModel, EchoCompletionModel, EchoEmbeddingModel, EchoModerationModel},
 };
 use tower_http::cors::{AllowHeaders, AllowMethods, AllowOrigin, CorsLayer};
 use tracing_subscriber::EnvFilter;
