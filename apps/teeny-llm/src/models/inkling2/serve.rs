@@ -373,9 +373,10 @@ impl<'d> Worker<'d> {
         }
         let drafter = load_drafter(device, dir).map_err(|e| weights("loading the draft model", e))?;
         let fingerprint = format!(
-            "{} capacity {capacity} kv8 {} ring {} mtp {:?} vocab {:?} {:?}",
+            "{} capacity {capacity} kv8 {} kv16 {} ring {} mtp {:?} vocab {:?} {:?}",
             dir.display(),
             super::engine::kv8(capacity),
+            super::engine::kv16(capacity),
             std::env::var("INKLING2_NO_RING").unwrap_or_default(),
             std::env::var("INKLING2_MTP").unwrap_or_default(),
             std::env::var("INKLING2_MTP_VOCAB").unwrap_or_default(),
@@ -413,6 +414,12 @@ impl<'d> Worker<'d> {
         };
         let user_id = self.chat.token_id("<|message_user|>");
         if self.saved.as_deref() == Some(tokens) || tokens.is_empty() || user_id.is_none_or(|u| tokens.contains(&u)) {
+            return;
+        }
+        // A shorter prompt that does not extend the saved one does not replace it: a
+        // client's side requests (OpenCode titles each session with a small prompt of
+        // its own) would otherwise evict its long system prompt every time.
+        if self.saved.as_deref().is_some_and(|s| s.len() > tokens.len() && !tokens.starts_with(s)) {
             return;
         }
         let tokens = tokens.to_vec();
@@ -505,12 +512,49 @@ impl<'d> Worker<'d> {
         if !extends(&self.engine.tokens) {
             let back = self.engine.marked().is_some_and(|m| extends(m));
             if !back || self.engine.rewind_to_mark().is_err() {
-                self.engine.reset();
+                // The saved prompt, when this one extends it but another request has
+                // been read since: loading it is a fraction of a second, reading it
+                // again minutes for a coding agent's system prompt and tools.
+                let disk = prefix_file()
+                    .filter(|p| p.exists() && self.saved.as_deref().is_some_and(|s| extends(s)));
+                let loaded = disk.is_some_and(|path| {
+                    let t = std::time::Instant::now();
+                    match self.load_prefix(&path) {
+                        Ok(n) => {
+                            eprintln!("took up the saved {n}-token prompt again in {:.1} s", t.elapsed().as_secs_f64());
+                            true
+                        }
+                        Err(e) => {
+                            eprintln!("could not take up the saved prompt: {e:#}");
+                            false
+                        }
+                    }
+                });
+                if !loaded {
+                    self.engine.reset();
+                }
             }
         }
         let cached = self.engine.len();
         if let Some((d, _)) = self.drafter.as_mut() {
             d.truncate(cached);
+        }
+        // INKLING2_PROMPT_LOG: how much of each prompt was already read, and where it
+        // parted from the marked one, to see why a client's prompt is not reused.
+        if std::env::var_os("INKLING2_PROMPT_LOG").is_some() {
+            let marked = self.engine.marked().unwrap_or(&[]);
+            let same = marked.iter().zip(&prompt).take_while(|(a, b)| a == b).count();
+            let around = |ids: &[u32]| {
+                let at = same.min(ids.len());
+                self.chat.decode(&ids[at.saturating_sub(8)..(at + 24).min(ids.len())]).unwrap_or_default()
+            };
+            eprintln!(
+                "prompt: {} tokens, {cached} cached; mark of {} shares {same}\n  mark:   {:?}\n  prompt: {:?}",
+                prompt.len(),
+                marked.len(),
+                around(marked),
+                around(&prompt)
+            );
         }
 
         // Where to mark the prompt for the next request. A tool round's next request

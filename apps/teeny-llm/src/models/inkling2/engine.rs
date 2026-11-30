@@ -43,10 +43,13 @@ use teeny_test::model::{Feed, RuntimeModel, runtime};
 
 use super::config::Inkling2TextConfig;
 use super::kernels::attention::PastLen;
+use super::kernels::kv_pack16::{KvPack16Op, kv_pack16_words};
 use super::kernels::kv_quant::{KvQuantOp, kv_quant_words};
 use super::naming::RecordNamed;
 use teeny_core::graph::CustomData;
-use super::model::{LayerInputs, build_embed, build_head_parts, build_layer, build_message_block};
+use super::model::{
+    LayerInputs, build_embed, build_head_parts, build_layer, build_message_block, build_norm,
+};
 use super::runner::{State, argmax, cache_slots, checkpoint_name, plan, slot_layer};
 use super::session::{Action, actions, message_states};
 use super::weights::Checkpoint;
@@ -133,6 +136,8 @@ struct Pending<'d> {
     outs: Vec<usize>,
     slots: Vec<(String, usize, usize)>,
     layer: usize,
+    /// The device the graph was compiled for, which its weights are copied to.
+    on: usize,
 }
 
 /// Loader threads reading parameters while the main thread compiles. The reads are
@@ -213,6 +218,7 @@ impl<'d> Pending<'d> {
                 outs,
                 slots,
                 layer,
+                on: 0,
             },
             job,
         ))
@@ -392,6 +398,15 @@ pub struct Engine<'d> {
     /// The last resident step's tap states for the draft model, `[T, 4, hidden]`,
     /// when [`mtp_enabled`]: what [`super::mtp::Drafter::append`] takes.
     pub last_taps: Vec<f32>,
+    /// Which device each graph runs on.
+    place: Placement,
+    /// The embedding table, `[vocab, hidden]`, when [`host_embed`]: the embedding
+    /// graph is then only its norm, fed the gathered rows.
+    embed_table: Option<Vec<f32>>,
+    /// The second device, when the model is split over two: the engine opens it,
+    /// while the caller's device is the first. Declared last so that it is dropped
+    /// after every buffer and program allocated on it.
+    second: Option<runtime::Device<'d>>,
 }
 
 /// `INKLING2_DUMP_TAPS=<file>`: append, for every token stepped, its id and the four
@@ -436,7 +451,24 @@ pub fn kv8(capacity: usize) -> bool {
     match std::env::var("INKLING2_KV8").as_deref() {
         Ok("1") => true,
         Ok("0") => false,
-        _ => capacity > 131_072,
+        // Only teeny-xpu has the SYCL kernels int8 rows need.
+        _ => cfg!(all(feature = "xpu", not(feature = "x86"))) && capacity > 131_072,
+    }
+}
+
+/// Whether the full-attention layers' caches hold bf16 pairs
+/// ([`kv_pack16`](super::kernels::kv_pack16)) rather than f32: half the memory, read by
+/// the Triton attention kernel, so it serves backends without [`kv8`]'s SYCL kernel.
+/// `INKLING2_KV16=1` or `0` decides; otherwise it is on above 32K tokens where int8
+/// rows are not, which on two consumer GPUs is where f32 caches stop fitting.
+pub fn kv16(capacity: usize) -> bool {
+    if kv8(capacity) {
+        return false;
+    }
+    match std::env::var("INKLING2_KV16").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => !cfg!(all(feature = "xpu", not(feature = "x86"))) && capacity > 32_768,
     }
 }
 
@@ -446,6 +478,10 @@ pub fn cache_row_words(cfg: &Inkling2TextConfig, layer: usize, capacity: usize) 
     let (kvh, hd) = (cfg.num_key_value_heads, cfg.head_dim);
     if kv8(capacity) && !cfg.is_sliding(layer) {
         kv_quant_words(kvh, hd)
+    } else if kv16(capacity) {
+        // The sliding-window rings too: small, but with their copies at the mark they
+        // are a third of a gigabyte on the first of two cards.
+        kv_pack16_words(kvh, hd)
     } else {
         kvh * hd
     }
@@ -461,11 +497,14 @@ fn cache_words(cfg: &Inkling2TextConfig, capacity: usize) -> Vec<usize> {
         .collect()
 }
 
-/// The most block states a token carries in [`Resident`]: far above Inkling-2-Mini's.
-const MAX_BLOCKS: usize = 64;
+/// The most block states a token carries in [`Resident`]: above Inkling-2-Mini's, which
+/// [`Engine::load`] checks. Each device keeps four buffers of this many blocks of
+/// [`MAX_TOKENS`] rows, so it is no larger than it needs to be.
+const MAX_BLOCKS: usize = 16;
 
-/// Rows a convolution window can slide before it is moved back to the start.
-const CONV_SLACK: usize = 4 * MAX_TOKENS;
+/// Rows a convolution window can slide before it is moved back to the start: two full
+/// steps, so a step that is cut back (`Engine::truncate`) still finds its rows.
+const CONV_SLACK: usize = 2 * MAX_TOKENS;
 
 /// The sequence state kept in device memory, so a step's 48 layer executions hand it
 /// on without the host reading or writing it: each layer reads the previous one's
@@ -490,14 +529,13 @@ struct Resident<'d> {
     /// Each window's length and row width, in words.
     keep: [usize; 4],
     width: [usize; 4],
-    /// This step's block states, block `s` at `s * t * hidden`: for one token, already
-    /// the `[n, hidden]` layout the graphs read.
-    blocks: runtime::Buffer<'d, f32>,
     n_blocks: usize,
-    /// Interleaved block stacks, built when a step has more than one token.
-    stack: runtime::Buffer<'d, f32>,
-    stack2: runtime::Buffer<'d, f32>,
-    saved_x: runtime::Buffer<'d, f32>,
+    /// The buffers every layer reads, one set per device the model is split over:
+    /// a GeForce card cannot read another's memory, so a step that moves to the next
+    /// device copies its hidden state and block states over ([`Self::cross`]).
+    sh: Vec<Shared<'d>>,
+    /// The device whose [`Shared`] buffers the step is using now.
+    cur: usize,
     /// A copy of every convolution window at a marked point of the sequence (see
     /// [`Engine::mark`]), with the tokens up to it.
     mark: Vec<[runtime::Buffer<'d, f32>; 4]>,
@@ -507,9 +545,112 @@ struct Resident<'d> {
     mark_kv: Vec<Option<[runtime::Buffer<'d, f32>; 2]>>,
     /// Whether each slot is a ring (fewer rows than the capacity).
     ring: Vec<bool>,
+}
+
+/// The per-step buffers of [`Resident`] that layers on one device read.
+struct Shared<'d> {
+    /// This step's block states, block `s` at `s * t * hidden`: for one token, already
+    /// the `[n, hidden]` layout the graphs read.
+    blocks: runtime::Buffer<'d, f32>,
+    /// Interleaved block stacks, built when a step has more than one token.
+    stack: runtime::Buffer<'d, f32>,
+    stack2: runtime::Buffer<'d, f32>,
+    saved_x: runtime::Buffer<'d, f32>,
+    /// Where the hidden state lands when a step moves onto this device.
+    landing: runtime::Buffer<'d, f32>,
     /// Zeros enough for any feed, and ones for `msg_scale`.
     zeros: runtime::Buffer<'d, f32>,
     ones: runtime::Buffer<'d, f32>,
+}
+
+/// Which device each graph of a model split over devices runs on.
+///
+/// The core's layers must share one device: its later passes read the messages and
+/// the saved entry state where the first pass left them.
+#[derive(Clone, Debug)]
+struct Placement {
+    layer: Vec<usize>,
+    core: usize,
+    head: usize,
+}
+
+impl Placement {
+    /// `INKLING2_SPLIT` names the layers on the second device: a list of layers and
+    /// ranges (`0,18-23`), or one number `<layer>` for that layer onwards; `none` keeps
+    /// everything on the first. The head goes with the last layer, the core's message
+    /// block with the core.
+    ///
+    /// With two devices and no setting, the layers after the core go on the second: the
+    /// core's three passes run on the first (faster) device, and on cards of 16 and
+    /// 8 GB, with the embedding table on the host ([`host_embed`]), each keeps about a
+    /// gigabyte to spare beside a 128K-token cache.
+    fn new(cfg: &Inkling2TextConfig, devices: usize) -> anyhow::Result<Self> {
+        let n = cfg.num_hidden_layers;
+        let core = cfg.loop_config.core_start..cfg.loop_config.core_end;
+        let second: Vec<usize> = match std::env::var("INKLING2_SPLIT").ok().as_deref() {
+            Some("0") | Some("none") | Some("") => Vec::new(),
+            Some(v) if !v.contains([',', '-']) => {
+                let from = v
+                    .parse::<usize>()
+                    .map_err(|_| anyhow::anyhow!("INKLING2_SPLIT={v:?} is not a layer number"))?;
+                (from..n).collect()
+            }
+            Some(v) => parse_layers(v)?,
+            None if devices >= 2 => (core.end..n).collect(),
+            None => Vec::new(),
+        };
+        anyhow::ensure!(
+            second.iter().all(|&l| l < n),
+            "INKLING2_SPLIT: the model has {n} layers, 0..{n}"
+        );
+        anyhow::ensure!(
+            second.is_empty() || devices >= 2,
+            "INKLING2_SPLIT puts layers on a second device, and {devices} is listed"
+        );
+        let layer: Vec<usize> = (0..n).map(|l| usize::from(second.contains(&l))).collect();
+        anyhow::ensure!(
+            core.clone().all(|l| layer[l] == layer[core.start]),
+            "INKLING2_SPLIT would cut the core ({core:?}), whose layers share a device"
+        );
+        Ok(Self {
+            core: layer[core.start],
+            head: layer[n - 1],
+            layer,
+        })
+    }
+
+    fn devices(&self) -> usize {
+        1 + usize::from(self.layer.contains(&1))
+    }
+}
+
+/// Layers and ranges, `0,18-23`.
+fn parse_layers(v: &str) -> anyhow::Result<Vec<usize>> {
+    let num = |s: &str| {
+        s.trim()
+            .parse::<usize>()
+            .map_err(|_| anyhow::anyhow!("INKLING2_SPLIT={v:?}: {s:?} is not a layer number"))
+    };
+    let mut out = Vec::new();
+    for part in v.split(',').filter(|p| !p.trim().is_empty()) {
+        match part.split_once('-') {
+            Some((a, b)) => out.extend(num(a)?..=num(b)?),
+            None => out.push(num(part)?),
+        }
+    }
+    Ok(out)
+}
+
+/// Whether token embeddings are gathered on the host from a copy of the table rather
+/// than by a kernel on the device: `INKLING2_HOST_EMBED=1` or `0`, else on for CUDA.
+/// A token reads one 9 KB row of a table that takes 0.9 GB of device memory even as
+/// bf16, memory a 128K-token cache needs more on two consumer GPUs.
+pub fn host_embed() -> bool {
+    match std::env::var("INKLING2_HOST_EMBED").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => cfg!(feature = "cuda"),
+    }
 }
 
 /// `words` as little-endian bytes.
@@ -535,49 +676,72 @@ fn copy(dst: *mut f32, src: *const f32, words: usize) -> anyhow::Result<()> {
 }
 
 impl<'d> Resident<'d> {
-    fn new(device: &runtime::Device<'d>, cfg: &Inkling2TextConfig, capacity: usize) -> anyhow::Result<Self> {
+    fn new(
+        devices: &[&runtime::Device<'d>],
+        place: &Placement,
+        cfg: &Inkling2TextConfig,
+        capacity: usize,
+    ) -> anyhow::Result<Self> {
         use teeny_core::device::Device as _;
         let host = State::with_words(cfg, &cache_words(cfg, capacity));
         let hid = cfg.hidden_size;
-        let alloc = |words: usize| -> anyhow::Result<runtime::Buffer<'d, f32>> {
-            let mut b = device.buffer::<f32>(words.max(1))?;
+        // Allocations go to the current device, so each one names its own.
+        let alloc = |d: usize, words: usize| -> anyhow::Result<runtime::Buffer<'d, f32>> {
+            runtime::make_current(devices[d])?;
+            let mut b = devices[d].buffer::<f32>(words.max(1))?;
             runtime::zero_fill(&mut b, &vec![0.0; words.max(1)])?;
             Ok(b)
         };
         let big = MAX_BLOCKS * MAX_TOKENS * hid;
-        let mut ones = alloc(MAX_TOKENS * hid)?;
-        {
-            use teeny_core::device::buffer::Buffer as _;
-            ones.to_device(&vec![1.0f32; MAX_TOKENS * hid])?;
-        }
+        let sh = (0..devices.len())
+            .map(|d| -> anyhow::Result<Shared<'d>> {
+                let mut ones = alloc(d, MAX_TOKENS * hid)?;
+                {
+                    use teeny_core::device::buffer::Buffer as _;
+                    ones.to_device(&vec![1.0f32; MAX_TOKENS * hid])?;
+                }
+                Ok(Shared {
+                    blocks: alloc(d, big)?,
+                    stack: alloc(d, big)?,
+                    stack2: alloc(d, big)?,
+                    saved_x: alloc(d, MAX_TOKENS * hid)?,
+                    landing: alloc(d, MAX_TOKENS * hid)?,
+                    zeros: alloc(d, big)?,
+                    ones,
+                })
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let slot_dev: Vec<usize> = (0..host.k.len()).map(|slot| place.layer[slot_layer(cfg, slot)]).collect();
         let kv = cfg.num_key_value_heads * cfg.head_dim;
         let width = [kv, kv, hid, hid];
         let keep = [0, 1, 2, 3].map(|w| host.conv.first().map_or(0, |c| c[w].len()));
         let mut conv = Vec::new();
         let mut mark = Vec::new();
-        for _ in &host.conv {
-            let m: Vec<_> = (0..4).map(|w| alloc(keep[w])).collect::<anyhow::Result<_>>()?;
+        for slot in 0..host.conv.len() {
+            let d = slot_dev[slot];
+            let m: Vec<_> = (0..4).map(|w| alloc(d, keep[w])).collect::<anyhow::Result<_>>()?;
             mark.push(m.try_into().map_err(|_| anyhow::anyhow!("four windows"))?);
             let mut w = Vec::new();
             for which in 0..4 {
-                w.push(alloc(keep[which] + CONV_SLACK * width[which])?);
+                w.push(alloc(d, keep[which] + CONV_SLACK * width[which])?);
             }
             conv.push(w.try_into().map_err(|_| anyhow::anyhow!("four windows"))?);
         }
-        Ok(Self {
-            k: host.k.iter().map(|c| alloc(c.len())).collect::<anyhow::Result<_>>()?,
-            v: host.v.iter().map(|c| alloc(c.len())).collect::<anyhow::Result<_>>()?,
+        let per_slot = |bufs: &[Vec<f32>]| -> anyhow::Result<Vec<runtime::Buffer<'d, f32>>> {
+            bufs.iter().enumerate().map(|(slot, c)| alloc(slot_dev[slot], c.len())).collect()
+        };
+        let out = Self {
+            k: per_slot(&host.k)?,
+            v: per_slot(&host.v)?,
             pos: vec![[0; 4]; host.conv.len()],
             undo_pos: vec![[0; 4]; host.conv.len()],
             undo_start: None,
             conv,
             keep,
             width,
-            blocks: alloc(big)?,
             n_blocks: 0,
-            stack: alloc(big)?,
-            stack2: alloc(big)?,
-            saved_x: alloc(MAX_TOKENS * hid)?,
+            sh,
+            cur: 0,
             mark,
             mark_tokens: None,
             mark_kv: host
@@ -586,7 +750,7 @@ impl<'d> Resident<'d> {
                 .enumerate()
                 .map(|(slot, c)| -> anyhow::Result<_> {
                     Ok(if cache_rows(cfg, slot_layer(cfg, slot), capacity) < capacity {
-                        Some([alloc(c.len())?, alloc(c.len())?])
+                        Some([alloc(slot_dev[slot], c.len())?, alloc(slot_dev[slot], c.len())?])
                     } else {
                         None
                     })
@@ -595,9 +759,43 @@ impl<'d> Resident<'d> {
             ring: (0..host.k.len())
                 .map(|slot| cache_rows(cfg, slot_layer(cfg, slot), capacity) < capacity)
                 .collect(),
-            zeros: alloc(big)?,
-            ones,
-        })
+        };
+        runtime::make_current(devices[0])?;
+        Ok(out)
+    }
+
+    /// The current device's shared buffers.
+    fn s(&self) -> &Shared<'d> {
+        &self.sh[self.cur]
+    }
+
+    /// Moves the step onto device `to`, if it is not there: makes it current and
+    /// copies the hidden state `x` (`words` of it) and the `t`-token block states
+    /// over. Returns where `x` is now.
+    fn cross(
+        &mut self,
+        devices: &[&runtime::Device<'d>],
+        to: usize,
+        x: *const f32,
+        words: usize,
+        t: usize,
+        hid: usize,
+    ) -> anyhow::Result<*const f32> {
+        if to == self.cur {
+            return Ok(x);
+        }
+        // The copies below run in `to`'s context, which does not wait for the kernels
+        // still queued on this device.
+        runtime::synchronize()?;
+        runtime::make_current(devices[to])?;
+        let landing = dptr(&self.sh[to].landing);
+        copy(landing, x, words)?;
+        let blocks = self.n_blocks * t * hid;
+        if blocks > 0 {
+            copy(dptr(&self.sh[to].blocks), dptr(&self.sh[self.cur].blocks), blocks)?;
+        }
+        self.cur = to;
+        Ok(landing)
     }
 
     fn window(&self, slot: usize, which: usize) -> &runtime::Buffer<'d, f32> {
@@ -636,7 +834,7 @@ impl<'d> Resident<'d> {
     /// Block `s`'s rows, `[t, hidden]`.
     fn block(&self, s: usize, t: usize, hid: usize) -> *mut f32 {
         // Safety: `s < MAX_BLOCKS` and `t <= MAX_TOKENS` keep it inside.
-        unsafe { dptr(&self.blocks).add(s * t * hid) }
+        unsafe { dptr(&self.s().blocks).add(s * t * hid) }
     }
 
     /// Blocks `from..to` interleaved as `[t, to - from, hidden]`, the layout the
@@ -644,7 +842,7 @@ impl<'d> Resident<'d> {
     fn interleaved(&self, into: &runtime::Buffer<'d, f32>, from: usize, to: usize, t: usize, hid: usize) -> anyhow::Result<Feed<'static>> {
         let n = to - from;
         if n == 0 {
-            return Ok(Feed::Device(dptr(&self.zeros), 0));
+            return Ok(Feed::Device(dptr(&self.s().zeros), 0));
         }
         if t == 1 {
             return Ok(Feed::Device(self.block(from, 1, hid), n * hid));
@@ -880,8 +1078,29 @@ impl<'d> Engine<'d> {
         let kv = cfg.num_key_value_heads * cfg.head_dim;
         let kw = cfg.sconv_kernel_size - 1;
         let blocks = block_counts(&cfg)?;
+        // A layer reads its block states plus the one a boundary adds; the head reads
+        // one per boundary.
+        let most = blocks.iter().max().copied().unwrap_or(0) + 1;
+        let boundaries = (0..cfg.num_hidden_layers).filter(|l| l % cfg.n_layers_per_attn_res_block == 0).count();
+        anyhow::ensure!(
+            most.max(boundaries) < MAX_BLOCKS,
+            "{} block states exceed the {MAX_BLOCKS} the engine keeps room for",
+            most.max(boundaries)
+        );
         let past = PastLen::default();
         let core = cfg.loop_config.core_start..cfg.loop_config.core_end;
+
+        // A second device, when the backend lists one and INKLING2_SPLIT does not say
+        // otherwise: the model's weights are split over the two.
+        let listed = runtime::device_count()?;
+        let place = Placement::new(&cfg, listed)?;
+        let second = if place.devices() > 1 { Some(runtime::open_nth(1)?) } else { None };
+        runtime::make_current(device)?;
+        let devices: Vec<&runtime::Device<'d>> = std::iter::once(device).chain(second.as_ref()).collect();
+        if second.is_some() {
+            let on: Vec<usize> = (0..cfg.num_hidden_layers).filter(|&l| place.layer[l] == 1).collect();
+            eprintln!("inkling2: split over two devices, layers {on:?} and the head on the second");
+        }
 
         // Every graph that runs per token leaves the token count unknown (`None`) and
         // is compiled for MAX_TOKENS, so one step can take a whole chunk of a prompt.
@@ -889,6 +1108,21 @@ impl<'d> Engine<'d> {
         // shared checkpoint while this thread compiles the next graph.
         ck.map_all()?;
         let ck: &Checkpoint = ck;
+        let embed_table = if host_embed() {
+            let name = checkpoint_name("embed.weight", 0);
+            let table = ck
+                .f32_slice(&name)
+                .ok_or_else(|| anyhow::anyhow!("{name} is not an f32 tensor of the checkpoint"))?;
+            anyhow::ensure!(
+                table.len() == cfg.vocab_size * hid,
+                "{name}: {} values, not {} x {hid}",
+                table.len(),
+                cfg.vocab_size
+            );
+            Some(table.to_vec())
+        } else {
+            None
+        };
         let timing = std::env::var_os("INKLING2_LOAD_TIMING").is_some();
         let t_load = std::time::Instant::now();
         let (job_tx, job_rx) = std::sync::mpsc::channel::<ReadJob>();
@@ -923,15 +1157,37 @@ impl<'d> Engine<'d> {
                     .as_mut()
                     .expect("a graph is compiled before it is read");
                 let t = std::time::Instant::now();
+                // Copied with the graph's own device current: with the other one
+                // current, the driver stages the copies in the wrong device's memory
+                // and keeps hundreds of megabytes of it there.
+                runtime::make_current(devices[p.on])?;
+                let before = runtime::memory();
                 p.fill(done)?;
+                if timing && let (Some((b, _)), Some((a, _))) = (before, runtime::memory()) {
+                    eprintln!(
+                        "load: filled layer {} on device {}: {:.0} MiB",
+                        p.layer,
+                        p.on,
+                        (b as f64 - a as f64) / (1u64 << 20) as f64
+                    );
+                }
                 t_fill.set(t_fill.get() + t.elapsed().as_secs_f64());
                 Ok(())
             };
             let mut stage =
-                |g: &Graph, outs: &[&SymTensor], layer: usize| -> anyhow::Result<usize> {
+                |g: &Graph, outs: &[&SymTensor], layer: usize, on: usize| -> anyhow::Result<usize> {
                     let index = pending.len();
                     let t = std::time::Instant::now();
-                    let (p, job) = Pending::compile(device, g, outs, MAX_TOKENS, ck, layer, index)?;
+                    // Compiled, its buffers allocated and its programs loaded, on `on`.
+                    runtime::make_current(devices[on])?;
+                    let (mut p, job) = Pending::compile(devices[on], g, outs, MAX_TOKENS, ck, layer, index)?;
+                    p.on = on;
+                    if timing && let Some((free, _)) = runtime::memory() {
+                        eprintln!(
+                            "load: graph {index} (layer {layer}) on device {on}: {:.2} GiB free",
+                            free as f64 / (1u64 << 30) as f64
+                        );
+                    }
                     t_compile.set(t_compile.get() + t.elapsed().as_secs_f64());
                     pending.push(Some(p));
                     job_tx
@@ -946,11 +1202,16 @@ impl<'d> Engine<'d> {
                     Ok(index)
                 };
             let t = None;
-            let embed = {
+            let embed = if embed_table.is_some() {
+                let b = Builder::new_dyn(&[t, Some(hid)]);
+                let out = build_norm::<f32>("embed_norm", &b.first, hid);
+                let g: &Graph = &b.graph.borrow();
+                stage(g, &[&out], 0, place.layer[0])?
+            } else {
                 let b = Builder::new_dyn(&[t]);
                 let out = build_embed::<f32>(&cfg, &b.first);
                 let g: &Graph = &b.graph.borrow();
-                stage(g, &[&out], 0)?
+                stage(g, &[&out], 0, place.layer[0])?
             };
 
             let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
@@ -996,10 +1257,14 @@ impl<'d> Engine<'d> {
                     bias_width: Some(cfg.rel_extent - 1 + MAX_TOKENS),
                 };
                 let out = build_layer::<f32>(&cfg, layer, &inputs, past.clone());
-                // What the cache keeps of this step's keys and values: int8 rows for
-                // a long full-attention cache.
-                let (k_keep, v_keep) = if row_words != kv {
-                    let q = || CustomData::new(KvQuantOp::<f32>::new(cfg.num_key_value_heads, cfg.head_dim));
+                // What the cache keeps of this step's keys and values: int8 rows or
+                // bf16 pairs for a long full-attention cache.
+                let (kvh, hd) = (cfg.num_key_value_heads, cfg.head_dim);
+                let (k_keep, v_keep) = if row_words == kv_pack16_words(kvh, hd) {
+                    let q = || CustomData::new(KvPack16Op::<f32>::new(kvh, hd));
+                    (out.k.record_named(q(), &[], None), out.v.record_named(q(), &[], None))
+                } else if row_words != kv {
+                    let q = || CustomData::new(KvQuantOp::<f32>::new(kvh, hd));
                     (out.k.record_named(q(), &[], None), out.v.record_named(q(), &[], None))
                 } else {
                     (out.k.clone(), out.v.clone())
@@ -1014,7 +1279,7 @@ impl<'d> Engine<'d> {
                     &out.conv_in[2],
                     &out.conv_in[3],
                 ];
-                layers.push(stage(g, &outs, layer)?);
+                layers.push(stage(g, &outs, layer, place.layer[layer])?);
             }
 
             let messages = {
@@ -1024,7 +1289,7 @@ impl<'d> Engine<'d> {
                 let built = build_message_block::<f32>(&cfg, &b.first, &partial, n);
                 let flat: Vec<&SymTensor> = built.iter().flatten().collect();
                 let g: &Graph = &b.graph.borrow();
-                stage(g, &flat, 0)?
+                stage(g, &flat, 0, place.core)?
             };
 
             // The head sees the block states the last layer left behind: every boundary
@@ -1044,9 +1309,9 @@ impl<'d> Engine<'d> {
                 let g: &Graph = &b.graph.borrow();
                 // INKLING2_DUMP_TAPS keeps the normed hidden state as a second output.
                 if dump_taps().is_some() || mtp_enabled() {
-                    stage(g, &[&out, &normed], 0)?
+                    stage(g, &[&out, &normed], 0, place.head)?
                 } else {
-                    stage(g, &[&out], 0)?
+                    stage(g, &[&out], 0, place.head)?
                 }
             };
 
@@ -1117,7 +1382,17 @@ impl<'d> Engine<'d> {
             std::fs::write(path, text)?;
         }
         let state = State::with_words(&cfg, &cache_words(&cfg, capacity));
-        let resident = Resident::new(device, &cfg, capacity)?;
+        let resident = Resident::new(&devices, &place, &cfg, capacity)?;
+        if timing {
+            for (d, dev) in devices.iter().enumerate() {
+                runtime::make_current(dev)?;
+                if let Some((free, _)) = runtime::memory() {
+                    eprintln!("load: device {d} after the caches: {:.2} GiB free", free as f64 / (1u64 << 30) as f64);
+                }
+            }
+        }
+        drop(devices);
+        runtime::make_current(device)?;
         Ok(Self {
             cfg,
             layers,
@@ -1132,7 +1407,26 @@ impl<'d> Engine<'d> {
             resident,
             host_stale: false,
             last_taps: Vec::new(),
+            place,
+            embed_table,
+            second,
         })
+    }
+
+    /// What the embedding graph is fed for `tokens`: their rows of the table when it
+    /// is on the host, else the ids themselves.
+    fn embed_feed(&self, tokens: &[u32]) -> Vec<f32> {
+        match &self.embed_table {
+            Some(table) => {
+                let hid = self.cfg.hidden_size;
+                tokens
+                    .iter()
+                    .flat_map(|&id| &table[id as usize * hid..(id as usize + 1) * hid])
+                    .copied()
+                    .collect()
+            }
+            None => tokens.iter().map(|&id| id as f32).collect(),
+        }
     }
 
     /// Runs one token through all 48 layer executions and returns its logits.
@@ -1193,6 +1487,10 @@ impl<'d> Engine<'d> {
             self.resident.undo_start = self.keep_undo.then_some(self.state.len);
             return self.step_rows_resident(device, tokens, all_rows);
         }
+        anyhow::ensure!(
+            self.second.is_none(),
+            "INKLING2_TRACE and INKLING2_HOST_STATE run on one device; set INKLING2_SPLIT=0"
+        );
         self.pull()?;
         self.resident.undo_start = None;
         let rows = self.step_rows_host(device, tokens, all_rows)?;
@@ -1256,9 +1554,14 @@ impl<'d> Engine<'d> {
         self.past.set(self.state.len);
         self.resident.n_blocks = 0;
         self.host_stale = true;
+        let devices: Vec<&runtime::Device<'d>> = std::iter::once(device).chain(self.second.as_ref()).collect();
+        // The embedding runs where layer 0 does.
+        let first = self.place.layer[0];
+        runtime::make_current(devices[first])?;
+        self.resident.cur = first;
 
-        let ids: Vec<f32> = tokens.iter().map(|&id| id as f32).collect();
-        let (x0, n0) = self.embed.run_device(device, &[Feed::Copy(&ids)])?.remove(0);
+        let feed = self.embed_feed(tokens);
+        let (x0, n0) = self.embed.run_device(devices[first], &[Feed::Copy(&feed)])?.remove(0);
         anyhow::ensure!(n0 == th, "embed gave {n0} values, not {th}");
         let mut x = x0;
         // The input of the layer last run, which a boundary pushes.
@@ -1275,22 +1578,25 @@ impl<'d> Engine<'d> {
         for action in actions(&self.cfg) {
             match action {
                 Action::SaveCore => {
-                    copy(dptr(&self.resident.saved_x), x, th)?;
+                    x = self.resident.cross(&devices, self.place.core, x, th, t, hid)?;
+                    copy(dptr(&self.resident.s().saved_x), x, th)?;
                     saved_n = Some(self.resident.n_blocks);
                 }
                 Action::RestoreCore => {
-                    x = dptr(&self.resident.saved_x);
+                    anyhow::ensure!(self.resident.cur == self.place.core, "the core left its device");
+                    x = dptr(&self.resident.s().saved_x);
                     self.resident.n_blocks = saved_n.expect("the core was saved before a later pass");
                 }
                 Action::Messages(_) => {
+                    x = self.resident.cross(&devices, self.place.core, x, th, t, hid)?;
                     let want = message_states(&self.cfg).max(1);
                     let n = self.resident.n_blocks;
                     let states = if n >= want {
-                        self.resident.interleaved(&self.resident.stack, n - want, n, t, hid)?
+                        self.resident.interleaved(&self.resident.s().stack, n - want, n, t, hid)?
                     } else {
-                        Feed::Device(dptr(&self.resident.zeros), t * want * hid)
+                        Feed::Device(dptr(&self.resident.s().zeros), t * want * hid)
                     };
-                    messages = self.messages.run_device(device, &[states, Feed::Device(x, th)])?;
+                    messages = self.messages.run_device(devices[self.place.core], &[states, Feed::Device(x, th)])?;
                 }
                 Action::PushBlock(_) => {
                     let n = self.resident.n_blocks;
@@ -1303,11 +1609,13 @@ impl<'d> Engine<'d> {
                         taps.push(runtime::read_words(x, th)?);
                     }
                     visit += 1;
+                    let on = self.place.layer[step.layer];
+                    x = self.resident.cross(&devices, on, x, th, t, hid)?;
                     let r = &self.resident;
                     layer_input = x;
                     let slot = step.cache;
                     let n = r.n_blocks;
-                    let block_in = r.interleaved(&r.stack, 0, n, t, hid)?;
+                    let block_in = r.interleaved(&r.s().stack, 0, n, t, hid)?;
                     let mlp_in = if step.is_boundary {
                         anyhow::ensure!(n < MAX_BLOCKS, "more than {MAX_BLOCKS} block states");
                         if t == 1 {
@@ -1316,7 +1624,7 @@ impl<'d> Engine<'d> {
                             copy(r.block(n, 1, hid), x, hid)?;
                             Feed::Device(r.block(0, 1, hid), (n + 1) * hid)
                         } else {
-                            let base = dptr(&r.stack2);
+                            let base = dptr(&r.s().stack2);
                             for row in 0..t {
                                 for s in 0..n {
                                     // Safety: inside `stack2`.
@@ -1347,12 +1655,12 @@ impl<'d> Engine<'d> {
                         for m in 0..4 {
                             feeds.push(match (on_pass, messages.get(idx * 4 + m)) {
                                 (true, Some(&(p, len))) => Feed::Device(p, len),
-                                _ => Feed::Device(dptr(&r.zeros), th),
+                                _ => Feed::Device(dptr(&r.s().zeros), th),
                             });
                         }
-                        feeds.push(Feed::Device(dptr(if on_pass { &r.ones } else { &r.zeros }), th));
+                        feeds.push(Feed::Device(dptr(if on_pass { &r.s().ones } else { &r.s().zeros }), th));
                     }
-                    let out = self.layers[step.layer].run_device(device, &feeds)?;
+                    let out = self.layers[step.layer].run_device(devices[on], &feeds)?;
                     // Outputs: x, then the new keys and values, then the four windows' rows.
                     // Row `len % rows`: a ring slot wraps, in two copies when the step
                     // straddles its end.
@@ -1383,13 +1691,16 @@ impl<'d> Engine<'d> {
         self.state.len += t;
         self.past.set(self.state.len);
         self.tokens.extend_from_slice(tokens);
+        x = self.resident.cross(&devices, self.place.head, x, th, t, hid)?;
+        let head_dev = devices[self.place.head];
         let r = &self.resident;
         let n = r.n_blocks;
         if capture {
             anyhow::ensure!(taps.len() == TAP_VISITS.len(), "taps: {} of the tap visits ran", taps.len());
             self.head.set_rows(t)?;
-            let blocks = r.interleaved(&r.stack, 0, n, t, hid)?;
-            let mut outs = self.head.model.run_feeds(device, &[blocks, Feed::Device(x, th)], &self.head.outs)?;
+            let blocks = r.interleaved(&r.s().stack, 0, n, t, hid)?;
+            let mut outs = self.head.model.run_feeds(head_dev, &[blocks, Feed::Device(x, th)], &self.head.outs)?;
+            runtime::make_current(device)?;
             let normed = outs.remove(1);
             let logits = outs.remove(0);
             // Each row's four states together: [T, 4, hidden].
@@ -1415,15 +1726,16 @@ impl<'d> Engine<'d> {
         }
         if all_rows {
             self.head.set_rows(t)?;
-            let blocks = r.interleaved(&r.stack, 0, n, t, hid)?;
-            let logits = self.head.model.run_feeds(device, &[blocks, Feed::Device(x, th)], &self.head.outs)?.remove(0);
+            let blocks = r.interleaved(&r.s().stack, 0, n, t, hid)?;
+            let logits = self.head.model.run_feeds(head_dev, &[blocks, Feed::Device(x, th)], &self.head.outs)?.remove(0);
+            runtime::make_current(device)?;
             let vocab = logits.len() / t;
             return Ok(logits.chunks(vocab).map(<[f32]>::to_vec).collect());
         }
         let queued = started.elapsed();
         self.head.set_rows(1)?;
         // Only the last token's: each block's last row, gathered.
-        let base = dptr(&r.stack);
+        let base = dptr(&r.s().stack);
         for s in 0..n {
             // Safety: inside `stack` and the block store.
             copy(unsafe { base.add(s * hid) }, unsafe { r.block(s, t, hid).add((t - 1) * hid) }, hid)?;
@@ -1433,7 +1745,8 @@ impl<'d> Engine<'d> {
             // Safety: the last row of `x`.
             Feed::Device(unsafe { x.add((t - 1) * hid) }, hid),
         ];
-        let logits = self.head.model.run_feeds(device, &feeds, &self.head.outs)?.remove(0);
+        let logits = self.head.model.run_feeds(head_dev, &feeds, &self.head.outs)?.remove(0);
+        runtime::make_current(device)?;
         // INKLING2_STEP_TIMING: how long the host took to queue the step, against the
         // whole step (queueing plus waiting for the GPU to finish).
         if std::env::var_os("INKLING2_STEP_TIMING").is_some() {
@@ -1490,8 +1803,8 @@ impl<'d> Engine<'d> {
         let mut layer_input: Vec<f32> = Vec::new();
         let mut dumped_messages = false;
 
-        let ids: Vec<f32> = tokens.iter().map(|&id| id as f32).collect();
-        let mut x = self.embed.run(device, &[&ids])?.remove(0);
+        let feed = self.embed_feed(tokens);
+        let mut x = self.embed.run(device, &[&feed])?.remove(0);
 
         // The messages of the pass being run, 12 loop layers by 4 each, and the states
         // the core was entered with.
@@ -1721,7 +2034,15 @@ impl<'d> Engine<'d> {
     /// One token's embedding after `embed_norm`: the draft model's anchor input.
     pub fn embed_row(&mut self, device: &runtime::Device<'d>, token: u32) -> anyhow::Result<Vec<f32>> {
         self.embed.set_rows(1)?;
-        Ok(self.embed.run(device, &[&[token as f32]])?.remove(0))
+        let feed = self.embed_feed(&[token]);
+        let on = match (self.place.layer[0], &self.second) {
+            (1, Some(second)) => second,
+            _ => device,
+        };
+        runtime::make_current(on)?;
+        let row = self.embed.run(on, &[&feed]);
+        runtime::make_current(device)?;
+        Ok(row?.remove(0))
     }
 
     /// How many tokens are in the cache.
