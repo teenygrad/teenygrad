@@ -133,24 +133,6 @@ ssh -t board "cd teeny-llm-chat && TEENY_RISCV_THREADS=16 TEENY_RISCV_AI_THREADS
 Both clusters share one memory bus (about 21 GB/s for either alone, 24 GB/s together), and decode
 reads every weight for every token, so extra cores help decode only a little.
 
-## teenyc issues found along the way
-
-Five teenyc bugs shaped the RISC-V kernels (found while bringing up `functiongemma3`). Each has a
-workaround in place, or is fixed upstream (the toolchain installed by `cargo teeny
-install-toolchain`) as noted.
-
-| # | Bug | Where it bit | Workaround |
-|---|---|---|---|
-| 1 | Two loops in a row in one kernel crash the RISC-V codegen (`codegen_goto: target bbN not in basic_blocks`, a rustc ICE) | attention with separate cache and new-key loops | one loop with masked cache and new-key loads |
-| 2 | No `>>` or `&` on `i32` in kernels (`no implementation for i32 >> {integer}`) | branch-free `max(x, 0)` | the host computes the window start (`LO`) |
-| 3 | `T::cast(.., bitcast = true)` emitted `arith.sitofp`, a numeric conversion, not a bit cast | expanding BF16 weights to f32 | **fixed** in teenyc 1.100.0 (`b59c418f8b4`, 2026-11-24): a bitcast emits `tt.bitcast`, and `<<`, `>>` and `^` work on tensors. BF16 weights are still dropped until teenygrad can monomorphise kernels for f16/bf16 (teenygrad-35vc.16); 16-bit integer weights with row scales work but are lossy and gained little |
-| 4 | A loop nested in another is silently dropped (the MLIR keeps only the outer loop, so results are zero) | a linear kernel looping over rows | program ids numbered down the rows (`linear4_rows_forward`) |
-| 5 | `for j in a..b` runs `b` iterations starting at `a` (the trip count ignores the start) | attention past the 512-token window: NaN logits, `<pad>` output | loop from 0 and add the start |
-
-Bugs 1, 4 and 5 were seen with `TEENYC_CAPABILITY=spacemit-k3`; the CUDA build of the same
-kernels compiled (and, for 5, ran) correctly. Kernels are also compiled for the minimum RVV width
-(`zvl128b`) whatever the capability, which is why 16-lane linear blocks beat 128.
-
 ## Supported models
 
 | Model | Feature and `--model` tag | Module | Backends |
@@ -444,8 +426,8 @@ ssh board 'cd teeny-llm-chat && env '"$E"' bin/chat --model functiongemma3 --mod
 
 Expect replies of 17, 55, 17, 56, 15, 54, 16, 55, 15, 55, 16, 56 tokens and a final context of
 1007, the same as the CUDA build (`target/release/examples/chat --model-dir <model folder>
---manual-tools < long.txt`). Before the fix for teenyc bug 5 the RISC-V build produced `<pad>`
-from the turn after 498 tokens.
+--manual-tools < long.txt`). Before a teenyc fix to loop trip counts (`for j in a..b` ran `b`
+iterations) the RISC-V build produced `<pad>` from the turn after 498 tokens.
 
 **Chat speed.** Both turns of the benchmark conversation end with the same answer, "The current
 weather in Paris is sunny, with a temperature of 21°C (74°F)." Expected first turn (prompt / first
