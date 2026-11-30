@@ -16,7 +16,7 @@
 
 //! The embedded UI, served.
 
-use teeny_webapp::{ASSETS, Config, app};
+use teeny_webapp::{APP_ROUTES, Config, app, ui};
 
 async fn spawn() -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -47,14 +47,16 @@ async fn get(url: String) -> (u16, String, String) {
 async fn test_serves_the_page_for_the_apps_routes() {
     let base = spawn().await;
     let (status, mime, page) = get(format!("{base}/")).await;
-    assert_eq!((status, mime.as_str()), (200, "text/html; charset=utf-8"));
+    assert_eq!((status, mime.as_str()), (200, "text/html"));
     assert!(page.contains("<html"), "{page}");
-    for route in ["/chat", "/console", "/chat/deep/link"] {
+    for route in APP_ROUTES {
         let (status, _, body) = get(format!("{base}{route}")).await;
         assert_eq!((status, body.as_str()), (200, page.as_str()), "{route}");
     }
-    let (missing, _, _) = get(format!("{base}/assets/missing.js")).await;
-    assert_eq!(missing, 404);
+    for missing in ["/assets/missing.js", "/chat/deep/link", "/nope"] {
+        let (status, _, _) = get(format!("{base}{missing}")).await;
+        assert_eq!(status, 404, "{missing}");
+    }
 }
 
 #[tokio::test]
@@ -64,24 +66,16 @@ async fn test_serves_the_config_and_every_built_file() {
     assert_eq!(status, 200);
     let config: serde_json::Value = serde_json::from_str(&config).unwrap();
     assert_eq!(config["apiUrl"], "http://api.example:8000");
-    assert!(ASSETS.iter().any(|a| a.path == "index.html"));
-    for asset in ASSETS {
-        let response = reqwest::get(format!("{base}/{}", asset.path))
-            .await
-            .unwrap();
-        assert_eq!(response.status().as_u16(), 200, "{}", asset.path);
-        assert_eq!(
-            response.headers()["content-type"],
-            asset.mime,
-            "{}",
-            asset.path
-        );
-        assert_eq!(
-            response.bytes().await.unwrap().as_ref(),
-            asset.bytes,
-            "{}",
-            asset.path
-        );
+    let manifest = ui().manifest();
+    assert!(manifest.get("/index.html").is_some());
+    for (route, _) in manifest.iter() {
+        let response = reqwest::get(format!("{base}{route}")).await.unwrap();
+        assert_eq!(response.status().as_u16(), 200, "{route}");
+        let headers = response.headers();
+        assert!(headers.contains_key("etag"), "{route}: {headers:?}");
+        let mime = headers["content-type"].to_str().unwrap().to_owned();
+        assert_ne!(mime, "application/octet-stream", "{route}");
+        assert!(!response.bytes().await.unwrap().is_empty(), "{route}");
     }
 }
 

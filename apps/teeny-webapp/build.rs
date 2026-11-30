@@ -14,13 +14,13 @@
  * limitations under the License.
  */
 
-//! Builds the Vue app in `ui/` with npm and embeds it: writes `$OUT_DIR/assets.rs`, the
-//! table of every file of the build, which `src/lib.rs` includes.
+//! Builds the Vue app in `ui/` with npm and has memory-serve embed it (compressed in release
+//! builds): writes `$OUT_DIR/ui_assets.rs`, the list of its files as memory-serve assets,
+//! which `src/lib.rs` includes and serves.
 //!
 //! `TEENY_WEBAPP_UI=skip` (or building on docs.rs) embeds a placeholder page instead, for
 //! builds without Node that don't need the UI (API docs).
 
-use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::{env, fs, io};
@@ -50,6 +50,7 @@ fn main() {
     }
     println!("cargo::rerun-if-env-changed=TEENY_WEBAPP_UI");
     println!("cargo::rerun-if-env-changed=DOCS_RS");
+    println!("cargo::rerun-if-env-changed=MEMORY_SERVE_QUIET");
 
     let skip =
         env::var("TEENY_WEBAPP_UI").is_ok_and(|v| v == "skip") || env::var_os("DOCS_RS").is_some();
@@ -66,23 +67,21 @@ fn main() {
         build(&ui, &dist);
     }
 
-    let mut files = Vec::new();
-    walk(&dist, &dist, &mut files).expect("listing the UI build");
-    files.sort();
-    let mut table = String::from(
-        "/// Every file of the UI build, by path.\npub static ASSETS: &[Asset] = &[\n",
-    );
-    for (path, file) in &files {
-        writeln!(
-            table,
-            "    Asset {{ path: {path:?}, mime: {:?}, bytes: include_bytes!({:?}) }},",
-            mime(path),
-            file.display().to_string()
-        )
-        .expect("writing to a String");
+    // Not `memory_serve::load_directory`: it tells cargo to watch `dist`, which this script
+    // has just rewritten, so cargo would rerun it (and npm) on every build. `assets_to_code`
+    // embeds the same way without that. Embedded in every profile: by default a debug build
+    // would read the files from OUT_DIR at runtime, so its binary would only run here.
+    let dist = fs::canonicalize(&dist).expect("resolving the UI build's folder");
+    let assets = memory_serve::assets_to_code(&dist.to_string_lossy(), &dist, &out, true, log);
+    fs::write(out.join("ui_assets.rs"), assets).expect("writing ui_assets.rs");
+}
+
+/// memory-serve's log: a cargo warning for every file it embeds, on every build, so quiet
+/// unless asked for with `MEMORY_SERVE_QUIET=0`.
+fn log(message: &str) {
+    if env::var("MEMORY_SERVE_QUIET").is_ok_and(|v| v == "0") {
+        println!("cargo::warning={message}");
     }
-    table.push_str("];\n");
-    fs::write(out.join("assets.rs"), table).expect("writing assets.rs");
 }
 
 /// Runs `npm` in `ui` with `args`, failing the build with what went wrong.
@@ -133,43 +132,4 @@ fn build(ui: &Path, dist: &Path) {
             "--emptyOutDir",
         ],
     );
-}
-
-/// Every file under `dir`, as its path relative to `root` (with `/`) and on disk.
-fn walk(root: &Path, dir: &Path, files: &mut Vec<(String, PathBuf)>) -> io::Result<()> {
-    for entry in fs::read_dir(dir)? {
-        let path = entry?.path();
-        if path.is_dir() {
-            walk(root, &path, files)?;
-        } else {
-            let relative = path
-                .strip_prefix(root)
-                .expect("walked from root")
-                .components()
-                .map(|c| c.as_os_str().to_string_lossy())
-                .collect::<Vec<_>>()
-                .join("/");
-            files.push((relative, path));
-        }
-    }
-    Ok(())
-}
-
-/// The media type of a file, by its extension.
-fn mime(path: &str) -> &'static str {
-    match path.rsplit_once('.').map(|(_, ext)| ext) {
-        Some("html") => "text/html; charset=utf-8",
-        Some("js" | "mjs") => "text/javascript; charset=utf-8",
-        Some("css") => "text/css; charset=utf-8",
-        Some("json" | "map") => "application/json",
-        Some("svg") => "image/svg+xml",
-        Some("png") => "image/png",
-        Some("jpg" | "jpeg") => "image/jpeg",
-        Some("webp") => "image/webp",
-        Some("ico") => "image/x-icon",
-        Some("woff2") => "font/woff2",
-        Some("woff") => "font/woff",
-        Some("txt") => "text/plain; charset=utf-8",
-        _ => "application/octet-stream",
-    }
 }
