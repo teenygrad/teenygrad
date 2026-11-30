@@ -58,6 +58,10 @@ name = "api_llm"
 required-features = ["llm"]
 
 [[test]]
+name = "api_functiongemma"
+required-features = ["functiongemma3"]
+
+[[test]]
 name = "api_audio"
 required-features = ["audio"]
 

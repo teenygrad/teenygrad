@@ -310,6 +310,17 @@ GEMMA_MODEL_DIR=$MODEL_DIR GEMMA_FIXTURES=~/.cache/teeny-llm/fixtures/functionge
 
 Expect all 24 greedy tokens to match and `worst logit difference over 24 steps: 9.3e-5`.
 
+Tool calling over HTTP, through `teeny-api`'s router: a call, the follow-up with the tool's result
+(which must reuse the KV cache), the call streamed, and `tool_choice: "required"` refused:
+
+```bash
+GEMMA_MODEL_DIR=$MODEL_DIR \
+  cargo test --release -p teeny-api --features functiongemma3,cuda --test api_functiongemma -- --ignored --nocapture
+```
+
+Expect it to pass, printing the answer "The current weather in Paris is sunny, with a temperature of
+21°C."
+
 ### SpacemiT K3
 
 Below, `board` is your ssh alias for the K3.
