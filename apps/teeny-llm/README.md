@@ -26,7 +26,7 @@ features are `functiongemma3` and `cuda`; for RISC-V use
 
 | Model | Feature | Module | Guide |
 |---|---|---|---|
-| FunctionGemma (Gemma 3 270M) | `functiongemma3` | `models::functiongemma` | [docs/functiongemma.md](docs/functiongemma.md) |
+| FunctionGemma (Gemma 3 270M) | `functiongemma3` | `models::functiongemma` | [docs/running-models.md](docs/running-models.md#functiongemma3) |
 
 Kernels a model shares with others are in `teeny_llm::kernels` (grouped-query attention over a
 KV cache, a portable bias-free linear, RoPE, last-row select); a model's own kernels are in its

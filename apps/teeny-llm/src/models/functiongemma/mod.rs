@@ -24,7 +24,7 @@
 //!
 //! The step graph uses the shared kernels in [`crate::kernels`] (attention, linear,
 //! RoPE, last row) and Gemma's own in [`kernels`] (scaled embedding, RMSNorm with its
-//! `1 + w` scale, gated tanh-GELU). See `docs/functiongemma.md` for running it on CUDA
+//! `1 + w` scale, gated tanh-GELU). See `docs/running-models.md` for running it on CUDA
 //! and on a RISC-V board.
 
 #[cfg(not(any(feature = "cuda", feature = "riscv")))]
