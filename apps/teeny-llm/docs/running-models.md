@@ -169,6 +169,63 @@ result are printed.
 
 **Tracing.** `TEENY_GEMMA_TRACE=1` prints every kernel's time and each step's total.
 
+#### Tool calling
+
+Outside the terminal chat, FunctionGemma's function calling is served through teeny-llm's chat
+API (`ChatModel`), and so by `teeny-api` as OpenAI-style function calling on
+`/v1/chat/completions`. The request's `tools` go into the model's chat template, and so do earlier
+assistant `tool_calls` and `tool` results, so a conversation can run over several turns. Each call
+the model makes comes back as a `tool_calls` entry with `finish_reason: "tool_calls"`, streamed as
+one delta per complete call.
+
+| Request feature | Supported |
+|---|---|
+| Function tools | yes |
+| Several calls in one turn | yes; `parallel_tool_calls: false` stops after the first |
+| `tool_choice: "auto"` (the default) and `"none"` | yes |
+| `tool_choice` with `allowed_tools` | yes; the model is shown only the allowed tools |
+| `tool_choice: "required"` or a named function | no: refused, the model decides for itself |
+| `strict: true` | no: arguments are not checked against the schema |
+| Custom (non-function) tools | no |
+
+`tool_choice: "none"` and `allowed_tools` work by changing which tools the model sees, not by
+constraining what it generates. When only one function is offered, a call that leaves out its
+name is taken to be that function.
+
+For example, with `teeny-api` serving the model:
+
+```bash
+cargo run --release -p teeny-api --features functiongemma3,cuda -- --model functiongemma3 --port 8000
+
+curl http://127.0.0.1:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "functiongemma3",
+    "messages": [{"role": "user", "content": "What is the weather in Paris?"}],
+    "tools": [{"type": "function", "function": {
+      "name": "get_weather",
+      "description": "Get the current weather in a city",
+      "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}
+    }}]
+  }'
+```
+
+The reply's message has a `tool_calls` entry for `get_weather` with arguments `{"city": "Paris"}`
+(`id` and timing fields vary). To let the model answer, send the conversation back with the
+assistant's message as it came and the tool's result after it, keeping the same `tools`:
+
+```json
+"messages": [
+  {"role": "user", "content": "What is the weather in Paris?"},
+  {"role": "assistant", "tool_calls": [{"id": "<the call's id>", "type": "function",
+    "function": {"name": "get_weather", "arguments": "{\"city\":\"Paris\"}"}}]},
+  {"role": "tool", "tool_call_id": "<the call's id>", "content": "sunny, 21C"}
+]
+```
+
+The model's KV cache keeps the earlier turn, so the second request only processes what is new.
+`"stream": true` streams both replies as server-sent events.
+
 #### Speed on a SpacemiT K3
 
 With all 8 X100 cores (the default):
