@@ -36,7 +36,15 @@ impl<'a, N: Num> CudaBuffer<'a, N> {
     /// Allocates a new device buffer for `count` elements of `N`.
     pub fn try_new(count: usize) -> Result<Self> {
         let byte_size = count * N::BITS as usize / 8;
-        let ptr = mem::alloc(byte_size)?;
+        let ptr = mem::alloc(byte_size).map_err(|e| {
+            let (free, total) = mem::mem_info().unwrap_or_default();
+            anyhow::anyhow!(
+                "allocating {byte_size} bytes ({:.2} GiB; {:.2} of {:.2} GiB free): {e}",
+                byte_size as f64 / (1u64 << 30) as f64,
+                free as f64 / (1u64 << 30) as f64,
+                total as f64 / (1u64 << 30) as f64
+            )
+        })?;
         Ok(Self {
             ptr,
             count,

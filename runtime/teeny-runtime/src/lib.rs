@@ -445,7 +445,16 @@ pub fn zero_fill(buf: &mut Buffer<'_, f32>, zeros: &[f32]) -> anyhow::Result<()>
     {
         buf.fill_zero(zeros.len())
     }
-    #[cfg(not(all(feature = "xpu", not(feature = "cuda"), not(feature = "riscv"), not(feature = "x86"))))]
+    #[cfg(feature = "cuda")]
+    {
+        // A memset queued with the launches: copying zeros from the host waited for
+        // the GPU at every node of every graph.
+        anyhow::ensure!(zeros.len() <= buf.count(), "zero_fill: {} words into {}", zeros.len(), buf.count());
+        // Safety: the buffer holds at least `zeros.len()` words, checked above.
+        unsafe { teeny_cuda::device::mem::zero_words(buf.as_device_ptr() as _, zeros.len())? };
+        Ok(())
+    }
+    #[cfg(not(any(feature = "cuda", all(feature = "xpu", not(feature = "riscv"), not(feature = "x86")))))]
     {
         use teeny_core::device::buffer::Buffer as _;
         buf.to_device(zeros)
@@ -460,7 +469,15 @@ pub fn copy_words(dst: *mut f32, src: *const f32, words: usize) -> anyhow::Resul
     {
         teeny_xpu::copy_words(dst, src, words)
     }
-    #[cfg(not(all(feature = "xpu", not(feature = "cuda"), not(feature = "riscv"), not(feature = "x86"))))]
+    #[cfg(feature = "cuda")]
+    {
+        // Safety: the caller passes live, non-overlapping allocations of `words`.
+        unsafe {
+            teeny_cuda::device::mem::copy_d_to_d::<f32>(dst as _, src as _, words)?;
+        }
+        Ok(())
+    }
+    #[cfg(not(any(feature = "cuda", all(feature = "xpu", not(feature = "riscv"), not(feature = "x86")))))]
     {
         anyhow::ensure!(HOST_MEMORY, "copy_words needs a backend whose memory the host can address");
         // Safety: the caller passes live, non-overlapping allocations of `words`.
@@ -471,11 +488,82 @@ pub fn copy_words(dst: *mut f32, src: *const f32, words: usize) -> anyhow::Resul
 
 /// Reads `words` f32s of device memory at `src`, after the queued work that writes it.
 pub fn read_words(src: *const f32, words: usize) -> anyhow::Result<Vec<f32>> {
+    #[cfg(feature = "cuda")]
+    {
+        let mut out = vec![0.0f32; words];
+        // Safety: the caller passes a live allocation of `words`; `out` holds as many.
+        unsafe { teeny_cuda::device::mem::copy_d_to_h(out.as_mut_ptr(), src as _, words)? };
+        Ok(out)
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        #[cfg(all(feature = "xpu", not(feature = "riscv"), not(feature = "x86")))]
+        teeny_xpu::sync()?;
+        anyhow::ensure!(HOST_MEMORY, "read_words needs a backend whose memory the host can address");
+        // Safety: the caller passes a live allocation of `words`, and nothing writes it now.
+        Ok(unsafe { std::slice::from_raw_parts(src, words) }.to_vec())
+    }
+}
+
+/// How many devices the compiled-in backend lists.
+pub fn device_count() -> anyhow::Result<usize> {
+    use teeny_core::device::context::Context as _;
+    Ok(backend::context()?.list_devices()?.len())
+}
+
+/// Opens the compiled-in backend's `n`th listed device.
+pub fn open_nth<'a>(n: usize) -> anyhow::Result<Device<'a>> {
+    use teeny_core::device::context::{Context as _, DeviceInfo as _};
+
+    let ctx = backend::context()?;
+    let devices = ctx.list_devices()?;
+    let info = devices
+        .get(n)
+        .ok_or_else(|| anyhow::anyhow!("no device {n}: {} listed", devices.len()))?;
+    ctx.device(&info.id())
+}
+
+/// Makes `device` the one later allocations, program loads and launches on this
+/// thread go to. Only CUDA has a notion of a current device; elsewhere every buffer
+/// and program names its device, and this does nothing.
+pub fn make_current(device: &Device<'_>) -> anyhow::Result<()> {
+    #[cfg(feature = "cuda")]
+    device.make_current()?;
+    let _ = device;
+    Ok(())
+}
+
+/// Waits for the work queued on the current device. Before another device reads what
+/// this one wrote, since nothing orders the two devices' queues; a no-op where every
+/// launch has finished when it returns.
+pub fn synchronize() -> anyhow::Result<()> {
+    #[cfg(feature = "cuda")]
+    teeny_cuda::device::synchronize()?;
     #[cfg(all(feature = "xpu", not(feature = "cuda"), not(feature = "riscv"), not(feature = "x86")))]
     teeny_xpu::sync()?;
-    anyhow::ensure!(HOST_MEMORY, "read_words needs a backend whose memory the host can address");
-    // Safety: the caller passes a live allocation of `words`, and nothing writes it now.
-    Ok(unsafe { std::slice::from_raw_parts(src, words) }.to_vec())
+    Ok(())
+}
+
+/// Free and total bytes of the current device's memory, where the backend can say.
+pub fn memory() -> Option<(usize, usize)> {
+    #[cfg(feature = "cuda")]
+    return teeny_cuda::device::mem::mem_info().ok();
+    #[cfg(not(feature = "cuda"))]
+    None
+}
+
+/// A number naming the device programs load into now: [`make_current`]'s, on CUDA.
+/// A cache of loaded programs keys on it, since a program loaded for one device
+/// cannot run on another.
+pub fn current_device_key() -> usize {
+    #[cfg(feature = "cuda")]
+    {
+        teeny_cuda::device::current_context_key()
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        0
+    }
 }
 
 /// Opens the compiled-in backend's [`Context`], and opens its first listed device.

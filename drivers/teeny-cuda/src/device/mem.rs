@@ -69,6 +69,44 @@ pub unsafe fn copy_d_to_h<T>(dst: *mut T, src: DevicePtr, count: usize) -> Resul
     Ok(())
 }
 
+/// Copy `count` elements of type `T` between two device allocations, which may
+/// belong to different devices: with unified addressing the driver infers each
+/// pointer's device, and without peer access it stages the copy through the host.
+///
+/// # Safety
+/// `src` and `dst` must be valid device allocations of at least
+/// `count * size_of::<T>()` bytes, and must not overlap.
+pub unsafe fn copy_d_to_d<T>(dst: DevicePtr, src: DevicePtr, count: usize) -> Result<()> {
+    let status = unsafe { cuda::cuMemcpy(dst, src, count * std::mem::size_of::<T>()) };
+    if status != cuda::cudaError_enum_CUDA_SUCCESS {
+        return Err(Error::from_cuda_error(status).into());
+    }
+    Ok(())
+}
+
+/// Zeroes `words` 32-bit words at `dst`, queued on the default stream after the work
+/// before it: no host buffer of zeros, and no wait.
+///
+/// # Safety
+/// `dst` must be a valid device allocation of at least `words * 4` bytes.
+pub unsafe fn zero_words(dst: DevicePtr, words: usize) -> Result<()> {
+    let status = unsafe { cuda::cuMemsetD32Async(dst, 0, words, std::ptr::null_mut()) };
+    if status != cuda::cudaError_enum_CUDA_SUCCESS {
+        return Err(Error::from_cuda_error(status).into());
+    }
+    Ok(())
+}
+
+/// Free and total memory of the current context's device, in bytes.
+pub fn mem_info() -> Result<(usize, usize)> {
+    let (mut free, mut total) = (0usize, 0usize);
+    let status = unsafe { cuda::cuMemGetInfo_v2(&mut free, &mut total) };
+    if status != cuda::cudaError_enum_CUDA_SUCCESS {
+        return Err(Error::from_cuda_error(status).into());
+    }
+    Ok((free, total))
+}
+
 /// Allocate `n_elems` elements of `T` in page-locked (pinned) host memory.
 ///
 /// Pinned memory enables direct DMA for `cuMemcpyHtoD`/`cuMemcpyDtoH`,

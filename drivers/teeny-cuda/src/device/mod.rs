@@ -287,6 +287,55 @@ impl<'a> CudaDevice<'a> {
     pub fn info(&self) -> &CudaDeviceInfo {
         &self.info
     }
+
+    /// Makes this device's context the calling thread's current one.
+    ///
+    /// Allocations, module loads and launches all go to the current context, which
+    /// `try_new` left as the last device opened. A model split across devices must
+    /// switch to each one before touching it.
+    pub fn make_current(&self) -> Result<()> {
+        let status = unsafe { cuda::cuCtxSetCurrent(self.context) };
+        if status != cuda::cudaError_enum_CUDA_SUCCESS {
+            return Err(Error::from_cuda_error(status).into());
+        }
+        Ok(())
+    }
+}
+
+/// Whether every launch waits for its kernel: `TEENY_CUDA_SYNC=1`, for debugging.
+fn sync_every_launch() -> bool {
+    static SYNC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SYNC.get_or_init(|| std::env::var("TEENY_CUDA_SYNC").is_ok_and(|v| v == "1"))
+}
+
+/// Waits for everything queued in the calling thread's current context.
+///
+/// Needed before work in another context reads what this one's kernels write: the
+/// default stream orders a context's own launches and copies, not another's.
+pub fn synchronize() -> Result<()> {
+    let status = unsafe { cuda::cuCtxSynchronize() };
+    if status != cuda::cudaError_enum_CUDA_SUCCESS {
+        return Err(Error::from_cuda_error(status).into());
+    }
+    Ok(())
+}
+
+/// The calling thread's current context, as a number: what a cache of loaded
+/// modules keys on, since a module loaded in one context cannot launch in another.
+///
+/// The context's unique id, not its handle: a context destroyed and another created
+/// can share an address, and a module cached for the first then fails to launch in
+/// the second with "invalid resource handle".
+pub fn current_context_key() -> usize {
+    let mut ctx = cuda::CUcontext::default();
+    let mut id: u64 = 0;
+    // A failure leaves the id 0, which keys the same as having no context.
+    unsafe {
+        if cuda::cuCtxGetCurrent(&mut ctx) == cuda::cudaError_enum_CUDA_SUCCESS && !ctx.is_null() {
+            cuda::cuCtxGetId(ctx, &mut id);
+        }
+    }
+    id as usize
 }
 
 impl<'a> Drop for CudaDevice<'a> {
@@ -394,20 +443,23 @@ impl<'a> Device<'a> for CudaDevice<'a> {
             return Err(Error::from_cuda_error(status).into());
         }
 
-        // `cuLaunchKernel` returns immediately; the kernel runs asynchronously.
-        // Synchronize here so that any GPU-side fault (bad pointer, out-of-bounds
-        // access) surfaces as a CUDA error code rather than a later SIGSEGV.
-        let sync_status = unsafe { cuda::cuCtxSynchronize() };
-
-        if sync_status != cuda::cudaError_enum_CUDA_SUCCESS {
+        // `cuLaunchKernel` returns immediately; the kernel runs asynchronously, in
+        // order with everything else on the legacy default stream, and every copy to
+        // the host waits for it. So waiting here is only needed before freeing the
+        // launch's scratch pad, or with TEENY_CUDA_SYNC=1, which makes a GPU-side
+        // fault (bad pointer, out-of-bounds access) surface at the launch that caused
+        // it rather than at the next copy.
+        //
+        // A model of thousands of small launches a token spent most of its time in
+        // these waits: the GPU idled while the host packed the next launch.
+        if scratch_ptr != 0 || sync_every_launch() {
+            let sync_status = unsafe { cuda::cuCtxSynchronize() };
             if scratch_ptr != 0 {
                 unsafe { cuda::cuMemFree_v2(scratch_ptr) };
             }
-            return Err(Error::from_cuda_error(sync_status).into());
-        }
-
-        if scratch_ptr != 0 {
-            unsafe { cuda::cuMemFree_v2(scratch_ptr) };
+            if sync_status != cuda::cudaError_enum_CUDA_SUCCESS {
+                return Err(Error::from_cuda_error(sync_status).into());
+            }
         }
 
         Ok(())

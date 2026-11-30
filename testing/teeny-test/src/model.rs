@@ -205,7 +205,9 @@ fn zeroed_buffer<'a>(
 ) -> Result<Buffer<'a, f32>> {
     let words = (n_elems * dtype_bytes(dtype)).div_ceil(4).max(1);
     let mut buf = device.buffer::<f32>(words)?;
-    buf.to_device(&vec![0.0f32; words])?;
+    // A device memset where the backend has one, rather than copying zeros: every
+    // parameter comes through here, gigabytes of them for a large model.
+    teeny_runtime::zero_fill(&mut buf, &vec![0.0f32; words])?;
     Ok(buf)
 }
 
@@ -461,13 +463,16 @@ thread_local! {
 
 /// The program at `path`, loaded on first use by this thread.
 fn loaded_program(path: &str) -> Result<Rc<Program<'static, PackedKernel>>> {
-    if let Some(p) = PROGRAMS.with(|m| m.borrow().get(path).cloned()) {
+    // Per device as well as per path: a model split across two GPUs loads the same
+    // kernels into each one's context, and a program cannot launch in another's.
+    let key = format!("{}:{path}", teeny_runtime::current_device_key());
+    if let Some(p) = PROGRAMS.with(|m| m.borrow().get(&key).cloned()) {
         return Ok(p);
     }
     let p = Rc::new(
         teeny_runtime::load_program::<PackedKernel>(path).with_context(|| format!("loading {path}"))?,
     );
-    PROGRAMS.with(|m| m.borrow_mut().insert(path.to_string(), Rc::clone(&p)));
+    PROGRAMS.with(|m| m.borrow_mut().insert(key, Rc::clone(&p)));
     Ok(p)
 }
 
@@ -536,15 +541,17 @@ impl<'a> RuntimeModel<'a> {
                 let n_elems: usize = raw_output_shape.iter().product();
                 let words = buffer_words(n_elems, dtype);
                 // An input holds its buffer for the whole run: the feed is written
-                // before the first launch and read whenever its consumers come up.
-                let output = zeroed_buffer(device, n_elems, dtype)?;
+                // before the first launch and read whenever its consumers come up. It
+                // is allocated at the first feed that copies, since a caller that feeds
+                // device memory in place never needs it: a model passing its KV caches
+                // that way held a dead copy of each, as large as the cache.
                 shapes[idx] = raw_output_shape.clone();
                 nodes[idx] = Some(Node {
                     op: None,
                     output_shape: raw_output_shape,
                     graph_shape: op.output_shape().clone(),
                     max_words: words,
-                    output: Some(output),
+                    output: None,
                     words,
                     // An input's buffer is its own, never from the pool.
                     capacity: words,
@@ -572,7 +579,13 @@ impl<'a> RuntimeModel<'a> {
             };
             Self::profile_add("\0compile:lookup", t_lookup.elapsed());
             let t_program = Instant::now();
+            let mem_before = std::env::var_os("TEENY_RUNTIME_MEMTRACE").and(teeny_runtime::memory());
             let program = loaded_program(&path)?;
+            if let (Some((b, _)), Some((a, _))) = (mem_before, teeny_runtime::memory())
+                && b.saturating_sub(a) > (16 << 20)
+            {
+                eprintln!("memtrace: loading {} took {} MiB", op.name(), (b - a) >> 20);
+            }
             let alternate = match runtime_op.alternate_native_library() {
                 Some(lib) => Some(loaded_program(&lib.to_string_lossy())?),
                 None => None,
@@ -580,6 +593,12 @@ impl<'a> RuntimeModel<'a> {
             Self::profile_add("\0compile:program", t_program.elapsed());
 
             let param_shapes = runtime_op.param_shapes(&parent_shapes, &output_shape);
+            if let Some((b, _)) = std::env::var_os("TEENY_RUNTIME_MEMTRACE").and(teeny_runtime::memory()) {
+                let want: usize = param_shapes.iter().map(|s| s.iter().product::<usize>() * 4).sum();
+                if want > (16 << 20) {
+                    eprintln!("memtrace: {} params {} MiB, {} MiB free before", op.name(), want >> 20, b >> 20);
+                }
+            }
             let mut params = Vec::with_capacity(param_shapes.len());
             for (pi, ps) in param_shapes.iter().enumerate() {
                 let mut buf = zeroed_buffer(device, ps.iter().product(), dtype)?;
@@ -1135,7 +1154,16 @@ fn profile_add(name: &str, elapsed: std::time::Duration) {
                         self.borrowed.insert(idx, data.as_ptr() as RawPtr);
                     }
                     Feed::Copy(data) | Feed::Borrow(data) => {
-                        let buffer = self.nodes[idx]
+                        let node = &mut self.nodes[idx];
+                        if node.output.is_none() {
+                            // Sized for the most rows the model was compiled for, not
+                            // the rows this run uses: later runs may feed more.
+                            let words = node.max_words.max(1);
+                            let mut buf = device.buffer::<f32>(words)?;
+                            teeny_runtime::zero_fill(&mut buf, &vec![0.0f32; words])?;
+                            node.output = Some(buf);
+                        }
+                        let buffer = node
                             .output
                             .as_mut()
                             .ok_or_else(|| anyhow!("input node {idx} holds no buffer"))?;
@@ -1317,7 +1345,12 @@ fn profile_add(name: &str, elapsed: std::time::Duration) {
                 continue;
             }
             let cfg = teeny_runtime::launch_config_grid(grid, program);
-            device.launch(program, &cfg, args).with_context(|| {
+            let launched = Instant::now();
+            let result = device.launch(program, &cfg, args);
+            if self.profile {
+                Self::profile_add("(launch) driver call", launched.elapsed());
+            }
+            result.with_context(|| {
                 format!(
                     "launch {launch_idx}/{n_launches} failed at node {idx} ({}, grid={grid:?}, \
                          shape={:?})",
@@ -1330,8 +1363,12 @@ fn profile_add(name: &str, elapsed: std::time::Duration) {
         let Some(p) = &op.padded else {
             return Ok(Some(None));
         };
+        let unpad = Instant::now();
         let mut padded = vec![0.0f32; p.n_rows * p.required_stride];
         p.buf.to_host(&mut padded)?;
+        if self.profile {
+            Self::profile_add("(unpad) read back", unpad.elapsed());
+        }
         Ok(Some(Some(
             padded
                 .chunks(p.required_stride)
