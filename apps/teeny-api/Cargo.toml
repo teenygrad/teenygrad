@@ -21,11 +21,11 @@ path = "src/main.rs"
 # `--features functiongemma3,cuda` (or `riscv`, `qemu`).
 default = ["llm"]
 # Chat, completions, embeddings and moderations, served by teeny-llm models.
-llm = ["dep:teeny-llm"]
+llm = ["dep:teeny-llm", "dep:futures"]
 # Transcriptions, translations and speech, served by teeny-audio models.
-audio = ["dep:teeny-audio"]
+audio = ["dep:teeny-audio", "dep:futures"]
 # Image generations, edits and variations, served by teeny-image models.
-image = ["dep:teeny-image"]
+image = ["dep:teeny-image", "dep:futures"]
 functiongemma3 = ["llm", "teeny-llm/functiongemma3"]
 cuda = ["teeny-llm?/cuda"]
 riscv = ["teeny-llm?/riscv"]
@@ -39,7 +39,7 @@ anyhow = { workspace = true, features = ["std"] }
 axum = { workspace = true, features = ["multipart", "ws"] }
 base64 = { workspace = true }
 clap = { workspace = true }
-futures = { workspace = true }
+futures = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true, features = ["std"] }
@@ -50,6 +50,7 @@ tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+futures = { workspace = true }
 reqwest = { workspace = true }
 tokio-tungstenite = "0.29"
 
