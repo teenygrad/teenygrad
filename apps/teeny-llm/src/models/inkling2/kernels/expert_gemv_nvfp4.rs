@@ -383,7 +383,7 @@ pub fn expert_gemv_nvfp4_tiled_forward<T: Triton, D: Float, const ROWS: i32, con
         let sidx = T::arange(0, BB * ROWS);
         let bt = sidx / ROWS;
         let sub9 = T::full(&[BB * ROWS], D::from_f64(0.001_953_125));
-        let izero = T::zeros::<i32>(&[BB * 8 * ROWS]);
+        let fzero = T::zeros::<f32>(&[BB * 8 * ROWS]);
 
         let bytes_per_row = K / 2;
         let blocks = K / 16;
@@ -413,28 +413,28 @@ pub fn expert_gemv_nvfp4_tiled_forward<T: Triton, D: Float, const ROWS: i32, con
                         None,
                         false,
                     );
-                    // E2M1 times two, by code: sign (c >> 3), exponent e and mantissa
-                    // m in the low three bits; e == 0 is m, otherwise (2 + m) << (e - 1).
+                    // E2M1 times two, by code: codes 0 and 1 are themselves; a code r
+                    // of 2..7 is the f32 with bits (r + 254) << 22, which puts r >> 1
+                    // in the exponent above 2^1 and r & 1 in the top mantissa bit
+                    // (2, 3, 4, 6, 8, 12); bit 3 is the sign. Ten operations a code
+                    // where the exponent-by-cases form took seventeen, and the decode
+                    // is what bounds this kernel.
                     let lo = byte & 15;
-                    let lrest = lo & 7;
-                    let le = lrest >> 1;
-                    let lm = lrest & 1;
+                    let lr = lo & 7;
                     let lmag = T::where_(
-                        le.eq(0),
-                        lm,
-                        T::where_(le.eq(1), lm + 2, T::where_(le.eq(2), (lm + 2) * 2, (lm + 2) * 4)),
+                        lr.lt(2),
+                        T::cast::<i32, f32>(lr, None, false),
+                        T::cast::<i32, f32>((lr + 254) << 22, None, true),
                     );
-                    let wl = T::where_((lo >> 3).eq(1), izero - lmag, lmag);
-                    let hi = (byte >> 4) & 15;
-                    let hrest = hi & 7;
-                    let he = hrest >> 1;
-                    let hm = hrest & 1;
+                    let wl = T::where_(lo.gt(7), fzero - lmag, lmag);
+                    let hi = byte >> 4;
+                    let hr = hi & 7;
                     let hmag = T::where_(
-                        he.eq(0),
-                        hm,
-                        T::where_(he.eq(1), hm + 2, T::where_(he.eq(2), (hm + 2) * 2, (hm + 2) * 4)),
+                        hr.lt(2),
+                        T::cast::<i32, f32>(hr, None, false),
+                        T::cast::<i32, f32>((hr + 254) << 22, None, true),
                     );
-                    let wh = T::where_((hi >> 3).eq(1), izero - hmag, hmag);
+                    let wh = T::where_(hi.gt(7), fzero - hmag, hmag);
                     // Byte j holds elements 2j (low nibble) and 2j + 1 (high nibble).
                     let x0 = T::load(
                         xq_ptr.add_offsets(jt * 2 + (xbase + b0 * 16)),
@@ -456,8 +456,7 @@ pub fn expert_gemv_nvfp4_tiled_forward<T: Triton, D: Float, const ROWS: i32, con
                         None,
                         false,
                     );
-                    let prod = T::cast::<i32, f32>(wl, None, false) * x0
-                        + T::cast::<i32, f32>(wh, None, false) * x1;
+                    let prod = wl * x0 + wh * x1;
                     // Each block's dot product, exact: at most 16 * 12 * 127 in size.
                     let dots = T::cast::<f32, D>(
                         T::sum(T::reshape(prod, &[BB, 8, ROWS], false), Some(1), false),
@@ -770,10 +769,10 @@ pub const GEMM_GROUPS: usize = 4;
 pub const GEMM_ROUTED: usize = 512;
 
 /// The scale blocks [`expert_gemv_nvfp4_tiled_forward`] reads at once for `k` inputs:
-/// the largest power of two up to 16 that divides `k / 16`.
+/// the largest power of two up to 8 that divides `k / 16`.
 pub fn nvfp4_tile_blocks(k: usize) -> usize {
     let blocks = k / QBLOCK;
-    [16, 8, 4, 2, 1].into_iter().find(|bb| blocks.is_multiple_of(*bb)).unwrap_or(1)
+    [8, 4, 2, 1].into_iter().find(|bb| blocks.is_multiple_of(*bb)).unwrap_or(1)
 }
 
 /// [`expert_gemv_nvfp4_forward`] with each 16-element block as one int8 `T::dot`,
@@ -1456,6 +1455,7 @@ impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for ExpertGemvNvfp4Runtime
         visitor.visit_i32(x_stride as i32);
         visitor.visit_i32(output_shape[0] as i32);
         visitor.visit_i32((self.experts * self.n * (self.k / QBLOCK) / 4) as i32);
+
     }
 
     fn grid(&self, output_shape: &[usize]) -> [u32; 3] {

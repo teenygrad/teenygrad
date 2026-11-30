@@ -403,6 +403,13 @@ pub struct Engine<'d> {
     /// The embedding table, `[vocab, hidden]`, when [`host_embed`]: the embedding
     /// graph is then only its norm, fed the gathered rows.
     embed_table: Option<Vec<f32>>,
+    /// Each device's captured decode step ([`step_graphs`]), made on first use.
+    graphs: Vec<Option<runtime::StepGraph>>,
+    /// One-token steps run so far: the first runs as it is queued, which sizes the
+    /// buffers its graph then reuses.
+    decode_steps: usize,
+    /// Set when a captured step failed: steps run as they are queued from then on.
+    graphs_failed: bool,
     /// The second device, when the model is split over two: the engine opens it,
     /// while the caller's device is the first. Declared last so that it is dropped
     /// after every buffer and program allocated on it.
@@ -639,6 +646,13 @@ fn parse_layers(v: &str) -> anyhow::Result<Vec<usize>> {
         }
     }
     Ok(out)
+}
+
+/// Whether one-token steps are captured as CUDA graphs ([`runtime::StepGraph`]): where
+/// the backend has them, unless `INKLING2_CUDA_GRAPHS=0`. A decoded token is about two
+/// thousand launches and copies, whose driver time on the host exceeded the GPUs' own.
+pub fn step_graphs() -> bool {
+    runtime::STEP_GRAPHS && std::env::var("INKLING2_CUDA_GRAPHS").map_or(true, |v| v != "0")
 }
 
 /// Whether token embeddings are gathered on the host from a copy of the table rather
@@ -1407,8 +1421,11 @@ impl<'d> Engine<'d> {
             resident,
             host_stale: false,
             last_taps: Vec::new(),
+            graphs: (0..place.devices()).map(|_| None).collect(),
             place,
             embed_table,
+            decode_steps: 0,
+            graphs_failed: false,
             second,
         })
     }
@@ -1545,6 +1562,65 @@ impl<'d> Engine<'d> {
         all_rows: bool,
     ) -> anyhow::Result<Vec<Vec<f32>>> {
         let t = tokens.len();
+        let plain = t == 1 && !all_rows && !(dump_taps().is_some() || mtp_enabled());
+        if plain && step_graphs() && !self.graphs_failed && self.decode_steps > 0 {
+            // What a failed capture must put back: the windows' positions and the
+            // sequence, which a step moves on as it queues its work.
+            let r = &self.resident;
+            let saved = (r.pos.clone(), r.undo_pos.clone(), r.undo_start, self.state.len, self.tokens.len());
+            match self.step_rows_resident_queued(device, tokens, all_rows, true) {
+                Ok(rows) => return Ok(rows),
+                Err(e) => {
+                    for g in self.graphs.iter_mut().flatten() {
+                        g.abort();
+                    }
+                    runtime::make_current(device)?;
+                    let (pos, undo_pos, undo_start, len, n) = saved;
+                    self.resident.pos = pos;
+                    self.resident.undo_pos = undo_pos;
+                    self.resident.undo_start = undo_start;
+                    self.state.len = len;
+                    self.past.set(len);
+                    self.tokens.truncate(n);
+                    self.graphs_failed = true;
+                    eprintln!("inkling2: CUDA graphs off, a captured step failed: {e:#}");
+                }
+            }
+        }
+        let rows = self.step_rows_resident_queued(device, tokens, all_rows, false)?;
+        if plain {
+            self.decode_steps += 1;
+        }
+        Ok(rows)
+    }
+
+    /// Starts capturing device `d`'s share of a step.
+    fn begin_graph(graphs: &mut [Option<runtime::StepGraph>], d: usize) -> anyhow::Result<()> {
+        if graphs[d].is_none() {
+            graphs[d] = Some(runtime::StepGraph::new()?);
+        }
+        graphs[d].as_mut().expect("made above").begin()
+    }
+
+    /// Ends device `d`'s capture and launches it.
+    fn launch_graph(graphs: &mut [Option<runtime::StepGraph>], d: usize) -> anyhow::Result<()> {
+        graphs[d]
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("no capture on device {d}"))?
+            .end_and_launch()
+    }
+
+    /// [`Self::step_rows_resident`] itself: with `graphed`, each device's share of
+    /// the step is captured and launched as one graph rather than queued launch by
+    /// launch.
+    fn step_rows_resident_queued(
+        &mut self,
+        device: &runtime::Device<'d>,
+        tokens: &[u32],
+        all_rows: bool,
+        graphed: bool,
+    ) -> anyhow::Result<Vec<Vec<f32>>> {
+        let t = tokens.len();
         let started = std::time::Instant::now();
         let hid = self.cfg.hidden_size;
         let kv = self.cfg.num_key_value_heads * self.cfg.head_dim;
@@ -1563,7 +1639,29 @@ impl<'d> Engine<'d> {
         let feed = self.embed_feed(tokens);
         let (x0, n0) = self.embed.run_device(devices[first], &[Feed::Copy(&feed)])?.remove(0);
         anyhow::ensure!(n0 == th, "embed gave {n0} values, not {th}");
+        // The device being captured, if the step is graphed: from here to the logits.
+        let mut capturing: Option<usize> = None;
+        if graphed {
+            Self::begin_graph(&mut self.graphs, first)?;
+            capturing = Some(first);
+        }
         let mut x = x0;
+        // Moving the step to device `to`: the capture on the one it leaves ends and
+        // runs, the copies across run as they are queued, and a capture starts on `to`.
+        macro_rules! move_to {
+            ($to:expr) => {{
+                let to = $to;
+                if let Some(d) = capturing.filter(|&d| d != to) {
+                    Self::launch_graph(&mut self.graphs, d)?;
+                    capturing = None;
+                }
+                x = self.resident.cross(&devices, to, x, th, t, hid)?;
+                if graphed && capturing.is_none() {
+                    Self::begin_graph(&mut self.graphs, to)?;
+                    capturing = Some(to);
+                }
+            }};
+        }
         // The input of the layer last run, which a boundary pushes.
         let mut layer_input = x;
         let core_start = self.cfg.loop_config.core_start;
@@ -1578,7 +1676,7 @@ impl<'d> Engine<'d> {
         for action in actions(&self.cfg) {
             match action {
                 Action::SaveCore => {
-                    x = self.resident.cross(&devices, self.place.core, x, th, t, hid)?;
+                    move_to!(self.place.core);
                     copy(dptr(&self.resident.s().saved_x), x, th)?;
                     saved_n = Some(self.resident.n_blocks);
                 }
@@ -1588,7 +1686,7 @@ impl<'d> Engine<'d> {
                     self.resident.n_blocks = saved_n.expect("the core was saved before a later pass");
                 }
                 Action::Messages(_) => {
-                    x = self.resident.cross(&devices, self.place.core, x, th, t, hid)?;
+                    move_to!(self.place.core);
                     let want = message_states(&self.cfg).max(1);
                     let n = self.resident.n_blocks;
                     let states = if n >= want {
@@ -1610,7 +1708,7 @@ impl<'d> Engine<'d> {
                     }
                     visit += 1;
                     let on = self.place.layer[step.layer];
-                    x = self.resident.cross(&devices, on, x, th, t, hid)?;
+                    move_to!(on);
                     let r = &self.resident;
                     layer_input = x;
                     let slot = step.cache;
@@ -1691,7 +1789,7 @@ impl<'d> Engine<'d> {
         self.state.len += t;
         self.past.set(self.state.len);
         self.tokens.extend_from_slice(tokens);
-        x = self.resident.cross(&devices, self.place.head, x, th, t, hid)?;
+        move_to!(self.place.head);
         let head_dev = devices[self.place.head];
         let r = &self.resident;
         let n = r.n_blocks;
@@ -1745,7 +1843,15 @@ impl<'d> Engine<'d> {
             // Safety: the last row of `x`.
             Feed::Device(unsafe { x.add((t - 1) * hid) }, hid),
         ];
-        let logits = self.head.model.run_feeds(head_dev, &feeds, &self.head.outs)?.remove(0);
+        let logits = match capturing {
+            // The logits stay on the device until the graph has run.
+            Some(d) => {
+                let (ptr, n) = self.head.model.run_feeds_device(head_dev, &feeds, &self.head.outs)?.remove(0);
+                Self::launch_graph(&mut self.graphs, d)?;
+                runtime::read_words(ptr, n)?
+            }
+            None => self.head.model.run_feeds(head_dev, &feeds, &self.head.outs)?.remove(0),
+        };
         runtime::make_current(device)?;
         // INKLING2_STEP_TIMING: how long the host took to queue the step, against the
         // whole step (queueing plus waiting for the GPU to finish).

@@ -1175,6 +1175,7 @@ pub fn linear_lanes_i8_tiled_forward<T: Triton, D: Float, const LANES: i32, cons
     M: i32,
     N: i32,
     K: i32,
+    KS: i32,
 ) where
     T: Triton<I32Tensor = <T as Triton>::Tensor<i32>>,
     T::I32Tensor: Tensor<i32, 1>,
@@ -1186,6 +1187,14 @@ pub fn linear_lanes_i8_tiled_forward<T: Triton, D: Float, const LANES: i32, cons
 {
     let nb = T::program_id(Axis::X);
     let m = T::program_id(Axis::Y);
+    // This program's share of K's trips, of KS: one token's projection is too few
+    // programs to keep the memory busy, so several share each lane block and add
+    // their sums into the (zeroed) output.
+    let z = T::program_id(Axis::Z);
+    let trips = K / KB;
+    let per = (trips + KS - 1) / KS;
+    let t0 = z * per;
+    let t1 = if t0 + per < trips { t0 + per } else { trips };
     let lanes = T::arange(0, LANES);
     let idx = T::arange(0, KB * LANES);
     // The K row each element of a tile belongs to.
@@ -1203,7 +1212,7 @@ pub fn linear_lanes_i8_tiled_forward<T: Triton, D: Float, const LANES: i32, cons
         false,
     );
     let mut acc = T::zeros::<D>(&[LANES]);
-    for kt in 0..(K / KB) {
+    for kt in t0..t1 {
         let k0 = kt * KB;
         let q = T::cast::<i32, D>(
             T::cast::<u8, i32>(
@@ -1235,14 +1244,30 @@ pub fn linear_lanes_i8_tiled_forward<T: Triton, D: Float, const LANES: i32, cons
         );
         acc = acc + T::sum(T::reshape(q * xv, &[KB, LANES], false), Some(0), false);
     }
-    T::store(
-        y_ptr.add_offsets(lanes + (m * N + col)),
-        acc * scale,
-        None,
-        &[],
-        None,
-        None,
-    );
+    if KS == 1 {
+        T::store(
+            y_ptr.add_offsets(lanes + (m * N + col)),
+            acc * scale,
+            None,
+            &[],
+            None,
+            None,
+        );
+    } else {
+        T::atomic_add(y_ptr.add_offsets(lanes + (m * N + col)), acc * scale, None, None, None);
+    }
+}
+
+/// How many programs [`linear_lanes_i8_tiled_forward`] splits each lane block's `K`
+/// over, for `rows` rows of `n` outputs: enough for about 512 programs, which fills
+/// two consumer GPUs, and 1 when the rows already give that many (a prompt chunk).
+/// `INKLING2_CUDA_SPLITK=0` keeps 1 everywhere, for a sum in a fixed order.
+pub fn i8_k_splits(rows: usize, n: usize, trips: usize) -> usize {
+    if std::env::var("INKLING2_CUDA_SPLITK").is_ok_and(|v| v == "0") {
+        return 1;
+    }
+    let programs = (n / I8_LANES) * rows;
+    (512 / programs.max(1)).clamp(1, 8).min(trips.max(1))
 }
 
 /// Whether [`LinearLanesI8Op`] runs [`linear_lanes_i8_tiled_forward`]: on CUDA, unless
@@ -2276,6 +2301,13 @@ pub struct LinearLanesI8RuntimeOp<D: FloatBytes + Send + Sync + 'static> {
     _phantom: PhantomData<D>,
 }
 
+impl<D: FloatBytes + Send + Sync + 'static> LinearLanesI8RuntimeOp<D> {
+    /// [`i8_k_splits`] for this projection.
+    fn splits(&self, rows: usize) -> usize {
+        i8_k_splits(rows, self.n, self.k / i8_tile_rows(self.k))
+    }
+}
+
 impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for LinearLanesI8RuntimeOp<D> {
     fn n_activation_inputs(&self) -> usize {
         1
@@ -2306,21 +2338,17 @@ impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for LinearLanesI8RuntimeOp
         visitor.visit_i32(output_shape[0] as i32);
         visitor.visit_i32(self.n as i32);
         visitor.visit_i32(self.k as i32);
+        if self.tiled {
+            visitor.visit_i32(self.splits(output_shape[0]) as i32);
+        }
     }
 
     fn grid(&self, output_shape: &[usize]) -> [u32; 3] {
-        let rows = if self.tiled {
-            output_shape[0]
-        } else {
-            output_shape[0].div_ceil(ROW_TILE)
-        };
-        [(self.n / I8_LANES) as u32, rows as u32, 1]
-    }
-
-    /// The tiled kernel stores every output, so nothing needs zeroing first.
-    #[cfg(not(all(feature = "xpu", not(feature = "x86"))))]
-    fn writes_whole_output(&self) -> bool {
-        self.tiled
+        if self.tiled {
+            let rows = output_shape[0];
+            return [(self.n / I8_LANES) as u32, rows as u32, self.splits(rows) as u32];
+        }
+        [(self.n / I8_LANES) as u32, output_shape[0].div_ceil(ROW_TILE) as u32, 1]
     }
 
     /// On an Intel GPU, teeny-xpu's SYCL int8 linear: the same parameters and grid, on

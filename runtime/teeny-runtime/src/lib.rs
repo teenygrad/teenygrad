@@ -544,6 +544,38 @@ pub fn synchronize() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A step's work captured and launched as one graph, on CUDA
+/// ([`teeny_cuda::device::graph::StepGraph`]); elsewhere there is nothing to capture.
+#[cfg(feature = "cuda")]
+pub use teeny_cuda::device::graph::StepGraph;
+
+/// Whether the backend captures steps as graphs ([`StepGraph`]).
+pub const STEP_GRAPHS: bool = cfg!(feature = "cuda");
+
+/// Where steps are not captured: every call does nothing, and work runs as it is queued.
+#[cfg(not(feature = "cuda"))]
+pub struct StepGraph {
+    /// Always 0.
+    pub instantiated: usize,
+}
+
+#[cfg(not(feature = "cuda"))]
+impl StepGraph {
+    pub fn new() -> anyhow::Result<Self> {
+        Ok(Self { instantiated: 0 })
+    }
+    pub fn begin(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+    pub fn end_and_launch(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+    pub fn abort(&mut self) {}
+    pub fn synchronize(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
 /// Free and total bytes of the current device's memory, where the backend can say.
 pub fn memory() -> Option<(usize, usize)> {
     #[cfg(feature = "cuda")]

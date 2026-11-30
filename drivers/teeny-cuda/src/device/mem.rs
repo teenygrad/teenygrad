@@ -77,7 +77,10 @@ pub unsafe fn copy_d_to_h<T>(dst: *mut T, src: DevicePtr, count: usize) -> Resul
 /// `src` and `dst` must be valid device allocations of at least
 /// `count * size_of::<T>()` bytes, and must not overlap.
 pub unsafe fn copy_d_to_d<T>(dst: DevicePtr, src: DevicePtr, count: usize) -> Result<()> {
-    let status = unsafe { cuda::cuMemcpy(dst, src, count * std::mem::size_of::<T>()) };
+    // Queued on the current stream: the default one, or a step graph's capture.
+    let status = unsafe {
+        cuda::cuMemcpyAsync(dst, src, count * std::mem::size_of::<T>(), super::graph::current_stream())
+    };
     if status != cuda::cudaError_enum_CUDA_SUCCESS {
         return Err(Error::from_cuda_error(status).into());
     }
@@ -90,7 +93,7 @@ pub unsafe fn copy_d_to_d<T>(dst: DevicePtr, src: DevicePtr, count: usize) -> Re
 /// # Safety
 /// `dst` must be a valid device allocation of at least `words * 4` bytes.
 pub unsafe fn zero_words(dst: DevicePtr, words: usize) -> Result<()> {
-    let status = unsafe { cuda::cuMemsetD32Async(dst, 0, words, std::ptr::null_mut()) };
+    let status = unsafe { cuda::cuMemsetD32Async(dst, 0, words, super::graph::current_stream()) };
     if status != cuda::cudaError_enum_CUDA_SUCCESS {
         return Err(Error::from_cuda_error(status).into());
     }

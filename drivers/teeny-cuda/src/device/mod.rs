@@ -36,6 +36,8 @@ use crate::{
 pub mod buffer;
 /// Device/context management.
 pub mod context;
+
+pub mod graph;
 /// Memory-related helpers.
 pub mod mem;
 /// Compiled kernel programs.
@@ -459,7 +461,7 @@ impl<'a> Device<'a> for CudaDevice<'a> {
                 cfg.block[1],
                 cfg.block[2],
                 program.metadata.shared, // dynamic shared memory required by Triton kernel
-                std::ptr::null_mut(),    // hStream (default/null stream)
+                graph::current_stream(), // the default stream, or a step graph's capture
                 ptrs.as_mut_ptr(),
                 std::ptr::null_mut(), // extra
             )
@@ -481,7 +483,7 @@ impl<'a> Device<'a> for CudaDevice<'a> {
         //
         // A model of thousands of small launches a token spent most of its time in
         // these waits: the GPU idled while the host packed the next launch.
-        if scratch_ptr != 0 || sync_every_launch() {
+        if scratch_ptr != 0 || (sync_every_launch() && graph::current_stream().is_null()) {
             let sync_status = unsafe { cuda::cuCtxSynchronize() };
             if scratch_ptr != 0 {
                 unsafe { cuda::cuMemFree_v2(scratch_ptr) };
