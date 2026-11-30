@@ -328,6 +328,7 @@ pub fn expert_gemv_nvfp4_tiled_forward<T: Triton, D: Float, const ROWS: i32, con
     X_STRIDE: i32,
     SLOTS: i32,
     ES_OFFSET: i32,
+    lists_ptr: InPtr<T::Pointer<f32>>,
 ) where
     T: Triton<I32Tensor = <T as Triton>::Tensor<i32>>,
     T::I32Tensor: Tensor<i32, 1>,
@@ -511,32 +512,28 @@ pub fn expert_gemv_nvfp4_tiled_forward<T: Triton, D: Float, const ROWS: i32, con
 }
 
 /// [`expert_gemv_nvfp4_tiled_forward`] for a chunk of prompt: the same arguments and
-/// result, with each expert's slots taken together on tensor cores. Grid: `(N /
-/// ROWS, experts)`, against the GEMV's `(N / ROWS, slots)`.
+/// result to f32 rounding, with each expert's weights decoded once for all of its
+/// slots. Grid: `(N / ROWS, experts)`, against the GEMV's `(N / ROWS, slots)`.
 ///
 /// A chunk of 64 tokens routes about four slots to each expert, and the GEMV decoded
-/// the expert's weights again for every one: prompt reading spent 60% of its time
-/// there, decoding. Here a program finds its expert's slots among the `SP` it reads
-/// (at most `MS`; a chunk routes no expert more than one slot a token), and for
-/// each 16-element scale block decodes the block's weights once for all `ROWS` rows
-/// and takes one `[MS, 16] x [16, ROWS]` dot against the slots' activations. Those
-/// are small integers (activations within 127, weights within 12), exact in TF32
-/// with f32 sums, so each block's dot product is exactly the GEMV's before the same
-/// scales multiply it in the same order.
-///
-/// A block's weights go into the dot as its eight low nibbles then its eight high
-/// ones (elements `0, 2, .., 14, 1, 3, .., 15`), and its activations are gathered in
-/// that order too, which turns the byte-major tile into the dot's operand with a
-/// `cat` and a `reshape`.
-///
-/// **Opt-in (`INKLING2_CUDA_GEMM=1`), and slower than the GEMV as it stands.** On an
-/// RTX 5070 Ti a prompt chunk's projection took 3.4 to 6.8 ms against the tiled
-/// GEMV's 3.8: every program walks all `K / 16` blocks one small load and dot at a
-/// time, latency-bound whatever `MS` is. Several blocks a trip, software-pipelined,
-/// is what it needs next.
+/// the expert's weights again for every one, after a scan of the slots before it:
+/// 4 ms a projection, 60% of reading a prompt. Here a program lists its expert's slots
+/// (at most [`GEMM_LIST`]: a chunk routes no expert more than one slot a token), and
+/// takes them [`GEMM_SLOTS`] at a time. Each trip decodes `BB` scale blocks of every
+/// row once, folds the blocks' scales into them, and takes two f32 dots against the
+/// slots' activations, scaled by theirs: one for the low nibbles (even elements),
+/// one for the high (odd). The sum is the GEMV's in another order.
 #[allow(clippy::multiple_bound_locations)]
 #[kernel]
-pub fn expert_gemm_nvfp4_forward<T: Triton, D: Float, const ROWS: i32, const MS: i32, const SP: i32>(
+pub fn expert_gemm_nvfp4_forward<
+    T: Triton,
+    D: Float,
+    const ROWS: i32,
+    const MS: i32,
+    const LIST: i32,
+    const BB: i32,
+    const TF32: bool,
+>(
     xq_ptr: InPtr<T::Pointer<f32>>,
     w_ptr: InPtr<T::Pointer<u8>>,
     s_ptr: InPtr<T::Pointer<u8>>,
@@ -551,6 +548,7 @@ pub fn expert_gemm_nvfp4_forward<T: Triton, D: Float, const ROWS: i32, const MS:
     X_STRIDE: i32,
     SLOTS: i32,
     ES_OFFSET: i32,
+    lists_ptr: InPtr<T::Pointer<f32>>,
 ) where
     T: Triton<I32Tensor = <T as Triton>::Tensor<i32>>,
     T::I32Tensor: Tensor<i32, 1>,
@@ -569,20 +567,17 @@ pub fn expert_gemm_nvfp4_forward<T: Triton, D: Float, const ROWS: i32, const MS:
 {
     let rb = T::program_id(Axis::X);
     let expert = T::program_id(Axis::Y);
-    // Which `MS` of the expert's slots this program takes: ranks `g * MS ..`.
-    let g = T::program_id(Axis::Z);
 
-    // This expert's slots, found with vector operations: every slot's id at once,
-    // which are this expert's, and the c-th of them by an exclusive running count.
-    // A scalar scan over the slots before each one cost millions of dependent loads
-    // a launch.
-    let sl = T::arange(0, SP);
-    let st = sl / TOP_K;
-    let ids = T::cast::<f32, i32>(
+    // The expert's slots, in order, and how many: listed by `route_list` (a scan of
+    // the slots here cost 1.1 ms a projection).
+    let row = expert * (LIST + 1);
+    let c = T::load_scalar_f32_as_i32(lists_ptr, row);
+    let lpos = T::arange(0, LIST);
+    let list = T::cast::<f32, i32>(
         T::load(
-            ids_ptr.add_offsets(st * IDS_STRIDE + (sl - st * TOP_K) + IDS_OFFSET),
-            Some(sl.lt(SLOTS)),
-            Some(T::full(&[SP], -1.0f32)),
+            lists_ptr.add_offsets(lpos + (row + 1)),
+            Some(lpos.lt(c)),
+            Some(T::zeros::<f32>(&[LIST])),
             &[],
             None,
             None,
@@ -592,62 +587,49 @@ pub fn expert_gemm_nvfp4_forward<T: Triton, D: Float, const ROWS: i32, const MS:
         None,
         false,
     );
-    let szeros = T::zeros::<i32>(&[SP]);
-    let mine = T::where_(ids.eq(expert), szeros + 1, szeros);
-    let rank = T::cumsum(mine, 0, false) - mine + (-(g * MS));
-    let count = T::sum(mine, Some(0), true) + (-(g * MS));
-    let pos = T::arange(0, MS);
-    let pzeros = T::zeros::<i32>(&[MS, SP]);
-    let pick = T::where_(
-        T::eq(
-            T::broadcast_to(T::expand_dims(pos, 1), &[MS, SP]),
-            T::broadcast_to(T::expand_dims(rank, 0), &[MS, SP]),
-        ),
-        T::broadcast_to(T::expand_dims(T::where_(mine.eq(1), sl, szeros), 0), &[MS, SP]),
-        pzeros,
+
+    let lanes = T::arange(0, ROWS);
+    let es = T::load(
+        es_ptr.add_offsets(T::zeros::<i32>(&[ROWS]) + (ES_OFFSET + expert)),
+        None,
+        None,
+        &[],
+        None,
+        None,
+        None,
+        false,
     );
-    // Unused entries are slot 0, a valid row that every load and store masks off.
-    let slots = T::sum(pick, Some(1), false);
-    let used = T::lt(pos, T::broadcast_to(count, &[MS]));
-    {
-        // Each slot's activation row, and where its block scales start.
-        let xrows = (slots / TOP_K) * X_STRIDE;
+    // A tile of weights, byte-major: element i is byte i / ROWS of the tile, of row
+    // i % ROWS; its scales, block-major.
+    let idx = T::arange(0, BB * 8 * ROWS);
+    let fzero = T::zeros::<f32>(&[BB * 8 * ROWS]);
+    let sidx = T::arange(0, BB * ROWS);
+    let sub9 = T::full(&[BB * ROWS], D::from_f64(0.001_953_125));
+    // A tile of activations, `[MS, BB * 8]` flat: slot e / (BB * 8), byte q of the
+    // tile, in block q / 8.
+    let e = T::arange(0, MS * BB * 8);
+    let si = e / (BB * 8);
+    let q = e - si * (BB * 8);
+    let qb = q / 8;
+    let mpos = T::arange(0, MS);
+    let xz = T::zeros::<f32>(&[MS * BB * 8]);
+    let o = T::arange(0, MS * ROWS);
+    let oi = o / ROWS;
 
-        let lanes = T::arange(0, ROWS);
-        let es = T::load(
-            es_ptr.add_offsets(T::zeros::<i32>(&[ROWS]) + (ES_OFFSET + expert)),
-            None,
-            None,
-            &[],
-            None,
-            None,
-            None,
-            false,
-        );
-        let sub9 = T::full(&[ROWS], D::from_f64(0.001_953_125));
-        // A block's bytes, byte-major: element i is byte i / ROWS of row i % ROWS.
-        let bidx = T::arange(0, 8 * ROWS);
-        let izero = T::zeros::<i32>(&[8 * ROWS]);
-        // The activation tile, `[MS, 16]` flat: slot e / 16, element order as above.
-        let e16 = T::arange(0, MS * 16);
-        let si = e16 / 16;
-        let kk = e16 - si * 16;
-        let nib = kk / 8;
-        let elem = (kk - nib * 8) * 2 + nib;
-        let xoff = T::gather(xrows, si, 0) + elem;
-        let xused = T::lt(si, T::broadcast_to(count, &[MS * 16]));
-        let xzero = T::zeros::<f32>(&[MS * 16]);
-        let szero = T::zeros::<f32>(&[MS]);
-
-        let blocks = K / 16;
-        let row_block = expert * (N / ROWS) + rb;
-        let wbase = row_block * (K / 2) * ROWS;
-        let sbase = row_block * blocks * ROWS;
+    let blocks = K / 16;
+    let row_block = expert * (N / ROWS) + rb;
+    let wbase = row_block * (K / 2) * ROWS;
+    let sbase = row_block * blocks * ROWS;
+    for g in 0..((c + MS - 1) / MS) {
+        let slots = T::gather(list, mpos + g * MS, 0);
+        let xrow = T::gather(slots, si, 0) / TOP_K * X_STRIDE;
+        let xused = (si + g * MS).lt(c);
         let mut acc = T::zeros::<D>(&[MS, ROWS]);
-        for b in 0..blocks {
+        for bk in 0..(blocks / BB) {
+            let b0 = bk * BB;
             let byte = T::cast::<u8, i32>(
                 T::load(
-                    w_ptr.add_offsets(bidx + (wbase + b * 8 * ROWS)),
+                    w_ptr.add_offsets(idx + (wbase + b0 * 8 * ROWS)),
                     None,
                     None,
                     &[],
@@ -659,57 +641,27 @@ pub fn expert_gemm_nvfp4_forward<T: Triton, D: Float, const ROWS: i32, const MS:
                 None,
                 false,
             );
+            // E2M1 times two as f32 bits; see the GEMV.
             let lo = byte & 15;
-            let lrest = lo & 7;
-            let le = lrest >> 1;
-            let lm = lrest & 1;
+            let lr = lo & 7;
             let lmag = T::where_(
-                le.eq(0),
-                lm,
-                T::where_(le.eq(1), lm + 2, T::where_(le.eq(2), (lm + 2) * 2, (lm + 2) * 4)),
+                lr.lt(2),
+                T::cast::<i32, f32>(lr, None, false),
+                T::cast::<i32, f32>((lr + 254) << 22, None, true),
             );
-            let wl = T::where_((lo >> 3).eq(1), izero - lmag, lmag);
-            let hi = (byte >> 4) & 15;
-            let hrest = hi & 7;
-            let he = hrest >> 1;
-            let hm = hrest & 1;
+            let wl = T::where_(lo.gt(7), fzero - lmag, lmag);
+            let hi = byte >> 4;
+            let hr = hi & 7;
             let hmag = T::where_(
-                he.eq(0),
-                hm,
-                T::where_(he.eq(1), hm + 2, T::where_(he.eq(2), (hm + 2) * 2, (hm + 2) * 4)),
+                hr.lt(2),
+                T::cast::<i32, f32>(hr, None, false),
+                T::cast::<i32, f32>((hr + 254) << 22, None, true),
             );
-            let wh = T::where_((hi >> 3).eq(1), izero - hmag, hmag);
-            let wt = T::reshape(
-                T::cat(
-                    T::cast::<i32, f32>(wl, None, false),
-                    T::cast::<i32, f32>(wh, None, false),
-                    false,
-                ),
-                &[16, ROWS],
-                false,
-            );
-            let xt = T::reshape(
-                T::load(
-                    xq_ptr.add_offsets(xoff + b * 16),
-                    Some(xused),
-                    Some(xzero),
-                    &[],
-                    None,
-                    None,
-                    None,
-                    false,
-                ),
-                &[MS, 16],
-                false,
-            );
-            let dots = T::cast::<f32, D>(
-                T::dot::<f32, f32>(xt, wt, None, InputPrecision::TF32, None),
-                None,
-                false,
-            );
+            let wh = T::where_(hi.gt(7), fzero - hmag, hmag);
+            // The blocks' scales, folded into their weights.
             let sb = T::cast::<u8, i32>(
                 T::load(
-                    s_ptr.add_offsets(lanes + (sbase + b * ROWS)),
+                    s_ptr.add_offsets(sidx + (sbase + b0 * ROWS)),
                     None,
                     None,
                     &[],
@@ -725,30 +677,47 @@ pub fn expert_gemm_nvfp4_forward<T: Triton, D: Float, const ROWS: i32, const MS:
                 sb.lt(8),
                 T::cast::<i32, D>(sb, None, false) * sub9,
                 T::cast::<i32, D>((sb + 960) << 20, None, true),
-            ) * es;
+            );
+            // The block scale alone: an E2M1 code times an E4M3 scale has at most seven
+            // significant bits, so the folded weights stay exact in TF32. The expert's
+            // scale, any f32, multiplies the sums instead.
+            let ws3 = T::broadcast_to(T::expand_dims(T::reshape(ws, &[BB, ROWS], false), 1), &[BB, 8, ROWS]);
+            let wl2 = T::reshape(T::reshape(T::cast::<f32, D>(wl, None, false), &[BB, 8, ROWS], false) * ws3, &[BB * 8, ROWS], false);
+            let wh2 = T::reshape(T::reshape(T::cast::<f32, D>(wh, None, false), &[BB, 8, ROWS], false) * ws3, &[BB * 8, ROWS], false);
+            // The slots' activations for the even and odd elements, each times its
+            // block's scale.
+            let xoff = xrow + (q - qb * 8) * 2 + qb * 16 + b0 * 16;
             let xs = T::load(
-                xq_ptr.add_offsets(xrows + (K + b)),
-                Some(used),
-                Some(szero),
+                xq_ptr.add_offsets(xrow + qb + (K + b0)),
+                Some(xused),
+                Some(xz),
                 &[],
                 None,
                 None,
                 None,
                 false,
             );
-            acc = acc
-                + dots
-                    * T::broadcast_to(T::expand_dims(ws, 0), &[MS, ROWS])
-                    * T::broadcast_to(T::expand_dims(T::cast::<f32, D>(xs, None, false), 1), &[MS, ROWS]);
+            let x0 = T::load(xq_ptr.add_offsets(xoff), Some(xused), Some(xz), &[], None, None, None, false) * xs;
+            let x1 = T::load(xq_ptr.add_offsets(xoff + 1), Some(xused), Some(xz), &[], None, None, None, false) * xs;
+            let xt0 = T::reshape(T::cast::<f32, D>(x0, None, false), &[MS, BB * 8], false);
+            let xt1 = T::reshape(T::cast::<f32, D>(x1, None, false), &[MS, BB * 8], false);
+            // TF32 on tensor cores rounds only the activations times their block
+            // scales (relative 2^-11, below the bf16 KV cache's own rounding); IEEE is
+            // exact to f32 rounding order, and half again as slow.
+            if TF32 {
+                acc = T::dot::<D, D>(xt0, wl2, Some(acc), InputPrecision::TF32, None);
+                acc = T::dot::<D, D>(xt1, wh2, Some(acc), InputPrecision::TF32, None);
+            } else {
+                acc = T::dot::<D, D>(xt0, wl2, Some(acc), InputPrecision::IEEE, None);
+                acc = T::dot::<D, D>(xt1, wh2, Some(acc), InputPrecision::IEEE, None);
+            }
         }
-        // Each used slot's row of the output.
-        let o = T::arange(0, MS * ROWS);
-        let oi = o / ROWS;
+        acc = acc * T::broadcast_to(T::expand_dims(es, 0), &[MS, ROWS]);
         let orow = T::gather(slots, oi, 0);
         T::store(
             y_ptr.add_offsets(orow * N + (o - oi * ROWS) + rb * ROWS),
             T::reshape(acc, &[MS * ROWS], false),
-            Some(T::lt(oi, T::broadcast_to(count, &[MS * ROWS]))),
+            Some((oi + g * MS).lt(c)),
             &[],
             None,
             None,
@@ -756,17 +725,28 @@ pub fn expert_gemm_nvfp4_forward<T: Triton, D: Float, const ROWS: i32, const MS:
     }
 }
 
-/// Slots [`expert_gemm_nvfp4_forward`] gathers for one expert: no chunk routes an
-/// expert more than one slot a token, and a chunk is at most this many tokens.
+/// Slots [`expert_gemm_nvfp4_forward`] takes at a time, the dots' rows.
 pub const GEMM_SLOTS: usize = 16;
 
-/// Programs per expert and row block, each taking [`GEMM_SLOTS`] of its slots: a chunk
-/// routes an expert at most 64.
-pub const GEMM_GROUPS: usize = 4;
+/// The most slots [`expert_gemm_nvfp4_forward`] takes for one expert, as
+/// [`super::route_list`] lists them.
+pub const GEMM_LIST: usize = super::route_list::ROUTE_LIST;
 
-/// The most routed slots one launch of [`expert_gemm_nvfp4_forward`] reads: a chunk of
-/// 64 tokens with eight slots each.
-pub const GEMM_ROUTED: usize = 512;
+/// Whether [`expert_gemm_nvfp4_forward`] takes its dots in TF32 on tensor cores:
+/// `INKLING2_CUDA_GEMM_TF32=1`. Off, the dots are IEEE f32, equal to the GEMV up to the
+/// order of the sums. TF32 reads a prompt a third faster (197 tokens a second against
+/// 151 on an RTX 5070 Ti + RTX 5060) but rounds the activations to eleven bits, which
+/// changed a greedy reply after about 40 tokens.
+pub fn gemm_tf32() -> bool {
+    std::env::var("INKLING2_CUDA_GEMM_TF32").is_ok_and(|v| v == "1")
+}
+
+/// Whether the NVFP4 expert projection takes a third input, each expert's slots as
+/// [`super::route_list::RouteListOp`] lists them: on CUDA, where both its kernels
+/// read it ([`expert_gemm_nvfp4_forward`] for prompt chunks).
+pub fn expert_lists() -> bool {
+    !vnni_experts() && crate::kernels::linear::cuda_tiled_linears()
+}
 
 /// The scale blocks [`expert_gemv_nvfp4_tiled_forward`] reads at once for `k` inputs:
 /// the largest power of two up to 8 that divides `k / 16`.
@@ -1344,11 +1324,10 @@ impl<D: FloatBytes + Send + Sync + 'static> CustomOp for ExpertGemvNvfp4Op<D> {
                 n: self.n,
                 k: self.k,
                 top_k: self.top_k,
-                // Opt in: exact, but as written slower than the tiled GEMV, its
-                // 16-element block loop latency-bound (see the kernel's docs).
-                gemm: !vnni_experts()
-                    && crate::kernels::linear::cuda_tiled_linears()
-                    && std::env::var("INKLING2_CUDA_GEMM").is_ok_and(|v| v == "1"),
+                // Prompt chunks batch each expert's slots on CUDA, unless
+                // INKLING2_CUDA_GEMM=0.
+                gemm: expert_lists() && std::env::var("INKLING2_CUDA_GEMM").map_or(true, |v| v != "0"),
+                lists: expert_lists(),
                 _phantom: PhantomData,
             }),
         ))
@@ -1363,6 +1342,8 @@ pub struct ExpertGemvNvfp4RuntimeOp<D: FloatBytes + Send + Sync + 'static> {
     top_k: usize,
     /// Whether prompt chunks run [`expert_gemm_nvfp4_forward`] (on CUDA).
     gemm: bool,
+    /// Whether the op takes the slot lists ([`expert_lists`]).
+    lists: bool,
     _phantom: PhantomData<D>,
 }
 
@@ -1376,8 +1357,13 @@ impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for ExpertGemvNvfp4Runtime
         self.gemm.then(|| {
             (
                 "expert_gemm_nvfp4_forward".to_string(),
-                ExpertGemmNvfp4Forward::<D>::new(ROWS as i32, GEMM_SLOTS as i32, GEMM_ROUTED as i32)
-                    .source,
+                ExpertGemmNvfp4Forward::<D>::new(
+                    ROWS as i32,
+                    GEMM_SLOTS as i32,
+                    GEMM_LIST as i32,
+                    nvfp4_tile_blocks(self.k) as i32,
+                    gemm_tf32(),
+                ).source,
             )
         })
     }
@@ -1388,7 +1374,7 @@ impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for ExpertGemvNvfp4Runtime
     }
 
     fn n_activation_inputs(&self) -> usize {
-        2
+        2 + usize::from(self.lists)
     }
 
     /// One row per (token, slot): `top_k` times the input's rows, which a graph that
@@ -1455,6 +1441,9 @@ impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for ExpertGemvNvfp4Runtime
         visitor.visit_i32(x_stride as i32);
         visitor.visit_i32(output_shape[0] as i32);
         visitor.visit_i32((self.experts * self.n * (self.k / QBLOCK) / 4) as i32);
+        if self.lists {
+            visitor.visit_ptr(inputs[2].0);
+        }
 
     }
 
@@ -1462,11 +1451,11 @@ impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for ExpertGemvNvfp4Runtime
         if self.prefer_alternate(output_shape) {
             // The batched kernel: a program per row block and expert.
             assert!(
-                output_shape[0] <= GEMM_ROUTED,
-                "expert gemm: {} routed slots, more than {GEMM_ROUTED}",
+                output_shape[0] <= GEMM_LIST * 8,
+                "expert gemm: {} routed slots, more than a chunk of {GEMM_LIST} tokens",
                 output_shape[0]
             );
-            return [(self.n / ROWS) as u32, self.experts as u32, GEMM_GROUPS as u32];
+            return [(self.n / ROWS) as u32, self.experts as u32, 1];
         }
         [(self.n / ROWS) as u32, output_shape[0] as u32, 1]
     }

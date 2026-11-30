@@ -179,6 +179,7 @@ pub fn expert_gemv_mxfp8_tiled_forward<T: Triton, D: Float, const ROWS: i32, con
     TOP_K: i32,
     IDS_STRIDE: i32,
     IDS_OFFSET: i32,
+    lists_ptr: InPtr<T::Pointer<f32>>,
 ) where
     T: Triton<I32Tensor = <T as Triton>::Tensor<i32>>,
     T::I32Tensor: Tensor<i32, 1>,
@@ -266,6 +267,161 @@ pub fn expert_gemv_mxfp8_tiled_forward<T: Triton, D: Float, const ROWS: i32, con
         None,
         None,
     );
+}
+
+/// [`expert_gemv_mxfp8_tiled_forward`] for a chunk of prompt: each expert's slots
+/// together, its weights decoded once for all of them, on tensor cores. Grid: `(N /
+/// ROWS, experts)`. The same arguments; `lists_ptr` holds each expert's slots
+/// ([`super::route_list`]).
+///
+/// The GEMV decoded an expert's weights again for each of its slots: 10 ms a
+/// projection of a 64-token chunk. Here each trip decodes `BB` blocks of 32 for every
+/// row once, folds in their E8M0 scales (powers of two, so the weights stay exact in
+/// TF32), and takes one dot against the slots' activations, which TF32 rounds to
+/// eleven bits; with `TF32` false the dot is IEEE f32.
+#[allow(clippy::multiple_bound_locations)]
+#[kernel]
+pub fn expert_gemm_mxfp8_forward<
+    T: Triton,
+    D: Float,
+    const ROWS: i32,
+    const MS: i32,
+    const LIST: i32,
+    const BB: i32,
+    const TF32: bool,
+>(
+    x_ptr: InPtr<T::Pointer<D>>,
+    w_ptr: InPtr<T::Pointer<u8>>,
+    s_ptr: InPtr<T::Pointer<u8>>,
+    ids_ptr: InPtr<T::Pointer<f32>>,
+    y_ptr: OutPtr<T::Pointer<D>>,
+    N: i32,
+    K: i32,
+    TOP_K: i32,
+    IDS_STRIDE: i32,
+    IDS_OFFSET: i32,
+    lists_ptr: InPtr<T::Pointer<f32>>,
+) where
+    T: Triton<I32Tensor = <T as Triton>::Tensor<i32>>,
+    T::I32Tensor: Tensor<i32, 1>,
+    T::I32Tensor: core::ops::Add<i32, Output = T::I32Tensor>,
+    T::I32Tensor: core::ops::Add<T::I32Tensor, Output = T::I32Tensor>,
+    T::I32Tensor: core::ops::Sub<T::I32Tensor, Output = T::I32Tensor>,
+    T::I32Tensor: core::ops::Mul<i32, Output = T::I32Tensor>,
+    T::I32Tensor: core::ops::Div<i32, Output = T::I32Tensor>,
+    T::I32Tensor: core::ops::BitAnd<i32, Output = T::I32Tensor>,
+    T::I32Tensor: core::ops::Shl<i32, Output = T::I32Tensor>,
+    T::I32Tensor: Comparison<i32, BoolTensor = T::BoolTensor>,
+    T::Pointer<D>: AddOffsets<i32, 1, T::I32Tensor, Output = T::Tensor<T::Pointer<D>>>,
+    T::Pointer<f32>: AddOffsets<i32, 1, T::I32Tensor, Output = T::Tensor<T::Pointer<f32>>>,
+    T::Pointer<u8>: AddOffsets<i32, 1, T::I32Tensor, Output = T::Tensor<T::Pointer<u8>>>,
+{
+    let rb = T::program_id(Axis::X);
+    let expert = T::program_id(Axis::Y);
+    let row = expert * (LIST + 1);
+    let c = T::load_scalar_f32_as_i32(lists_ptr, row);
+    let lpos = T::arange(0, LIST);
+    let list = T::cast::<f32, i32>(
+        T::load(
+            lists_ptr.add_offsets(lpos + (row + 1)),
+            Some(lpos.lt(c)),
+            Some(T::zeros::<f32>(&[LIST])),
+            &[],
+            None,
+            None,
+            None,
+            false,
+        ),
+        None,
+        false,
+    );
+    // A tile of weights, `[BB * 32, ROWS]` flat ([k][row] in memory); its scales,
+    // block-major.
+    let idx = T::arange(0, BB * 32 * ROWS);
+    let tzeros = T::zeros::<D>(&[BB * 32 * ROWS]);
+    let sub9 = T::full(&[BB * 32 * ROWS], D::from_f64(0.001_953_125));
+    let sidx = T::arange(0, BB * ROWS);
+    let tiny = T::full(&[BB * ROWS], D::from_f64(5.877_471_754_111_438e-39));
+    // A tile of activations, `[MS, BB * 32]` flat.
+    let e = T::arange(0, MS * BB * 32);
+    let si = e / (BB * 32);
+    let q = e - si * (BB * 32);
+    let xz = T::zeros::<D>(&[MS * BB * 32]);
+    let mpos = T::arange(0, MS);
+    let o = T::arange(0, MS * ROWS);
+    let oi = o / ROWS;
+
+    let blocks = K / 32;
+    let row_block = expert * (N / ROWS) + rb;
+    let wbase = row_block * K * ROWS;
+    let sbase = row_block * blocks * ROWS;
+    for g in 0..((c + MS - 1) / MS) {
+        let slots = T::gather(list, mpos + g * MS, 0);
+        let xrow = T::gather(slots, si, 0) / TOP_K * K;
+        let xused = (si + g * MS).lt(c);
+        let mut acc = T::zeros::<D>(&[MS, ROWS]);
+        for bk in 0..(blocks / BB) {
+            let k0 = bk * BB * 32;
+            let byte = T::cast::<u8, i32>(
+                T::load(
+                    w_ptr.add_offsets(idx + (wbase + k0 * ROWS)),
+                    None,
+                    None,
+                    &[],
+                    None,
+                    None,
+                    None,
+                    false,
+                ),
+                None,
+                false,
+            );
+            let rest = byte & 0x7F;
+            let normal = T::cast::<i32, D>((rest + 960) << 20, None, true);
+            let mag = T::where_(rest.lt(8), T::cast::<i32, D>(rest, None, false) * sub9, normal);
+            let w = T::where_(byte.gt(127), tzeros - mag, mag);
+            let sc = T::cast::<u8, i32>(
+                T::load(
+                    s_ptr.add_offsets(sidx + (sbase + bk * BB * ROWS)),
+                    None,
+                    None,
+                    &[],
+                    None,
+                    None,
+                    None,
+                    false,
+                ),
+                None,
+                false,
+            );
+            let scale = T::where_(sc.eq(0), tiny, T::cast::<i32, D>(sc << 23, None, true));
+            let wt = T::reshape(
+                T::reshape(w, &[BB, 32, ROWS], false)
+                    * T::broadcast_to(T::expand_dims(T::reshape(scale, &[BB, ROWS], false), 1), &[BB, 32, ROWS]),
+                &[BB * 32, ROWS],
+                false,
+            );
+            let xt = T::reshape(
+                T::load(x_ptr.add_offsets(xrow + q + k0), Some(xused), Some(xz), &[], None, None, None, false),
+                &[MS, BB * 32],
+                false,
+            );
+            if TF32 {
+                acc = T::dot::<D, D>(xt, wt, Some(acc), InputPrecision::TF32, None);
+            } else {
+                acc = T::dot::<D, D>(xt, wt, Some(acc), InputPrecision::IEEE, None);
+            }
+        }
+        let orow = T::gather(slots, oi, 0);
+        T::store(
+            y_ptr.add_offsets(orow * N + (o - oi * ROWS) + rb * ROWS),
+            T::reshape(acc, &[MS * ROWS], false),
+            Some((oi + g * MS).lt(c)),
+            &[],
+            None,
+            None,
+        );
+    }
 }
 
 /// The scale blocks [`expert_gemv_mxfp8_tiled_forward`] reads at once for `k`
@@ -361,6 +517,7 @@ impl<D: FloatBytes + Send + Sync + 'static> CustomOp for ExpertGemvMxfp8Op<D> {
                 n: self.n,
                 k: self.k,
                 top_k: self.top_k,
+                lists: super::expert_gemv_nvfp4::expert_lists(),
                 _phantom: PhantomData,
             }),
         ))
@@ -373,12 +530,38 @@ pub struct ExpertGemvMxfp8RuntimeOp<D: FloatBytes + Send + Sync + 'static> {
     n: usize,
     k: usize,
     top_k: usize,
+    /// Whether the op takes the slot lists and runs [`expert_gemm_mxfp8_forward`] for
+    /// prompt chunks (on CUDA).
+    lists: bool,
     _phantom: PhantomData<D>,
 }
 
 impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for ExpertGemvMxfp8RuntimeOp<D> {
     fn n_activation_inputs(&self) -> usize {
-        2
+        2 + usize::from(self.lists)
+    }
+
+    fn alternate_kernel(&self) -> Option<(String, String)> {
+        self.lists.then(|| {
+            (
+                "expert_gemm_mxfp8_forward".to_string(),
+                ExpertGemmMxfp8Forward::<D>::new(
+                    ROWS as i32,
+                    super::expert_gemv_nvfp4::GEMM_SLOTS as i32,
+                    super::route_list::ROUTE_LIST as i32,
+                    mxfp8_tile_blocks(self.k) as i32,
+                    // IEEE: these activations are f32, not int8, and TF32's rounding
+                    // of them cost 1% where large scales made the sums cancel.
+                    false,
+                )
+                .source,
+            )
+        })
+    }
+
+    /// The batched kernel for a chunk of prompt, unless `INKLING2_CUDA_GEMM=0`.
+    fn prefer_alternate(&self, output_shape: &[usize]) -> bool {
+        self.lists && output_shape[0] > 16 && std::env::var("INKLING2_CUDA_GEMM").map_or(true, |v| v != "0")
     }
 
     /// One row per (token, slot): `top_k` times the input's rows, which a graph that
@@ -431,9 +614,15 @@ impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for ExpertGemvMxfp8Runtime
         visitor.visit_i32(ids_stride as i32);
         // The ids sit after the weights in the router's packed row.
         visitor.visit_i32((ids_stride - self.top_k) as i32);
+        if self.lists {
+            visitor.visit_ptr(inputs[2].0);
+        }
     }
 
     fn grid(&self, output_shape: &[usize]) -> [u32; 3] {
+        if self.prefer_alternate(output_shape) {
+            return [(self.n / ROWS) as u32, self.experts as u32, 1];
+        }
         [(self.n / ROWS) as u32, output_shape[0] as u32, 1]
     }
 

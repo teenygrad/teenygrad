@@ -486,6 +486,34 @@ pub fn copy_words(dst: *mut f32, src: *const f32, words: usize) -> anyhow::Resul
     }
 }
 
+/// Copies `rows` rows of `words` f32s from `src`, rows `src_stride` apart, to `dst`,
+/// rows `dst_stride` apart: one strided copy on CUDA, a copy a row elsewhere.
+pub fn copy_rows(
+    dst: *mut f32,
+    dst_stride: usize,
+    src: *const f32,
+    src_stride: usize,
+    words: usize,
+    rows: usize,
+) -> anyhow::Result<()> {
+    #[cfg(feature = "cuda")]
+    {
+        // Safety: the caller passes allocations holding every row it names.
+        unsafe {
+            teeny_cuda::device::mem::copy_2d_d_to_d(dst as _, dst_stride * 4, src as _, src_stride * 4, words * 4, rows)?;
+        }
+        Ok(())
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        for r in 0..rows {
+            // Safety: as above, row by row.
+            copy_words(unsafe { dst.add(r * dst_stride) }, unsafe { src.add(r * src_stride) }, words)?;
+        }
+        Ok(())
+    }
+}
+
 /// Reads `words` f32s of device memory at `src`, after the queued work that writes it.
 pub fn read_words(src: *const f32, words: usize) -> anyhow::Result<Vec<f32>> {
     #[cfg(feature = "cuda")]

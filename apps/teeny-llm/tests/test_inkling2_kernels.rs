@@ -45,12 +45,13 @@ use teeny_llm::models::inkling2::kernels::{
     expert_gather_nvfp4::ExpertGatherNvfp4Op,
     expert_gemv_mxfp8::ExpertGemvMxfp8Op,
     expert_gemv_nvfp4::{
-        ExpertGemvNvfp4Op, QuantRowsQ8Op, ROWS, byte_scale_rows, vnni_experts, interleave_row_bytes,
+        ExpertGemvNvfp4Op, QuantRowsQ8Op, ROWS, byte_scale_rows, expert_lists, gemm_tf32, vnni_experts, interleave_row_bytes,
         vnni_interleave,
         interleave_rows,
     },
     gated_mul::GatedMulOp,
     kv_pack16::{KvPack16Op, kv_pack16_words, pack16_rows},
+    route_list::RouteListOp,
     l2_clip::{L2ClipOp, ScaledL2ClipOp},
     mix::MessageMixOp,
     norm::{RmsNormOp, UnweightedRmsNormOp},
@@ -2490,12 +2491,15 @@ fn run_gemv_nvfp4(
     let s_r = scales;
     let g = OneOp::new(&[t, k + k / 16]);
     let ids = g.input(&[t, 2 * top_k]);
-    g.run(
-        ExpertGemvNvfp4Op::<f32>::new(e, n, k, top_k),
-        &[&ids],
-        &[&xq, packed_ids],
-        &[&w_r, s_r],
-    )
+    let op = ExpertGemvNvfp4Op::<f32>::new(e, n, k, top_k);
+    if expert_lists() {
+        // The slot lists the projection reads on CUDA, made in the graph as the model
+        // makes them.
+        let lists = ids.record_named(CustomData::new(RouteListOp::<f32>::new(e, top_k)), &[], None);
+        g.run(op, &[&ids, &lists], &[&xq, packed_ids], &[&w_r, s_r])
+    } else {
+        g.run(op, &[&ids], &[&xq, packed_ids], &[&w_r, s_r])
+    }
 }
 
 /// The router's packed row: weights (unused here) then the ids.
@@ -2608,7 +2612,10 @@ fn test_nvfp4_projection_of_a_prompt_chunk_matches_the_integer_reference() {
             }
         }
     }
-    assert_close("integer nvfp4 projection, prompt chunk", &got, &want, 1e-5);
+    // The batched kernel's TF32 dots round the activations times their scales to
+    // eleven bits; in f32 it is exact up to the order of the sums.
+    let tol = if expert_lists() && gemm_tf32() { 2e-3 } else { 1e-5 };
+    assert_close("integer nvfp4 projection, prompt chunk", &got, &want, tol);
 }
 
 /// Against the f32 gather on the same weights, the only difference is the int8
@@ -2785,9 +2792,10 @@ fn test_int8_vnni_linear_matches_the_f32_linear_on_dequantised_operands() {
 /// weights decoded on the host. Every E4M3 byte value but the NaNs appears, with a
 /// different E8M0 scale per row and block, so a wrong decode, scale index or
 /// interleave gives a wrong answer.
-#[test]
-fn test_mxfp8_gemv_matches_the_f32_gather() {
-    let (t, e, n, k, top_k) = (2usize, 3usize, 64usize, 256usize, 2usize);
+/// The MXFP8 projection against the f32 gather on the same weights, for `ids` routed
+/// over `t` tokens of `top_k` slots.
+fn check_mxfp8_against_the_gather(t: usize, ids: &[usize], tol: f32) {
+    let (e, n, k, top_k) = (3usize, 64usize, 256usize, ids.len() / t);
     let rows = e * n;
     let wbytes: Vec<u8> = (0..rows * k)
         .map(|i| ((i * 37 + 11) % 256) as u8)
@@ -2804,8 +2812,7 @@ fn test_mxfp8_gemv_matches_the_f32_gather() {
     assert!(w.iter().all(|v| v.is_finite()), "no NaN encodings");
 
     let x = values(t * k, 171);
-    let ids = [2usize, 0, 1, 2];
-    let packed = packed_router_ids(&ids, t, top_k);
+    let packed = packed_router_ids(ids, t, top_k);
     let gf = OneOp::new(&[t, k]);
     let ids_f = gf.input(&[t, 2 * top_k]);
     let want = gf.run(
@@ -2822,17 +2829,32 @@ fn test_mxfp8_gemv_matches_the_f32_gather() {
     );
     let g = OneOp::new(&[t, k]);
     let ids_g = g.input(&[t, 2 * top_k]);
-    let got = g.run(
-        ExpertGemvMxfp8Op::<f32>::new(e, n, k, top_k),
-        &[&ids_g],
-        &[&x, &packed],
-        &[
-            &interleave_row_bytes(&bytes, e, n, k, ROWS),
-            &interleave_row_bytes(&scales, e, n, k / 32, ROWS),
-        ],
-    );
-    assert_close("mxfp8 gemv vs f32 gather", &got, &want, 1e-4);
+    let op = ExpertGemvMxfp8Op::<f32>::new(e, n, k, top_k);
+    let params = [
+        &interleave_row_bytes(&bytes, e, n, k, ROWS)[..],
+        &interleave_row_bytes(&scales, e, n, k / 32, ROWS)[..],
+    ];
+    let got = if expert_lists() {
+        let lists = ids_g.record_named(CustomData::new(RouteListOp::<f32>::new(e, top_k)), &[], None);
+        g.run(op, &[&ids_g, &lists], &[&x, &packed], &params)
+    } else {
+        g.run(op, &[&ids_g], &[&x, &packed], &params)
+    };
+    assert_close("mxfp8 gemv vs f32 gather", &got, &want, tol);
     assert!(want.iter().any(|v| v.abs() > 1e-3), "non-trivial output");
+}
+
+#[test]
+fn test_mxfp8_gemv_matches_the_f32_gather() {
+    check_mxfp8_against_the_gather(2, &[2, 0, 1, 2], 1e-4);
+}
+
+/// A chunk of prompt, which on CUDA takes the batched kernel, in f32.
+#[test]
+fn test_mxfp8_projection_of_a_prompt_chunk_matches_the_f32_gather() {
+    let t = 12;
+    let ids: Vec<usize> = (0..t).flat_map(|tok| [tok % 3, (tok + 1) % 3]).collect();
+    check_mxfp8_against_the_gather(t, &ids, 1e-4);
 }
 
 /// One compiled model serves every row count up to the one it was built for: the
@@ -2872,12 +2894,15 @@ fn test_one_model_runs_at_any_row_count_up_to_its_own() {
     };
     let experts = {
         let _scope = name_scope("op");
-        x.record_named(CustomData::new(QuantRowsQ8Op::<f32>::new(k)), &[], None)
-            .record_named(
-                CustomData::new(ExpertGemvNvfp4Op::<f32>::new(e, n, k, top_k)),
-                &[&ids],
-                None,
-            )
+        let xq = x.record_named(CustomData::new(QuantRowsQ8Op::<f32>::new(k)), &[], None);
+        let op = CustomData::new(ExpertGemvNvfp4Op::<f32>::new(e, n, k, top_k));
+        if expert_lists() {
+            // On CUDA the projection reads each expert's slots, as the model gives it.
+            let lists = ids.record_named(CustomData::new(RouteListOp::<f32>::new(e, top_k)), &[], None);
+            xq.record_named(op, &[&ids, &lists], None)
+        } else {
+            xq.record_named(op, &[&ids], None)
+        }
     };
     let linear = {
         let _scope = name_scope("lin");

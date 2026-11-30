@@ -863,10 +863,9 @@ impl<'d> Resident<'d> {
         }
         let base = dptr(into);
         for s in 0..n {
-            for r in 0..t {
-                // Safety: within `into`'s `MAX_BLOCKS * MAX_TOKENS * hidden` words.
-                copy(unsafe { base.add((r * n + s) * hid) }, unsafe { self.block(from + s, t, hid).add(r * hid) }, hid)?;
-            }
+            // Block s's t rows to every n-th row from s: one strided copy.
+            // Safety: within `into`'s `MAX_BLOCKS * MAX_TOKENS * hidden` words.
+            runtime::copy_rows(unsafe { base.add(s * hid) }, n * hid, self.block(from + s, t, hid), hid, hid, t)?;
         }
         Ok(Feed::Device(base, t * n * hid))
     }
@@ -1723,13 +1722,13 @@ impl<'d> Engine<'d> {
                             Feed::Device(r.block(0, 1, hid), (n + 1) * hid)
                         } else {
                             let base = dptr(&r.s().stack2);
-                            for row in 0..t {
-                                for s in 0..n {
-                                    // Safety: inside `stack2`.
-                                    copy(unsafe { base.add((row * (n + 1) + s) * hid) }, unsafe { r.block(s, t, hid).add(row * hid) }, hid)?;
-                                }
-                                copy(unsafe { base.add((row * (n + 1) + n) * hid) }, unsafe { x.add(row * hid) }, hid)?;
+                            // Each block's rows, then the input's, to every (n + 1)-th
+                            // row: a strided copy each.
+                            for s in 0..n {
+                                // Safety: inside `stack2`.
+                                runtime::copy_rows(unsafe { base.add(s * hid) }, (n + 1) * hid, r.block(s, t, hid), hid, hid, t)?;
                             }
+                            runtime::copy_rows(unsafe { base.add(n * hid) }, (n + 1) * hid, x, hid, hid, t)?;
                             Feed::Device(base, t * (n + 1) * hid)
                         }
                     } else {

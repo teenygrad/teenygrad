@@ -100,6 +100,39 @@ pub unsafe fn zero_words(dst: DevicePtr, words: usize) -> Result<()> {
     Ok(())
 }
 
+/// Copies `rows` rows of `width` bytes between device allocations whose rows start
+/// `dst_pitch` and `src_pitch` bytes apart, as one queued copy on the current stream:
+/// a prompt chunk interleaves its block states this way, which row by row was
+/// thousands of copies.
+///
+/// # Safety
+/// Both allocations must hold every row the pitches and `rows` reach.
+pub unsafe fn copy_2d_d_to_d(
+    dst: DevicePtr,
+    dst_pitch: usize,
+    src: DevicePtr,
+    src_pitch: usize,
+    width: usize,
+    rows: usize,
+) -> Result<()> {
+    let params = cuda::CUDA_MEMCPY2D {
+        srcMemoryType: cuda::CUmemorytype_enum_CU_MEMORYTYPE_DEVICE,
+        srcDevice: src,
+        srcPitch: src_pitch,
+        dstMemoryType: cuda::CUmemorytype_enum_CU_MEMORYTYPE_DEVICE,
+        dstDevice: dst,
+        dstPitch: dst_pitch,
+        WidthInBytes: width,
+        Height: rows,
+        ..Default::default()
+    };
+    let status = unsafe { cuda::cuMemcpy2DAsync_v2(&params, super::graph::current_stream()) };
+    if status != cuda::cudaError_enum_CUDA_SUCCESS {
+        return Err(Error::from_cuda_error(status).into());
+    }
+    Ok(())
+}
+
 /// Free and total memory of the current context's device, in bytes.
 pub fn mem_info() -> Result<(usize, usize)> {
     let (mut free, mut total) = (0usize, 0usize);

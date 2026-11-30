@@ -29,6 +29,7 @@ pub mod expert_gemv_mxfp8;
 pub mod expert_gemv_nvfp4;
 pub mod gated_mul;
 pub mod kv_pack16;
+pub mod route_list;
 pub mod kv_quant;
 pub mod l2_clip;
 pub mod mix;

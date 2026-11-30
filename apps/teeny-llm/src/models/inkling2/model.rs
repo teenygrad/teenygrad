@@ -57,7 +57,8 @@ use super::kernels::{
     embed::EmbedOp,
     expert_gather::ExpertGatherOp,
     expert_gemv_mxfp8::ExpertGemvMxfp8Op,
-    expert_gemv_nvfp4::{ExpertGemvNvfp4Op, QuantRowsQ8Op},
+    expert_gemv_nvfp4::{ExpertGemvNvfp4Op, QuantRowsQ8Op, expert_lists},
+    route_list::RouteListOp,
     gated_mul::GatedMulOp,
     l2_clip::ScaledL2ClipOp,
     norm::{RmsNormOp, UnweightedRmsNormOp},
@@ -220,20 +221,28 @@ pub fn build_moe<D: FloatBytes + Send + Sync + 'static>(
         ),
         // Integer arithmetic: the activations are quantised to int8 per 16-element
         // block first, and the weights are exact int8 inside the projection.
-        Some(Quant::Nvfp4) => x
-            .record_named(CustomData::new(QuantRowsQ8Op::<D>::new(kk)), &[], None)
-            .record_named(
-                CustomData::new(ExpertGemvNvfp4Op::<D>::new(e, n, kk, slots)),
-                &[r],
-                None,
-            ),
+        Some(Quant::Nvfp4) => {
+            let xq = x.record_named(CustomData::new(QuantRowsQ8Op::<D>::new(kk)), &[], None);
+            let op = CustomData::new(ExpertGemvNvfp4Op::<D>::new(e, n, kk, slots));
+            if expert_lists() {
+                // Each expert's slots, for the batched kernel of a prompt chunk.
+                let lists = r.record_named(CustomData::new(RouteListOp::<D>::new(e, slots)), &[], None);
+                xq.record_named(op, &[r, &lists], None)
+            } else {
+                xq.record_named(op, &[r], None)
+            }
+        }
         // Rows as lanes, like the NVFP4 projection, in f32: an E4M3 value is not an
         // integer at any useful scale.
-        Some(Quant::Mxfp8) => x.record_named(
-            CustomData::new(ExpertGemvMxfp8Op::<D>::new(e, n, kk, slots)),
-            &[r],
-            None,
-        ),
+        Some(Quant::Mxfp8) => {
+            let op = CustomData::new(ExpertGemvMxfp8Op::<D>::new(e, n, kk, slots));
+            if expert_lists() {
+                let lists = r.record_named(CustomData::new(RouteListOp::<D>::new(e, slots)), &[], None);
+                x.record_named(op, &[r, &lists], None)
+            } else {
+                x.record_named(op, &[r], None)
+            }
+        }
     };
 
     let gate_up = {
