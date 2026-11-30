@@ -132,8 +132,11 @@ pub fn linear<D: FloatBytes + Send + Sync + 'static>(x: &SymTensor, k: usize, n:
             None,
         )
     } else {
+        // A GPU takes the row in a few wide trips: at 16 a projection too narrow for
+        // lanes (the 24 attention sinks) was six programs of 72 dependent trips.
+        let block = if crate::kernels::linear::cuda_tiled_linears() { 1024 } else { 16 };
         x.record_named(
-            CustomData::new(Linear4Bf16Op::<D>::new(k, n, 16)),
+            CustomData::new(Linear4Bf16Op::<D>::new(k, n, block)),
             &[],
             None,
         )
