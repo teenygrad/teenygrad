@@ -585,6 +585,29 @@ impl<'d> Drafter<'d> {
         self.len = len;
     }
 
+    /// Writes the context's first `n` positions (at most [`Self::len`]).
+    pub fn save(&self, n: usize, w: &mut impl std::io::Write) -> anyhow::Result<()> {
+        use super::engine::write_words;
+        anyhow::ensure!(n <= self.len, "mtp: {n} positions wanted, {} held", self.len);
+        for l in &self.layers {
+            write_words(w, &l.k[..n * KVH * HD])?;
+            write_words(w, &l.v[..n * KVH * HD])?;
+        }
+        write_words(w, &self.f_rnn[..n * HID])
+    }
+
+    /// Replaces the context with `n` positions [`Self::save`] wrote.
+    pub fn load_context(&mut self, n: usize, r: &mut impl std::io::Read) -> anyhow::Result<()> {
+        use super::engine::read_words;
+        for l in &mut self.layers {
+            l.k = read_words(r, n * KVH * HD)?;
+            l.v = read_words(r, n * KVH * HD)?;
+        }
+        self.f_rnn = read_words(r, n * HID)?;
+        self.len = n;
+        Ok(())
+    }
+
     /// `taps` `[4, HID]` mixed by consumer `which`'s weights, then normed by `w`.
     fn mix(&self, taps: &[f32], which: usize, w: &[f32]) -> Vec<f32> {
         let mut out = vec![0f32; HID];

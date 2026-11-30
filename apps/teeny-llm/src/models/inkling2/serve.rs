@@ -302,7 +302,25 @@ struct Worker<'d> {
     /// The speculative draft model, when `INKLING2_MTP` names `mtp.safetensors`,
     /// and how many tokens it drafts a step (`INKLING2_MTP_DRAFTS`, 3).
     drafter: Option<(Drafter<'d>, usize)>,
+    /// The marked prompt last saved to [`prefix_file`], or loaded from it.
+    saved: Option<Vec<u32>>,
+    /// What a saved prefix must have been made with: the model, the context and the
+    /// draft model.
+    fingerprint: String,
 }
+
+/// Where the marked prompt is kept across restarts (`INKLING2_PREFIX_CACHE`, else
+/// `~/.cache/inkling2/prefix.bin`; empty turns it off). A client's system prompt and
+/// tools take minutes to read, and they are the same every run.
+fn prefix_file() -> Option<std::path::PathBuf> {
+    match std::env::var_os("INKLING2_PREFIX_CACHE") {
+        Some(v) if v.is_empty() => None,
+        Some(v) => Some(v.into()),
+        None => std::env::var_os("HOME").map(|h| std::path::Path::new(&h).join(".cache/inkling2/prefix.bin")),
+    }
+}
+
+const PREFIX_MAGIC: &[u8; 8] = b"INKPFX01";
 
 /// Loads the draft model when `INKLING2_MTP` is set; see [`Drafter`].
 fn load_drafter<'d>(
@@ -354,12 +372,110 @@ impl<'d> Worker<'d> {
             options.report("loading the speculative draft model");
         }
         let drafter = load_drafter(device, dir).map_err(|e| weights("loading the draft model", e))?;
-        Ok(Self {
+        let fingerprint = format!(
+            "{} capacity {capacity} kv8 {} ring {} mtp {:?} vocab {:?} {:?}",
+            dir.display(),
+            super::engine::kv8(capacity),
+            std::env::var("INKLING2_NO_RING").unwrap_or_default(),
+            std::env::var("INKLING2_MTP").unwrap_or_default(),
+            std::env::var("INKLING2_MTP_VOCAB").unwrap_or_default(),
+            std::env::var("INKLING2_MTP_VOCAB_SIZE").unwrap_or_default(),
+        );
+        let mut worker = Self {
             chat,
             engine,
             capacity,
             drafter,
-        })
+            saved: None,
+            fingerprint,
+        };
+        if let Some(path) = prefix_file().filter(|p| p.exists()) {
+            let t = std::time::Instant::now();
+            match worker.load_prefix(&path) {
+                Ok(n) => options.report(&format!("took up the saved prompt, {n} tokens, in {:.1} s", t.elapsed().as_secs_f64())),
+                Err(e) => {
+                    worker.engine.reset();
+                    if let Some((d, _)) = worker.drafter.as_mut() {
+                        d.truncate(0);
+                    }
+                    options.report(&format!("not taking up the saved prompt: {e:#}"));
+                }
+            }
+        }
+        Ok(worker)
+    }
+
+    /// Writes the marked prompt to [`prefix_file`], when it was marked where a user's
+    /// message starts and is not the one saved already.
+    fn save_prefix(&mut self) {
+        let (Some(path), Some(tokens)) = (prefix_file(), self.engine.marked()) else {
+            return;
+        };
+        let user_id = self.chat.token_id("<|message_user|>");
+        if self.saved.as_deref() == Some(tokens) || tokens.is_empty() || user_id.is_none_or(|u| tokens.contains(&u)) {
+            return;
+        }
+        let tokens = tokens.to_vec();
+        let n = tokens.len();
+        if self.drafter.as_ref().is_some_and(|(d, _)| d.len() < n) {
+            return;
+        }
+        let t = std::time::Instant::now();
+        let write = || -> anyhow::Result<()> {
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            let tmp = path.with_extension("tmp");
+            let mut w = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
+            use std::io::Write as _;
+            w.write_all(PREFIX_MAGIC)?;
+            let fp = self.fingerprint.as_bytes();
+            w.write_all(&(fp.len() as u64).to_le_bytes())?;
+            w.write_all(fp)?;
+            w.write_all(&(n as u64).to_le_bytes())?;
+            for t in &tokens {
+                w.write_all(&t.to_le_bytes())?;
+            }
+            self.engine.save_mark(self.capacity, &mut w)?;
+            if let Some((d, _)) = &self.drafter {
+                d.save(n, &mut w)?;
+            }
+            w.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+            std::fs::rename(&tmp, &path)?;
+            Ok(())
+        };
+        match write() {
+            Ok(()) => {
+                eprintln!("saved the {n}-token prompt to {} in {:.1} s", path.display(), t.elapsed().as_secs_f64());
+                self.saved = Some(tokens);
+            }
+            Err(e) => eprintln!("could not save the prompt to {}: {e:#}", path.display()),
+        }
+    }
+
+    /// Takes up the prompt [`Self::save_prefix`] wrote; its token count.
+    fn load_prefix(&mut self, path: &std::path::Path) -> anyhow::Result<usize> {
+        use std::io::Read as _;
+        let mut r = std::io::BufReader::new(std::fs::File::open(path)?);
+        let mut magic = [0u8; 8];
+        r.read_exact(&mut magic)?;
+        anyhow::ensure!(&magic == PREFIX_MAGIC, "not a saved prompt");
+        let mut u64b = [0u8; 8];
+        r.read_exact(&mut u64b)?;
+        let mut fp = vec![0u8; u64::from_le_bytes(u64b) as usize];
+        r.read_exact(&mut fp)?;
+        anyhow::ensure!(fp == self.fingerprint.as_bytes(), "saved with another model, context or draft model");
+        r.read_exact(&mut u64b)?;
+        let n = u64::from_le_bytes(u64b) as usize;
+        let mut tb = vec![0u8; n * 4];
+        r.read_exact(&mut tb)?;
+        let tokens: Vec<u32> = tb.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
+        self.engine.load_mark(self.capacity, tokens.clone(), &mut r)?;
+        if let Some((d, _)) = self.drafter.as_mut() {
+            d.load_context(n, &mut r)?;
+        }
+        self.saved = Some(tokens);
+        Ok(n)
     }
 
     /// Answers `job`, streaming its events. A client that goes away stops the generation.
@@ -634,6 +750,7 @@ impl<'d> Worker<'d> {
                     cached_prompt_tokens: count(cached),
                     ..ChatUsage::default()
                 })));
+                self.save_prefix();
             }
             Err(e) => {
                 // The cache holds a partial reply nobody will extend.

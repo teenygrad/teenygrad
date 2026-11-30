@@ -512,6 +512,20 @@ struct Resident<'d> {
     ones: runtime::Buffer<'d, f32>,
 }
 
+/// `words` as little-endian bytes.
+pub(crate) fn write_words(w: &mut impl std::io::Write, words: &[f32]) -> anyhow::Result<()> {
+    let bytes: Vec<u8> = words.iter().flat_map(|x| x.to_le_bytes()).collect();
+    w.write_all(&bytes)?;
+    Ok(())
+}
+
+/// `n` words [`write_words`] wrote.
+pub(crate) fn read_words(r: &mut impl std::io::Read, n: usize) -> anyhow::Result<Vec<f32>> {
+    let mut bytes = vec![0u8; n * 4];
+    r.read_exact(&mut bytes)?;
+    Ok(bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect())
+}
+
 fn dptr(b: &runtime::Buffer<'_, f32>) -> *mut f32 {
     b.as_device_ptr()
 }
@@ -741,6 +755,63 @@ impl<'d> Engine<'d> {
         self.tokens = tokens;
         self.host_stale = true;
         Ok(())
+    }
+
+    /// Writes the marked sequence's state (see [`Self::mark`]) to `w`, so a later run
+    /// can take it up with [`Self::load_mark`] instead of reading its tokens again:
+    /// each convolution window at the mark, each ring slot's copy, and the other slots'
+    /// first rows. The tokens themselves are the caller's to keep. Fails without a mark.
+    pub fn save_mark(&self, capacity: usize, w: &mut impl std::io::Write) -> anyhow::Result<()> {
+        let r = &self.resident;
+        let n = r.mark_tokens.as_ref().ok_or_else(|| anyhow::anyhow!("no mark set"))?.len();
+        for slot in 0..r.conv.len() {
+            for which in 0..4 {
+                write_words(w, &runtime::read_words(dptr(&r.mark[slot][which]), r.keep[which])?)?;
+            }
+        }
+        for slot in 0..r.k.len() {
+            let all = self.state.k[slot].len();
+            let (k, v, words) = match &r.mark_kv[slot] {
+                Some([mk, mv]) => (mk, mv, all),
+                None => (&r.k[slot], &r.v[slot], (n * (all / capacity)).min(all)),
+            };
+            write_words(w, &runtime::read_words(dptr(k), words)?)?;
+            write_words(w, &runtime::read_words(dptr(v), words)?)?;
+        }
+        Ok(())
+    }
+
+    /// Takes up a sequence [`Self::save_mark`] wrote, for `tokens`, by an engine of the
+    /// same model and `capacity`: it becomes the mark, and the sequence is put there.
+    pub fn load_mark(&mut self, capacity: usize, tokens: Vec<u32>, rd: &mut impl std::io::Read) -> anyhow::Result<()> {
+        use teeny_core::device::buffer::Buffer as _;
+        anyhow::ensure!(tokens.len() < capacity, "{} tokens do not fit", tokens.len());
+        let n = tokens.len();
+        let r = &mut self.resident;
+        for slot in 0..r.conv.len() {
+            for which in 0..4 {
+                let keep = r.keep[which];
+                r.mark[slot][which].to_device(&read_words(rd, keep)?)?;
+            }
+        }
+        for slot in 0..r.k.len() {
+            let all = self.state.k[slot].len();
+            let ring = r.mark_kv[slot].is_some();
+            let words = if ring { all } else { (n * (all / capacity)).min(all) };
+            let (k, v) = (read_words(rd, words)?, read_words(rd, words)?);
+            match &mut r.mark_kv[slot] {
+                Some([mk, mv]) => {
+                    mk.to_device(&k)?;
+                    mv.to_device(&v)?;
+                }
+                None => {
+                    r.k[slot].to_device(&k)?;
+                    r.v[slot].to_device(&v)?;
+                }
+            }
+        }
+        r.mark_tokens = Some(tokens);
+        self.rewind_to_mark()
     }
 
     /// Takes the sequence back to `len` tokens, within the latest step: as if that
