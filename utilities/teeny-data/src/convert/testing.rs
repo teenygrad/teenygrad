@@ -344,5 +344,4 @@ fn test_parse_header_makes_offsets_absolute() {
 }
 
 #[cfg(feature = "download")]
-#[path = "download_tests.rs"]
-mod download_tests;
+mod download;

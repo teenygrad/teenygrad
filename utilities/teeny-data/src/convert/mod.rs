@@ -412,4 +412,4 @@ fn fingerprint_of(dir: &Path) -> anyhow::Result<Vec<(String, u64, u64)>> {
 }
 
 #[cfg(test)]
-mod tests;
+mod testing;
