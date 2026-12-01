@@ -41,6 +41,15 @@ use teeny_llm::models::inkling2::session::message_states;
 use teeny_test::model::{RuntimeModel, runtime};
 
 /// Deterministic values in `[-1, 1)`.
+/// `values`, truncated to bf16: weights for a `.weight_bf16` slot, so the device's
+/// packed copy and a host reference see the same numbers.
+fn bf16_values(n: usize, seed: u64) -> Vec<f32> {
+    values(n, seed)
+        .iter()
+        .map(|v| f32::from_bits(v.to_bits() & 0xFFFF_0000))
+        .collect()
+}
+
 fn values(n: usize, seed: u64) -> Vec<f32> {
     let mut s = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
     (0..n)
@@ -242,16 +251,20 @@ impl GraphRun {
             params.iter().map(|p| p.0).collect::<Vec<_>>()
         );
         for (name, node, idx) in &slots {
-            let data = params
-                .iter()
-                .find(|(n, _)| n == name)
-                .unwrap_or_else(|| {
-                    panic!(
-                        "no data for slot {name}; the graph names its slots {:?}",
-                        slots.iter().map(|s| &s.0).collect::<Vec<_>>()
-                    )
-                })
-                .1;
+            let packed;
+            let data = match params.iter().find(|(n, _)| n == name) {
+                Some(&(_, data)) => data,
+                None => {
+                    packed = pack_bf16_slot(name, params, model.param_shape(*node, *idx))
+                        .unwrap_or_else(|| {
+                            panic!(
+                                "no data for slot {name}; the graph names its slots {:?}",
+                                slots.iter().map(|s| &s.0).collect::<Vec<_>>()
+                            )
+                        });
+                    &packed
+                }
+            };
             model
                 .load_param_f32(*node, *idx, data)
                 .expect("loading a parameter");
@@ -271,9 +284,10 @@ fn test_config() -> Inkling2TextConfig {
         .expect("the shipped config")
         .text_config;
     // The real widths are far too large to run under qemu; the structure is what is
-    // under test, so shrink everything the block touches.
-    cfg.hidden_size = 24;
-    cfg.intermediate_size = 10;
+    // under test, so shrink everything the block touches. Both widths stay multiples
+    // of 16, which the experts' int8 activation quantiser (`QuantRowsQ8Op`) needs.
+    cfg.hidden_size = 32;
+    cfg.intermediate_size = 16;
     cfg.n_routed_experts = 8;
     cfg.num_experts_per_tok = 3;
     cfg
@@ -521,21 +535,23 @@ fn test_decoder_layer_builds_and_runs() {
         "attn_res.attn_queries_0.query",
         "attn_res.mlp_queries_0.query",
         "attn_norm.weight",
-        "attn.wq_du.weight",
-        "attn.wk_dv.weight",
-        "attn.wv_dv.weight",
-        "attn.wo_ud.weight",
-        "attn.gate_attn.weight",
-        "attn.attn_sink_proj.weight",
-        "attn.wr_du.weight",
+        // The attention projections are int8 lanes; the sink projection stays bf16.
+        "attn.wq_du.weight_i8",
+        "attn.wk_dv.weight_i8",
+        "attn.wv_dv.weight_i8",
+        "attn.wo_ud.weight_i8",
+        "attn.gate_attn.weight_i8",
+        "attn.attn_sink_proj.weight_bf16",
+        "attn.wr_du.weight_i8",
         "attn.q_l2_clip.scale",
         "attn.rel_l2_clip.scale",
         "attn_sconv.weight",
         "mlp_norm.weight",
-        "mlp.experts.weight",
-        // NVFP4's two scale levels arrive folded into one f32 per block.
-        "mlp.experts.folded_scale",
-        "mlp.experts_down.weight",
+        // The experts' NVFP4 weights interleaved by rows, with their E4M3 block
+        // scales as bytes, for the integer projection.
+        "mlp.experts.weight_rows",
+        "mlp.experts.byte_scale_rows",
+        "mlp.experts_down.weight_rows",
         "mlp_sconv.weight",
     ] {
         assert!(
@@ -604,7 +620,7 @@ fn test_the_last_layer_of_a_block_convolves_dynamically() {
                 has("attn.k_sconv.static_w"),
                 "layer {layer} convolves dynamically"
             );
-            assert!(has("attn.k_sconv.weight_proj.weight"));
+            assert!(has("attn.k_sconv.weight_proj.weight_i8"));
             assert!(has("attn.v_sconv.static_w"));
             assert!(
                 !has("attn.k_sconv.weight"),
@@ -631,7 +647,11 @@ fn test_the_last_layer_of_a_block_convolves_dynamically() {
 /// A layer in the MXFP8 range builds the MXFP8 gather, which has no `scale2`.
 #[test]
 fn test_the_last_layers_use_the_mxfp8_gather() {
-    let cfg = test_config();
+    let mut cfg = test_config();
+    // The MXFP8 projection reads both widths in multiples of 128 (four 32-wide scale
+    // blocks). This only builds the layers, so the size costs nothing.
+    cfg.hidden_size = 128;
+    cfg.intermediate_size = 128;
     let (t, hid) = (2usize, cfg.hidden_size);
     let (states, past, cache) = (2usize, 3usize, 8usize);
     let (nkv, hd) = (cfg.num_key_value_heads, cfg.head_dim);
@@ -674,15 +694,16 @@ fn test_the_last_layers_use_the_mxfp8_gather() {
         let names = g.slot_names();
         let has = |n: &str| names.iter().any(|x| x == n);
         assert!(
-            has("mlp.experts.weight"),
-            "layer {layer} needs expert weights"
+            has("mlp.experts.weight_rows"),
+            "layer {layer} needs expert weights; it has {names:?}"
         );
-        // NVFP4 folds its two scale levels at load time; MXFP8 keeps its E8M0 bytes.
+        // NVFP4 keeps its E4M3 block scales as bytes; MXFP8 its E8M0 bytes. Both are
+        // interleaved by rows, like the weights.
         assert!(
             has(if mxfp8 {
-                "mlp.experts.scale"
+                "mlp.experts.scale_rows"
             } else {
-                "mlp.experts.folded_scale"
+                "mlp.experts.byte_scale_rows"
             }),
             "layer {layer} needs block scales"
         );
@@ -701,7 +722,7 @@ fn test_embedding_looks_up_and_norms_without_scaling() {
     cfg.vocab_size = 8;
     cfg.hidden_size = 4;
     let (vocab, hid) = (cfg.vocab_size, cfg.hidden_size);
-    let table = values(vocab * hid, 171);
+    let table = bf16_values(vocab * hid, 171);
     let w = values(hid, 172);
     let ids = [3.0f32, 0.0, 7.0];
 
@@ -731,7 +752,8 @@ fn test_embedding_looks_up_and_norms_without_scaling() {
     );
 }
 
-/// The head takes only the LAST row, divides by the muP multiplier, then softcaps.
+/// The head gives every row its logits (decode passes one row, verification all),
+/// divided by the muP multiplier, then softcapped.
 #[test]
 fn test_head_scales_by_mup_and_softcaps() {
     let mut cfg = test_config();
@@ -745,7 +767,11 @@ fn test_head_scales_by_mup_and_softcaps() {
     let x = values(t * hid, 173);
     let norm_w = values(hid, 174);
     // Large enough that the softcap bites.
-    let unembed: Vec<f32> = values(vocab * hid, 175).iter().map(|v| v * 300.0).collect();
+    // Times 300, a power of two short of exact, so scale by 256 to stay bf16-exact.
+    let unembed: Vec<f32> = bf16_values(vocab * hid, 175)
+        .iter()
+        .map(|v| v * 256.0)
+        .collect();
 
     // No block states: the final residual then attends over the partial alone.
     let g = GraphRun::new(&[0, hid]);
@@ -765,16 +791,20 @@ fn test_head_scales_by_mup_and_softcaps() {
             ("unembed.weight", &unembed),
         ],
     );
-    assert_eq!(got.len(), vocab, "a step produces one distribution");
+    assert_eq!(got.len(), t * vocab, "every row gets a distribution");
 
-    let last = &x[(t - 1) * hid..];
-    let rms = (last.iter().map(|v| v * v).sum::<f32>() / hid as f32 + 1e-6).sqrt();
-    let normed: Vec<f32> = (0..hid).map(|i| last[i] / rms * norm_w[i]).collect();
-    let want: Vec<f32> = (0..vocab)
-        .map(|n| {
-            let dot: f32 = (0..hid).map(|k| normed[k] * unembed[n * hid + k]).sum();
-            let scaled = dot / mup as f32;
-            (scaled / 30.0).tanh() * 30.0
+    let want: Vec<f32> = x
+        .chunks(hid)
+        .flat_map(|row| {
+            let rms = (row.iter().map(|v| v * v).sum::<f32>() / hid as f32 + 1e-6).sqrt();
+            let normed: Vec<f32> = (0..hid).map(|i| row[i] / rms * norm_w[i]).collect();
+            (0..vocab)
+                .map(|n| {
+                    let dot: f32 = (0..hid).map(|k| normed[k] * unembed[n * hid + k]).sum();
+                    let scaled = dot / mup as f32;
+                    (scaled / 30.0).tanh() * 30.0
+                })
+                .collect::<Vec<_>>()
         })
         .collect();
     assert_close("head", &got, &want, 1e-3);
@@ -1800,6 +1830,37 @@ fn test_one_token_logits_against_the_reference() {
     assert!(worst < 1e-2, "logits diverge by {worst}");
 }
 
+/// The data for a `<name>.weight_bf16` slot, when a test supplies the plain
+/// `<name>.weight`: as the loader does ([`Source::PackedBf16`]), the f32 weight is
+/// packed two bf16 values to a word, the `[rows, words]` the slot declares. The
+/// values are truncated to bf16 first, so a test's f32 weights need not be exact
+/// ones; a host reference on the unrounded weights stays within bf16's 2^-8.
+///
+/// [`Source::PackedBf16`]: teeny_llm::models::inkling2::load
+fn pack_bf16_slot(
+    name: &str,
+    params: &[(&str, &[f32])],
+    declared: Option<&[usize]>,
+) -> Option<Vec<f32>> {
+    let base = name
+        .strip_suffix("_bf16")
+        .filter(|b| b.ends_with(".weight"))?;
+    let &(_, values) = params.iter().find(|(n, _)| *n == base)?;
+    let declared = declared?;
+    assert_eq!(
+        declared.len(),
+        2,
+        "{name} is declared {declared:?}, expected [rows, words]"
+    );
+    let truncated: Vec<f32> = values
+        .iter()
+        .map(|v| f32::from_bits(v.to_bits() & 0xFFFF_0000))
+        .collect();
+    Some(
+        teeny_llm::kernels::linear::pack_bf16_halves(&truncated, declared[0], declared[1] * 2)
+            .unwrap_or_else(|e| panic!("{name}: {e}")),
+    )
+}
 /// Each slot's declared shape, which `load::read` takes alongside the names.
 fn declared_shapes(
     model: &teeny_test::model::RuntimeModel<'_>,

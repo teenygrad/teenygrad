@@ -986,13 +986,13 @@ pub fn build_embed<D: FloatBytes + Send + Sync + 'static>(
     build_norm::<D>("embed_norm", &e, cfg.hidden_size)
 }
 
-/// Records the head: final norm, the last token's row, the unembedding, the muP
-/// width scaling, and the logit softcap.
+/// Records the head: the final block-attention residual, the final norm, the
+/// unembedding, the muP width scaling, and the logit softcap.
 ///
-/// Three details, all from the config rather than from the reference's defaults:
-/// `logits_mup_width_multiplier` divides the logits, `final_logit_softcapping` caps
-/// them, and only the LAST row is projected, since a step needs one distribution and
-/// the vocabulary is 201024 wide.
+/// Every row it is given gets logits: decode passes one row, verification all of
+/// them. Two details come from the config rather than the reference's defaults:
+/// `logits_mup_width_multiplier` divides the logits and `final_logit_softcapping`
+/// caps them.
 pub fn build_head<D: FloatBytes + Send + Sync + 'static>(
     cfg: &Inkling2TextConfig,
     x: &SymTensor,
