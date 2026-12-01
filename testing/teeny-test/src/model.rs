@@ -162,6 +162,22 @@ fn resolve_shape(shape: &Shape, batch_size: usize) -> Vec<usize> {
     shape.iter().map(|d| d.unwrap_or(batch_size)).collect()
 }
 
+/// A DAG node's concrete shape: its own shape where that is known, and the shape
+/// [`concrete_dag_shapes`] worked out (`derived`) only for the dimensions it leaves
+/// unknown. Several graph nodes can lower to one DAG node -- constants folded into
+/// their consumer, say -- so the derived map can carry another node's shape (a 9-value
+/// input came out sized for its 1-value clip bound); the node's own shape is the
+/// authority wherever it has one.
+fn node_shape(own: &Shape, derived: Option<&Vec<usize>>, rows: usize) -> Vec<usize> {
+    match derived {
+        Some(d) if d.len() == own.len() => {
+            own.iter().zip(d).map(|(o, &dv)| o.unwrap_or(dv)).collect()
+        }
+        Some(d) if own.iter().any(Option::is_none) => d.clone(),
+        _ => resolve_shape(own, rows),
+    }
+}
+
 /// Every DAG node's concrete shape at `rows` rows, for the nodes the graph maps to.
 ///
 /// Inputs take `rows` for their unknown dimensions; every other node applies its own
@@ -180,7 +196,20 @@ fn concrete_dag_shapes(
             node.shape.clone()
         } else {
             let inputs: Vec<&Shape> = node.inputs.iter().map(|&i| &shapes[i]).collect();
-            teeny_core::graph::infer_output_shape(&node.op, &inputs)
+            let inferred = teeny_core::graph::infer_output_shape(&node.op, &inputs);
+            // Keep every dimension the graph recorded and take the rule's only where the
+            // graph left one unknown: some rules are weaker than the builder that recorded
+            // the shape (MatMul's doesn't broadcast batch axes, so a [1, m, k] operand
+            // against a [4, k, n] one would come out [1, m, n], not [4, m, n]).
+            if inferred.len() == node.shape.len() {
+                node.shape
+                    .iter()
+                    .zip(&inferred)
+                    .map(|(&recorded, &rule)| recorded.or(rule))
+                    .collect()
+            } else {
+                node.shape.clone()
+            }
         };
         shapes.push(shape.iter().map(|d| Some(d.unwrap_or(rows))).collect());
     }
@@ -536,10 +565,7 @@ impl<'a> RuntimeModel<'a> {
 
         for &idx in &topo {
             let op = op_dag.node(idx).value.as_ref();
-            let raw_output_shape = dag_shapes
-                .get(&idx)
-                .cloned()
-                .unwrap_or_else(|| resolve_shape(op.output_shape(), batch_size));
+            let raw_output_shape = node_shape(op.output_shape(), dag_shapes.get(&idx), batch_size);
             let dtype = op.output_dtype();
 
             let Some(runtime_op) = op.runtime_op().filter(|_| !op.is_input()) else {
@@ -725,10 +751,7 @@ impl<'a> RuntimeModel<'a> {
         let mut words: Vec<usize> = vec![0; self.nodes.len()];
         for &idx in &self.topo {
             let node = &self.nodes[idx];
-            let raw = dag_shapes
-                .get(&idx)
-                .cloned()
-                .unwrap_or_else(|| resolve_shape(&node.graph_shape, rows));
+            let raw = node_shape(&node.graph_shape, dag_shapes.get(&idx), rows);
             let shape = match &node.op {
                 None => raw,
                 Some(op) => {
