@@ -160,6 +160,8 @@ pub mod runner;
 #[cfg(any(feature = "cuda", feature = "qemu", feature = "riscv", feature = "x86", feature = "xpu"))]
 pub mod serve;
 pub mod session;
+#[cfg(feature = "cuda")]
+pub mod vision;
 pub mod weights;
 
 pub use config::{Inkling2Config, Inkling2TextConfig, LoopConfig};

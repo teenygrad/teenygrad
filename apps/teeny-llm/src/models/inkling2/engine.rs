@@ -1479,6 +1479,12 @@ impl<'d> Engine<'d> {
         }
     }
 
+    /// The second device, when the model is split over two: where the vision tower
+    /// goes, beside the layers that leave it the most memory.
+    pub fn second_device(&self) -> Option<&runtime::Device<'d>> {
+        self.second.as_ref()
+    }
+
     /// Runs one token through all 48 layer executions and returns its logits.
     pub fn step(&mut self, device: &runtime::Device<'d>, token: u32) -> anyhow::Result<Vec<f32>> {
         self.step_many(device, &[token])
