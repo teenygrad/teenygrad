@@ -722,7 +722,7 @@ checkpoint and are ignored). [Tests](#tests) lists what they cover.
 
 **Against the reference, with the checkpoint.** The ignored tests in `test_inkling2_model` compare
 layers and a whole token with `transformers`' own modules, from dumps made by
-`scripts/inkling2-ref-layer.py` and `scripts/inkling2-ref-model.py`. Both scripts and the tests read
+`tests/scripts/inkling2-ref-layer.py` and `tests/scripts/inkling2-ref-model.py`. Both scripts and the tests read
 the checkpoint from `INKLING2_MODEL_DIR`. The scripts write `/tmp/inkling2-ref-layer<N>.bin` and
 `/tmp/inkling2-ref-full.bin`, where the tests look; run the tests with `--ignored`.
 

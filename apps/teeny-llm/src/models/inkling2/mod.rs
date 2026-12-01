@@ -113,8 +113,8 @@
 //! than against a host reference written from the same reading of the model, because
 //! a shared misreading passes silently -- which it did, repeatedly. The kernels have
 //! recorded fixtures, individual layers are driven stage by stage with the real
-//! weights (`scripts/inkling2-ref-layer.py`), and a whole token is compared against
-//! `TextModel.forward` itself (`scripts/inkling2-ref-model.py`), which removes even
+//! weights (`tests/scripts/inkling2-ref-layer.py`), and a whole token is compared against
+//! `TextModel.forward` itself (`tests/scripts/inkling2-ref-model.py`), which removes even
 //! the transcription of the loop as a variable.
 //!
 //! # Speed

@@ -1095,7 +1095,7 @@ fn test_layer_zero_runs_on_real_weights() {
         &got[..4]
     );
     // Against transformers' own decoder layer driven with the same weights, when that
-    // reference has been generated (scripts/inkling2-ref-layer.py).
+    // reference has been generated (tests/scripts/inkling2-ref-layer.py).
     let reference = std::path::Path::new("/tmp/inkling2-ref-layer0.bin");
     if let Ok(bytes) = std::fs::read(reference) {
         let want: Vec<f32> = bytes
@@ -1455,7 +1455,7 @@ fn test_what_the_stack_does_to_a_few_tokens() {
 /// The chat template and tokenizer against what `apply_chat_template` produced.
 ///
 /// The fixture was generated once by transformers (see
-/// `scripts/inkling2-gen-reference.py`'s sibling in the session that added it); this
+/// `tests/scripts/inkling2-gen-reference.py`'s sibling in the session that added it); this
 /// checks minijinja renders the same text and the tokenizer gives the same ids, which
 /// is the part a hand-rolled prompt builder gets wrong silently.
 #[test]
@@ -1513,7 +1513,7 @@ fn test_chat_template_matches_apply_chat_template() {
 
 /// Any layer, stage by stage, against transformers' own decoder layer.
 ///
-/// `scripts/inkling2-ref-layer.py N` chains layers 0..N with the real weights and
+/// `tests/scripts/inkling2-ref-layer.py N` chains layers 0..N with the real weights and
 /// dumps that layer's input, its block states and every stage. This feeds our graph
 /// the reference's own input, so a mismatch is this layer's and not inherited.
 ///
@@ -1543,7 +1543,7 @@ fn test_layer_stages_against_the_reference() {
     let load = |suffix: &str| -> Vec<f32> {
         let path = format!("{stem}{suffix}");
         std::fs::read(&path)
-            .unwrap_or_else(|e| panic!("{path}: {e} (run scripts/inkling2-ref-layer.py {n})"))
+            .unwrap_or_else(|e| panic!("{path}: {e} (run tests/scripts/inkling2-ref-layer.py {n})"))
             .as_chunks::<4>()
             .0
             .iter()
@@ -1723,7 +1723,7 @@ fn test_layer_zero_query_and_bias_against_the_reference() {
 
 /// One token through the whole model, against the reference's own forward pass.
 ///
-/// `scripts/inkling2-ref-full.py` writes `/tmp/inkling2-ref-full.bin`: the logits
+/// `tests/scripts/inkling2-ref-full.py` writes `/tmp/inkling2-ref-full.bin`: the logits
 /// transformers produces for the same token, running the pre-core layers, the core
 /// three times with cross-pass messages, the post-core layers and the head. This is
 /// the only test that exercises the loop, which the per-layer tests cannot reach.
@@ -1748,7 +1748,7 @@ fn test_one_token_logits_against_the_reference() {
     let ref_path =
         std::env::var("INKLING2_REF_BIN").unwrap_or_else(|_| "/tmp/inkling2-ref-full.bin".into());
     let want: Vec<f32> = std::fs::read(&ref_path)
-        .unwrap_or_else(|e| panic!("{ref_path}: {e} (run scripts/inkling2-ref-full.py)"))
+        .unwrap_or_else(|e| panic!("{ref_path}: {e} (run tests/scripts/inkling2-ref-full.py)"))
         .as_chunks::<4>()
         .0
         .iter()

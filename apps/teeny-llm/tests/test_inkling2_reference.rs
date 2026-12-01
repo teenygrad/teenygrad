@@ -27,7 +27,7 @@
 //!
 //! The fixture is deliberately small-shaped (hidden 32, 6 tokens): the kernels are
 //! shape-generic, and the model's real scalars (thresholds, caps, eps, softcaps) are
-//! kept. Regenerate with `scripts/inkling2-gen-reference.py`.
+//! kept. Regenerate with `tests/scripts/inkling2-gen-reference.py`.
 
 // Wherever kernels can launch: CUDA, qemu, or natively on a riscv64 host (the board).
 // `riscv` alone on another host only compiles kernels, so these compile out there.
