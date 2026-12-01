@@ -2,7 +2,9 @@
 //
 // teeny-llm's MXFP8 expert projection for a chunk of prompt
 // (models/inkling2/kernels/expert_gemv_mxfp8.rs, expert_gemm_mxfp8_forward) on f16
-// tensor cores: the same arguments, on a grid of x = N / 128 row tiles, y = experts.
+// tensor cores: the same arguments, on a grid of x = N / 128 row tiles, y = experts,
+// z = 4 tiles of 16 slots; a block past its expert's slot count returns at once, so
+// a block holds accumulators for one tile and many fit an SM.
 //
 // A weight is an E4M3 byte times a power-of-two (E8M0) scale per 32 elements. Every
 // E4M3 value is exact in f16: shifting its seven magnitude bits up by seven gives the
@@ -66,15 +68,16 @@ extern "C" __global__ void __launch_bounds__(THREADS) expert_gemm_mxfp8_native(
     (void)IDS_OFFSET;
     (void)global_scratch;
     (void)profile_scratch;
-    __shared__ int s_tok[MAX_SLOTS];
-    __shared__ int s_slot[MAX_SLOTS];
-    __shared__ __align__(16) __half s_hi[MAX_SLOTS][KP];
-    __shared__ __align__(16) __half s_lo[MAX_SLOTS][KP];
+    __shared__ int s_tok[16];
+    __shared__ int s_slot[16];
+    __shared__ __align__(16) __half s_hi[16][KP];
+    __shared__ __align__(16) __half s_lo[16][KP];
     __shared__ __align__(16) __half s_w[TILE][KP];
     __shared__ float s_sc[TILE][KC / 32];
 
     const int tile = blockIdx.x;
     const int expert = blockIdx.y;
+    const int mt0 = blockIdx.z * 16;
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -82,20 +85,21 @@ extern "C" __global__ void __launch_bounds__(THREADS) expert_gemm_mxfp8_native(
     const int t4 = lane & 3;
 
     const int list_row = expert * (MAX_SLOTS + 1);
-    const int c = int(__ldg(lists + list_row));
-    if (c == 0) return;
+    const int c_all = int(__ldg(lists + list_row));
+    if (mt0 >= c_all) return;
+    const int c = min(16, c_all - mt0);
     if (tid < c) {
-        const int slot = int(__ldg(lists + list_row + 1 + tid));
+        const int slot = int(__ldg(lists + list_row + 1 + mt0 + tid));
         s_slot[tid] = slot;
         s_tok[tid] = slot / TOP_K;
     }
-    const int mtiles = (c + 15) / 16;
-    const int mrows = mtiles * 16;
+    const int mtiles = 1;
+    const int mrows = 16;
     const size_t rb0 = size_t(expert) * (N / ROWS) + size_t(tile) * 4;
 
-    float acc[MAX_SLOTS / 16][NT][4];
+    float acc[1][NT][4];
 #pragma unroll
-    for (int a = 0; a < MAX_SLOTS / 16; ++a)
+    for (int a = 0; a < 1; ++a)
 #pragma unroll
         for (int b = 0; b < NT; ++b)
 #pragma unroll
@@ -155,7 +159,7 @@ extern "C" __global__ void __launch_bounds__(THREADS) expert_gemm_mxfp8_native(
                 w1[nt] = s_sc[col + t4 * 2 + 1][sb];
             }
 #pragma unroll
-            for (int mt = 0; mt < MAX_SLOTS / 16; ++mt) {
+            for (int mt = 0; mt < 1; ++mt) {
                 if (mt >= mtiles) break;
                 const int r = mt * 16 + g;
                 float t[NT][4];
@@ -189,7 +193,7 @@ extern "C" __global__ void __launch_bounds__(THREADS) expert_gemm_mxfp8_native(
     }
 
 #pragma unroll
-    for (int mt = 0; mt < MAX_SLOTS / 16; ++mt) {
+    for (int mt = 0; mt < 1; ++mt) {
         if (mt >= mtiles) break;
         const int m0 = mt * 16 + g;
 #pragma unroll

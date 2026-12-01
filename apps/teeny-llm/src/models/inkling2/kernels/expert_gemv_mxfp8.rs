@@ -659,8 +659,12 @@ impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for ExpertGemvMxfp8Runtime
 
     fn grid(&self, output_shape: &[usize]) -> [u32; 3] {
         if self.prefer_alternate(output_shape) {
-            let rows = if self.native_gemm { NATIVE_GEMM_ROWS } else { ROWS };
-            return [(self.n / rows) as u32, self.experts as u32, 1];
+            if self.native_gemm {
+                // A block per 16 slots of an expert's list, as many as a list holds.
+                let tiles = super::expert_gemv_nvfp4::GEMM_LIST / 16;
+                return [(self.n / NATIVE_GEMM_ROWS) as u32, self.experts as u32, tiles as u32];
+            }
+            return [(self.n / ROWS) as u32, self.experts as u32, 1];
         }
         [(self.n / ROWS) as u32, output_shape[0] as u32, 1]
     }

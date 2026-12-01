@@ -3,7 +3,11 @@
 // teeny-llm's NVFP4 expert projection for a chunk of prompt
 // (models/inkling2/kernels/expert_gemv_nvfp4.rs, expert_gemm_nvfp4_forward) on int8
 // tensor cores: the same arguments and arithmetic, in another summation order, on a
-// grid of x = N / 128 row tiles (NATIVE_GEMM_ROWS), y = experts.
+// grid of x = N / 128 row tiles (NATIVE_GEMM_ROWS), y = experts, z = 4 tiles of 16
+// slots. A block whose slot tile is past its expert's count returns at once: a chunk
+// routes about four slots to an expert, so most experts need one tile, and holding
+// accumulators for all four capped the GPU at three blocks an SM, too few to keep
+// its memory busy.
 //
 // The arithmetic is the decode kernel's, which is integer: an activation is an int8
 // times a scale per 16 elements (quant_rows_q8), and a weight is twice its E2M1 code,
@@ -82,15 +86,16 @@ extern "C" __global__ void __launch_bounds__(THREADS) expert_gemm_nvfp4_native(
     (void)SLOTS;
     (void)global_scratch;
     (void)profile_scratch;
-    __shared__ int s_tok[MAX_SLOTS];
-    __shared__ int s_slot[MAX_SLOTS];
-    __shared__ __align__(16) int8_t s_a[MAX_SLOTS][KPAD];
+    __shared__ int s_tok[16];
+    __shared__ int s_slot[16];
+    __shared__ __align__(16) int8_t s_a[16][KPAD];
     __shared__ __align__(16) int8_t s_b[TILE][KPAD];
-    __shared__ float s_as[MAX_SLOTS][KC / 16];
+    __shared__ float s_as[16][KC / 16];
     __shared__ float s_bs[TILE][KC / 16];
 
     const int tile = blockIdx.x;
     const int expert = blockIdx.y;
+    const int mt0 = blockIdx.z * 16;   // this block's slots: mt0 .. mt0 + 15
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -98,23 +103,24 @@ extern "C" __global__ void __launch_bounds__(THREADS) expert_gemm_nvfp4_native(
     const int t4 = lane & 3;   // its thread within the group
 
     const int list_row = expert * (MAX_SLOTS + 1);
-    const int c = int(__ldg(lists + list_row));
-    if (c == 0) return;
+    const int c_all = int(__ldg(lists + list_row));
+    if (mt0 >= c_all) return;
+    const int c = min(16, c_all - mt0);   // this block's slots
     if (tid < c) {
-        const int slot = int(__ldg(lists + list_row + 1 + tid));
+        const int slot = int(__ldg(lists + list_row + 1 + mt0 + tid));
         s_slot[tid] = slot;
         s_tok[tid] = slot / TOP_K;
     }
-    const int mtiles = (c + 15) / 16;
-    const int mrows = mtiles * 16;
+    const int mtiles = 1;
+    const int mrows = 16;
 
     const int blocks = K / 16;
     const size_t rb0 = size_t(expert) * (N / ROWS) + size_t(tile) * 4;
     const float scale_e = __ldg(es + ES_OFFSET + expert);
 
-    float acc[MAX_SLOTS / 16][NT][4];
+    float acc[1][NT][4];
 #pragma unroll
-    for (int mt = 0; mt < MAX_SLOTS / 16; ++mt)
+    for (int mt = 0; mt < 1; ++mt)
 #pragma unroll
         for (int nt = 0; nt < NT; ++nt)
 #pragma unroll
@@ -178,7 +184,7 @@ extern "C" __global__ void __launch_bounds__(THREADS) expert_gemm_nvfp4_native(
                 ws1[nt] = s_bs[col + t4 * 2 + 1][kb];
             }
 #pragma unroll
-            for (int mt = 0; mt < MAX_SLOTS / 16; ++mt) {
+            for (int mt = 0; mt < 1; ++mt) {
                 if (mt >= mtiles) break;
                 const int m = mt * 16 + g;
                 const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_a[m][kb * 16 + t4 * 4]);
@@ -201,7 +207,7 @@ extern "C" __global__ void __launch_bounds__(THREADS) expert_gemm_nvfp4_native(
 
     // C fragment: rows g and g + 8 of the slot tile, columns 2 * t4 and 2 * t4 + 1.
 #pragma unroll
-    for (int mt = 0; mt < MAX_SLOTS / 16; ++mt) {
+    for (int mt = 0; mt < 1; ++mt) {
         if (mt >= mtiles) break;
         const int m0 = mt * 16 + g;
 #pragma unroll

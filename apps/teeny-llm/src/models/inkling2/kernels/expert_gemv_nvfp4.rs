@@ -1522,8 +1522,11 @@ impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for ExpertGemvNvfp4Runtime
                 "expert gemm: {} routed slots, more than a chunk of {GEMM_LIST} tokens",
                 output_shape[0]
             );
-            let rows = if self.native_gemm { NATIVE_GEMM_ROWS } else { ROWS };
-            return [(self.n / rows) as u32, self.experts as u32, 1];
+            if self.native_gemm {
+                // A block per 16 slots of an expert's list, as many as a list holds.
+                return [(self.n / NATIVE_GEMM_ROWS) as u32, self.experts as u32, (GEMM_LIST / 16) as u32];
+            }
+            return [(self.n / ROWS) as u32, self.experts as u32, 1];
         }
         [(self.n / ROWS) as u32, output_shape[0] as u32, 1]
     }
