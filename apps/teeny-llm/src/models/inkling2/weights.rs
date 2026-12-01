@@ -118,6 +118,10 @@ impl Checkpoint {
                     let shard = v
                         .as_str()
                         .ok_or_else(|| anyhow::anyhow!("weight_map[{k}] is not a string"))?;
+                    // The shard is joined onto the checkpoint folder, so it must stay inside.
+                    teeny_data::hub::relative_path(shard).map_err(|e| {
+                        anyhow::anyhow!("{}: weight_map[{k}]: {e}", idx_path.display())
+                    })?;
                     Ok((k.clone(), shard.to_string()))
                 })
                 .collect::<anyhow::Result<HashMap<_, _>>>()?

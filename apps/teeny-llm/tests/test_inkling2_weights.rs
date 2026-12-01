@@ -812,3 +812,21 @@ fn test_the_converted_checkpoint_reads_as_the_original() {
     }
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// An index whose shard names reach outside the checkpoint folder is refused when the
+/// checkpoint is opened, before anything is mapped.
+#[test]
+fn test_an_index_naming_a_shard_outside_the_folder_is_refused() {
+    let dir = std::env::temp_dir().join(format!("inkling2-escape-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for shard in ["../outside.safetensors", "/etc/passwd"] {
+        let index = serde_json::json!({ "weight_map": { "w": shard } });
+        std::fs::write(dir.join("model.safetensors.index.json"), index.to_string()).unwrap();
+        let err = Checkpoint::open(&dir).err().expect("refused");
+        assert!(
+            format!("{err:#}").contains("not a relative path"),
+            "{shard}: {err:#}"
+        );
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}

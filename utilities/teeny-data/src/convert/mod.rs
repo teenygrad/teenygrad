@@ -368,6 +368,7 @@ fn commit_dir(root: &Path, repo: &Repo, commit: &str) -> PathBuf {
 /// Records that `repo`'s revision resolved to `commit`, for [`lookup`].
 #[cfg(feature = "download")]
 fn write_ref(root: &Path, repo: &Repo, commit: &str) -> anyhow::Result<()> {
+    crate::hub::relative_path(&repo.revision).context("the revision cannot name a ref file")?;
     let refs = root.join("models").join(repo.cache_folder()).join("refs");
     std::fs::create_dir_all(&refs).with_context(|| format!("creating {}", refs.display()))?;
     std::fs::write(refs.join(&repo.revision), commit)

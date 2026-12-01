@@ -25,6 +25,29 @@
 
 use std::path::{Path, PathBuf};
 
+/// `name` as a path inside some folder: relative, without `..`, and with nothing that
+/// would make it absolute. Every name from outside the process (a hub listing, an
+/// index file) goes through this before it is joined onto a folder, so it cannot
+/// reach a file outside that folder.
+pub fn relative_path(name: &str) -> anyhow::Result<&Path> {
+    let path = Path::new(name);
+    anyhow::ensure!(
+        !name.is_empty()
+            && path
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_))),
+        "{name:?} is not a relative path inside its folder"
+    );
+    Ok(path)
+}
+
+/// Whether `s` is a lowercase-or-uppercase hex string of one of `lens` lengths: the
+/// form of a commit (40), a git blob id (40) and a SHA-256 (64).
+#[cfg(feature = "download")]
+fn is_hex(s: &str, lens: &[usize]) -> bool {
+    lens.contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// A model repository on the hub, at a revision.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Repo {
@@ -192,7 +215,7 @@ mod remote {
     use anyhow::{Context, bail, ensure};
     use sha2::Digest;
 
-    use super::{Repo, hf_hub_cache, hf_token};
+    use super::{Repo, hf_hub_cache, hf_token, is_hex, relative_path};
     use crate::convert::tensor::{fraction, hex};
 
     /// How [`RemoteRepo::open`] and [`fetch`] reach the hub.
@@ -332,6 +355,30 @@ mod remote {
             let listing: Listing = resp
                 .json()
                 .with_context(|| format!("reading the listing of {repo} from {url}"))?;
+            // The commit, names and hashes become paths in the cache, so a listing that
+            // could reach outside it is refused whole.
+            ensure!(
+                is_hex(&listing.sha, &[40]),
+                "{url} lists commit {:?}, which is not a 40-character hex commit id",
+                listing.sha
+            );
+            for s in &listing.siblings {
+                relative_path(&s.rfilename)
+                    .with_context(|| format!("{url} lists a bad file name"))?;
+                let hashes = s
+                    .lfs
+                    .iter()
+                    .map(|l| l.sha256.as_str())
+                    .chain(s.blob_id.as_deref());
+                for hash in hashes {
+                    ensure!(
+                        is_hex(hash, &[40, 64]),
+                        "{url} lists {:?} for {}, which is not a hex hash",
+                        hash,
+                        s.rfilename
+                    );
+                }
+            }
             let files = listing
                 .siblings
                 .into_iter()
@@ -426,7 +473,9 @@ mod remote {
                 std::io::copy(&mut (&mut resp).take(start), &mut std::io::sink())
                     .with_context(|| format!("skipping to byte {start} of {name}"))?;
             }
-            let mut buf = Vec::with_capacity(len as usize);
+            // Grown as bytes arrive rather than reserved up front: `len` can come from a
+            // file's own header, which a hostile file sets to whatever it likes.
+            let mut buf = Vec::with_capacity(len.min(PREALLOCATE) as usize);
             (&mut resp)
                 .take(len)
                 .read_to_end(&mut buf)
@@ -524,6 +573,9 @@ mod remote {
         }
     }
 
+    /// The most a read reserves before its bytes arrive.
+    const PREALLOCATE: u64 = 64 << 20;
+
     /// Progress is reported this often while downloading, in bytes.
     const REPORT_EVERY: u64 = 1 << 30;
 
@@ -566,6 +618,7 @@ mod remote {
             link_blob(&blob, &link, &file.name)?;
         }
         if remote.repo.revision != remote.commit {
+            relative_path(&remote.repo.revision).context("the revision cannot name a ref file")?;
             let refs = repo_dir.join("refs");
             std::fs::create_dir_all(&refs)
                 .with_context(|| format!("creating {}", refs.display()))?;
@@ -650,6 +703,24 @@ mod tests {
             folder.join("snapshots/abc")
         );
         std::fs::remove_dir_all(&hub).unwrap();
+    }
+
+    #[test]
+    fn test_relative_path_keeps_names_inside_their_folder() {
+        for ok in ["model.safetensors", "onnx/model.onnx", "a/b/c.json"] {
+            assert!(relative_path(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "",
+            "..",
+            "../x",
+            "a/../../x",
+            "/etc/passwd",
+            "./x",
+            "a/./b/..",
+        ] {
+            assert!(relative_path(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
