@@ -422,11 +422,30 @@ pub struct Engine<'d> {
     decode_steps: usize,
     /// Set when a captured step failed: steps run as they are queued from then on.
     graphs_failed: bool,
+    /// Whether the caller only ever takes the greedy pick ([`Self::set_greedy`]).
+    greedy: bool,
+    /// The argmax kernel and its one-word output on the head's device, made on
+    /// first use.
+    picker: Option<DevicePicker<'d>>,
+    /// The last step's greedy pick, when the device made it rather than returning
+    /// the logits: [`Self::pick`] of the step's empty logits gives it.
+    device_pick: Option<u32>,
     /// The second device, when the model is split over two: the engine opens it,
     /// while the caller's device is the first. Declared last so that it is dropped
     /// after every buffer and program allocated on it.
     second: Option<runtime::Device<'d>>,
 }
+
+/// The greedy pick made on the head's device (`logits_argmax.cu`): a decoded
+/// token then copies back one word, not a vocabulary of logits (0.8 MB, half a
+/// millisecond over the second GPU's narrow link).
+struct DevicePicker<'d> {
+    program: runtime::Program<'static, teeny_test::model::PackedKernel>,
+    out: runtime::Buffer<'d, f32>,
+}
+
+/// Blocks the argmax kernel spreads a vocabulary over (at most its `MAX_BLOCKS`).
+const PICK_BLOCKS: u32 = 64;
 
 /// `INKLING2_DUMP_TAPS=<file>`: append, for every token stepped, its id and the four
 /// hidden states the speculative draft model (`mtp.safetensors`) reads from the
@@ -1599,6 +1618,9 @@ impl<'d> Engine<'d> {
             image_rows: HashMap::new(),
             decode_steps: 0,
             graphs_failed: false,
+            greedy: false,
+            picker: None,
+            device_pick: None,
             second,
         })
     }
@@ -1832,6 +1854,47 @@ impl<'d> Engine<'d> {
         Ok(rows)
     }
 
+    /// Has every later step whose logits stay on the device (a graphed decode step)
+    /// return no logits, its greedy pick made by the device: for a caller that only
+    /// ever takes [`Self::pick`] of a step's logits. Off without CUDA.
+    pub fn set_greedy(&mut self, greedy: bool) {
+        self.greedy = greedy && cfg!(feature = "cuda");
+    }
+
+    /// Queues the argmax of `n` logits at `logits` on `device`, returning where its
+    /// one word (an `i32` index) will be.
+    fn queue_pick(
+        picker: &mut Option<DevicePicker<'d>>,
+        device: &runtime::Device<'d>,
+        logits: *const f32,
+        n: usize,
+    ) -> anyhow::Result<*const f32> {
+        use teeny_core::device::Device as _;
+        use teeny_core::device::program::ArgVisitor as _;
+        if picker.is_none() {
+            #[cfg(feature = "cuda")]
+            let program = {
+                let path = teeny_cuda::native::kernel("logits_argmax")?;
+                runtime::load_program::<teeny_test::model::PackedKernel>(&path.to_string_lossy())?
+            };
+            #[cfg(not(feature = "cuda"))]
+            anyhow::bail!("the device's greedy pick needs CUDA");
+            #[cfg(feature = "cuda")]
+            {
+                *picker = Some(DevicePicker { program, out: device.buffer::<f32>(1)? });
+            }
+        }
+        let picker = picker.as_ref().expect("made above");
+        let out = dptr(&picker.out);
+        let mut args = teeny_test::model::PackedArgs::default();
+        args.visit_ptr(logits.cast_mut().cast());
+        args.visit_i32(i32::try_from(n)?);
+        args.visit_ptr(out.cast());
+        let cfg = runtime::launch_config_grid([PICK_BLOCKS, 1, 1], &picker.program);
+        device.launch(&picker.program, &cfg, args)?;
+        Ok(out.cast_const())
+    }
+
     /// Starts capturing device `d`'s share of a step: its first segment, or the next
     /// if the step has been on `d` already (`begun`).
     fn begin_graph(
@@ -1876,6 +1939,7 @@ impl<'d> Engine<'d> {
         let keep_hid = (self.cfg.sconv_kernel_size - 1) * hid;
         let th = t * hid;
         self.past.set(self.state.len);
+        self.device_pick = None;
         self.resident.n_blocks = 0;
         self.host_stale = true;
         let devices: Vec<&runtime::Device<'d>> = std::iter::once(device)
@@ -2096,6 +2160,7 @@ impl<'d> Engine<'d> {
 
         self.state.len += t;
         self.past.set(self.state.len);
+        self.device_pick = None;
         self.tokens.extend_from_slice(tokens);
         move_to!(self.place.head);
         let head_dev = devices[self.place.head];
@@ -2195,8 +2260,25 @@ impl<'d> Engine<'d> {
                     .model
                     .run_feeds_device(head_dev, &feeds, &self.head.outs)?
                     .remove(0);
+                let picked = if self.greedy {
+                    Some(Self::queue_pick(
+                        &mut self.picker,
+                        head_dev,
+                        ptr,
+                        n.min(self.cfg.unpadded_vocab_size),
+                    )?)
+                } else {
+                    None
+                };
                 Self::launch_graph(&mut self.graphs, d)?;
-                runtime::read_words(ptr, n)?
+                match picked {
+                    Some(out) => {
+                        let word = runtime::read_words(out, 1)?;
+                        self.device_pick = Some(word[0].to_bits());
+                        Vec::new()
+                    }
+                    None => runtime::read_words(ptr, n)?,
+                }
             }
             None => self
                 .head
@@ -2244,6 +2326,7 @@ impl<'d> Engine<'d> {
         let kw = self.cfg.sconv_kernel_size - 1;
         let kv = self.cfg.num_key_value_heads * self.cfg.head_dim;
         self.past.set(self.state.len);
+        self.device_pick = None;
         // Block states belong to the token being run, not to the sequence: the
         // reference starts each forward pass with an empty stack and fills it at the
         // boundaries it crosses. Keeping the previous token's would both feed the
@@ -2416,6 +2499,7 @@ impl<'d> Engine<'d> {
         }
         self.state.len += t;
         self.past.set(self.state.len);
+        self.device_pick = None;
         self.tokens.extend_from_slice(tokens);
         if all_rows {
             self.head.set_rows(t)?;
@@ -2488,6 +2572,11 @@ impl<'d> Engine<'d> {
     /// The unembedding is padded out to `vocab_size` and those rows are not trained, so
     /// an unmasked argmax can land on a padding slot.
     pub fn pick(&self, logits: &[f32]) -> u32 {
+        if logits.is_empty() {
+            if let Some(token) = self.device_pick {
+                return token;
+            }
+        }
         let n = self.cfg.unpadded_vocab_size;
         argmax(&logits[..n.min(logits.len())])
     }

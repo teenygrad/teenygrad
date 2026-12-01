@@ -114,6 +114,9 @@ fn main() -> anyhow::Result<()> {
     // The reference applies no muP scaling to the logits: it is the unembedding then
     // the softcap, so the multiplier is 1.
     let mut engine = Engine::load(&device, cfg, 1.0, &mut ck, args.context)?;
+    // Greedy picks on the device, as the server makes them; INKLING2_HOST_PICK=1
+    // argmaxes the logits on the host instead, for comparing the two.
+    engine.set_greedy(std::env::var_os("INKLING2_HOST_PICK").is_none());
     eprintln!(
         "{:.1} s, {} executions per token",
         t0.elapsed().as_secs_f64(),

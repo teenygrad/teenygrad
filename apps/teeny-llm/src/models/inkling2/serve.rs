@@ -504,8 +504,10 @@ impl<'d> Worker<'d> {
             cfg.num_hidden_layers
         ));
         // The reference applies no muP scaling to the logits, so the multiplier is 1.
-        let engine = Engine::load(device, cfg, 1.0, &mut ck, capacity)
+        let mut engine = Engine::load(device, cfg, 1.0, &mut ck, capacity)
             .map_err(|e| weights("loading the engine", e))?;
+        // Replies are greedy: a step's logits are only ever argmaxed.
+        engine.set_greedy(true);
         if std::env::var_os("INKLING2_MTP").is_some() {
             options.report("loading the speculative draft model");
         }

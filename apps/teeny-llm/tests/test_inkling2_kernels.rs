@@ -3546,3 +3546,46 @@ fn test_controller_blend_of_a_prompt_chunk_matches_the_formula() {
     );
     assert_close("blended controller, prompt chunk", &got, &want, 2e-4);
 }
+
+/// The device's greedy pick (`logits_argmax.cu`) against the host's `argmax`: the
+/// first of tied maxima, NaNs never chosen, over a vocabulary-sized row spread across
+/// many blocks, and run twice to check its block counter is cleared between launches.
+#[cfg(feature = "cuda")]
+#[test]
+fn test_logits_argmax_matches_the_host() {
+    use teeny_core::device::Device as _;
+    use teeny_core::device::buffer::Buffer as _;
+    use teeny_core::device::program::ArgVisitor as _;
+    use teeny_test::model::{PackedArgs, PackedKernel};
+
+    let device = runtime::open().expect("opening the device");
+    let path = teeny_cuda::native::kernel("logits_argmax").expect("the kernel was built");
+    let program = runtime::load_program::<PackedKernel>(&path.to_string_lossy()).expect("loading it");
+    let pick = |x: &[f32]| -> i32 {
+        let mut b = device.buffer::<f32>(x.len()).expect("the logits");
+        b.to_device(x).expect("copying the logits");
+        let out = device.buffer::<f32>(1).expect("the pick");
+        let mut a = PackedArgs::default();
+        a.visit_ptr(b.as_device_ptr().cast());
+        a.visit_i32(x.len() as i32);
+        a.visit_ptr(out.as_device_ptr().cast());
+        let cfg = runtime::launch_config_grid([64, 1, 1], &program);
+        device.launch(&program, &cfg, a).expect("launching");
+        runtime::read_words(out.as_device_ptr().cast_const(), 1).expect("reading")[0].to_bits() as i32
+    };
+    let host = |x: &[f32]| teeny_llm::models::inkling2::runner::argmax(x) as i32;
+
+    let mut x = values(201_088, 150);
+    for _ in 0..2 {
+        assert_eq!(pick(&x), host(&x), "a random row");
+    }
+    // Tied maxima, far apart: the first wins.
+    x[150_000] = 100.0;
+    x[7_000] = 100.0;
+    assert_eq!(pick(&x), 7_000, "the first of two tied maxima");
+    // A NaN is never the pick.
+    x[3] = f32::NAN;
+    assert_eq!(pick(&x), host(&x), "a row with a NaN");
+    // Shorter than one block's stride.
+    assert_eq!(pick(&x[..50]), host(&x[..50]), "a short row");
+}
