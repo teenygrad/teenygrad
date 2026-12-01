@@ -11,13 +11,24 @@ documentation = "https://docs.teenygrad.org/api/teenygrad/teeny_data/"
 keywords = ["dataset", "safetensors", "machine-learning", "data-loading"]
 categories = ["science", "filesystem"]
 
+[features]
+default = ["dataset"]
+# CSV datasets over HTTP (`dataset`), with tokio, reqwest and ndarray.
+dataset = ["dep:tokio", "dep:reqwest", "dep:ndarray", "dep:csv"]
+# Downloading from the Hugging Face hub (`hub::fetch`, `hub::RemoteRepo`). Its TLS stack
+# builds C code, so builds for boards leave it off and get their weights from the host.
+download = ["dep:reqwest", "reqwest/blocking"]
+
 [dependencies]
-teeny-core.workspace = true
-tokio.workspace = true
-reqwest.workspace = true
-thiserror.workspace = true
-anyhow.workspace = true
-ndarray.workspace = true
-csv.workspace = true
+anyhow = { workspace = true, features = ["std"] }
+thiserror = { workspace = true, features = ["std"] }
 safetensors.workspace = true
 memmap2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+tokio = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true }
+ndarray = { workspace = true, optional = true }
+csv = { workspace = true, optional = true }

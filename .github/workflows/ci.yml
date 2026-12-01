@@ -123,9 +123,17 @@ jobs:
       - name: Clippy teeny-llm models (cuda, riscv)
         run: |
           cargo clippy -p teeny-llm --all-targets -- -D warnings
+          cargo clippy -p teeny-llm --all-targets --features download -- -D warnings
+          cargo clippy -p teeny-data --all-targets --no-default-features -- -D warnings
+          cargo clippy -p teeny-data --all-targets --features download -- -D warnings
           cargo clippy -p teeny-llm --all-targets --no-default-features --features functiongemma3,riscv -- -D warnings
+          # Inkling-2 targets RISC-V only. `qemu` compiles its kernel and model tests,
+          # which `riscv` alone compiles out on this x86 runner.
+          cargo clippy -p teeny-llm --all-targets --no-default-features --features inkling2,riscv -- -D warnings
+          cargo clippy -p teeny-llm --all-targets --no-default-features --features inkling2,qemu -- -D warnings
           cargo clippy -p teeny-api --all-targets --features functiongemma3,cuda,audio,image -- -D warnings
           cargo clippy -p teeny-api --all-targets --features functiongemma3,riscv -- -D warnings
+          cargo clippy -p teeny-api --all-targets --no-default-features --features inkling2,riscv -- -D warnings
 
       # teeny-api's domains are features (llm by default, audio, image): the workspace Test
       # step covers the default, and this the rest, with and without each.
@@ -140,7 +148,9 @@ jobs:
         run: |
           cargo clippy -p teeny-bench --all-targets -- -D warnings
           cargo clippy -p teeny-bench --all-targets --features functiongemma3,cuda -- -D warnings
+          cargo clippy -p teeny-bench --all-targets --no-default-features --features inkling2,riscv -- -D warnings
           cargo test -p teeny-bench
+          cargo test -p teeny-bench --no-default-features --features inkling2,riscv
 
       - name: Check the teeny-webapp UI
         working-directory: apps/teeny-webapp/ui
@@ -151,8 +161,13 @@ jobs:
           npm run format:check
           npm test
 
+      # Inkling-2's kernel and model tests run under qemu (`--features inkling2,qemu`),
+      # which this runner doesn't install; their NVFP4 kernels also need a teenyc with
+      # teenygrad/teeny#62. Its lib, config and weights tests run here.
       - name: Test teeny-llm (riscv)
-        run: cargo test -p teeny-llm --no-default-features --features functiongemma3,riscv
+        run: |
+          cargo test -p teeny-llm --no-default-features --features functiongemma3,riscv
+          cargo test -p teeny-llm --no-default-features --features inkling2,riscv
 
       - name: Check formatting
         run: cargo fmt --all -- --check

@@ -62,23 +62,29 @@ into `dist/$MODEL-k3` (`bin/`, `cache/`, `conf/`, `data/`):
 
 ```bash
 cargo teeny package --target spacemit-k3 -p teeny-llm --example chat \
-  --no-default-features --features $MODEL,riscv --dest dist/$MODEL-k3
+  --no-default-features --features $MODEL,riscv --model $MODEL --dest dist/$MODEL-k3
 ```
 
 `package` builds the kernels by running the example on the host with `--device riscv --options
 capability=spacemit-k3 --cache-dir <dest>/cache`, which compiles the model's step graphs without
 loading the weights. The kernels take the token count and context length at launch, so the
-package serves any `--context` and `--chunk`. The `riscv-rvv` profile targets other RVV 1.0
+package serves any `--context`. The `riscv-rvv` profile targets other RVV 1.0
 boards.
 
-Copy the model's files (`MODEL_FILES`) into `data/model`, deploy, and start the chat with
-`teenyc` disabled, so a missing kernel fails loudly instead of trying to compile:
+`--model $MODEL` (cargo-teeny 0.1.6 and later) also runs the example on the host with
+`--model $MODEL --prepare-only`, which finds the weights (or downloads them, with teeny-llm's
+`download` feature), converts them if the model needs it, and puts the files loading reads in
+`data/models/$MODEL/<folder>`. The folder is named by the snapshot's commit or the converter's
+version; `package` prints the `--model-dir` to use. With an older cargo-teeny, copy the
+`MODEL_FILES` into `data/` by hand.
+
+Deploy, and start the chat with `teenyc` disabled, so a missing kernel fails loudly instead of
+trying to compile:
 
 ```bash
-mkdir -p dist/$MODEL-k3/data/model
-for f in "${MODEL_FILES[@]}"; do cp -L "$MODEL_DIR/$f" dist/$MODEL-k3/data/model/; done
 cargo teeny deploy --package dist/$MODEL-k3 --host board --dest teeny-llm-chat
-ssh -t board "cd teeny-llm-chat && TEENYC_PATH=/nonexistent/teenyc TEENYC_CACHE_DIR=\$PWD/cache TEENYC_CAPABILITY=spacemit-k3 bin/chat --model $MODEL --model-dir data/model"
+MODEL_DIR_ON_BOARD=$(cd dist/$MODEL-k3 && echo data/models/$MODEL/*)
+ssh -t board "cd teeny-llm-chat && TEENYC_PATH=/nonexistent/teenyc TEENYC_CACHE_DIR=\$PWD/cache TEENYC_CAPABILITY=spacemit-k3 bin/chat --model $MODEL --model-dir $MODEL_DIR_ON_BOARD"
 ```
 
 `deploy` only copies files the board does not have yet; pass `--overwrite` after a rebuild. Chat
@@ -138,6 +144,7 @@ reads every weight for every token, so extra cores help decode only a little.
 | Model | Feature and `--model` tag | Module | Backends |
 |---|---|---|---|
 | [FunctionGemma](#functiongemma3) (Gemma 3 270M) | `functiongemma3` (`functiongemma3:270m`) | `models::functiongemma` | CUDA, RISC-V RVV |
+| [Inkling-2-Mini](#inkling2) (looped MoE, 22B) | `inkling2` (`inkling2:mini`) | `models::inkling2` | RISC-V RVV |
 
 ### functiongemma3
 
@@ -285,6 +292,161 @@ step, mostly 256-lane `exp` calls, which an in-order core cannot hide.
 Decode gains about 11%; prompt processing loses a little.
 
 [Reproducing the results](#reproducing-the-results) gives the commands behind every number above.
+
+### inkling2
+
+[`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini): a
+looped mixture-of-experts model. Its 24 decoder layers include twelve that run three times over the
+same weights, so a token costs 48 layer executions. Each layer's feed-forward picks 8 of 128 experts.
+The experts are quantised, NVFP4 in layers 0-19 and MXFP8 in 20-23, and the kernels decode them
+inside the matmul. Only the text path runs. The module docs of `teeny_llm::models::inkling2`
+describe the model and how the engine walks it.
+
+It targets RISC-V only, and differs from FunctionGemma in three ways:
+
+- **Build flags.** `functiongemma3` and `cuda` are default features, so every build and test takes
+  `--no-default-features --features inkling2,riscv` (or `inkling2,qemu`).
+- **No ahead-of-time build yet.** The `chat` example runs it, but its `--device` flag, which
+  `cargo teeny package` uses to compile a board's kernels on the host, supports FunctionGemma
+  only. On a board with teenyc, `--compile-only` compiles Inkling-2's kernels by loading it.
+- **A teenyc with `tt.gather`.** Its NVFP4 expert kernels need the lowering from
+  [teenygrad/teeny#62](https://github.com/teenygrad/teeny/pull/62), in the teenyc published on
+  2026-12-01 (`1.100.0 (d92804779 2026-12-01)`) and later. `cargo teeny install-toolchain` installs
+  it.
+
+**Weights.** The shipped checkpoint needs bf16 widened and its quantised tensors repacked and
+folded, and loading it does that at every start. So teeny-llm converts it once, the first time it
+loads, and caches the converted copy in `~/.cache/teeny` (`$TEENY_CACHE`); every later load reads
+that, which takes a K3's load from about 60 s to 12 s. The copy keeps only the text model's
+tensors, plus int8 linears, E4M3 scale bytes and a bf16 embedding precomputed for the loader. It
+is about 25 GB, and is converted again, into a new folder, when the converter's format changes.
+
+Get the checkpoint into the Hugging Face cache, or anywhere with `--model-dir`:
+
+```bash
+hf download thinkingmachines/Inkling-2-Mini
+MODEL=inkling2
+```
+
+Or build with the `download` feature, and the first load streams the checkpoint from the hub and
+converts it as it arrives, so only the converted copy reaches the disk. The feature's TLS stack
+builds C code, so boards leave it off: prepare the model on the host and copy the converted folder
+across, then pass it with `--model-dir`, which loads a converted folder as it is.
+`chat --model inkling2 --prepare-only` prepares it without a device (a host build for `riscv` works)
+and prints the folder, then the files in it that loading reads. `cargo teeny package --model inkling2`
+(cargo-teeny 0.1.6 and later) runs that and puts those files in the package's `data/models/`. Converting on the
+board works too, but takes a K3 over six minutes and needs room for both copies.
+
+About 22 GB of parameters stay resident, so a board needs 32 GB.
+
+**The chat.** Run the `chat` example with `--model inkling2`, adding `--model-dir <folder>` for a
+checkpoint outside the Hugging Face cache, original or converted. `--offline` stops a `download`
+build from fetching anything.
+
+- `--prompt "..."` answers one prompt and exits; without it the chat is interactive.
+- `--effort none` asks for the least thinking: none, minimal, low, medium or high. The checkpoint's
+  template opens every reply with a thinking block.
+- `--max-tokens` caps a reply, which otherwise runs until the model ends it.
+- `--context` sets the room for the whole conversation, 1024 tokens by default (the sliding window).
+- It doesn't call tools, so `--tools`, `--manual-tools` and `--mode tool` are refused.
+
+`chat` loads it with `Model::load` and drives it through `ChatModel`, as teeny-api serves it over the
+OpenAI-compatible API and teeny-bench benchmarks it. Build any of them with
+`--no-default-features --features inkling2,riscv`.
+
+**Tracing and tools.**
+
+- `TEENY_RUNTIME_PROFILE=<file>`: per-node-name time across all models, written as a TSV
+  when a model is dropped. `TEENY_RUNTIME_TRACE` prints every node.
+- `INKLING2_DUMP_SHAPES=<file>`: every compiled node's concrete shape.
+- `INKLING2_LOAD_TIMING=1`: per-graph compile, read and copy time at load.
+- `INKLING2_TRACE=<file>`: every layer execution's output, plus the step's token ids
+  and block states, for replaying the drafter.
+- `test_rolling_back_junk_tokens_matches_plain_decoding` (ignored; needs the checkpoint): generation
+  through step, rollback and per-row logits matches plain decoding.
+- On the board, `perf record` attributes samples to the kernel `.so` files in the kernel
+  cache, which is how the MXFP8 layers and llama.cpp's hotspots were found.
+
+#### Speed on a SpacemiT K3
+
+How `teeny_llm::models::inkling2` went from 0.33 to 3.3 tokens/s generating, from
+0.31 to 6.0 tokens/s reading a prompt, and from a 66 s to a 12 s load, on a SpacemiT K3
+board (`jupiter2`: 8 X100 cores at VLEN=256 and 8 A100 "AI" cores at VLEN=1024, 32 GB).
+Every step was measured on the board, and every step kept greedy output identical to
+the build before it, except where a step changed the arithmetic on purpose; those
+cases are called out below.
+
+The work came in two rounds. [Round 1](#round-1-step-by-step) took generation from 0.33 to 2.3
+tokens/s. [Round 2](#round-2-step-by-step) took it to 3.3,
+cut loading to 12 s, and measured what the K3's second cluster and speculative decoding
+can and cannot add.
+
+On the 8 X100 cores:
+
+| | Start (`ddd273cf5`) | Round 1 (`51bc1e695`) | Now (`ac809effa`) |
+|---|---|---|---|
+| Generation | 0.33 tokens/s | 2.30 tokens/s | **3.2-3.3 tokens/s** (10x) |
+| Prompt | 0.31 tokens/s | 5.1 tokens/s | **5.7-6.0 tokens/s** (19x) |
+| Load (converted checkpoint) | 66 s | 67 s | **11-13 s** |
+| llama.cpp, same board, same model | 0.42 tokens/s | | |
+
+How it got there, round 1 (tokens/s):
+
+| Step | Commit | Generation | Prompt |
+|---|---|---|---|
+| start | `ddd273cf5` | 0.33 | 0.31 |
+| softcap tile back to 1024 lanes (a correctness fix, below) | `5aa03bb29` | 0.50 | 0.43 |
+| NVFP4 decode through an in-register gather | `a52510850` | 0.55 | 0.51 |
+| integer NVFP4 experts | `82e2ff39c` | 1.03 | 1.00 |
+| 16-row tiles | `d730c4366` | 1.11 | 1.08 |
+| bf16 linear weights, two to a word | `88ad5c488` | 1.39 | 1.35 |
+| spinning launch pool | `6d6b56020` | 1.53 | 1.50 |
+| byte lanes for the NVFP4 experts | `997a2f422` | 1.80 | 1.74 |
+| widening multiply-accumulate | `9f6ca2090` | 1.80 | 1.75 |
+| rows-as-lanes MXFP8 experts | `7e672ef44` | 2.19 | 2.13 |
+| experts converted to their final layout (format 2) | `99d034819` | 2.18 | 2.12 |
+| KV caches passed in place | `b560f1353` | 2.34 | 2.26 |
+| batched prompts, 16 tokens a step | `c15b05b86` | 2.32 | 3.61 |
+| bf16 weights reused across a batch's rows | `b87d09b18` | 2.31 | 4.25 |
+| one pass over each NVFP4 expert per batch | `51bc1e695` | 2.30 | 5.10 |
+
+Round 2 (tokens/s):
+
+| Step | Commit | Generation | Prompt | Load |
+|---|---|---|---|---|
+| round 1 | `51bc1e695` | 2.30 | 5.10 | 67 s |
+| activation buffer pool kept across runs | `ca0977598` | 2.37 | | |
+| loop controllers fused into two kernels each | `653510f32` | 2.40-2.45 | | |
+| bf16 linears with output features as lanes | `fbc678667` | 2.35-2.40 | 5.7-5.8 | |
+| int8 attention linears and unembedding | `2735197e8` | 2.73-2.79 | 5.8-5.9 | 77-81 s |
+| int8 stored in the converted checkpoint | `4a2e30787` | 2.80 | | 60 s |
+| parallel, zero-copy parameter loading | `9bf88b2b7` | 2.73-2.75 | | 26 s |
+| kernel programs loaded once per thread | `799210e30` | | | 27 s (disk-bound) |
+| NVFP4 scales as E4M3 bytes; bf16 embedding | `e0d05d302` | 2.98-3.01 | | 11-13 s |
+| 32-lane int8 linears; 1024-token context | `655ae9ada` | 3.21-3.32 | 5.7-6.0 | |
+| A100 matrix-engine linears, opt-in (`INKLING2_IME=1`) | `a4edee2ff` | 3.20 | 6.5-6.9 | |
+| key/value norms and relative bias fused | `ac809effa` | 3.18-3.29 | | |
+
+Each commit message carries its own before-and-after measurement; prompt speed is with 16-token
+steps. [inkling2 on the K3](#inkling2-on-the-k3) explains each step, how the numbers were taken, and
+what was tried and dropped.
+
+**Where the time goes now.** A generated token is about 310 ms of kernel time, about 2,900 launches:
+
+| | ms | |
+|---|---|---|
+| experts (NVFP4 and MXFP8) | ~140 | bandwidth, about 13.5 GB/s |
+| int8 attention linears | ~65 | bandwidth, about 15-17 GB/s |
+| unembedding (int8) | ~21 | |
+| ~2,200 small ops | ~80 | launch- and latency-bound |
+
+Each token streams about 3.6 GB of weights. On the X100 cluster's 17.8 GB/s that is a
+floor of about 200 ms, or about 5 tokens/s with no other cost at all. The loop drives
+the byte count: layers 6-17 run three times a token, so 36 of the 48 layer executions
+re-read weights the same token already read. Only three things move that floor:
+- fewer bytes per weight;
+- more tokens per weight read (speculative decoding, which MoE routing weakens here);
+- more bandwidth (the A100 cluster, which only matrix-engine kernels can use).
 
 ## Reproducing the results
 
@@ -483,7 +645,7 @@ CARGO_TARGET_DIR=target/qemu-test \
 Expect 6 matching tokens and a worst difference of about 9e-5.
 
 **Past the 512-token sliding window.** The PyTorch prompt is short, so this checks long chats: 12
-turns with a fixed tool result, ending at 1007 tokens.
+turns with a fixed tool result, ending at 1008 tokens.
 
 ```bash
 R='{"city":"Smolensk, Russia","conditions":"rain","humidity_percent":94,"temperature_c":2.0,"wind_kmh":14.7}'
@@ -493,7 +655,8 @@ ssh board 'cd teeny-llm-chat && env '"$E"' bin/chat --model functiongemma3 --mod
 ```
 
 Expect replies of 17, 55, 17, 56, 15, 54, 16, 55, 15, 55, 16, 56 tokens and a final context of
-1007, the same as the CUDA build (`target/release/examples/chat --model-dir <model folder>
+1008 (1007 before `chat` reported the conversation's tokens rather than the KV cache's, which
+doesn't hold the reply's last token), the same as the CUDA build (`target/release/examples/chat --model-dir <model folder>
 --manual-tools < long.txt`). Before a teenyc fix to loop trip counts (`for j in a..b` ran `b`
 iterations) the RISC-V build produced `<pad>` from the turn after 498 tokens.
 
@@ -525,6 +688,394 @@ have no `--manual-tools` flag and always ask you for the tool result, so drop th
 **Decode step breakdown.** The [trace script](#where-a-decode-steps-time-goes) with `TRACE=TEENY_GEMMA_TRACE` gives the per-kernel
 figures quoted under [functiongemma3](#functiongemma3) (a step launches about
 390 kernels).
+
+#### inkling2 on the K3
+
+**Setup.** Measured on a SpacemiT K3 (`jupiter2`: 8 X100 cores at VLEN 256, 8 A100 cores at VLEN
+1024, 32 GB), confined to the X100 cores, with a teenyc that has
+[teenygrad/teeny#62](https://github.com/teenygrad/teeny/pull/62).
+
+- Greedy, `--effort none`, 32 generated tokens, prompts "What is the capital of France?
+  Answer in one word." and "Write a haiku about rain."; the prompt-speed figures also
+  use a 50-token prompt. Each change was run back to back with the build before it on
+  the otherwise idle board.
+- "Identical" means the generated text matches token for token. Generation speed is the
+  chat's own `tokens in .. s` line.
+- Per-op times come from `TEENY_RUNTIME_PROFILE=<file>` (below), which accumulates
+  per-node time without the per-launch printing that distorted the older
+  `TEENY_RUNTIME_TRACE` numbers; whole-process hotspots from `perf record` on the board.
+
+**The kernels and model graphs, under qemu.** No weights needed:
+
+```bash
+F="--no-default-features --features inkling2,qemu"
+cargo test -p teeny-llm $F --test test_inkling2_kernels -- --test-threads=1
+TEENYC_CAPABILITY=spacemit-k3 cargo test -p teeny-llm $F --test test_inkling2_kernels -- --test-threads=1
+cargo test -p teeny-llm $F --test test_inkling2_model -- --test-threads=1
+```
+
+Expect 63 kernel tests to pass with either capability, and 8 model tests (the rest need the
+checkpoint and are ignored). [Tests](#tests) lists what they cover.
+
+**Against the reference, with the checkpoint.** The ignored tests in `test_inkling2_model` compare
+layers and a whole token with `transformers`' own modules, from dumps made by
+`tests/scripts/inkling2-ref-layer.py` and `tests/scripts/inkling2-ref-model.py`. Both scripts and the tests read
+the checkpoint from `INKLING2_MODEL_DIR`. The scripts write `/tmp/inkling2-ref-layer<N>.bin` and
+`/tmp/inkling2-ref-full.bin`, where the tests look; run the tests with `--ignored`.
+
+**Speed, with teeny-bench.** Inkling-2 is `Model::Inkling2Mini` (`inkling2:mini`). `models::inkling2::serve` serves it
+as a `ChatModel` from a worker thread that owns the engine, as FunctionGemma's does. A
+request that extends the cached conversation runs only its new tokens; any other empties
+the cache first (`Engine::reset`). Build `teeny-bench` with
+`--no-default-features --features inkling2,riscv` and point it at a converted checkpoint,
+on the board:
+
+```bash
+teeny-bench --model inkling2:mini --model-dir $MODEL_DIR -p 64 -n 32 -r 2
+```
+
+On the K3, with the kernel cache staged as for the chat:
+
+| test | prompt | generated | tokens/s | first token | p50 | p90 |
+| ---- | -----: | --------: | -------: | ----------: | --: | --: |
+| pp64 | 64 | 1 | 5.5 | 11.5 s | | |
+| tg32 | 29 | 32 | 3.2 | 4.8 s | 314 ms | 316 ms |
+
+**The step tables.** Each row of the tables under [Speed on a SpacemiT K3](#speed-on-a-spacemit-k3-1)
+is a commit: check it out, rebuild, and run the chat on the two prompts above. Before `99d034819`,
+the checkpoint is converted format 1, and before `4a2e30787` and `e0d05d302`, it has no int8 or
+compact shards.
+
+##### llama.cpp, for comparison
+
+Built natively on the board from `teenygrad/llama.cpp`'s `spacemit-repeat-dim1-broadcast`
+branch with the SpacemiT backend (IME1 and IME2), run with `llama-bench -t 8`:
+
+| GGUF | prompt (pp32) | generation (tg32) |
+|---|---|---|
+| `ggml-org` NVFP4 | 0.45 tokens/s | 0.42 tokens/s |
+| `unsloth` UD-Q4_K_M | 0.45 tokens/s | 0.42 tokens/s |
+
+Both are the same speed on the X100 and on the A100 cores. Both GGUFs keep the experts
+in NVFP4 (the "Q4_K_M" names only the other tensors), and llama.cpp has no RISC-V NVFP4
+kernel: `perf` put 52% of its time in the generic C `ggml_vec_dot_nvfp4_q8_0` and 21%
+in `scalbnf`, decoding E4M3 scales with a libm call per 16 weights. IME, which needs the
+Q4/Q8 integer formats, does not reach the experts at all. The 4 tokens/s quoted for
+llama.cpp earlier in this PR does not reproduce on this board with either GGUF.
+
+##### Round 1, step by step
+
+**1. A correctness bug first: softcap at 128 lanes.**
+
+`6aa2758ad` cut softcap's tile from 1024 to 128 lanes along with replacing its
+`expf` call, and on the board the model then answered with no visible text. The kernel
+tests passed under qemu. Bisecting the four perf commits on the board, then splitting
+`6aa2758ad`, put it on the tile size alone: the in-lane exponential is correct at 1024
+lanes. Why 128 fails is not known; it points at teenyc's RVV lowering. **qemu does not
+model this; only a board run settles it.**
+
+**2. The NVFP4 experts: from f32 to bytes.**
+
+Where the expert time went, and what each change removed:
+
+- **In-register gather** (`a52510850`). The gather loaded each lane's weight word and
+  block scale through a per-lane address (`offs >> 3`, `offs >> 4`), which RVV can only
+  do as indexed loads (`vluxei64`). It now loads the chunk's words and scales
+  contiguously and spreads them with `T::gather`, and looks the E2M1 nibble up in a
+  16-entry table, also with `T::gather`. Reading the expert id as a scalar made every
+  load offset `arange + scalar`, which the compiler can prove contiguous.
+- **Integer arithmetic** (`82e2ff39c`). E2M1 times two is an integer (0, ±1, ±2, ±3,
+  ±4, ±6, ±8, ±12), so the weights are exact int8. Activations are quantised to int8 per
+  16-element block (`QuantRowsQ8Op`, `round(x * 127 / amax)`); a block's products sum
+  exactly in 16 bits (at most 16 × 12 × 127 = 24384) and its two scales apply once. Lanes
+  are 32 **output rows**, the reduction runs down `k` with a scalar activation broadcast,
+  and there is no horizontal reduction. That needs each row block's weights interleaved
+  (`interleave_row_bytes`). **This is the one step that changes the arithmetic**: the
+  int8 activations are an approximation, at most half a step of 1/127 of each block's
+  largest value. One test prompt stayed identical for all 32 tokens; the other diverged
+  after eight words onto another coherent continuation, and a later change in sum order
+  flipped it back. A logit-level comparison against the f32 build has not been done.
+- **16-row tiles** (`d730c4366`) cut the loop's spills from 22 to 8.
+- **Byte lanes** (`997a2f422`). The weight pointer is a byte pointer, so each step loads
+  a byte of 32 rows (two weights each) and works in 8-bit lanes: a mask and a shift split
+  the nibbles, two `vrgather.vv` look them up in an int8 table, and both
+  multiply-accumulate into 16-bit sums. No spills.
+- **`vwmacc`** (`9f6ca2090`). Casting each activation through `i8` lets LLVM use
+  `vwmacc.vx` on the int8 weights directly: about 56 instructions per 256 weights instead
+  of 120. It did not move tokens/s, which is how `perf` came to find the next item.
+
+**3. The MXFP8 experts (layers 20 to 23).**
+
+A whole-process `perf` record found `expert_gather_mxfp8_forward` costing more than all
+the NVFP4 experts together: 8 calls a token at ~16.6 ms against 40 at ~2.85 ms. The
+profile's shared `mlp.experts` name had hidden it. `ExpertGemvMxfp8Op` (`7e672ef44`)
+gives MXFP8 the same rows-as-lanes layout: one contiguous byte load for 32 rows per `k`,
+an exact E4M3 decode by bit construction (`((b & 0x7F) + 960) << 20`, subnormals
+`m * 2^-9`), the E8M0 row scales (`s << 23`) once per 32-element block. Activations stay
+f32 here: E4M3 values are not integers at any useful scale.
+
+**4. Bytes everywhere else: bf16 linears.**
+
+Every linear weight in the checkpoint is bf16, and the loader widened them to f32, so the
+attention projections and the unembedding, already at memory bandwidth (~20 GB/s), read
+twice the bytes they needed. `Linear4Bf16Op` (`88ad5c488`) keeps them as bf16, two to a
+32-bit word, and widens each exactly with a shift or a mask and a bitcast. The loader
+refuses any value whose low 16 bits are not zero, so a weight that is really f32 is never
+rounded.
+
+**5. Launch overhead.**
+
+A token is ~3,450 kernel launches, most of them microseconds of work on a tensor in
+cache. rayon's `broadcast` woke sleeping threads for each one, and the launcher looked up
+the entry point with `dlsym` every time. `SpinPool` (`6d6b56020`,
+`drivers/teeny-riscv/src/spin_pool.rs`) keeps workers spinning on an epoch counter for
+`TEENY_RISCV_SPIN_US` (default 200 µs) between jobs, then sleeping on a condvar; entry
+points are cached. Small launches went from 66 to 41 µs.
+
+Using the A100 cores as well (`TEENY_RISCV_THREADS=16 TEENY_RISCV_AI_THREADS=8`, and
+8+4, 8+2) was **slower** every time (best 1.34 tokens/s against 1.54 on the eight
+X100s): every launch waits for its slowest thread, and the clusters share one memory bus.
+
+**6. Loading and copying.**
+
+- **Format 2** (`99d034819`). The expert repacking ran at every start (about 70 s on
+  the board). `inkling2_convert` now writes the expert tensors in their final layout and
+  the loader reads them as stored; `CONVERTED_FORMAT` is 2, so a format-1 checkpoint is
+  refused with an instruction to reconvert. Load went from 136 s back to 67 s.
+  Reconverting on the board takes 377 s.
+- **KV caches in place** (`b560f1353`). Each of the 48 layer executions copied its two
+  2 MB KV caches into the graph's input buffers: 200 MB a token. `RuntimeModel::run_feeds`
+  takes `Feed::Borrow` inputs that the kernels read where they are, when
+  `teeny_runtime::HOST_MEMORY` says they can (the native riscv64 launcher; not CUDA, not
+  the QEMU launcher). Input uploads went from 34 ms to 1.5 ms a token.
+
+**7. Batched prompts.**
+
+A prompt read every weight once per token. `Engine::step_many(tokens)` (`c15b05b86`)
+runs up to 16 tokens through all 48 layer executions at once, and prompts go through it in chunks of
+that size. (The measurements used the former `inkling2` example's `--prompt-chunk`; 1 gave the old
+path.)
+
+The layer graphs were already written for T tokens; they were only built for one. What
+it took:
+
+- **`RuntimeModel::set_rows`** (`c932c8728`): compile once for 16 rows and run at any
+  count up to that with one copy of the weights. A second, 16-row set of graphs would
+  have needed a second 25 GB of weights.
+- **Shape propagation**. The first board run answered "!!!!": ops downstream of one whose
+  row count is not its input's (a linear after a regroup to `T * heads`, the experts'
+  `T * top_k`) took `T` as their row count. Each node's concrete shape now comes from its
+  own shape rule applied to its inputs' concrete shapes
+  (`teeny_core::graph::infer_output_shape`, now public). Found by dumping every node's
+  shape for the static and dynamic graphs (`INKLING2_DUMP_SHAPES`) and diffing; all 1876
+  agree.
+- **Weight reuse across rows** (`b87d09b18`): the bf16 linears number their programs down
+  the rows, so a batch reads each weight row from memory once and from cache after.
+- **One pass per expert** (`51bc1e695`): the first slot routed to an NVFP4 expert computes
+  every slot routed to it, with the expert's 32-row block (~54 KB) hot in cache. The same
+  change to the MXFP8 projection made the prompt slower (its block is ~74 KB and does not
+  stay in cache), so it was left out.
+
+Chunk 1 and chunk 16 give identical output on both test prompts.
+
+##### Round 2, step by step
+
+**8. Fewer bytes per token.**
+
+Decode reads every weight once per token, so its speed is bytes over bandwidth.
+- **The attention projections and unembedding are int8.** Each output row is
+  quantised symmetrically, with one scale per row (`LinearLanesI8Op`). That halves
+  3.5 GB a token, the largest single read, to about 1.75 GB. Two prompts give identical
+  text; the third rewords its reasoning and stays correct.
+  `INKLING2_BF16_LINEARS=1` restores the exact bf16 weights.
+- **NVFP4 expert scales are E4M3 bytes.** They had been folded to one f32 per 16
+  weights, a third of every NVFP4 expert's bytes. The kernel now decodes the byte by
+  bit construction, times one scale per expert.
+- **The token embedding is bf16**, its checkpoint dtype, instead of f32.
+- **Output features are the lanes** (`LinearLanesBf16Op`, then int8). A weight word is
+  unpacked once and feeds up to four rows, with no horizontal sum. At 32 lanes the int8
+  kernel spends half the instructions per byte that 16 lanes did, which gained 10% on
+  decode.
+
+**9. Loading: 67 s to 12 s.**
+
+`INKLING2_LOAD_TIMING=1` prints where the time goes.
+- **The first version was one thread.** It decoded each tensor from the mapped
+  checkpoint into a fresh vector at about 0.5 GB/s, then copied it into its buffer.
+- **Now six loader threads read while the main thread compiles.**
+  - Tensors stored as-is are borrowed from the mapping, not decoded.
+  - Where the backend's buffers are host memory, the loader threads write straight
+    into them.
+  - Buffers are allocated zeroed by the allocator instead of written a zero at a
+    time, which used to touch 22 GB first.
+  - Each kernel program loads once per process, not once per layer.
+- **The checkpoint gains compact tensors in place.**
+  `inkling2_convert --model <converted> --add-int8` and
+  `inkling2_convert --model <original> --add-compact <converted>` add extra shards (both
+  since folded into the converter teeny-llm runs and caches itself):
+  int8 linears, E4M3 scale bytes and a bf16 embedding. Existing tensors are untouched,
+  so older builds still load it. With fewer bytes read, the load fits in page cache
+  beside the 22 GB of parameters, and a repeated load no longer reads the SSD.
+- Removing the superseded f32 tensors would save about 9 GB of disk, but older builds
+  could then no longer load the checkpoint. Not done.
+
+**10. The K3's A100 cluster.**
+
+The K3's second cluster has 8 A100 cores at VLEN 1024 with SpacemiT's matrix extension
+(IME2: `smt.vmadot`, int4 and int8 tiles accumulating int32). A process reaches it
+through `/proc/set_ai_thread`, not `taskset`. Measured on this board:
+
+| | Read bandwidth | Note |
+|---|---|---|
+| X100 cluster, 8 threads | 17.8 GB/s | |
+| A100 cluster, 6-8 threads | 21.8-23.5 GB/s | |
+| Both clusters at once | 25.7 GB/s total | one shared memory path |
+| Our kernels moved to the A100s | 0.85 tokens/s | ordinary vector code runs ~4x slower there |
+| int8 matrix-vector through `smt.vmadot` (prototype) | 22.4 GB/s at 8 threads | about 3.5 GB/s per core below that |
+
+A first run of the prototype gave 29 GB/s at 4 threads and never reproduced. Huge pages,
+alignment, clocks and other load were all ruled out; every later run scales about
+linearly to about 22 GB/s at 8 threads.
+
+- **What went in (`a4edee2ff`, opt-in, `INKLING2_IME=1`), and came out again.** The
+  hand-written C kernels, `build.rs`, `INKLING2_IME`, `RuntimeOp::native_library` and
+  teeny-riscv's A100 pool were removed until the kernel compiler supports the matrix
+  engine natively; `a4edee2ff` has them.
+  - A `RuntimeOp` can launch a prebuilt native library (`RuntimeOp::native_library`).
+    `build.rs` cross-compiles `native/*.c` and the crate embeds the libraries.
+  - `teeny-riscv` sends `*_a100_entry_point` kernels to a pool on the A100 cores, and
+    the launching X100 thread only waits.
+  - The int8 linears run on the matrix engine, with activations quantised per token.
+    Up to 8 tokens share a tile, so prompts got 15% faster.
+  - Decode only broke even, 3.20 against 3.15 tokens/s. Inside the model it streams at
+    about 19.7 GB/s, and each launch costs about 8 us more than it would on the X100s.
+- **The experts on the matrix engine don't pay.** NVFP4 has a scale per 16 weights,
+  so every matrix op needs its result read out, converted and scaled. The best
+  prototype reached 9.7 GB/s, against 13.5 GB/s for the X100 kernel. Only
+  re-quantising the experts to the engine's int4 with block scales could change that,
+  and that changes the model's numbers.
+- **Overlapping the two clusters has a 9% ceiling.** `INKLING2_DUMP_DAG` and
+  `scripts/inkling2-overlap-sim.py` (both removed since; f39c3e78b has them) list-schedule the real layer DAGs with measured
+  per-node times. Of 312 ms of layer kernels a token, the X100 side alone is 240 ms,
+  so overlap could save at most 30 ms. Shared memory bandwidth would take part of that.
+
+**11. What SGLang and vLLM fuse.**
+
+Both serve Inkling-2 on GPUs. Their attention inputs run as one "prologue" kernel: the
+k/v convolutions with their norms, the q, k and rel clips, the rel-bias projection and
+the KV write. Our runtime gives an op one output, so `ac809effa` fuses what fits that
+limit:
+- the key and value convolutions now end in their L2 clip and RMS norm (`sconv::Post`);
+- the relative bias's clip, projection and gather run in one kernel (`RelBiasFusedOp`).
+
+That's about 240 launches a token fewer, but no measured decode gain. The per-op profile
+that would show why did not finish.
+
+Their other fusions are candidates for the remaining small-op time:
+- multi-query attention residuals, with query scaling at load;
+- attention plus output gate plus sink in one kernel;
+- the MoE tail: router with top-k and renormalisation, then combine with the MLP
+  convolution and residual add.
+
+The study estimated about 30 ms a token across all of them.
+
+**12. Speculative decoding (DSpark).**
+
+`mtp.safetensors` is a 3-layer DSpark drafter. It predicts blocks of 8 tokens from four
+target features with a low-rank Markov head.
+- **The engine can verify and roll back.** `Engine::keep_undo` and `truncate` roll a
+  step back, and `step_many_logits` returns logits for every row.
+  `test_rolling_back_junk_tokens_matches_plain_decoding` checks that generating through a
+  rollback gives the same text as plain decoding.
+- **The drafter works in a reference.** `scripts/inkling2-dspark-ref.py` (deleted since; it is in f39c3e78b) was a PyTorch
+  drafter replayed against the engine's own traces (`INKLING2_TRACE`). It accepts 1.6 of
+  7 drafted tokens per step, using the target's visit *inputs* as features.
+- **On the earlier build it broke even at best.** Each extra token in a verify step
+  cost 0.14 s against 0.43 s for one token, because each token routes to different experts.
+  The drafter itself reads roughly 1 GB per draft, an estimate.
+- **Re-measured on the current build, it loses.** Steps of N prompt tokens
+  (the former `inkling2` example's `--prompt-chunk N`, a 27-token prompt) cost:
+
+  | N | 1 | 2 | 3 | 4 | 8 |
+  |---|---|---|---|---|---|
+  | step | 0.32 s | 0.48 s | 0.62 s | 0.75 s | 1.39 s |
+
+  Each extra token still adds about 0.15 s, half a plain step. 1.6 accepted of 7 fits a
+  per-token acceptance of about 0.62. Verifying 1, 2 or 3 drafts would then give
+  1.6, 2.0 or 2.3 tokens per step: 3.4, 3.3 or 3.0 tokens/s with a free drafter, and
+  2.9, 2.9 or 2.8 with the drafter's ~70 ms. Plain decoding is 3.1 to 3.3 tokens/s.
+  So the drafter is not ported. It would pay only once an extra verify token costs
+  well under a third of a plain step, which needs experts that are shared across
+  tokens or cheaper to read.
+
+**13. Tried and dropped: int4 linears, two row blocks per expert program.**
+
+- **int4 linears** (a scale per output row and 64 inputs, 0.56 bytes a weight) cut the
+  linears' stored bytes from 1.12 GB to 0.63 GB, but decode only went from 3.20 to
+  3.33 tokens/s. With half the bytes, unpacking the nibbles (mask, shift, subtract,
+  widen to f32) bounds the kernel instead of memory: the attention linears got only
+  about 5% faster. Not worth the accuracy risk, so int8 stays. The kernel, a qemu test,
+  the loader and `inkling2_convert --add-int4` are on the
+  `experiment/inkling2-int4-linears` branch of
+  [realitymatrix/teenygrad](https://github.com/realitymatrix/teenygrad/tree/experiment/inkling2-int4-linears).
+- **Two blocks of 32 rows per NVFP4 expert program**, to share each activation's scalar
+  load between them, made decode 2-3% slower (3.14 against 3.20 tokens/s): half as many
+  programs cost more than the shared loads saved.
+
+##### The compiler side
+
+Three commits in teenyc, now [teenygrad/teeny#62](https://github.com/teenygrad/teeny/pull/62):
+
+- **`tt.gather` lowers to `vrgather.vv`** (`93aef2ff475`). It had no
+  `TritonToTritonCPU` pattern and crashed teenyc. A 1-D gather now puts the table and
+  indices in the low lanes of a scalable vector and calls `llvm.riscv.vrgather.vv` with
+  `vl` set to the result length; without RVV it goes through a stack buffer. Tested under
+  qemu at VLEN 128, 256, 512 and 1024.
+- **Sized for the target's minimum VLEN** (`3ac523284a5`). Sizing for VLEN=64 sent a
+  32-lane f32 gather to the slow fallback. The pass option is `rvv-min-vlen`, which
+  `RiscvBackend` derives from `v` and `zvl<N>b`.
+- **Poison operands** (`65b0fa1d147`). Zeros in lanes nothing reads forced a register-group
+  copy before every `vrgather`; poison removed all 30 from the expert loop.
+
+And in `teeny-triton`, `&` and `>>` on `u8` tensors and `*` by a scalar on `i16`
+tensors, for the byte-lane kernels.
+
+##### Tests
+
+The commands are [above](#inkling2-on-the-k3). Round 2 added tests for:
+- the lanes linears (bf16 and int8) at 1 to 7 rows;
+- int8 against its dequantised weights;
+- NVFP4 with E4M3 scale bytes, subnormals included;
+- the bf16 embedding, exactly;
+- the fused key/value norms (static and dynamic convolutions);
+- the fused relative bias against a host reference.
+
+Round 1's tests include:
+
+- the int8 projection against an exact host integer reference, and against the f32
+  gather within the bound the activation rounding allows;
+- q8 activation quantisation against a host reference, including an all-zero block;
+- the MXFP8 projection over every non-NaN E4M3 byte with a different scale per row and
+  block;
+- the bf16 linear against the f32 linear;
+- one compiled model giving bit-identical rows at 4 rows and at 1;
+- tokens routed to the same expert in one batch.
+
+Plus host unit tests for the spin pool, bf16 packing and both interleaves, and two
+teeny-rustc tests that `tt.gather` becomes `vrgather.vv` with RVV and still compiles
+without it.
+
+##### Not done
+
+- **A logit-level check** of the int8 activations and int8 linears against the f32
+  build, beyond greedy text.
+- **Why the attention fusion did not speed decode up.** Its per-op profile did not
+  finish.
+- **More fusions from SGLang** (above), about 30 ms a token in all.
+- **Experts on the A100 matrix engine** would need re-quantising them to int4 with block
+  scales, which needs a quality check first.
+- **Pruning the superseded f32 tensors** from the converted checkpoint (about 9 GB of
+  disk).
 
 ## License
 
