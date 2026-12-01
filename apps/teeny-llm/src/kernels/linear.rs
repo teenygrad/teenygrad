@@ -2286,6 +2286,7 @@ impl<D: FloatBytes + Send + Sync + 'static> CustomOp for LinearLanesI8Op<D> {
                 k: self.k,
                 n: self.n,
                 tiled: tiled.is_some(),
+                gemm: tiled.is_some() && native_linear_gemm(self.n, self.k),
                 _phantom: PhantomData,
             }),
         ))
@@ -2298,7 +2299,57 @@ pub struct LinearLanesI8RuntimeOp<D: FloatBytes + Send + Sync + 'static> {
     n: usize,
     /// Whether the kernel is [`linear_lanes_i8_tiled_forward`], a program per row.
     tiled: bool,
+    /// Whether a prompt chunk runs teeny-cuda's tensor-core GEMM
+    /// (`native/linear_gemm_i8.cu`) instead: see [`native_linear_gemm`].
+    gemm: bool,
     _phantom: PhantomData<D>,
+}
+
+/// Rows above which an int8 linear is a prompt chunk, for the GEMM, rather than a
+/// decoded token or a speculative step's few.
+const LINEAR_GEMM_MIN_ROWS: usize = 8;
+/// The GEMM's tiles: outputs and rows a program, and elements of `K` a trip.
+const LINEAR_GEMM_N: usize = 64;
+const LINEAR_GEMM_M: usize = 64;
+const LINEAR_GEMM_K: usize = 64;
+/// Blocks the GEMM aims for, splitting `K` to get them: two per SM of a 5070 Ti.
+const LINEAR_GEMM_BLOCKS: usize = 140;
+/// Output tiles times splits the kernel's buffer of partial sums holds.
+const LINEAR_GEMM_MAX_PARTS: usize = (1 << 20) / (LINEAR_GEMM_N * LINEAR_GEMM_M);
+
+/// How many ways the GEMM splits `k` for `rows` rows of `n` outputs: enough blocks to
+/// fill the GPU, dividing `k`'s trips evenly, within the partial-sum buffer.
+fn linear_gemm_splits(rows: usize, n: usize, k: usize) -> usize {
+    let tiles = (n / LINEAR_GEMM_N) * rows.div_ceil(LINEAR_GEMM_M);
+    let trips = k / LINEAR_GEMM_K;
+    let want = LINEAR_GEMM_BLOCKS.div_ceil(tiles).min(8);
+    (1..=want)
+        .rev()
+        .find(|&d| trips.is_multiple_of(d) && tiles * d <= LINEAR_GEMM_MAX_PARTS)
+        .unwrap_or(1)
+}
+
+/// Whether an int8 linear of `n` outputs over `k` runs teeny-cuda's GEMM for prompt
+/// chunks: on CUDA, for whole tiles, with the kernel built. It reads a tile of weights
+/// once for 64 rows, where the decode kernel reads every weight once a row, and
+/// keeps f32 accuracy by splitting each activation into two bf16 halves.
+/// `INKLING2_CUDA_NATIVE=0` keeps Triton's.
+fn native_linear_gemm(n: usize, k: usize) -> bool {
+    if !cfg!(feature = "cuda")
+        || std::env::var("INKLING2_CUDA_NATIVE").is_ok_and(|v| v == "0")
+        || !n.is_multiple_of(LINEAR_GEMM_N)
+        || !k.is_multiple_of(LINEAR_GEMM_K)
+    {
+        return false;
+    }
+    #[cfg(feature = "cuda")]
+    {
+        teeny_cuda::native::kernel("linear_gemm_i8").is_ok()
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        false
+    }
 }
 
 impl<D: FloatBytes + Send + Sync + 'static> LinearLanesI8RuntimeOp<D> {
@@ -2338,7 +2389,9 @@ impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for LinearLanesI8RuntimeOp
         visitor.visit_i32(output_shape[0] as i32);
         visitor.visit_i32(self.n as i32);
         visitor.visit_i32(self.k as i32);
-        if self.tiled {
+        if self.prefer_alternate(output_shape) {
+            visitor.visit_i32(linear_gemm_splits(output_shape[0], self.n, self.k) as i32);
+        } else if self.tiled {
             visitor.visit_i32(self.splits(output_shape[0]) as i32);
         }
     }
@@ -2367,7 +2420,25 @@ impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for LinearLanesI8RuntimeOp
         self.native_library().is_some()
     }
 
+    /// A prompt chunk's rows: the GEMM, when it applies.
+    fn prefer_alternate(&self, output_shape: &[usize]) -> bool {
+        self.gemm && output_shape[0] > LINEAR_GEMM_MIN_ROWS
+    }
+
+    #[cfg(feature = "cuda")]
+    fn alternate_native_library(&self) -> Option<std::path::PathBuf> {
+        if !self.gemm {
+            return None;
+        }
+        teeny_cuda::native::kernel("linear_gemm_i8").ok()
+    }
+
     fn grid(&self, output_shape: &[usize]) -> [u32; 3] {
+        if self.prefer_alternate(output_shape) {
+            let rows = output_shape[0];
+            let splits = linear_gemm_splits(rows, self.n, self.k);
+            return [(self.n / LINEAR_GEMM_N) as u32, rows.div_ceil(LINEAR_GEMM_M) as u32, splits as u32];
+        }
         if self.tiled {
             let rows = output_shape[0];
             let splits = self.splits(rows);

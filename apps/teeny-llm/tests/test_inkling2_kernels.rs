@@ -2964,6 +2964,39 @@ fn test_int8_lanes_linear_matches_the_f32_linear_on_dequantised_weights() {
     }
 }
 
+/// A prompt chunk's rows, which on CUDA take the tensor-core GEMM: still the f32
+/// linear on the dequantised weights, for a full tile of rows, a ragged one past it,
+/// and two output tiles, with activations large and small enough that bf16 alone
+/// would show.
+#[test]
+fn test_int8_linear_of_a_prompt_chunk_matches_the_f32_linear() {
+    let (k, n) = (192usize, 256usize);
+    let w = values(n * k, 631);
+    let mut buf = quantize_lanes_i8(&w, n, k).expect("int8 quantise");
+    let scales = buf[n * k / 4..].to_vec();
+    if vnni_lanes_layout() {
+        vnni_lanes_i8(&mut buf, n, k);
+    } else if signed_i8_linears() {
+        flip_lanes_i8(&mut buf, n, k);
+    }
+    let deq: Vec<f32> = w
+        .chunks(k)
+        .zip(&scales)
+        .flat_map(|(row, &s)| row.iter().map(move |v| (v / s).round() * s))
+        .collect();
+    for m in [64usize, 77] {
+        let x: Vec<f32> = values(m * k, 632 + m as u64)
+            .iter()
+            .enumerate()
+            .map(|(i, v)| v * if i % 7 == 0 { 8.0 } else { 1.0 } + 1.0 / 3.0)
+            .collect();
+        let want = OneOp::new(&[m, k]).run(Linear4Op::<f32>::new(k, n, 16), &[], &[&x], &[&deq]);
+        let got = OneOp::new(&[m, k]).run(LinearLanesI8Op::<f32>::new(k, n), &[], &[&x], &[&buf]);
+        // bf16 activations alone would be about 1e-2 off here.
+        assert_close(&format!("int8 linear, {m}-row chunk"), &got, &want, 3e-5);
+    }
+}
+
 /// The VNNI int8 linear computes what the f32 linear does on the weights and the
 /// activations its two quantisations produce, at every row count a tile can leave.
 /// Its integer sums are exact, so only the f32 scaling and summing differ.
