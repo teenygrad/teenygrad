@@ -20,7 +20,13 @@
 
 #![cfg(all(
     feature = "inkling2",
-    any(feature = "cuda", feature = "qemu", feature = "riscv", feature = "x86", feature = "xpu")
+    any(
+        feature = "cuda",
+        feature = "qemu",
+        feature = "riscv",
+        feature = "x86",
+        feature = "xpu"
+    )
 ))]
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -30,7 +36,7 @@ use teeny_core::model::LoweringMode;
 use teeny_kernels::graph::TritonLowering;
 use teeny_llm::kernels::linear::{
     Linear4Bf16Op, Linear4Op, LinearLanesBf16Op, LinearLanesI8Op, LinearLanesI8VnniOp,
-    interleave_lanes, flip_lanes_i8, pack_bf16_halves, quantize_lanes_i8, signed_i8_linears,
+    flip_lanes_i8, interleave_lanes, pack_bf16_halves, quantize_lanes_i8, signed_i8_linears,
     vnni_lanes_i8, vnni_lanes_layout,
 };
 use teeny_llm::models::inkling2::kernels::{
@@ -45,18 +51,18 @@ use teeny_llm::models::inkling2::kernels::{
     expert_gather_nvfp4::ExpertGatherNvfp4Op,
     expert_gemv_mxfp8::ExpertGemvMxfp8Op,
     expert_gemv_nvfp4::{
-        ExpertGemvNvfp4Op, QuantRowsQ8Op, ROWS, byte_scale_rows, expert_lists, gemm_tf32, vnni_experts, interleave_row_bytes,
-        vnni_interleave,
-        interleave_rows,
+        ExpertGemvNvfp4Op, QuantRowsQ8Op, ROWS, byte_scale_rows, expert_lists, gemm_tf32,
+        interleave_row_bytes, interleave_rows, vnni_experts, vnni_interleave,
     },
     gated_mul::GatedMulOp,
     kv_pack16::{KvPack16Op, kv_pack16_words, pack16_rows},
-    route_list::RouteListOp,
     l2_clip::{L2ClipOp, ScaledL2ClipOp},
+    low_rank_add::LowRankAddOp,
     mix::MessageMixOp,
     norm::{RmsNormOp, UnweightedRmsNormOp},
     nvfp4::{Nvfp4DequantOp, UnpackByteOp},
     rel_bias::{RelBiasFusedOp, RelBiasOp},
+    route_list::RouteListOp,
     router::TopKRouterOp,
     scatter_add::ExpertScatterAddOp,
     sconv::{Post, SconvOp},
@@ -761,6 +767,41 @@ fn test_scatter_add_combines_the_expert_outputs() {
     assert_close("scatter add", &got, &want, 1e-4);
 }
 
+/// `out[t, n] = x[t, n] + sum(j) U[n, j] * z[t, j]`, over a ragged last block.
+#[test]
+fn test_low_rank_add_matches_the_host() {
+    let (t, n, rank) = (3usize, 300usize, 4usize);
+    let x = values(t * n, 70);
+    let z = values(t * rank, 71);
+    let u = values(n * rank, 72);
+    let want: Vec<f32> = (0..t * n)
+        .map(|idx| {
+            let (tok, col) = (idx / n, idx % n);
+            x[idx]
+                + (0..rank)
+                    .map(|j| u[col * rank + j] * z[tok * rank + j])
+                    .sum::<f32>()
+        })
+        .collect();
+    let g = OneOp::new(&[t, n]);
+    let zin = g.input(&[t, rank]);
+    let got = g.run(LowRankAddOp::<f32>::new(n, rank), &[&zin], &[&x, &z], &[&u]);
+    assert_close("low-rank add", &got, &want, 1e-5);
+}
+
+/// A zero update leaves the row exactly as it was.
+#[test]
+fn test_low_rank_add_with_a_zero_update_is_the_identity() {
+    let (t, n, rank) = (2usize, 64usize, 4usize);
+    let x = values(t * n, 73);
+    let z = vec![0.0f32; t * rank];
+    let u = values(n * rank, 74);
+    let g = OneOp::new(&[t, n]);
+    let zin = g.input(&[t, rank]);
+    let got = g.run(LowRankAddOp::<f32>::new(n, rank), &[&zin], &[&x, &z], &[&u]);
+    assert_eq!(got, x, "a zero update must not change the row");
+}
+
 /// Zero weights contribute nothing, so a token whose router row is zero comes out
 /// zero however large its expert outputs are.
 #[test]
@@ -1076,16 +1117,30 @@ fn test_an_input_copied_first_short_then_full_fits() {
         .expect("lowering the one-op graph");
     let device = runtime::open().expect("opening the device");
     let target = runtime::default_target(&device).expect("the device's target");
-    let mut model = RuntimeModel::compile(&device, graph, &lowering, LoweringMode::Inference, &target, rows, false)
-        .expect("compiling the op through teenyc");
+    let mut model = RuntimeModel::compile(
+        &device,
+        graph,
+        &lowering,
+        LoweringMode::Inference,
+        &target,
+        rows,
+        false,
+    )
+    .expect("compiling the op through teenyc");
     let outs = [graph_to_dag[out.node_id]];
     let x = values(rows * width, 107);
     let want: Vec<f32> = x.iter().map(|v| (v / 4.0).tanh() * 4.0).collect();
     model.set_rows(1).expect("one row");
-    let got = model.run(&device, &[&x[..width]], &outs).expect("running one row").remove(0);
+    let got = model
+        .run(&device, &[&x[..width]], &outs)
+        .expect("running one row")
+        .remove(0);
     assert_close("first row", &got, &want[..width], 1e-5);
     model.set_rows(rows).expect("all rows");
-    let got = model.run(&device, &[&x], &outs).expect("running all rows").remove(0);
+    let got = model
+        .run(&device, &[&x], &outs)
+        .expect("running all rows")
+        .remove(0);
     assert_close("all rows", &got, &want, 1e-5);
 }
 
@@ -2495,7 +2550,11 @@ fn run_gemv_nvfp4(
     if expert_lists() {
         // The slot lists the projection reads on CUDA, made in the graph as the model
         // makes them.
-        let lists = ids.record_named(CustomData::new(RouteListOp::<f32>::new(e, top_k)), &[], None);
+        let lists = ids.record_named(
+            CustomData::new(RouteListOp::<f32>::new(e, top_k)),
+            &[],
+            None,
+        );
         g.run(op, &[&ids, &lists], &[&xq, packed_ids], &[&w_r, s_r])
     } else {
         g.run(op, &[&ids], &[&xq, packed_ids], &[&w_r, s_r])
@@ -2614,7 +2673,11 @@ fn test_nvfp4_projection_of_a_prompt_chunk_matches_the_integer_reference() {
     }
     // The batched kernel's TF32 dots round the activations times their scales to
     // eleven bits; in f32 it is exact up to the order of the sums.
-    let tol = if expert_lists() && gemm_tf32() { 2e-3 } else { 1e-5 };
+    let tol = if expert_lists() && gemm_tf32() {
+        2e-3
+    } else {
+        1e-5
+    };
     assert_close("integer nvfp4 projection, prompt chunk", &got, &want, tol);
 }
 
@@ -2835,7 +2898,11 @@ fn check_mxfp8_against_the_gather(t: usize, ids: &[usize], tol: f32) {
         &interleave_row_bytes(&scales, e, n, k / 32, ROWS)[..],
     ];
     let got = if expert_lists() {
-        let lists = ids_g.record_named(CustomData::new(RouteListOp::<f32>::new(e, top_k)), &[], None);
+        let lists = ids_g.record_named(
+            CustomData::new(RouteListOp::<f32>::new(e, top_k)),
+            &[],
+            None,
+        );
         g.run(op, &[&ids_g, &lists], &[&x, &packed], &params)
     } else {
         g.run(op, &[&ids_g], &[&x, &packed], &params)
@@ -2898,7 +2965,11 @@ fn test_one_model_runs_at_any_row_count_up_to_its_own() {
         let op = CustomData::new(ExpertGemvNvfp4Op::<f32>::new(e, n, k, top_k));
         if expert_lists() {
             // On CUDA the projection reads each expert's slots, as the model gives it.
-            let lists = ids.record_named(CustomData::new(RouteListOp::<f32>::new(e, top_k)), &[], None);
+            let lists = ids.record_named(
+                CustomData::new(RouteListOp::<f32>::new(e, top_k)),
+                &[],
+                None,
+            );
             xq.record_named(op, &[&ids, &lists], None)
         } else {
             xq.record_named(op, &[&ids], None)

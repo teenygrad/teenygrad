@@ -101,6 +101,11 @@ pub struct Inkling2TextConfig {
     pub n_layers_per_attn_res_block: usize,
     /// The looped core.
     pub loop_config: LoopConfig,
+    /// Rank of a low-rank edit to the expert down-projections, applied at run time
+    /// so the quantised experts stay as shipped; 0 for an unedited checkpoint. An
+    /// edited one carries `mlp.experts_abl.weight` and `mlp.abl_up.weight` per layer.
+    #[serde(default)]
+    pub expert_edit_rank: usize,
 }
 
 /// The top level of `config.json`.

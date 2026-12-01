@@ -58,11 +58,12 @@ use super::kernels::{
     expert_gather::ExpertGatherOp,
     expert_gemv_mxfp8::ExpertGemvMxfp8Op,
     expert_gemv_nvfp4::{ExpertGemvNvfp4Op, QuantRowsQ8Op, expert_lists},
-    route_list::RouteListOp,
     gated_mul::GatedMulOp,
     l2_clip::ScaledL2ClipOp,
+    low_rank_add::LowRankAddOp,
     norm::{RmsNormOp, UnweightedRmsNormOp},
     rel_bias::RelBiasFusedOp,
+    route_list::RouteListOp,
     router::TopKRouterOp,
     scale::ScaleOp,
     scatter_add::ExpertScatterAddOp,
@@ -107,7 +108,11 @@ pub fn add(a: &SymTensor, b: &SymTensor) -> SymTensor {
 /// per output row at load: half the bytes again. A projection too narrow
 /// for whole blocks of lanes (24 outputs) keeps the lanes-along-`K` kernel and its
 /// `weight_bf16` slot.
-pub fn linear<D: FloatBytes + Send + Sync + 'static>(x: &SymTensor, k: usize, n: usize) -> SymTensor {
+pub fn linear<D: FloatBytes + Send + Sync + 'static>(
+    x: &SymTensor,
+    k: usize,
+    n: usize,
+) -> SymTensor {
     // INKLING2_BF16_LINEARS keeps the exact bf16 weights, to compare against.
     let int8 = std::env::var_os("INKLING2_BF16_LINEARS").is_none();
     // INKLING2_IME=1 runs the int8 linears on the K3's A100 matrix engine, with int8
@@ -123,7 +128,11 @@ pub fn linear<D: FloatBytes + Send + Sync + 'static>(x: &SymTensor, k: usize, n:
     } else if int8 && n.is_multiple_of(I8_LANES) && k.is_multiple_of(16) && vnni_i8_linears() {
         // int8 activations, quantised per 16-element block as the experts' are.
         x.record_named(CustomData::new(QuantRowsQ8Op::<D>::new(k)), &[], None)
-            .record_named(CustomData::new(LinearLanesI8VnniOp::<D>::new(k, n)), &[], None)
+            .record_named(
+                CustomData::new(LinearLanesI8VnniOp::<D>::new(k, n)),
+                &[],
+                None,
+            )
     } else if int8 && n.is_multiple_of(I8_LANES) && k.is_multiple_of(4) {
         x.record_named(CustomData::new(LinearLanesI8Op::<D>::new(k, n)), &[], None)
     } else if n.is_multiple_of(LANES) {
@@ -135,7 +144,11 @@ pub fn linear<D: FloatBytes + Send + Sync + 'static>(x: &SymTensor, k: usize, n:
     } else {
         // A GPU takes the row in a few wide trips: at 16 a projection too narrow for
         // lanes (the 24 attention sinks) was six programs of 72 dependent trips.
-        let block = if crate::kernels::linear::cuda_tiled_linears() { 1024 } else { 16 };
+        let block = if crate::kernels::linear::cuda_tiled_linears() {
+            1024
+        } else {
+            16
+        };
         x.record_named(
             CustomData::new(Linear4Bf16Op::<D>::new(k, n, block)),
             &[],
@@ -226,7 +239,8 @@ pub fn build_moe<D: FloatBytes + Send + Sync + 'static>(
             let op = CustomData::new(ExpertGemvNvfp4Op::<D>::new(e, n, kk, slots));
             if expert_lists() {
                 // Each expert's slots, for the batched kernel of a prompt chunk.
-                let lists = r.record_named(CustomData::new(RouteListOp::<D>::new(e, slots)), &[], None);
+                let lists =
+                    r.record_named(CustomData::new(RouteListOp::<D>::new(e, slots)), &[], None);
                 xq.record_named(op, &[r, &lists], None)
             } else {
                 xq.record_named(op, &[r], None)
@@ -237,7 +251,8 @@ pub fn build_moe<D: FloatBytes + Send + Sync + 'static>(
         Some(Quant::Mxfp8) => {
             let op = CustomData::new(ExpertGemvMxfp8Op::<D>::new(e, n, kk, slots));
             if expert_lists() {
-                let lists = r.record_named(CustomData::new(RouteListOp::<D>::new(e, slots)), &[], None);
+                let lists =
+                    r.record_named(CustomData::new(RouteListOp::<D>::new(e, slots)), &[], None);
                 x.record_named(op, &[r, &lists], None)
             } else {
                 x.record_named(op, &[r], None)
@@ -262,9 +277,34 @@ pub fn build_moe<D: FloatBytes + Send + Sync + 'static>(
         let _g = name_scope("experts_down");
         gather(hid, inter, 1, &act, ids)
     };
-    down.record_named(
+    let out = down.record_named(
         CustomData::new(ExpertScatterAddOp::<D>::new(hid, k)),
         &[routed],
+        None,
+    );
+    let rank = cfg.expert_edit_rank;
+    if rank == 0 {
+        return out;
+    }
+    // An edited down-projection `w2_e + U C_e`: the edit's share is
+    // `U (sum_e w_e C_e act_e)`, a rank-wide gather and combine, then `U`.
+    let z = {
+        let _g = name_scope("experts_abl");
+        act.record_named(
+            CustomData::new(ExpertGatherOp::<D>::new(e, rank, inter, 1)),
+            &[ids],
+            None,
+        )
+    }
+    .record_named(
+        CustomData::new(ExpertScatterAddOp::<D>::new(rank, k)),
+        &[routed],
+        None,
+    );
+    let _g = name_scope("abl_up");
+    out.record_named(
+        CustomData::new(LowRankAddOp::<D>::new(hid, rank)),
+        &[&z],
         None,
     )
 }
@@ -599,7 +639,11 @@ pub fn build_attn_res<D: FloatBytes + Send + Sync + 'static>(
         .map(|q| {
             let _g = name_scope(format!("{name}_{q}"));
             normed.record_named(
-                CustomData::new({ let mut op = BlockAttnOp::<D>::new(n_states, cfg.hidden_size, queries, q); op.norm_inputs = fused; op }),
+                CustomData::new({
+                    let mut op = BlockAttnOp::<D>::new(n_states, cfg.hidden_size, queries, q);
+                    op.norm_inputs = fused;
+                    op
+                }),
                 &[&normed_partial],
                 None,
             )
@@ -669,7 +713,11 @@ pub fn build_messages<D: FloatBytes + Send + Sync + 'static>(
             // carries which checkpoint tensor the loader must put there.
             let _g = name_scope(format!("{tensor}_{loop_layer}_{i}"));
             normed.record_named(
-                CustomData::new({ let mut op = BlockAttnOp::<D>::new(n_states, hid, rows, *row); op.norm_inputs = fused; op }),
+                CustomData::new({
+                    let mut op = BlockAttnOp::<D>::new(n_states, hid, rows, *row);
+                    op.norm_inputs = fused;
+                    op
+                }),
                 &[&normed_partial],
                 None,
             )
@@ -884,9 +932,7 @@ pub fn build_layer<D: FloatBytes + Send + Sync + 'static>(
         Some(msgs) => ["attn", "k", "v"]
             .iter()
             .enumerate()
-            .map(|(i, which)| {
-                build_controller::<D>(cfg, which, &qkv[i], msgs[i], inputs.msg_scale)
-            })
+            .map(|(i, which)| build_controller::<D>(cfg, which, &qkv[i], msgs[i], inputs.msg_scale))
             .collect(),
     };
     let normed: Vec<SymTensor> = if is_dynamic {
@@ -927,7 +973,11 @@ pub fn build_layer<D: FloatBytes + Send + Sync + 'static>(
             )
         } else {
             inputs.attn_hist.record_named(
-                CustomData::new(SconvOp::<D>::with_post(hid, cfg.sconv_kernel_size, Post::Residual)),
+                CustomData::new(SconvOp::<D>::with_post(
+                    hid,
+                    cfg.sconv_kernel_size,
+                    Post::Residual,
+                )),
                 &[&attn.out, inputs.x],
                 None,
             )
@@ -945,9 +995,7 @@ pub fn build_layer<D: FloatBytes + Send + Sync + 'static>(
     .remove(0);
     let m = match inputs.messages {
         None => m,
-        Some(msgs) => {
-            build_controller::<D>(cfg, "mlp", &m, msgs[3], inputs.msg_scale)
-        }
+        Some(msgs) => build_controller::<D>(cfg, "mlp", &m, msgs[3], inputs.msg_scale),
     };
     let m = build_norm::<D>("mlp_norm", &m, hid);
     let routed = build_router::<D>(cfg, &m);
@@ -956,7 +1004,11 @@ pub fn build_layer<D: FloatBytes + Send + Sync + 'static>(
     let out = {
         let _g = name_scope("mlp_sconv");
         inputs.mlp_hist.record_named(
-            CustomData::new(SconvOp::<D>::with_post(hid, cfg.sconv_kernel_size, Post::Residual)),
+            CustomData::new(SconvOp::<D>::with_post(
+                hid,
+                cfg.sconv_kernel_size,
+                Post::Residual,
+            )),
             &[&moe, &residual],
             None,
         )
