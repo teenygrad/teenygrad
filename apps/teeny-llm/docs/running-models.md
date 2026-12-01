@@ -62,7 +62,7 @@ into `dist/$MODEL-k3` (`bin/`, `cache/`, `conf/`, `data/`):
 
 ```bash
 cargo teeny package --target spacemit-k3 -p teeny-llm --example chat \
-  --no-default-features --features $MODEL,riscv --dest dist/$MODEL-k3
+  --no-default-features --features $MODEL,riscv --model $MODEL --dest dist/$MODEL-k3
 ```
 
 `package` builds the kernels by running the example on the host with `--device riscv --options
@@ -71,14 +71,20 @@ loading the weights. The kernels take the token count and context length at laun
 package serves any `--context`. The `riscv-rvv` profile targets other RVV 1.0
 boards.
 
-Copy the model's files (`MODEL_FILES`) into `data/model`, deploy, and start the chat with
-`teenyc` disabled, so a missing kernel fails loudly instead of trying to compile:
+`--model $MODEL` (cargo-teeny 0.1.6 and later) also runs the example on the host with
+`--model $MODEL --prepare-only`, which finds the weights (or downloads them, with teeny-llm's
+`download` feature), converts them if the model needs it, and puts the files loading reads in
+`data/models/$MODEL/<folder>`. The folder is named by the snapshot's commit or the converter's
+version; `package` prints the `--model-dir` to use. With an older cargo-teeny, copy the
+`MODEL_FILES` into `data/` by hand.
+
+Deploy, and start the chat with `teenyc` disabled, so a missing kernel fails loudly instead of
+trying to compile:
 
 ```bash
-mkdir -p dist/$MODEL-k3/data/model
-for f in "${MODEL_FILES[@]}"; do cp -L "$MODEL_DIR/$f" dist/$MODEL-k3/data/model/; done
 cargo teeny deploy --package dist/$MODEL-k3 --host board --dest teeny-llm-chat
-ssh -t board "cd teeny-llm-chat && TEENYC_PATH=/nonexistent/teenyc TEENYC_CACHE_DIR=\$PWD/cache TEENYC_CAPABILITY=spacemit-k3 bin/chat --model $MODEL --model-dir data/model"
+MODEL_DIR_ON_BOARD=$(cd dist/$MODEL-k3 && echo data/models/$MODEL/*)
+ssh -t board "cd teeny-llm-chat && TEENYC_PATH=/nonexistent/teenyc TEENYC_CACHE_DIR=\$PWD/cache TEENYC_CAPABILITY=spacemit-k3 bin/chat --model $MODEL --model-dir $MODEL_DIR_ON_BOARD"
 ```
 
 `deploy` only copies files the board does not have yet; pass `--overwrite` after a rebuild. Chat
