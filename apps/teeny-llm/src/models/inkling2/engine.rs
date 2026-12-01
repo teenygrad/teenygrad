@@ -2848,6 +2848,12 @@ impl<'d> Engine<'d> {
     ///
     /// The unembedding is padded out to `vocab_size` and those rows are not trained, so
     /// an unmasked argmax can land on a padding slot.
+    /// The vocabulary's size without the padding rows of the head: the logits past
+    /// it are never picked.
+    pub fn vocab(&self) -> usize {
+        self.cfg.unpadded_vocab_size
+    }
+
     pub fn pick(&self, logits: &[f32]) -> u32 {
         if logits.is_empty() {
             if let Some(token) = self.device_pick {

@@ -40,7 +40,8 @@ use super::mtp::Drafter;
 use super::weights::Checkpoint;
 use crate::chat::{
     Capabilities, ChatEvent, ChatFinishReason, ChatModel, ChatRequest, ChatStream, ChatUsage,
-    ContentPart, Delta, Message, ReasoningEffort, ToolCallDelta, ToolCallKind, ToolChoice, ToolKind,
+    ContentPart, Delta, Message, ReasoningEffort, SamplingSupport, ToolCallDelta, ToolCallKind,
+    ToolChoice, ToolKind,
 };
 use crate::models::{LoadOptions, LoadedModel, Model};
 use crate::timings::Recorder;
@@ -139,6 +140,14 @@ pub fn capabilities(context_length: u32, vision: bool) -> Capabilities {
             forced: false,
             strict: false,
         },
+        // Greedy unless a request asks for a temperature: the device then returns
+        // whole logits rather than its pick, a little slower per token.
+        sampling: SamplingSupport {
+            temperature: true,
+            top_p: true,
+            seed: true,
+            ..SamplingSupport::default()
+        },
         ..Capabilities::default()
     };
     caps.input.image = vision;
@@ -162,6 +171,11 @@ struct Job {
     tools: Value,
     effort: Option<&'static str>,
     max_tokens: Option<u32>,
+    /// How to pick each token; `None` is greedy.
+    sample: Option<Sample>,
+    /// Calls (name and arguments) the conversation already made [`REPEAT_LIMIT`] times
+    /// with the same result each time; the reply may not make them again.
+    blocked: Vec<(String, Value)>,
     started: oneshot::Sender<Result<()>>,
     events: async_mpsc::UnboundedSender<Result<ChatEvent>>,
 }
@@ -179,6 +193,10 @@ impl ChatModel for Inkling2Chat {
         Box::pin(async move {
             let (messages, images) = template_messages(&request)?;
             let tools = template_tools(&request);
+            // Only the calls since the user last spoke: a user may ask for one again.
+            let since_user = request.messages.iter().rposition(|m| matches!(m, Message::User { .. }));
+            let blocked = blocked_calls(&past_calls_from(&request, since_user.map_or(0, |i| i + 1)));
+            let sample = Sample::from_request(&request.sampling);
             let (started, on_start) = oneshot::channel();
             let (events, stream) = async_mpsc::unbounded();
             self.jobs
@@ -189,6 +207,8 @@ impl ChatModel for Inkling2Chat {
                     tools,
                     effort: request.reasoning_effort.map(effort_name),
                     max_tokens: request.max_completion_tokens,
+                    sample,
+                    blocked,
                     started,
                     events,
                 })
@@ -225,6 +245,7 @@ fn effort_name(effort: ReasoningEffort) -> &'static str {
 /// the tool results that answer them.
 fn template_messages(request: &ChatRequest) -> Result<(Value, Vec<Vec<u8>>)> {
     let mut call_names: std::collections::HashMap<&str, &str> = Default::default();
+    let repeats = repeat_counts(&past_calls(request));
     let mut messages = Vec::with_capacity(request.messages.len());
     // Each image's bytes, in the order the template writes their placeholders.
     let mut images: Vec<Vec<u8>> = Vec::new();
@@ -292,6 +313,13 @@ fn template_messages(request: &ChatRequest) -> Result<(Value, Vec<Vec<u8>>)> {
                 msg
             }
             Message::Tool { tool_call_id, content } => {
+                // A result the same call already returned says so: with greedy decoding
+                // the model otherwise makes the call again and again (one session ran
+                // the same search 46 times).
+                let content = match repeats.get(tool_call_id.as_str()) {
+                    Some(&n) if n > 0 => format!("{content}\n\n{}", repeat_note(n + 1)),
+                    _ => content.clone(),
+                };
                 let mut msg = json!({"role": "tool", "tool_call_id": tool_call_id, "content": content});
                 if let Some(name) = call_names.get(tool_call_id.as_str()) {
                     msg["name"] = json!(name);
@@ -706,6 +734,8 @@ impl<'d> Worker<'d> {
             tools,
             effort,
             max_tokens,
+            sample,
+            blocked,
             started,
             events,
         } = job;
@@ -879,6 +909,11 @@ impl<'d> Worker<'d> {
             return;
         }
 
+        // Sampling needs the whole logits; greedy steps leave them on the device.
+        self.engine.set_greedy(sample.is_none());
+        let mut rng = sample.map_or(0, |s| s.seed);
+        // Where the reply starts in the cache: `out[k]` is at `base + k`.
+        let base = self.engine.len();
         let room = self.capacity - self.engine.len();
         let limit = max_tokens.map_or(room, |n| (n as usize).min(room));
         let send = |e: Result<ChatEvent>| events.unbounded_send(e).is_ok();
@@ -906,6 +941,11 @@ impl<'d> Worker<'d> {
         let mut held: Option<Vec<u32>> = None;
         let mut call: Option<Vec<u32>> = None;
         let mut call_name = String::new();
+        // Where in `out` the call being read began (its `<|message_model|>`).
+        let mut call_turn: Option<usize> = None;
+        // Whether this reply already had a call taken back.
+        let mut was_blocked = false;
+        let mut turn_at = 0usize;
         let mut calls = 0u32;
         let call_tag = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -915,7 +955,10 @@ impl<'d> Worker<'d> {
         let mut queued: std::collections::VecDeque<u32> = Default::default();
         let outcome = loop {
             let from_queue = !queued.is_empty();
-            let tok = queued.pop_front().unwrap_or_else(|| self.engine.pick(&logits));
+            let tok = queued.pop_front().unwrap_or_else(|| match (&sample, logits.is_empty()) {
+                (Some(s), false) => s.pick(&logits[..self.engine.vocab().min(logits.len())], &mut rng),
+                _ => self.engine.pick(&logits),
+            });
             timings.token();
             out.push(tok);
             let in_call = if let Some(ids) = call.as_mut() {
@@ -925,6 +968,31 @@ impl<'d> Worker<'d> {
                         Err(e) => break Err(Error::Tokenizer(format!("{e:#}"))),
                     };
                     let (name, input) = read_call(&raw, &call_name);
+                    // Only with a mark at or before the reply to go back to.
+                    let can_rewind = self.engine.marked().is_some_and(|m| m.len() <= base);
+                    if let Some(k) = call_turn.filter(|_| can_rewind && is_blocked(&blocked, &name, &input)) {
+                        // The same call, with the same result, again: take it back and
+                        // have the model answer in text instead.
+                        if was_blocked {
+                            // Asked to answer instead, it went back to the call: end the
+                            // reply where its answer did.
+                            eprintln!("blocked a repeated call to {name} again; ending the reply");
+                            break Ok(ChatFinishReason::Stop);
+                        }
+                        was_blocked = true;
+                        eprintln!("blocked a repeated call to {name}; answering in text instead");
+                        call = None;
+                        call_turn = None;
+                        queued.clear();
+                        thinking = false;
+                        logits = match self.answer_instead(device, base + k) {
+                            Ok(l) => l,
+                            Err(e) => break Err(Error::Inference(format!("{e:#}"))),
+                        };
+                        out.truncate(k);
+                        out.extend(self.answer_tokens());
+                        continue;
+                    }
                     let delta = Delta {
                         tool_calls: vec![ToolCallDelta {
                             index: calls,
@@ -949,6 +1017,7 @@ impl<'d> Worker<'d> {
                     call_name = self.chat.decode_visible(h).unwrap_or_default().trim().to_owned();
                     held = None;
                     call = Some(Vec::new());
+                    call_turn = Some(turn_at);
                     true
                 } else if Some(tok) == thinking_id || Some(tok) == text_id || h.len() >= 16 {
                     held = None;
@@ -959,6 +1028,7 @@ impl<'d> Worker<'d> {
                 }
             } else if Some(tok) == turn_id {
                 held = Some(Vec::new());
+                turn_at = out.len() - 1;
                 true
             } else {
                 false
@@ -1009,7 +1079,8 @@ impl<'d> Worker<'d> {
             }
             // Drafts may not run past the reply's limit, the context, or the point
             // where the thinking budget closes the reasoning.
-            let mut drafts = self.drafter.as_ref().map_or(0, |(_, k)| *k);
+            // Drafts are checked against the greedy pick, so sampling takes none.
+            let mut drafts = if sample.is_some() { 0 } else { self.drafter.as_ref().map_or(0, |(_, k)| *k) };
             drafts = drafts.min(limit.saturating_sub(out.len() + 1));
             drafts = drafts.min(self.capacity.saturating_sub(self.engine.len() + 1));
             if let (true, Some(budget)) = (thinking && !in_call, think_budget) {
@@ -1151,6 +1222,33 @@ impl<'d> Worker<'d> {
     }
 
     /// The prompt's token ids, refused if it leaves no room in the context for a reply.
+    /// What opens a text answer: a model message on the text channel.
+    fn answer_tokens(&self) -> Vec<u32> {
+        ["<|message_model|>", "<|content_text|>"].iter().filter_map(|t| self.chat.token_id(t)).collect()
+    }
+
+    /// Takes the sequence back to `len` tokens and opens a text answer there, returning
+    /// the logits for its first token. The cache only goes back as far as its mark, so
+    /// the tokens from there to `len` are read again.
+    fn answer_instead(&mut self, device: &runtime::Device<'d>, len: usize) -> anyhow::Result<Vec<f32>> {
+        let mark = self.engine.marked().map_or(0, <[u32]>::len);
+        anyhow::ensure!(mark <= len && len <= self.engine.tokens.len(), "no mark before the call");
+        let mut again = self.engine.tokens[mark..len].to_vec();
+        again.extend(self.answer_tokens());
+        self.engine.rewind_to_mark()?;
+        if let Some((d, _)) = self.drafter.as_mut() {
+            d.truncate(mark);
+        }
+        let mut logits = Vec::new();
+        for chunk in again.chunks(MAX_TOKENS) {
+            logits = self.engine.step_many(device, chunk)?;
+            if let Some((d, _)) = self.drafter.as_mut() {
+                d.append(device, &self.engine.last_taps, chunk.len())?;
+            }
+        }
+        Ok(logits)
+    }
+
     fn prompt(&self, messages: &Value, effort: Option<&str>, tools: &Value) -> Result<Vec<u32>> {
         let prompt = self
             .chat
@@ -1218,6 +1316,166 @@ fn think_budget(effort: Option<&str>) -> Option<usize> {
     }
 }
 
+/// How many times a call may return the same result before the reply may not make it
+/// again ([`blocked_calls`]).
+const REPEAT_LIMIT: usize = 2;
+
+/// A tool call the conversation made, and the result that answered it, if any.
+struct PastCall<'a> {
+    id: &'a str,
+    name: &'a str,
+    args: Value,
+    result: Option<&'a str>,
+}
+
+/// Every tool call in `request`'s messages, in order.
+fn past_calls(request: &ChatRequest) -> Vec<PastCall<'_>> {
+    past_calls_from(request, 0)
+}
+
+/// The tool calls in `request`'s messages from the `from`th on, in order.
+fn past_calls_from(request: &ChatRequest, from: usize) -> Vec<PastCall<'_>> {
+    let mut calls: Vec<PastCall<'_>> = Vec::new();
+    for m in request.messages.iter().skip(from) {
+        match m {
+            Message::Assistant(a) => calls.extend(a.tool_calls.iter().map(|c| PastCall {
+                id: &c.id,
+                name: &c.name,
+                args: call_args(&c.input),
+                result: None,
+            })),
+            Message::Tool { tool_call_id, content } => {
+                if let Some(c) = calls.iter_mut().rev().find(|c| c.id == tool_call_id) {
+                    c.result = Some(content);
+                }
+            }
+            _ => {}
+        }
+    }
+    calls
+}
+
+/// A call's arguments as JSON, so key order and spacing do not make two calls differ;
+/// as a string when they are not JSON.
+fn call_args(input: &str) -> Value {
+    serde_json::from_str(input).unwrap_or_else(|_| Value::String(input.to_owned()))
+}
+
+/// Whether two calls are the same call that got the same result.
+fn same_round(a: &PastCall<'_>, b: &PastCall<'_>) -> bool {
+    a.name == b.name && a.args == b.args && a.result.is_some() && a.result == b.result
+}
+
+/// For each answered call's id, how many earlier calls were the same and got the same
+/// result.
+fn repeat_counts<'a>(calls: &[PastCall<'a>]) -> std::collections::HashMap<&'a str, usize> {
+    calls
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.result.is_some())
+        .map(|(i, c)| (c.id, calls[..i].iter().filter(|e| same_round(e, c)).count()))
+        .collect()
+}
+
+/// The calls (name and arguments) that got the same result at least [`REPEAT_LIMIT`]
+/// times: making one again would only return that result again.
+fn blocked_calls(calls: &[PastCall<'_>]) -> Vec<(String, Value)> {
+    let mut blocked: Vec<(String, Value)> = Vec::new();
+    for (i, c) in calls.iter().enumerate() {
+        let seen = calls[..=i].iter().filter(|e| same_round(e, c)).count();
+        if seen >= REPEAT_LIMIT && !blocked.iter().any(|(n, a)| n == c.name && *a == c.args) {
+            blocked.push((c.name.to_owned(), c.args.clone()));
+        }
+    }
+    blocked
+}
+
+/// Whether a call the reply just made is one of `blocked`.
+fn is_blocked(blocked: &[(String, Value)], name: &str, input: &str) -> bool {
+    let args = call_args(input);
+    blocked.iter().any(|(n, a)| n == name && *a == args)
+}
+
+/// What is added to a result that the same call has now returned `n` times.
+fn repeat_note(n: usize) -> String {
+    format!(
+        "[This exact call has now returned this same result {n} times. Running it again will \
+         not change it: try something different, or tell the user what you found.]"
+    )
+}
+
+/// How a request asks for its tokens to be picked, when not greedily.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Sample {
+    temperature: f32,
+    top_p: f32,
+    /// The random state's start.
+    seed: u64,
+}
+
+impl Sample {
+    /// `None` for greedy decoding: no temperature, or 0.
+    fn from_request(s: &crate::chat::Sampling) -> Option<Self> {
+        let temperature = s.temperature.filter(|&t| t > 0.0)?;
+        let seed = s.seed.unwrap_or_else(|| {
+            SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64)
+        });
+        Some(Self { temperature, top_p: s.top_p.unwrap_or(1.0).clamp(0.0, 1.0), seed })
+    }
+
+    /// A token drawn from `logits` softened by the temperature, among the most likely
+    /// tokens whose probabilities add up to `top_p`. `rng` is the random state.
+    fn pick(&self, logits: &[f32], rng: &mut u64) -> u32 {
+        let most = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        if !most.is_finite() {
+            return crate::models::inkling2::runner::argmax(logits);
+        }
+        // Tokens below a millionth of the most likely one's chance are left out: they
+        // hold almost none of the mass, and sorting all 200k for `top_p` would cost
+        // more than a decode step.
+        let floor = most - self.temperature * 13.8;
+        let mut kept: Vec<(u32, f32)> = logits
+            .iter()
+            .enumerate()
+            .filter(|&(_, &l)| l >= floor)
+            .map(|(i, &l)| (i as u32, ((l - most) / self.temperature).exp()))
+            .collect();
+        if self.top_p < 1.0 {
+            kept.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+            let total: f32 = kept.iter().map(|k| k.1).sum();
+            let mut sum = 0.0;
+            let mut n = 0;
+            for k in &kept {
+                sum += k.1;
+                n += 1;
+                if sum >= self.top_p * total {
+                    break;
+                }
+            }
+            kept.truncate(n.max(1));
+        }
+        let total: f32 = kept.iter().map(|k| k.1).sum();
+        let mut at = next_unit(rng) * total;
+        for &(i, p) in &kept {
+            if at < p {
+                return i;
+            }
+            at -= p;
+        }
+        kept.last().map_or(0, |k| k.0)
+    }
+}
+
+/// A uniform number in [0, 1) from SplitMix64, advancing `state`.
+fn next_unit(state: &mut u64) -> f32 {
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^= z >> 31;
+    (z >> 40) as f32 / (1u64 << 24) as f32
+}
+
 fn count(n: usize) -> u32 {
     u32::try_from(n).unwrap_or(u32::MAX)
 }
@@ -1225,6 +1483,74 @@ fn count(n: usize) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn call<'a>(id: &'a str, name: &'a str, args: &str, result: Option<&'a str>) -> PastCall<'a> {
+        PastCall { id, name, args: call_args(args), result }
+    }
+
+    #[test]
+    fn a_call_is_blocked_once_it_returned_the_same_result_twice() {
+        let search = r#"{"code": "ls"}"#;
+        let calls = [
+            call("a", "execute", search, Some("(no output)")),
+            call("b", "execute", r#"{"code":"build"}"#, Some("error")),
+            // Same arguments in another key order and spacing.
+            call("c", "execute", r#"{ "code":"ls" }"#, Some("(no output)")),
+        ];
+        let counts = repeat_counts(&calls);
+        assert_eq!((counts["a"], counts["b"], counts["c"]), (0, 0, 1));
+        let blocked = blocked_calls(&calls);
+        assert_eq!(blocked, vec![("execute".to_owned(), json!({"code": "ls"}))]);
+        assert!(is_blocked(&blocked, "execute", r#"{"code":"ls"}"#));
+        assert!(!is_blocked(&blocked, "execute", r#"{"code":"build"}"#));
+        assert!(!is_blocked(&blocked, "read", r#"{"code":"ls"}"#));
+    }
+
+    #[test]
+    fn a_call_whose_result_changed_or_is_missing_is_not_a_repeat() {
+        let calls = [
+            call("a", "shell", r#"{"cmd":"git status"}"#, Some("clean")),
+            call("b", "shell", r#"{"cmd":"git status"}"#, Some("1 file changed")),
+            call("c", "shell", r#"{"cmd":"git status"}"#, None),
+            call("d", "shell", r#"{"cmd":"git status"}"#, None),
+        ];
+        assert!(repeat_counts(&calls).values().all(|&n| n == 0));
+        assert!(blocked_calls(&calls).is_empty());
+    }
+
+    #[test]
+    fn sampling_follows_the_temperature_and_top_p() {
+        let logits = [0.0f32, 2.0, 1.0, -50.0];
+        let mut rng = 7;
+        // Nearly cold: always the most likely.
+        let cold = Sample { temperature: 1e-3, top_p: 1.0, seed: 0 };
+        assert!((0..200).all(|_| cold.pick(&logits, &mut rng) == 1));
+        // A small top_p keeps only the most likely too.
+        let narrow = Sample { temperature: 1.0, top_p: 0.1, seed: 0 };
+        assert!((0..200).all(|_| narrow.pick(&logits, &mut rng) == 1));
+        // At 1, each of the three likely tokens comes up, in about softmax's shares,
+        // and the far one never.
+        let warm = Sample { temperature: 1.0, top_p: 1.0, seed: 0 };
+        let mut seen = [0usize; 4];
+        for _ in 0..20_000 {
+            seen[warm.pick(&logits, &mut rng) as usize] += 1;
+        }
+        assert_eq!(seen[3], 0);
+        let share = |i: usize| seen[i] as f32 / 20_000.0;
+        assert!((share(1) - 0.665).abs() < 0.02, "{seen:?}");
+        assert!((share(2) - 0.245).abs() < 0.02, "{seen:?}");
+    }
+
+    #[test]
+    fn no_temperature_or_zero_is_greedy() {
+        let mut s = crate::chat::Sampling::default();
+        assert_eq!(Sample::from_request(&s), None);
+        s.temperature = Some(0.0);
+        assert_eq!(Sample::from_request(&s), None);
+        s.temperature = Some(0.7);
+        s.seed = Some(3);
+        assert_eq!(Sample::from_request(&s), Some(Sample { temperature: 0.7, top_p: 1.0, seed: 3 }));
+    }
 
     #[test]
     fn base64_decodes_standard_and_url_safe_with_or_without_padding() {
