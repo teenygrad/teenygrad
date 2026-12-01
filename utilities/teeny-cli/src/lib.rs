@@ -83,7 +83,10 @@ impl AotArgs {
 /// types across backends. Callers that need the compiled model in-process
 /// (e.g. to immediately `.load()` it onto a live device) should call the
 /// backend's own compile entry point directly instead.
-#[cfg_attr(not(any(feature = "cuda", feature = "riscv")), allow(unused_variables))]
+#[cfg_attr(
+    not(any(feature = "cuda", feature = "riscv", feature = "x86")),
+    allow(unused_variables)
+)]
 pub fn aot_compile<'a, M, L>(
     model: &M,
     input_dtype: DtypeRepr,
@@ -151,6 +154,32 @@ where
 
             Ok(())
         }
+        #[cfg(feature = "x86")]
+        "x86" => {
+            let (input, graph) = SymTensor::input(input_dtype, input_shape);
+            let _ = model.call(input);
+            // Same graph optimization as the cuda arm, so every backend compiles the same kernels.
+            use teeny_kernels::graph::{Anduin, GraphOptimizer};
+            let graph = Anduin.optimize(&graph.borrow())?;
+
+            let options = teeny_x86::compiler::options::Options::parse(
+                args.options.as_deref().unwrap_or(""),
+            )?;
+
+            let cache_dir = args.resolve_cache_dir();
+            std::fs::create_dir_all(&cache_dir)?;
+
+            teeny_x86::compiler::aot::compile_graph(
+                &graph,
+                lowering,
+                mode,
+                &options,
+                cache_dir.to_string_lossy().as_ref(),
+                args.force,
+            )?;
+
+            Ok(())
+        }
         other => Err(anyhow!(
             "unsupported --device '{other}'; supported backends: {}",
             supported_backends()
@@ -164,9 +193,11 @@ fn supported_backends() -> String {
         "cuda",
         #[cfg(feature = "riscv")]
         "riscv",
+        #[cfg(feature = "x86")]
+        "x86",
     ];
     if backends.is_empty() {
-        "(none enabled; rebuild teeny-cli with --features cuda or --features riscv)".to_string()
+        "(none enabled; rebuild teeny-cli with --features cuda, riscv or x86)".to_string()
     } else {
         backends.join(", ")
     }

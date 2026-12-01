@@ -17,13 +17,13 @@
 //! Feature-selected [`teeny_core::device`]/[`teeny_core::compiler`] backend for
 //! [teenygrad](https://teenygrad.org): [`Context`]/[`Device`]/[`LaunchConfig`]/[`Target`]/
 //! [`Program`], plus [`compile_kernel`]/[`load_program`]/[`launch_config`]/[`open`], resolve to
-//! `teeny-cuda`'s or `teeny-riscv`'s concrete types depending on which of this crate's
-//! `cuda`/`riscv` features is enabled, so calling code can be written once against
+//! `teeny-cuda`'s, `teeny-riscv`'s or `teeny-x86`'s concrete types depending on which of this
+//! crate's `cuda`/`riscv`/`x86` features is enabled, so calling code can be written once against
 //! `teeny_runtime::*` instead of hardcoding one backend.
 //!
-//! Enable at least one of `cuda`/`riscv` -- enabling neither fails with the `compile_error!`
-//! below. Enabling both is **not** an error: `cuda` takes priority (this matches
-//! `teeny-kernels`, whose `cuda` feature is on by default, so its `riscv` integration tests
+//! Enable at least one of `cuda`/`riscv`/`x86` -- enabling none fails with the `compile_error!`
+//! below. Enabling several is **not** an error: `cuda` takes priority, then `riscv` (this
+//! matches `teeny-kernels`, whose `cuda` feature is on by default, so its CPU integration tests
 //! don't have to also disable `cuda` to build).
 //!
 //! Not to be confused with `teeny_riscv::runtime` (a `dlopen` wrapper module inside the RISC-V
@@ -31,10 +31,10 @@
 //!
 //! `teeny-riscv`'s `Device::launch` runs kernels natively when built for a `riscv64` host;
 //! elsewhere it runs them under `qemu-riscv64` with this crate's `qemu` feature, and panics
-//! without it.
+//! without it. `teeny-x86`'s runs them natively on an `x86_64` host.
 
-#[cfg(not(any(feature = "cuda", feature = "riscv")))]
-compile_error!("teeny-runtime needs at least one of the `cuda` or `riscv` features enabled");
+#[cfg(not(any(feature = "cuda", feature = "riscv", feature = "x86")))]
+compile_error!("teeny-runtime needs at least one of the `cuda`, `riscv` or `x86` features enabled");
 
 #[cfg(feature = "cuda")]
 mod backend {
@@ -237,6 +237,107 @@ mod backend {
     /// One program id per element. The kernel's block size isn't known here, so this covers any
     /// block size; like the CUDA backend's grid it can exceed the kernel's block count, and a
     /// pointwise kernel masks out program ids past `n_elements`.
+    pub fn launch_config<K: Kernel>(n_elements: usize, _program: &Program<'_, K>) -> LaunchConfig {
+        LaunchConfig::new([n_elements as u32, 1, 1])
+    }
+
+    /// `grid_x` program ids along x.
+    pub fn launch_config_with_grid<K: Kernel>(
+        grid_x: usize,
+        _program: &Program<'_, K>,
+    ) -> LaunchConfig {
+        LaunchConfig::new([grid_x as u32, 1, 1])
+    }
+
+    /// `grid` program ids, along all three axes.
+    pub fn launch_config_grid<K: Kernel>(
+        grid: [u32; 3],
+        _program: &Program<'_, K>,
+    ) -> LaunchConfig {
+        LaunchConfig::new(grid)
+    }
+
+    /// `grid` program ids; `block` and `cluster` only mean something to the CUDA backend.
+    pub fn launch_config_custom(
+        grid: [u32; 3],
+        _block: [u32; 3],
+        _cluster: [u32; 3],
+    ) -> LaunchConfig {
+        LaunchConfig::new(grid)
+    }
+}
+
+#[cfg(all(feature = "x86", not(any(feature = "cuda", feature = "riscv"))))]
+mod backend {
+    use teeny_core::device::program::Kernel;
+
+    /// The compiled-in backend's [`teeny_core::device::context::Context`] type.
+    pub type Context<'a> = teeny_x86::device::context::X86<'a>;
+    /// The compiled-in backend's [`teeny_core::device::Device`] type.
+    pub type Device<'a> = teeny_x86::device::X86Device<'a>;
+    /// The compiled-in backend's [`teeny_core::device::buffer::Buffer`] type.
+    pub type Buffer<'a, N> = teeny_x86::device::buffer::X86Buffer<'a, N>;
+
+    /// A buffer's storage as host memory the caller can write: an x86_64 buffer is host
+    /// memory.
+    pub fn host_slice<'b, N: teeny_core::dtype::Num>(
+        buf: &'b mut Buffer<'_, N>,
+    ) -> Option<&'b mut [N]> {
+        // Safety: the buffer owns `count()` contiguous elements at this pointer, and
+        // the exclusive borrow of `buf` keeps anything else from touching them.
+        Some(unsafe { std::slice::from_raw_parts_mut(buf.as_device_ptr(), buf.count()) })
+    }
+    /// The compiled-in backend's [`teeny_core::device::LaunchConfig`] type.
+    pub type LaunchConfig = teeny_x86::device::X86LaunchConfig;
+    /// The compiled-in backend's [`teeny_core::compiler::Target`] type.
+    pub type Target = teeny_x86::compiler::target::Target;
+    /// The compiled-in backend's [`teeny_core::device::program::Program`] type.
+    pub type Program<'a, K> = teeny_x86::device::program::X86Program<'a, K>;
+
+    /// Compiles `kernel` for `target` (see `teeny_x86::compiler::compile_kernel`).
+    pub use teeny_x86::compiler::compile_kernel;
+
+    pub(crate) fn context<'a>() -> anyhow::Result<Context<'a>> {
+        Context::try_new()
+    }
+
+    /// [`teeny_x86::compiler::target::Capability::Native`] -- every vector feature of the CPU
+    /// this process runs on -- unless overridden via the `TEENYC_CAPABILITY` env var (e.g.
+    /// `x86-64-v3`, `znver4`) as for the other backends. `device` is accepted only for a
+    /// signature matching the `cuda` backend's `default_target`.
+    pub fn default_target(_device: &Device<'_>) -> anyhow::Result<Target> {
+        let capability = match std::env::var("TEENYC_CAPABILITY") {
+            Ok(val) => val
+                .parse::<teeny_x86::compiler::target::Capability>()
+                .map_err(|e| anyhow::anyhow!("TEENYC_CAPABILITY={val:?}: {e}"))?,
+            Err(_) => teeny_x86::compiler::target::Capability::Native,
+        };
+        Ok(Target::new(capability))
+    }
+
+    /// A fixed [`Target`] for compile-only checks (e.g. snapshot tests) that must give the same
+    /// output on every machine: `Capability::X86_64V3` (AVX2), not the host-dependent `native`.
+    pub fn reference_target() -> Target {
+        Target::new(teeny_x86::compiler::target::Capability::X86_64V3)
+    }
+
+    /// This backend's name, for disambiguating snapshot/fixture names that vary by compiled
+    /// target (e.g. `format!("relu_mlir_{BACKEND_NAME}")`).
+    pub const BACKEND_NAME: &str = "x86";
+
+    /// Whether a kernel can read host memory through a plain pointer, so an input can be passed
+    /// in place rather than copied to the device. True on x86_64, where the kernels run in this
+    /// process.
+    pub const HOST_MEMORY: bool = cfg!(target_arch = "x86_64");
+
+    /// Opens a [`compile_kernel`]-produced artifact (an x86_64 ELF shared library) at `path` and
+    /// finds its entry point; the library is loaded at its first launch.
+    pub fn load_program<K: Kernel>(path: &str) -> anyhow::Result<Program<'static, K>> {
+        Program::<K>::try_new(path)
+    }
+
+    /// One program id per element. The kernel's block size isn't known here, so this covers any
+    /// block size; a pointwise kernel masks out program ids past `n_elements`.
     pub fn launch_config<K: Kernel>(n_elements: usize, _program: &Program<'_, K>) -> LaunchConfig {
         LaunchConfig::new([n_elements as u32, 1, 1])
     }

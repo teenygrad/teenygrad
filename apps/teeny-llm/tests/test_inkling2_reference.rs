@@ -29,14 +29,16 @@
 //! shape-generic, and the model's real scalars (thresholds, caps, eps, softcaps) are
 //! kept. Regenerate with `tests/scripts/inkling2-gen-reference.py`.
 
-// Wherever kernels can launch: CUDA, qemu, or natively on a riscv64 host (the board).
-// `riscv` alone on another host only compiles kernels, so these compile out there.
+// Wherever kernels can launch: CUDA, qemu, or natively on a riscv64 host (the board) or an
+// x86_64 one. `riscv` or `x86` alone on another host only compiles kernels, so these compile
+// out there.
 #![cfg(all(
     feature = "inkling2",
     any(
         feature = "cuda",
         feature = "qemu",
-        all(feature = "riscv", target_arch = "riscv64")
+        all(feature = "riscv", target_arch = "riscv64"),
+        all(feature = "x86", target_arch = "x86_64")
     )
 ))]
 

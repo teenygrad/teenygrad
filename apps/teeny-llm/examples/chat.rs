@@ -180,11 +180,11 @@ struct Args {
 #[derive(clap::Args)]
 struct Aot {
     /// Compile every kernel for this backend into the cache and exit, without loading the
-    /// weights. It must be the backend this build is for (`cuda` or `riscv`).
+    /// weights. It must be the backend this build is for (`cuda`, `riscv` or `x86`).
     #[arg(long)]
     device: Option<String>,
     /// Compiler options as `key=value` pairs; `capability=<name>` picks the target (for
-    /// example `capability=spacemit-k3`, `capability=sm_90`).
+    /// example `capability=spacemit-k3`, `capability=sm_90`, `capability=x86-64-v3`).
     #[arg(long, requires = "device")]
     options: Option<String>,
     /// Where to write the compiled kernels (default: `TEENYC_CACHE_DIR`).
@@ -511,7 +511,7 @@ fn main() -> anyhow::Result<()> {
         None => anyhow::bail!(
             "this build includes no models; rebuild with a model feature and a backend (for \
              example --features functiongemma3,cuda, or --no-default-features --features \
-             inkling2,riscv)"
+             inkling2,riscv or inkling2,x86)"
         ),
     };
     if args.prepare_only {

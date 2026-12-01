@@ -95,6 +95,8 @@ fn backend() -> &'static str {
         "riscv under qemu"
     } else if cfg!(feature = "riscv") {
         "riscv"
+    } else if cfg!(feature = "x86") {
+        "x86"
     } else if cfg!(feature = "cuda") {
         "cuda"
     } else {
