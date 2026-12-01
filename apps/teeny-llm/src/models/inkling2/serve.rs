@@ -909,6 +909,17 @@ impl<'d> Worker<'d> {
             return;
         }
 
+        // Which decoding each request asked for: clients set it in their own config
+        // (OpenCode's model `options`), and nothing else shows whether it arrived.
+        match &sample {
+            Some(s) => eprintln!(
+                "decoding: temperature {} top_p {} effort {}",
+                s.temperature,
+                s.top_p,
+                effort.unwrap_or("default")
+            ),
+            None => eprintln!("decoding: greedy, effort {}", effort.unwrap_or("default")),
+        }
         // Sampling needs the whole logits; greedy steps leave them on the device.
         self.engine.set_greedy(sample.is_none());
         let mut rng = sample.map_or(0, |s| s.seed);
