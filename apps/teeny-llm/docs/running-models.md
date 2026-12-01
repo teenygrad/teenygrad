@@ -336,8 +336,11 @@ About 22 GB of parameters stay resident, so a board needs 32 GB.
 - `--context` sets the room for the whole conversation, 1024 tokens by default (the sliding window).
 - `--prompt-chunk` sets how many prompt tokens go through each step, up to 16.
 
-`Model::Inkling2Mini` also loads through `Model::load` and serves as a `ChatModel`, which is how
-`teeny-bench --model inkling2:mini` runs it.
+`Model::Inkling2Mini` also loads through `Model::load` and serves as a `ChatModel`. That is how
+teeny-api serves it over the OpenAI-compatible API, and how teeny-bench benchmarks it. Build either
+with `--no-default-features --features inkling2,riscv`, and pass `--model inkling2 --model-dir
+$MODEL_DIR`. Without `--model-dir` it loads the unconverted checkpoint from the Hugging Face cache,
+which works but is much slower to load.
 
 **Tracing.** `TEENY_RUNTIME_PROFILE=<file>` writes every node's accumulated time as a TSV when the
 model is dropped, and `INKLING2_LOAD_TIMING=1` breaks a load down per graph. [The performance

@@ -637,10 +637,10 @@ mod tests {
     }
 
     /// A chat model posing as a factory model, to test tag resolution without weights.
-    #[cfg(feature = "functiongemma3")]
+    #[cfg(any(feature = "functiongemma3", feature = "inkling2"))]
     struct Posing(Model);
 
-    #[cfg(feature = "functiongemma3")]
+    #[cfg(any(feature = "functiongemma3", feature = "inkling2"))]
     impl ChatModel for Posing {
         fn info(&self) -> teeny_llm::ModelInfo {
             teeny_llm::ModelInfo {
@@ -680,6 +680,24 @@ mod tests {
         }
         assert!(matches!(
             e.model("functiongemma3:2b"),
+            Err(Error::ModelNotFound { .. })
+        ));
+    }
+
+    #[cfg(feature = "inkling2")]
+    #[tokio::test]
+    async fn test_model_engine_resolves_inkling2_tags_to_the_canonical_id() {
+        let m = Model::Inkling2Mini;
+        let loaded = LoadedModel::from_chat(Arc::new(Posing(m))).with_model(m);
+        let e = ModelEngine::new([loaded]).unwrap();
+        for tag in [m.tag(), m.spec().family, "Inkling2", "inkling2:MINI"] {
+            assert_eq!(e.model(tag).unwrap().id, m.tag(), "{tag}");
+            let stream = e.chat_stream(hi(tag)).unwrap();
+            let c = collect(m.tag(), 1, stream).await.unwrap();
+            assert_eq!(c.choices[0].message.content.as_deref(), Some("hi"));
+        }
+        assert!(matches!(
+            e.model("inkling2:max"),
             Err(Error::ModelNotFound { .. })
         ));
     }

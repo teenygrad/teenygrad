@@ -130,6 +130,7 @@ jobs:
           cargo clippy -p teeny-llm --all-targets --no-default-features --features inkling2,qemu -- -D warnings
           cargo clippy -p teeny-api --all-targets --features functiongemma3,cuda,audio,image -- -D warnings
           cargo clippy -p teeny-api --all-targets --features functiongemma3,riscv -- -D warnings
+          cargo clippy -p teeny-api --all-targets --no-default-features --features inkling2,riscv -- -D warnings
 
       # teeny-api's domains are features (llm by default, audio, image): the workspace Test
       # step covers the default, and this the rest, with and without each.
