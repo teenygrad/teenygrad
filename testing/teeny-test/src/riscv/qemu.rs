@@ -215,7 +215,9 @@ impl QemuTestEnv {
 
         let output = Command::new(&self.qemu)
             // The kernels use RVV instructions; `max` enables every extension QEMU emulates.
-            .args(["-cpu", "max"])
+            // 256-bit vectors, as on the Spacemit K1/K3, whose capability compiles with
+            // `zvl256b` (see teeny-riscv's qemu launcher).
+            .args(["-cpu", "max,vlen=256"])
             .arg("-L")
             .arg(&self.sysroot)
             .arg(&self.harness)

@@ -125,7 +125,10 @@ fn run(
 
     let output = Command::new(&env.qemu)
         // The kernels use RVV instructions; `max` enables every extension QEMU emulates.
-        .args(["-cpu", "max"])
+        // 256-bit vectors, as on the Spacemit K1/K3: their capability compiles with
+        // `zvl256b`, which QEMU's 128-bit default runs only partly (outputs past the
+        // first vector come back zero). Width-agnostic kernels run at any width.
+        .args(["-cpu", "max,vlen=256"])
         .arg("-L")
         .arg(&env.sysroot)
         .arg(trampoline)
