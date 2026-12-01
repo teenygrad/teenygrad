@@ -68,7 +68,7 @@ cargo teeny package --target spacemit-k3 -p teeny-llm --example chat \
 `package` builds the kernels by running the example on the host with `--device riscv --options
 capability=spacemit-k3 --cache-dir <dest>/cache`, which compiles the model's step graphs without
 loading the weights. The kernels take the token count and context length at launch, so the
-package serves any `--context` and `--chunk`. The `riscv-rvv` profile targets other RVV 1.0
+package serves any `--context`. The `riscv-rvv` profile targets other RVV 1.0
 boards.
 
 Copy the model's files (`MODEL_FILES`) into `data/model`, deploy, and start the chat with
@@ -300,8 +300,9 @@ It targets RISC-V only, and differs from FunctionGemma in three ways:
 
 - **Build flags.** `functiongemma3` and `cuda` are default features, so every build and test takes
   `--no-default-features --features inkling2,riscv` (or `inkling2,qemu`).
-- **Its own chat example.** That's `inkling2`, not `chat`, and it doesn't take cargo-teeny's
-  ahead-of-time flags yet, so `cargo teeny package` can't package it for a board.
+- **No ahead-of-time build yet.** The `chat` example runs it, but its `--device` flag, which
+  `cargo teeny package` uses to compile a board's kernels on the host, supports FunctionGemma
+  only. On a board with teenyc, `--compile-only` compiles Inkling-2's kernels by loading it.
 - **A teenyc with `tt.gather`.** Its NVFP4 expert kernels need the lowering from
   [teenygrad/teeny#62](https://github.com/teenygrad/teeny/pull/62), in the teenyc published on
   2026-12-01 (`1.100.0 (d92804779 2026-12-01)`) and later. `cargo teeny install-toolchain` installs
@@ -327,21 +328,20 @@ MODEL_DIR=~/models/Inkling-2-Mini-converted
 
 About 22 GB of parameters stay resident, so a board needs 32 GB.
 
-**The chat.** On the board, run the `inkling2` example with `--model $MODEL_DIR`, or set
-`INKLING2_MODEL_DIR`:
+**The chat.** Run the `chat` example with `--model inkling2 --model-dir $MODEL_DIR`. Without
+`--model-dir` it loads the unconverted checkpoint from the Hugging Face cache, which works but is much
+slower to load.
 
 - `--prompt "..."` answers one prompt and exits; without it the chat is interactive.
-- `--effort none` asks for the least thinking. The checkpoint's template opens every reply with a
-  thinking block (none, minimal, low, medium, high, xhigh, max).
+- `--effort none` asks for the least thinking: none, minimal, low, medium or high. The checkpoint's
+  template opens every reply with a thinking block.
 - `--max-tokens` caps a reply, which otherwise runs until the model ends it.
 - `--context` sets the room for the whole conversation, 1024 tokens by default (the sliding window).
-- `--prompt-chunk` sets how many prompt tokens go through each step, up to 16.
+- It doesn't call tools, so `--tools`, `--manual-tools` and `--mode tool` are refused.
 
-`Model::Inkling2Mini` also loads through `Model::load` and serves as a `ChatModel`. That is how
-teeny-api serves it over the OpenAI-compatible API, and how teeny-bench benchmarks it. Build either
-with `--no-default-features --features inkling2,riscv`, and pass `--model inkling2 --model-dir
-$MODEL_DIR`. Without `--model-dir` it loads the unconverted checkpoint from the Hugging Face cache,
-which works but is much slower to load.
+`chat` loads it with `Model::load` and drives it through `ChatModel`, as teeny-api serves it over the
+OpenAI-compatible API and teeny-bench benchmarks it. Build any of them with
+`--no-default-features --features inkling2,riscv`.
 
 **Tracing and tools.**
 
@@ -353,7 +353,8 @@ which works but is much slower to load.
   and block states, for replaying the drafter.
 - `INKLING2_DUMP_DAG=<file>` and `scripts/inkling2-overlap-sim.py`: the layer DAGs,
   and a two-cluster schedule simulation over them.
-- `--rewind-check`: generation through step, rollback and per-row logits.
+- `test_rolling_back_junk_tokens_matches_plain_decoding` (ignored; needs the checkpoint): generation
+  through step, rollback and per-row logits matches plain decoding.
 - On the board, `perf record` attributes samples to the kernel `.so` files in the kernel
   cache, which is how the MXFP8 layers and llama.cpp's hotspots were found.
 
@@ -635,7 +636,7 @@ CARGO_TARGET_DIR=target/qemu-test \
 Expect 6 matching tokens and a worst difference of about 9e-5.
 
 **Past the 512-token sliding window.** The PyTorch prompt is short, so this checks long chats: 12
-turns with a fixed tool result, ending at 1007 tokens.
+turns with a fixed tool result, ending at 1008 tokens.
 
 ```bash
 R='{"city":"Smolensk, Russia","conditions":"rain","humidity_percent":94,"temperature_c":2.0,"wind_kmh":14.7}'
@@ -645,7 +646,8 @@ ssh board 'cd teeny-llm-chat && env '"$E"' bin/chat --model functiongemma3 --mod
 ```
 
 Expect replies of 17, 55, 17, 56, 15, 54, 16, 55, 15, 55, 16, 56 tokens and a final context of
-1007, the same as the CUDA build (`target/release/examples/chat --model-dir <model folder>
+1008 (1007 before `chat` reported the conversation's tokens rather than the KV cache's, which
+doesn't hold the reply's last token), the same as the CUDA build (`target/release/examples/chat --model-dir <model folder>
 --manual-tools < long.txt`). Before a teenyc fix to loop trip counts (`for j in a..b` ran `b`
 iterations) the RISC-V build produced `<pad>` from the turn after 498 tokens.
 
@@ -840,8 +842,9 @@ X100s): every launch waits for its slowest thread, and the clusters share one me
 **7. Batched prompts.**
 
 A prompt read every weight once per token. `Engine::step_many(tokens)` (`c15b05b86`)
-runs up to 16 tokens through all 48 layer executions at once; the chat feeds prompts in
-chunks (`--prompt-chunk`, default 16, 1 for the old path).
+runs up to 16 tokens through all 48 layer executions at once, and prompts go through it in chunks of
+that size. (The measurements used the former `inkling2` example's `--prompt-chunk`; 1 gave the old
+path.)
 
 The layer graphs were already written for T tokens; they were only built for one. What
 it took:
@@ -967,8 +970,9 @@ The study estimated about 30 ms a token across all of them.
 `mtp.safetensors` is a 3-layer DSpark drafter. It predicts blocks of 8 tokens from four
 target features with a low-rank Markov head.
 - **The engine can verify and roll back.** `Engine::keep_undo` and `truncate` roll a
-  step back, and `step_many_logits` returns logits for every row. `--rewind-check`
-  generates the same text as plain decoding.
+  step back, and `step_many_logits` returns logits for every row.
+  `test_rolling_back_junk_tokens_matches_plain_decoding` checks that generating through a
+  rollback gives the same text as plain decoding.
 - **The drafter works in a reference.** `scripts/inkling2-dspark-ref.py` is a PyTorch
   drafter replayed against the engine's own traces (`INKLING2_TRACE`). It accepts 1.6 of
   7 drafted tokens per step, using the target's visit *inputs* as features.
@@ -976,7 +980,7 @@ target features with a low-rank Markov head.
   cost 0.14 s against 0.43 s for one token, because each token routes to different experts.
   The drafter itself reads roughly 1 GB per draft, an estimate.
 - **Re-measured on the current build, it loses.** Steps of N prompt tokens
-  (`--prompt-chunk N`, a 27-token prompt) cost:
+  (the former `inkling2` example's `--prompt-chunk N`, a 27-token prompt) cost:
 
   | N | 1 | 2 | 3 | 4 | 8 |
   |---|---|---|---|---|---|

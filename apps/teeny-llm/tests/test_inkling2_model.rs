@@ -1882,3 +1882,66 @@ fn declared_shapes(
         })
         .collect()
 }
+
+/// Rolling a step back leaves the engine as if the rolled-back tokens never ran: each
+/// generated token is stepped together with two junk tokens, the first row's logits are
+/// kept, and the junk is truncated away. Greedy generation must then match plain
+/// decoding token for token. This is what speculative decoding relies on to verify a
+/// draft and drop what the target rejects. (It was the chat example's `--rewind-check`.)
+#[test]
+#[ignore = "needs the checkpoint; set INKLING2_MODEL_DIR"]
+fn test_rolling_back_junk_tokens_matches_plain_decoding() {
+    use teeny_llm::models::inkling2::chat::Chat;
+    use teeny_llm::models::inkling2::engine::Engine;
+    use teeny_llm::models::inkling2::weights::Checkpoint;
+
+    const GENERATED: usize = 8;
+    let dir = std::env::var("INKLING2_MODEL_DIR").expect("set INKLING2_MODEL_DIR");
+    let dir = std::path::Path::new(&dir);
+    let chat = Chat::load(dir).expect("the chat template and tokenizer");
+    let cfg = teeny_llm::models::inkling2::Inkling2Config::load(&dir.join("config.json"))
+        .expect("config")
+        .text_config;
+    let mut ck = Checkpoint::open(dir).expect("opening the checkpoint");
+    let device = runtime::open().expect("the device");
+    let mut engine = Engine::load(&device, cfg, 1.0, &mut ck, 256).expect("loading the engine");
+    let prompt = chat
+        .prompt(
+            &serde_json::json!([{"role": "user", "content": "What is the capital of France?"}]),
+            Some("none"),
+        )
+        .expect("the prompt");
+
+    let generate = |engine: &mut Engine<'_>, rewind: bool| -> Vec<u32> {
+        use teeny_llm::models::inkling2::engine::MAX_TOKENS;
+        engine.reset();
+        let mut logits = Vec::new();
+        for tokens in prompt.chunks(MAX_TOKENS) {
+            logits = engine.step_many(&device, tokens).expect("the prompt");
+        }
+        let mut out = Vec::new();
+        for _ in 0..GENERATED {
+            let next = engine.pick(&logits);
+            out.push(next);
+            logits = if rewind {
+                engine.keep_undo(true);
+                let mut rows = engine
+                    .step_many_logits(&device, &[next, 13, 42])
+                    .expect("a step with junk");
+                engine
+                    .truncate(engine.len() - 2)
+                    .expect("rolling the junk back");
+                rows.swap_remove(0)
+            } else {
+                engine.step(&device, next).expect("a step")
+            };
+        }
+        out
+    };
+    let plain = generate(&mut engine, false);
+    let rewound = generate(&mut engine, true);
+    assert_eq!(
+        rewound, plain,
+        "rolling back changed what the model generates"
+    );
+}

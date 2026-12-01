@@ -81,19 +81,16 @@ teeny-test = { path = "../../testing/teeny-test", version = "0.3.2", optional = 
 tokenizers = { version = "0.22.2", default-features = false, features = ["fancy-regex"], optional = true }
 
 [dev-dependencies]
+anyhow = { workspace = true }
 clap = { workspace = true }
 tokio = { workspace = true }
 
+# Runs whichever models the build includes, so it needs no model feature of its own.
 [[example]]
 name = "chat"
-required-features = ["functiongemma3"]
 
 [[example]]
 name = "inkling2_convert"
-required-features = ["inkling2"]
-
-[[example]]
-name = "inkling2"
 required-features = ["inkling2"]
 
 [[test]]

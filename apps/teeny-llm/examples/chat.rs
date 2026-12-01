@@ -14,40 +14,43 @@
  * limitations under the License.
  */
 
-//! FunctionGemma on teenygrad in the terminal, on whichever backend the build selects
+//! Any model this build includes, in the terminal, on whichever backend the build selects
 //! (CUDA, or RISC-V on a board), in one of two modes:
 //!
 //! ```text
-//! cargo run --release -p teeny-llm --example chat -- [--tools tools.json]
+//! cargo run --release -p teeny-llm --example chat -- [--model functiongemma3] [--tools tools.json]
 //! cargo run --release -p teeny-llm --example chat -- --mode tool \
 //!     --prompt "What is the weather in Paris?"
+//! cargo run --release -p teeny-llm --no-default-features --features inkling2,riscv \
+//!     --example chat -- --model inkling2 --model-dir <converted checkpoint> --effort none
 //! ```
 //!
 //! `--model` picks the model by tag, `family:size` or the family alone for its default size
-//! (`functiongemma3`, the default and so far the only one, is `functiongemma3:270m`). Its
-//! weights come from the local Hugging Face cache (`google/functiongemma-270m-it`) unless
-//! `--model-dir` names a folder.
+//! (`functiongemma3` for `functiongemma3:270m`, `inkling2` for `inkling2:mini`); it defaults
+//! to the first model the build includes. The weights come from the local Hugging Face cache
+//! unless `--model-dir` names a folder. The model is loaded with [`Model::load`] and driven
+//! through [`ChatModel`], as `teeny-api` serves it, so every model chats the same way.
 //!
 //! **`chat`** (the default) is an interactive conversation in the terminal. Type a request.
-//! When the model calls a demo tool, the chat runs it: `get_weather` asks Open-Meteo (needs
-//! `curl` and internet), `set_timer` counts down and says when it is done, and
-//! `send_message` appends to `~/functiongemma-outbox.txt`. For any other tool, or with
-//! `--manual-tools`, you play the tool: type its result (JSON, or plain text) and the model
-//! answers from it; an empty line skips the call. Commands: `/reset` clears the
-//! conversation, `/quit` exits. Each turn re-renders the whole conversation with the
-//! model's chat template, and the KV cache keeps every token that still matches, so a turn
-//! only processes what is new.
+//! For a model that calls tools, when it calls a demo tool the chat runs it: `get_weather`
+//! asks Open-Meteo (needs `curl` and internet), `set_timer` counts down and says when it is
+//! done, and `send_message` appends to `~/functiongemma-outbox.txt`. For any other tool, or
+//! with `--manual-tools`, you play the tool: type its result (JSON, or plain text) and the
+//! model answers from it; an empty line skips the call. Commands: `/reset` clears the
+//! conversation, `/quit` exits. Each turn sends the whole conversation, and the model keeps
+//! every cached token that still matches, so a turn only processes what is new.
 //!
 //! **`tool`** answers one `--prompt` and prints the function calls the model chooses,
-//! without running them.
+//! without running them. **`--prompt` in chat mode** answers that one request and exits.
 //!
-//! In both, `--tools` is a JSON list of OpenAI-style function declarations
-//! (default: the demo tools above).
+//! `--tools` is a JSON list of OpenAI-style function declarations (default: the demo tools
+//! above), for models that call tools. `--effort` sets how hard a reasoning model thinks.
 //!
 //! **Ahead-of-time builds.** `--device` (with `--options`, `--cache-dir` and `--force`, as
 //! teeny-cli's `AotArgs` define them) compiles every kernel of the step graphs into the cache
 //! and exits, without loading the weights or the tokenizer. This is what `cargo teeny package`
-//! runs on the host to give a board without `teenyc` its kernels:
+//! runs on the host to give a board without `teenyc` its kernels. FunctionGemma supports it
+//! so far:
 //!
 //! ```text
 //! cargo teeny package --target spacemit-k3 -p teeny-llm --example chat \
@@ -55,24 +58,25 @@
 //! ```
 //!
 //! The kernels take the token count and the context length at launch, so one build serves
-//! any `--context` and `--chunk`.
+//! any `--context`.
 //!
-//! Decoding is greedy and stops at `<start_function_response>` (the model handing a call
-//! to the host), `<end_of_turn>` or `<eos>`.
+//! Decoding is greedy.
 
+use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
 use clap::{Parser, ValueEnum};
+use futures::StreamExt;
 use serde_json::{Value, json};
-use teeny_llm::models::Model;
-use teeny_llm::models::functiongemma::GemmaConfig;
-use teeny_llm::models::functiongemma::chat::{Chat, parse_calls};
-use teeny_llm::models::functiongemma::runner::{CompiledStep, Session, Weights, argmax};
-use teeny_llm::models::functiongemma::tools;
-use teeny_llm::timings::{Recorder, Timings};
-use teeny_test::model::runtime;
+use teeny_llm::chat::{
+    AssistantMessage, Capabilities, ChatEvent, ChatModel, ChatRequest, ChatUsage, Message,
+    ReasoningEffort, Tool, ToolCall, ToolCallKind, ToolKind,
+};
+use teeny_llm::models::{LoadOptions, Model};
+use teeny_llm::timings::Timings;
 
 /// `--model`'s parser: the tags of the models in this build, as [`Model`]s.
 fn model_parser() -> impl clap::builder::TypedValueParser<Value = Model> {
@@ -83,31 +87,52 @@ fn model_parser() -> impl clap::builder::TypedValueParser<Value = Model> {
 /// What the example does with the model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum Mode {
-    /// An interactive conversation in the terminal that runs the demo tools.
+    /// A conversation in the terminal that runs the demo tools.
     Chat,
     /// One request: print the function calls the model chooses.
     Tool,
 }
 
+/// How hard a reasoning model thinks before it answers (`--effort`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum Effort {
+    None,
+    Minimal,
+    Low,
+    Medium,
+    High,
+}
+
+impl From<Effort> for ReasoningEffort {
+    fn from(e: Effort) -> Self {
+        match e {
+            Effort::None => ReasoningEffort::None,
+            Effort::Minimal => ReasoningEffort::Minimal,
+            Effort::Low => ReasoningEffort::Low,
+            Effort::Medium => ReasoningEffort::Medium,
+            Effort::High => ReasoningEffort::High,
+        }
+    }
+}
+
 #[derive(Parser)]
 struct Args {
     /// The model to run, by tag (`family:size`, or the family for its default size); the
-    /// choices are the models this build includes.
-    #[arg(long, default_value = "functiongemma3", ignore_case = true, value_parser = model_parser())]
-    model: Model,
-    /// The model's weights folder (for FunctionGemma: config.json, model.safetensors,
-    /// tokenizer.json, chat_template.jinja, special_tokens_map.json). Defaults to the
-    /// model's snapshot in the local Hugging Face cache.
+    /// choices are the models this build includes. Defaults to the first of them.
+    #[arg(long, ignore_case = true, value_parser = model_parser())]
+    model: Option<Model>,
+    /// The model's weights folder. Defaults to the model's snapshot in the local Hugging
+    /// Face cache. For Inkling-2, pass the checkpoint `inkling2_convert` wrote.
     #[arg(long)]
     model_dir: Option<PathBuf>,
     /// `chat` for a conversation, `tool` for a single request's function calls.
     #[arg(long, value_enum, default_value_t = Mode::Chat)]
     mode: Mode,
-    /// The request, in `tool` mode.
+    /// The request. Required in `tool` mode; in `chat` mode, answer it and exit.
     #[arg(long, required_if_eq("mode", "tool"))]
     prompt: Option<String>,
-    /// A JSON file with the tool declarations (OpenAI style). Defaults to a few demo tools:
-    /// weather, timer, messaging.
+    /// A JSON file with the tool declarations (OpenAI style), for models that call tools.
+    /// Defaults to a few demo tools: weather, timer, messaging.
     #[arg(long)]
     tools: Option<PathBuf>,
     /// In `chat` mode, type each tool's result yourself rather than running the demo
@@ -117,16 +142,18 @@ struct Args {
     /// An optional system prompt.
     #[arg(long)]
     system: Option<String>,
-    /// Conversation length limit in tokens (the KV cache size).
-    #[arg(long, default_value_t = 1024)]
-    context: usize,
-    /// Most tokens per reply.
-    #[arg(long, default_value_t = 128)]
-    max_tokens: usize,
-    /// Tokens per prompt-processing step.
-    #[arg(long, default_value_t = 16)]
-    chunk: usize,
-    /// Load the model, compile the step graphs and exit, with the target and cache folder
+    /// How hard a reasoning model thinks before it answers.
+    #[arg(long, value_enum)]
+    effort: Option<Effort>,
+    /// Conversation length limit in tokens (the KV cache size). Defaults to the model's
+    /// own (1024 for both models so far).
+    #[arg(long)]
+    context: Option<u32>,
+    /// Most tokens per reply. Without it a reply runs until the model ends it, or the
+    /// context is full.
+    #[arg(long)]
+    max_tokens: Option<u32>,
+    /// Load the model, compile its kernels and exit, with the target and cache folder
     /// from `TEENYC_CAPABILITY` and `TEENYC_CACHE_DIR`. `--device` does the same for an
     /// ahead-of-time build without loading the weights.
     #[arg(long)]
@@ -174,14 +201,9 @@ fn capability(options: Option<&str>) -> anyhow::Result<Option<String>> {
     Ok(capability)
 }
 
-/// The ahead-of-time build of `--device`: compiles the prompt-chunk and one-token steps'
-/// kernels for `--options`' capability into `--cache-dir`, loading only the model config.
-fn aot(args: &Args, device: &str) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        device == runtime::BACKEND_NAME,
-        "--device {device}: this build compiles for {}; rebuild with the `{device}` feature",
-        runtime::BACKEND_NAME
-    );
+/// The ahead-of-time build of `--device`: compiles the model's step kernels for
+/// `--options`' capability into `--cache-dir`, loading only the model config.
+fn aot(args: &Args, model: Model, device: &str) -> anyhow::Result<()> {
     let capability = capability(args.aot.options.as_deref())?;
     let cache_dir = match &args.aot.cache_dir {
         Some(dir) => {
@@ -200,23 +222,12 @@ fn aot(args: &Args, device: &str) -> anyhow::Result<()> {
             std::env::set_var("TEENYC_CACHE_DIR", dir);
         }
     }
-    let model_dir = args.model.locate(args.model_dir.as_deref())?;
-    let cfg = GemmaConfig::load(&model_dir.join("config.json"))?;
-    let device = runtime::open()?;
     let t0 = Instant::now();
-    let mut steps = vec![args.chunk, 1];
-    steps.dedup();
-    for tokens in steps {
-        CompiledStep::precompile(&device, &cfg, tokens, args.context, args.aot.force)?;
-    }
+    let context = precompile(args, model, device)?;
     println!(
-        "compiled {} kernels for {} ({}) in {:.1} s (context {}, chunk {}) into {}",
-        args.model,
-        runtime::BACKEND_NAME,
+        "compiled {model} kernels for {device} ({}) in {:.1} s (context {context}) into {}",
         capability.as_deref().unwrap_or("default capability"),
         t0.elapsed().as_secs_f64(),
-        args.context,
-        args.chunk,
         cache_dir.map_or_else(
             || std::env::var("TEENYC_CACHE_DIR").unwrap_or_else(|_| "the default cache".into()),
             |d| d.display().to_string()
@@ -225,28 +236,46 @@ fn aot(args: &Args, device: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Model text with FunctionGemma's markers and end-of-turn tokens removed.
-fn visible(text: &str) -> String {
-    let mut t = text.to_string();
-    for m in ["<end_of_turn>", "<start_function_response>", "<eos>"] {
-        t = t.replace(m, "");
-    }
-    t.trim().to_string()
-}
+/// Compiles `model`'s step kernels into the cache, returning the context length they were
+/// compiled at. Each model that supports ahead-of-time builds has an arm here.
+fn precompile(args: &Args, model: Model, device: &str) -> anyhow::Result<u32> {
+    match model {
+        #[cfg(feature = "functiongemma3")]
+        Model::FunctionGemma3 => {
+            use teeny_llm::models::functiongemma::GemmaConfig;
+            use teeny_llm::models::functiongemma::runner::CompiledStep;
+            use teeny_llm::models::functiongemma::serve::{CHUNK, DEFAULT_CONTEXT};
+            use teeny_test::model::runtime;
 
-/// The part of a reply meant for a reader. A function call is the model addressing the
-/// runtime, not the reader, so it is shown as a `call:` line instead and never as prose.
-fn speech(text: &str) -> String {
-    let t = visible(text);
-    match t.find("<start_function_call>") {
-        Some(i) => t[..i].trim_end().to_string(),
-        None => t,
+            anyhow::ensure!(
+                device == runtime::BACKEND_NAME,
+                "--device {device}: this build compiles for {}; rebuild with the `{device}` \
+                 feature",
+                runtime::BACKEND_NAME
+            );
+            let context = args.context.unwrap_or(DEFAULT_CONTEXT);
+            let model_dir = model.locate(args.model_dir.as_deref())?;
+            let cfg = GemmaConfig::load(&model_dir.join("config.json"))?;
+            let device = runtime::open()?;
+            for tokens in [CHUNK, 1] {
+                CompiledStep::precompile(&device, &cfg, tokens, context as usize, args.aot.force)?;
+            }
+            Ok(context)
+        }
+        #[allow(unreachable_patterns)]
+        _ => {
+            let _ = (args, device);
+            anyhow::bail!(
+                "--device: ahead-of-time builds aren't supported for {model} yet; on a board \
+                 with teenyc, --compile-only compiles its kernels by loading it"
+            )
+        }
     }
 }
 
 /// One generation's measurements as one line: prompt and decode speed, and how much of
 /// the context the conversation uses.
-fn report(timings: &Timings, context_used: usize, context_total: usize) -> String {
+fn report(timings: &Timings, usage: &ChatUsage, context_total: u32) -> String {
     format!(
         "  [{} new prompt tokens in {:.2} s ({:.1} tokens/s); first token after {:.2} s; \
          {} tokens out at {:.1} tokens/s decode; context {}/{}]",
@@ -256,73 +285,83 @@ fn report(timings: &Timings, context_used: usize, context_total: usize) -> Strin
         timings.first_token.as_secs_f64(),
         timings.generated_tokens,
         timings.generation_tokens_per_second(),
-        context_used,
+        usage.prompt_tokens + usage.completion_tokens,
         context_total
     )
 }
 
-struct Engine<'d> {
-    device: &'d runtime::Device<'d>,
-    chat: Chat,
-    session: Session,
-    chunk: CompiledStep<'d>,
-    one: CompiledStep<'d>,
-    stop: Vec<u32>,
-    max_tokens: usize,
+/// The model's chat handle and what it will be asked.
+struct Session {
+    chat: Arc<dyn ChatModel>,
+    capabilities: Capabilities,
+    id: String,
+    tools: Vec<Tool>,
+    effort: Option<ReasoningEffort>,
+    max_tokens: Option<u32>,
 }
 
-impl Engine<'_> {
-    /// Generates one reply to `messages`, handing each new piece of visible text to
-    /// `on_token` as it arrives. Returns the raw text (markers and all) and the timings.
-    fn reply(
-        &mut self,
-        messages: &Value,
-        tools: &Value,
-        mut on_token: impl FnMut(&str) -> anyhow::Result<()>,
-    ) -> anyhow::Result<(String, Timings)> {
-        let prompt = self.chat.prompt(messages, tools)?;
-        // What `feed` runs: all but the shared prefix, and at least one token.
-        let fresh = prompt.len()
-            - self
-                .session
-                .cache
-                .shared(&prompt)
-                .min(prompt.len().saturating_sub(1));
-        let mut timings = Recorder::new();
-        timings.begin_prompt();
-        let mut logits = self
-            .session
-            .feed(self.device, &mut self.chunk, &mut self.one, &prompt)?;
-        timings.end_prompt(fresh, prompt.len() - fresh);
-
-        let mut out = Vec::new();
-        let mut shown = 0;
-        // The reply so far, decoded a token at a time rather than re-decoded in full.
-        let mut decoder = self.chat.stream_decoder();
-        let mut raw = String::new();
-        loop {
-            let tok = argmax(&logits);
-            out.push(tok);
-            timings.token();
-            if let Some(piece) = decoder.step(tok)? {
-                raw.push_str(&piece);
+impl Session {
+    /// Generates one reply to `messages`, streamed to stdout after `model> `, with its
+    /// timings on stderr. Returns the reply: its text and any tool calls.
+    async fn reply(&self, messages: &[Message]) -> anyhow::Result<AssistantMessage> {
+        let request = ChatRequest {
+            model: self.id.clone(),
+            messages: messages.to_vec(),
+            tools: self.tools.clone(),
+            reasoning_effort: self.effort,
+            max_completion_tokens: self.max_tokens,
+            include_usage: true,
+            ..ChatRequest::default()
+        };
+        print!("model> ");
+        std::io::stdout().flush()?;
+        let mut stream = self.chat.chat_checked(request).await?;
+        let mut text = String::new();
+        // Tool calls arrive in pieces, keyed by their index in the reply.
+        let mut calls: BTreeMap<u32, ToolCall> = BTreeMap::new();
+        let (mut timings, mut usage) = (Timings::default(), ChatUsage::default());
+        while let Some(event) = stream.next().await {
+            match event? {
+                ChatEvent::Delta { delta, .. } => {
+                    if let Some(piece) = delta.content {
+                        print!("{piece}");
+                        std::io::stdout().flush()?;
+                        text.push_str(&piece);
+                    }
+                    for d in delta.tool_calls {
+                        let call = calls.entry(d.index).or_insert_with(|| ToolCall {
+                            id: String::new(),
+                            name: String::new(),
+                            kind: ToolCallKind::Function,
+                            input: String::new(),
+                        });
+                        if let Some(id) = d.id {
+                            call.id = id;
+                        }
+                        if let Some(name) = d.name {
+                            call.name = name;
+                        }
+                        call.input.push_str(&d.input);
+                    }
+                }
+                ChatEvent::Timings(t) => timings = t,
+                ChatEvent::Usage(u) => usage = u,
+                ChatEvent::Finish { .. } => {}
             }
-            let text = speech(&raw);
-            if text.len() > shown && text.is_char_boundary(shown) {
-                on_token(&text[shown..])?;
-                shown = text.len();
-            }
-            if self.stop.contains(&tok) || out.len() >= self.max_tokens {
-                break;
-            }
-            anyhow::ensure!(
-                self.session.cache.len() < self.session.cache.capacity(),
-                "the conversation reached its {} token limit (--context); start a new one",
-                self.session.cache.capacity()
-            );
-            logits = self.session.step(self.device, &mut self.one, &[tok])?;
         }
-        Ok((self.chat.decode(&out)?, timings.finish()))
+        println!();
+        eprintln!(
+            "{}",
+            report(&timings, &usage, self.capabilities.context_length)
+        );
+        let tool_calls: Vec<ToolCall> = calls.into_values().collect();
+        Ok(AssistantMessage {
+            // A turn that calls tools is recorded as its calls alone, as the chat
+            // templates render it.
+            content: (tool_calls.is_empty()).then(|| text.trim().to_string()),
+            tool_calls,
+            ..AssistantMessage::default()
+        })
     }
 }
 
@@ -350,6 +389,30 @@ fn demo_tools() -> Value {
     ])
 }
 
+/// OpenAI-style function declarations as [`Tool`]s.
+fn parse_tools(decls: &Value) -> anyhow::Result<Vec<Tool>> {
+    decls
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("--tools: expected a JSON list of tool declarations"))?
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let f = &t["function"];
+            let name = f["name"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("--tools[{i}]: no function.name"))?;
+            Ok(Tool {
+                name: name.to_string(),
+                description: f["description"].as_str().map(str::to_string),
+                kind: ToolKind::Function {
+                    parameters: f.get("parameters").cloned(),
+                    strict: f["strict"].as_bool().unwrap_or(false),
+                },
+            })
+        })
+        .collect()
+}
+
 /// Runs a demo tool for real: `get_weather` asks Open-Meteo (through `curl`), `set_timer`
 /// starts a countdown that prints when it ends, and `send_message` appends to
 /// `~/functiongemma-outbox.txt` (there is no messaging service to send through). `None` for
@@ -360,9 +423,13 @@ fn run_tool(name: &str, args: &Value) -> Option<Value> {
             .map(|v| v.as_str().map_or(v.to_string(), str::to_string))
     };
     Some(match name {
-        "get_weather" => tools::weather(&text("city")?)
-            .map(|r| tools::model_view(&r))
-            .unwrap_or_else(|e| json!({"error": e.to_string()})),
+        #[cfg(feature = "functiongemma3")]
+        "get_weather" => {
+            use teeny_llm::models::functiongemma::tools;
+            tools::weather(&text("city")?)
+                .map(|r| tools::model_view(&r))
+                .unwrap_or_else(|e| json!({"error": e.to_string()}))
+        }
         "set_timer" => {
             let minutes: f64 = text("minutes")?.trim().parse().ok()?;
             let label = text("label").unwrap_or_else(|| "timer".into());
@@ -407,142 +474,124 @@ fn read_line(prompt: &str) -> anyhow::Result<Option<String>> {
     Ok(Some(line.trim_end_matches(['\n', '\r']).to_string()))
 }
 
-/// One reply in a terminal mode: streamed to stdout after `model> `, with its timings on
-/// stderr.
-fn terminal_reply(
-    engine: &mut Engine<'_>,
-    messages: &Value,
-    tools: &Value,
-) -> anyhow::Result<String> {
-    print!("model> ");
-    std::io::stdout().flush()?;
-    let (reply, stats) = engine.reply(messages, tools, |piece| {
-        print!("{piece}");
-        std::io::stdout().flush()?;
-        Ok(())
-    })?;
-    println!();
-    eprintln!(
-        "{}",
-        report(
-            &stats,
-            engine.session.cache.len(),
-            engine.session.cache.capacity()
-        )
-    );
-    Ok(reply)
+/// A call's JSON arguments, or its raw text when the model wrote invalid JSON.
+fn call_args(call: &ToolCall) -> Value {
+    serde_json::from_str(&call.input).unwrap_or_else(|_| Value::String(call.input.clone()))
 }
 
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
-    anyhow::ensure!(
-        args.mode == Mode::Tool || args.prompt.is_none(),
-        "--prompt is for --mode tool; in chat mode, type the request at the prompt"
-    );
-    // The modes below are FunctionGemma's: its chat template, tools and step graphs.
-    anyhow::ensure!(
-        matches!(args.model, Model::FunctionGemma3),
-        "this example runs FunctionGemma only, not {}",
-        args.model
-    );
-    if let Some(device) = &args.aot.device {
-        return aot(&args, device);
-    }
-    let model_dir = args.model.locate(args.model_dir.as_deref())?;
-    let parameters = args.model.parameter_count(&model_dir)?;
-    let cfg = GemmaConfig::load(&model_dir.join("config.json"))?;
-    let chat = Chat::load(&model_dir)?;
-    let tools: Value = match &args.tools {
-        Some(p) => serde_json::from_str(&std::fs::read_to_string(p)?)?,
-        None => demo_tools(),
+    let model = match args.model.or_else(|| Model::ALL.first().copied()) {
+        Some(m) => m,
+        None => anyhow::bail!(
+            "this build includes no models; rebuild with a model feature and a backend (for \
+             example --features functiongemma3,cuda, or --no-default-features --features \
+             inkling2,riscv)"
+        ),
     };
-    let mut stop = cfg.eos_token_id.ids();
-    // <eos>, <start_function_response>, <end_of_turn>.
-    stop.extend([1, 50, 106]);
+    if let Some(device) = &args.aot.device {
+        return aot(&args, model, device);
+    }
 
+    let mut options = LoadOptions::default().with_progress(|what| eprintln!("  [{what}]"));
+    if let Some(dir) = &args.model_dir {
+        options = options.with_model_dir(dir);
+    }
+    if let Some(tokens) = args.context {
+        options = options.with_context_length(tokens);
+    }
     let t0 = Instant::now();
-    let weights = Weights::load(&model_dir.join("model.safetensors"))?;
-    let device = runtime::open()?;
-    let session = Session::new(cfg.clone(), args.context);
-    let chunk = CompiledStep::new(
-        &device,
-        &cfg,
-        &weights,
-        args.chunk,
-        args.context,
-        &session.past(),
-    )?;
-    let one = CompiledStep::new(&device, &cfg, &weights, 1, args.context, &session.past())?;
-    drop(weights);
-    let names: Vec<&str> = tools
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|t| t["function"]["name"].as_str())
-                .collect()
-        })
-        .unwrap_or_default();
-    let spec = args.model.spec();
+    let loaded = model.load(&options)?;
+    let chat = loaded
+        .chat
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("{model} does not serve chat"))?;
+    let capabilities = chat.capabilities();
+
+    // Tools and effort only go to a model that takes them; asking for them otherwise is
+    // an error rather than silently ignored.
+    let calls_tools = capabilities.tools.functions;
+    anyhow::ensure!(
+        calls_tools || (args.mode == Mode::Chat && args.tools.is_none() && !args.manual_tools),
+        "{model} does not call tools, so --mode tool, --tools and --manual-tools don't apply"
+    );
+    anyhow::ensure!(
+        capabilities.reasoning || args.effort.is_none(),
+        "{model} does not take a reasoning effort, so --effort doesn't apply"
+    );
+    let tools = match (&args.tools, calls_tools) {
+        (Some(p), _) => parse_tools(&serde_json::from_str(&std::fs::read_to_string(p)?)?)?,
+        (None, true) => parse_tools(&demo_tools())?,
+        (None, false) => Vec::new(),
+    };
+
+    let spec = model.spec();
+    let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
     eprintln!(
-        "{} ({}, {} parameters, {}) on {} (ready in {:.1} s). Tools: {}.{}",
+        "{} ({model}, {} parameters, {}) ready in {:.1} s.{}{}",
         spec.display_name,
-        args.model,
-        parameters,
+        loaded
+            .parameters
+            .map_or_else(|| "?".to_string(), |p| p.to_string()),
         spec.architecture,
-        runtime::BACKEND_NAME,
         t0.elapsed().as_secs_f64(),
-        names.join(", "),
-        if args.mode == Mode::Chat {
+        if names.is_empty() {
+            String::new()
+        } else {
+            format!(" Tools: {}.", names.join(", "))
+        },
+        if args.mode == Mode::Chat && args.prompt.is_none() {
             " /reset, /quit."
         } else {
             ""
         }
     );
-
-    let mut engine = Engine {
-        device: &device,
-        chat,
-        session,
-        chunk,
-        one,
-        stop,
-        max_tokens: args.max_tokens,
-    };
     if args.compile_only {
         println!("kernels compiled (--compile-only)");
         return Ok(());
     }
-    let base: Vec<Value> = args
-        .system
-        .iter()
-        .map(|s| json!({"role": "system", "content": s}))
-        .collect();
 
-    match args.mode {
-        Mode::Chat => chat_loop(&mut engine, &tools, &base, args.manual_tools),
-        Mode::Tool => {
-            let mut messages = base;
-            messages.push(
-                json!({"role": "user", "content": args.prompt.as_deref().unwrap_or_default()}),
-            );
-            let reply = terminal_reply(&mut engine, &Value::Array(messages), &tools)?;
-            for call in parse_calls(&reply)? {
-                println!("call: {}({})", call.name, call.args);
+    let session = Session {
+        id: chat.info().id,
+        chat,
+        capabilities,
+        tools,
+        effort: args.effort.map(Into::into),
+        max_tokens: args.max_tokens,
+    };
+    let base: Vec<Message> = args.system.iter().map(Message::system).collect();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        match args.mode {
+            Mode::Chat => chat_loop(&session, &base, &args).await,
+            Mode::Tool => {
+                let mut messages = base;
+                messages.push(Message::user(args.prompt.as_deref().unwrap_or_default()));
+                let reply = session.reply(&messages).await?;
+                for call in &reply.tool_calls {
+                    println!("call: {}({})", call.name, call_args(call));
+                }
+                Ok(())
             }
-            Ok(())
         }
-    }
+    })
 }
 
-/// The interactive conversation of `chat` mode.
-fn chat_loop(
-    engine: &mut Engine<'_>,
-    tools: &Value,
-    base: &[Value],
-    manual_tools: bool,
-) -> anyhow::Result<()> {
+/// The conversation of `chat` mode: interactive, or the one `--prompt`.
+async fn chat_loop(session: &Session, base: &[Message], args: &Args) -> anyhow::Result<()> {
     let mut messages = base.to_vec();
-    while let Some(line) = read_line("you> ")? {
+    let mut one_shot = args.prompt.clone();
+    loop {
+        let line = match one_shot.take() {
+            Some(p) => p,
+            None if args.prompt.is_some() => break,
+            None => match read_line("you> ")? {
+                Some(l) => l,
+                None => break,
+            },
+        };
         let line = line.trim();
         match line {
             "" => continue,
@@ -554,32 +603,34 @@ fn chat_loop(
             }
             _ => {}
         }
-        messages.push(json!({"role": "user", "content": line}));
-        let mut reply = terminal_reply(engine, &Value::Array(messages.clone()), tools)?;
+        messages.push(Message::user(line));
+        let mut reply = session.reply(&messages).await?;
 
         // Function calls: run the tool (or the user plays it), then the model answers.
         let mut rounds = 0;
         loop {
-            let calls = parse_calls(&reply)?;
+            let calls = reply.tool_calls.clone();
             if calls.is_empty() || rounds == 4 {
-                messages.push(json!({"role": "assistant", "content": visible(&reply)}));
+                if calls.is_empty() {
+                    messages.push(Message::Assistant(reply));
+                }
                 break;
             }
             rounds += 1;
-            let tool_calls: Vec<Value> = calls
-                .iter()
-                .map(|c| json!({"type": "function", "function": {"name": c.name, "arguments": c.args}}))
-                .collect();
-            messages.push(json!({"role": "assistant", "tool_calls": tool_calls}));
+            messages.push(Message::Assistant(reply));
             let mut answered = false;
             for c in &calls {
-                println!("  call: {}({})", c.name, c.args);
-                if let Some(result) = (!manual_tools)
-                    .then(|| run_tool(&c.name, &c.args))
+                let call = call_args(c);
+                println!("  call: {}({call})", c.name);
+                if let Some(result) = (!args.manual_tools)
+                    .then(|| run_tool(&c.name, &call))
                     .flatten()
                 {
                     println!("  {} -> {result}", c.name);
-                    messages.push(json!({"role": "tool", "name": c.name, "content": result}));
+                    messages.push(Message::Tool {
+                        tool_call_id: c.id.clone(),
+                        content: result.to_string(),
+                    });
                     answered = true;
                     continue;
                 }
@@ -589,17 +640,16 @@ fn chat_loop(
                 if result.trim().is_empty() {
                     continue;
                 }
-                let content = serde_json::from_str::<Value>(&result)
-                    .ok()
-                    .filter(Value::is_object)
-                    .unwrap_or(Value::String(result));
-                messages.push(json!({"role": "tool", "name": c.name, "content": content}));
+                messages.push(Message::Tool {
+                    tool_call_id: c.id.clone(),
+                    content: result,
+                });
                 answered = true;
             }
             if !answered {
                 break;
             }
-            reply = terminal_reply(engine, &Value::Array(messages.clone()), tools)?;
+            reply = session.reply(&messages).await?;
         }
     }
     Ok(())
