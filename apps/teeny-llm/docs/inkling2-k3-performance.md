@@ -362,11 +362,11 @@ re-read weights the same token already read. Only three things move that floor:
 
 ## The compiler side (teeny-rustc)
 
-Three commits on `teeny-rustc`'s `feat/rvv-tt-gather`, needed to build these kernels.
-**The branch is not yet on GitHub** (no push access to `teenygrad/teeny`); until it is,
-building needs a teenyc with them (`TEENYC_PATH=.../build/host/stage1/bin/teenyc`).
+Three commits, needed to build these kernels, now
+[teenygrad/teeny#62](https://github.com/teenygrad/teeny/pull/62). Until a teenyc release
+includes them, build teenyc from that branch and point `TEENYC_PATH` at its stage1 binary.
 
-- **`tt.gather` lowers to `vrgather.vv`** (`a1d552717` on `main`). It had no
+- **`tt.gather` lowers to `vrgather.vv`** (`a1d552717`). It had no
   `TritonToTritonCPU` pattern and crashed teenyc. A 1-D gather now puts the table and
   indices in the low lanes of a scalable vector and calls `llvm.riscv.vrgather.vv` with
   `vl` set to the result length; without RVV it goes through a stack buffer. Tested under
@@ -399,7 +399,9 @@ tensors, for the byte-lane kernels.
 
 ## Testing
 
-63 kernel tests pass under qemu (VLEN 256). Round 2 added tests for:
+63 kernel tests pass under qemu (VLEN 256), with the generic and the `spacemit-k3`
+capabilities, and the 8 model-graph tests in `test_inkling2_model` that need no checkpoint.
+[Reproducing the results](running-models.md#inkling2-on-the-k3) has the commands. Round 2 added tests for:
 - the lanes linears (bf16 and int8) at 1 to 7 rows;
 - int8 against its dequantised weights;
 - NVFP4 with E4M3 scale bytes, subnormals included;
@@ -429,7 +431,7 @@ without it.
 
 ## Rebased onto the model-loader refactor
 
-The branch is rebased onto `feature/llm-functiongemma`, which flattened
+The branch is rebased onto the model-loader refactor (teenygrad#169, on `release/0.3.3`), which flattened
 `teeny-llm-core` into `apps/teeny-llm` and moved node naming out of `teeny-core`.
 Inkling-2's graph builders keep their dotted names with a small scope stack of their
 own (`models::inkling2::naming`), so every checkpoint tensor binds by the same name.

@@ -138,6 +138,7 @@ reads every weight for every token, so extra cores help decode only a little.
 | Model | Feature and `--model` tag | Module | Backends |
 |---|---|---|---|
 | [FunctionGemma](#functiongemma3) (Gemma 3 270M) | `functiongemma3` (`functiongemma3:270m`) | `models::functiongemma` | CUDA, RISC-V RVV |
+| [Inkling-2-Mini](#inkling2) (looped MoE, 22B) | `inkling2` (`inkling2:mini`) | `models::inkling2` | RISC-V RVV |
 
 ### functiongemma3
 
@@ -285,6 +286,77 @@ step, mostly 256-lane `exp` calls, which an in-order core cannot hide.
 Decode gains about 11%; prompt processing loses a little.
 
 [Reproducing the results](#reproducing-the-results) gives the commands behind every number above.
+
+### inkling2
+
+[`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini): a
+looped mixture-of-experts model. Its 24 decoder layers include twelve that run three times over the
+same weights, so a token costs 48 layer executions. Each layer's feed-forward picks 8 of 128 experts.
+The experts are quantised, NVFP4 in layers 0-19 and MXFP8 in 20-23, and the kernels decode them
+inside the matmul. Only the text path runs. The module docs of `teeny_llm::models::inkling2`
+describe the model and how the engine walks it.
+
+It targets RISC-V only, and differs from FunctionGemma in three ways:
+
+- **Build flags.** `functiongemma3` and `cuda` are default features, so every build and test takes
+  `--no-default-features --features inkling2,riscv` (or `inkling2,qemu`).
+- **Its own chat example.** That's `inkling2`, not `chat`, and it doesn't take cargo-teeny's
+  ahead-of-time flags yet, so `cargo teeny package` can't package it for a board.
+- **A teenyc with `tt.gather`.** Its NVFP4 expert kernels need the lowering from
+  [teenygrad/teeny#62](https://github.com/teenygrad/teeny/pull/62). Until a teenyc release includes
+  it, build teenyc from that branch and point `TEENYC_PATH` at it.
+
+**Weights.** Download the checkpoint, then convert it once. Loading the shipped checkpoint expands
+bf16 and repacks and folds the quantised tensors at every start. The converter does that ahead of
+time, keeping only the tensors the text model reads; two more passes add compact int8 and byte-scale
+tensors, which take a K3's load from about 60 s to 12 s:
+
+```bash
+huggingface-cli download thinkingmachines/Inkling-2-Mini --local-dir ~/models/Inkling-2-Mini
+F="--no-default-features --features inkling2,riscv"
+cargo run --release -p teeny-llm $F --example inkling2_convert -- \
+  --model ~/models/Inkling-2-Mini --out ~/models/Inkling-2-Mini-converted
+cargo run --release -p teeny-llm $F --example inkling2_convert -- \
+  --model ~/models/Inkling-2-Mini-converted --add-int8
+cargo run --release -p teeny-llm $F --example inkling2_convert -- \
+  --model ~/models/Inkling-2-Mini --add-compact ~/models/Inkling-2-Mini-converted
+MODEL=inkling2
+MODEL_DIR=~/models/Inkling-2-Mini-converted
+```
+
+About 22 GB of parameters stay resident, so a board needs 32 GB.
+
+**The chat.** On the board, run the `inkling2` example with `--model $MODEL_DIR`, or set
+`INKLING2_MODEL_DIR`:
+
+- `--prompt "..."` answers one prompt and exits; without it the chat is interactive.
+- `--effort none` asks for the least thinking. The checkpoint's template opens every reply with a
+  thinking block (none, minimal, low, medium, high, xhigh, max).
+- `--max-tokens` caps a reply, which otherwise runs until the model ends it.
+- `--context` sets the room for the whole conversation, 1024 tokens by default (the sliding window).
+- `--prompt-chunk` sets how many prompt tokens go through each step, up to 16.
+
+`Model::Inkling2Mini` also loads through `Model::load` and serves as a `ChatModel`, which is how
+`teeny-bench --model inkling2:mini` runs it.
+
+**Tracing.** `TEENY_RUNTIME_PROFILE=<file>` writes every node's accumulated time as a TSV when the
+model is dropped, and `INKLING2_LOAD_TIMING=1` breaks a load down per graph. [The performance
+log](inkling2-k3-performance.md#tools-added-along-the-way) lists the rest.
+
+#### Speed on a SpacemiT K3
+
+On the 8 X100 cores, greedy, `--effort none`:
+
+| | |
+|---|---|
+| Prompt | 5.7-6.0 tokens/s |
+| Decode | 3.2-3.3 tokens/s |
+| Load (converted checkpoint) | 11-13 s |
+| llama.cpp, same board and model | 0.42 tokens/s decode |
+
+A token streams about 3.6 GB of weights. At the X100 cluster's 17.8 GB/s, that sets a floor near
+5 tokens/s. [Inkling-2-Mini on the SpacemiT K3](inkling2-k3-performance.md) records how it got
+from 0.33 tokens/s: every step, what each one bought, and what was tried and dropped.
 
 ## Reproducing the results
 
@@ -525,6 +597,40 @@ have no `--manual-tools` flag and always ask you for the tool result, so drop th
 **Decode step breakdown.** The [trace script](#where-a-decode-steps-time-goes) with `TRACE=TEENY_GEMMA_TRACE` gives the per-kernel
 figures quoted under [functiongemma3](#functiongemma3) (a step launches about
 390 kernels).
+
+#### inkling2 on the K3
+
+**Setup.** Measured on a SpacemiT K3 (`jupiter2`: 8 X100 cores at VLEN 256, 8 A100 cores at VLEN
+1024, 32 GB), confined to the X100 cores. The [performance
+log](inkling2-k3-performance.md#how-the-numbers-were-taken) gives the method: prompts, token counts,
+and back-to-back runs against the build before each change. Everything below needs a teenyc with
+[teenygrad/teeny#62](https://github.com/teenygrad/teeny/pull/62).
+
+**The kernels and model graphs, under qemu.** No weights needed:
+
+```bash
+F="--no-default-features --features inkling2,qemu"
+cargo test -p teeny-llm $F --test test_inkling2_kernels -- --test-threads=1
+TEENYC_CAPABILITY=spacemit-k3 cargo test -p teeny-llm $F --test test_inkling2_kernels -- --test-threads=1
+cargo test -p teeny-llm $F --test test_inkling2_model -- --test-threads=1
+```
+
+Expect 63 kernel tests to pass with either capability, and 8 model tests (the rest need the
+checkpoint and are ignored).
+
+**Against the reference, with the checkpoint.** The ignored tests in `test_inkling2_model` compare
+layers and a whole token with `transformers`' own modules, from dumps made by
+`scripts/inkling2-ref-layer.py` and `scripts/inkling2-ref-model.py`. Set `INKLING2_MODEL_DIR` and run
+them with `--ignored`.
+
+**Speed.** On the board, with teeny-bench built with
+`--no-default-features --features inkling2,riscv`:
+
+```bash
+teeny-bench --model inkling2:mini --model-dir $MODEL_DIR -p 64 -n 32 -r 2
+```
+
+Expect about 5.5 tokens/s for pp64, and 3.2 tokens/s for tg32 (a p50 of 314 ms a token).
 
 ## License
 
