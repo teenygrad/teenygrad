@@ -1,17 +1,18 @@
 """Ground truth for one Inkling-2 layer, from transformers' own modules driven with the
 real checkpoint weights. Experts are dequantised only for the routed slots."""
-import json, struct, sys, glob
+import json, os, struct, sys, glob
 import numpy as np, torch
 from transformers.models.inkling2_loop import modeling_inkling2_loop as M
 from transformers.models.inkling2_loop.configuration_inkling2_loop import Inkling2LoopTextConfig
 
-DIR = "/home/petr/models/Inkling-2-Mini"
+DIR = os.environ.get("INKLING2_MODEL_DIR") or sys.exit(
+    "set INKLING2_MODEL_DIR to the Inkling-2-Mini checkpoint folder")
 LAYER = int(sys.argv[1]) if len(sys.argv) > 1 else 0
 # One token, or a comma-separated sequence: the whole prompt in one forward pass,
 # which is the ground truth for what the model should predict after it.
 TOKENS = [int(v) for v in (sys.argv[2] if len(sys.argv) > 2 else "5000").split(",")]
 TOKEN = TOKENS[0]
-OUT = sys.argv[3] if len(sys.argv) > 3 else "/tmp/ref_full.bin"
+OUT = sys.argv[3] if len(sys.argv) > 3 else "/tmp/inkling2-ref-full.bin"
 # Which row of each pair is which message. Two independent choices, written as the
 # queries pair then the kv pair: "qm" or "mq", then "kv" or "vk". Indexing a flat
 # "qkvm" by position silently reads the wrong character and swaps key with value.

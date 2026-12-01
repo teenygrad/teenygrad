@@ -1096,7 +1096,7 @@ fn test_layer_zero_runs_on_real_weights() {
     );
     // Against transformers' own decoder layer driven with the same weights, when that
     // reference has been generated (scripts/inkling2-ref-layer.py).
-    let reference = std::path::Path::new("/tmp/claude-ref-layer0.bin");
+    let reference = std::path::Path::new("/tmp/inkling2-ref-layer0.bin");
     if let Ok(bytes) = std::fs::read(reference) {
         let want: Vec<f32> = bytes
             .as_chunks::<4>()
@@ -1539,7 +1539,7 @@ fn test_layer_stages_against_the_reference() {
     let (nkv, hd) = (cfg.num_key_value_heads, cfg.head_dim);
     let kw = cfg.sconv_kernel_size - 1;
     let cache = 8usize;
-    let stem = format!("/tmp/claude-ref-layer{n}");
+    let stem = format!("/tmp/inkling2-ref-layer{n}");
     let load = |suffix: &str| -> Vec<f32> {
         let path = format!("{stem}{suffix}");
         std::fs::read(&path)
@@ -1679,7 +1679,7 @@ fn test_layer_zero_query_and_bias_against_the_reference() {
             .map(|&c| f32::from_le_bytes(c))
             .collect()
     };
-    let normed = load("/tmp/claude-ref-layer0.attn_norm.bin");
+    let normed = load("/tmp/inkling2-ref-layer0.attn_norm.bin");
     assert_eq!(normed.len(), hid);
 
     let report = |label: &str, mine: &[f32], want: &[f32]| {
@@ -1706,7 +1706,7 @@ fn test_layer_zero_query_and_bias_against_the_reference() {
             build_q_proj::<f32>(&cfg, &g.first)
         };
         let got = g.run_many_from_checkpoint(&[&q], &[&normed], &mut ck, 0);
-        report("q", &got[0], &load("/tmp/claude-ref-layer0.q.bin"));
+        report("q", &got[0], &load("/tmp/inkling2-ref-layer0.q.bin"));
     }
     {
         let g = GraphRun::new(&[1, hid]);
@@ -1717,18 +1717,18 @@ fn test_layer_zero_query_and_bias_against_the_reference() {
             build_rel_bias::<f32>(&cfg, &g.first, past, None)
         };
         let got = g.run_many_from_checkpoint(&[&b], &[&normed], &mut ck, 0);
-        report("bias", &got[0], &load("/tmp/claude-ref-layer0.bias.bin"));
+        report("bias", &got[0], &load("/tmp/inkling2-ref-layer0.bias.bin"));
     }
 }
 
 /// One token through the whole model, against the reference's own forward pass.
 ///
-/// `scripts/inkling2-ref-full.py` writes `/tmp/claude-ref-full.bin`: the logits
+/// `scripts/inkling2-ref-full.py` writes `/tmp/inkling2-ref-full.bin`: the logits
 /// transformers produces for the same token, running the pre-core layers, the core
 /// three times with cross-pass messages, the post-core layers and the head. This is
 /// the only test that exercises the loop, which the per-layer tests cannot reach.
 #[test]
-#[ignore = "needs the checkpoint and /tmp/claude-ref-full.bin; set INKLING2_MODEL_DIR"]
+#[ignore = "needs the checkpoint and /tmp/inkling2-ref-full.bin; set INKLING2_MODEL_DIR"]
 fn test_one_token_logits_against_the_reference() {
     use teeny_llm::models::inkling2::engine::Engine;
     use teeny_llm::models::inkling2::weights::Checkpoint;
@@ -1746,7 +1746,7 @@ fn test_one_token_logits_against_the_reference() {
         .unwrap_or(5000);
 
     let ref_path =
-        std::env::var("INKLING2_REF_BIN").unwrap_or_else(|_| "/tmp/claude-ref-full.bin".into());
+        std::env::var("INKLING2_REF_BIN").unwrap_or_else(|_| "/tmp/inkling2-ref-full.bin".into());
     let want: Vec<f32> = std::fs::read(&ref_path)
         .unwrap_or_else(|e| panic!("{ref_path}: {e} (run scripts/inkling2-ref-full.py)"))
         .as_chunks::<4>()
@@ -1775,7 +1775,7 @@ fn test_one_token_logits_against_the_reference() {
     // the whole-model comparison tells you that something is wrong, this tells you
     // where. Each row is one execution's output, in plan order.
     if tokens.len() == 1
-        && let Ok(bytes) = std::fs::read("/tmp/claude-ref-full.trace.bin")
+        && let Ok(bytes) = std::fs::read(ref_path.replace(".bin", ".trace.bin"))
     {
         let want_trace: Vec<f32> = bytes
             .as_chunks::<4>()
@@ -1783,8 +1783,10 @@ fn test_one_token_logits_against_the_reference() {
             .iter()
             .map(|&c| f32::from_le_bytes(c))
             .collect();
-        let mine_trace: Vec<f32> = std::fs::read("/tmp/claude-mine.trace.bin")
-            .expect("INKLING2_TRACE should have written /tmp/claude-mine.trace.bin")
+        let mine_path = std::env::var("INKLING2_TRACE")
+            .expect("the reference traced its layers; set INKLING2_TRACE=<file> to trace ours");
+        let mine_trace: Vec<f32> = std::fs::read(&mine_path)
+            .unwrap_or_else(|e| panic!("{mine_path}: {e} (INKLING2_TRACE should have written it)"))
             .as_chunks::<4>()
             .0
             .iter()

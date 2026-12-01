@@ -9,7 +9,10 @@ from transformers.models.inkling2_loop.configuration_inkling2_loop import Inklin
 OUT = sys.argv[1]
 torch.manual_seed(20261123)
 
-cfg_json = json.load(open("/home/petr/models/Inkling-2-Mini/config.json"))["text_config"]
+# Only the config is read, for its scalars; the fixture's weights are random.
+DIR = os.environ.get("INKLING2_MODEL_DIR") or sys.exit(
+    "set INKLING2_MODEL_DIR to the Inkling-2-Mini checkpoint folder (only config.json is read)")
+cfg_json = json.load(open(os.path.join(DIR, "config.json")))["text_config"]
 # Small stand-in config: the kernels are shape-generic, and a 2304-wide fixture would
 # be megabytes. Keep the real scalars (thresholds, caps, eps) and shrink the shapes.
 cfg = Inkling2LoopTextConfig(**{**cfg_json,

@@ -362,8 +362,9 @@ OpenAI-compatible API and teeny-bench benchmarks it. Build any of them with
 - `INKLING2_LOAD_TIMING=1`: per-graph compile, read and copy time at load.
 - `INKLING2_TRACE=<file>`: every layer execution's output, plus the step's token ids
   and block states, for replaying the drafter.
-- `INKLING2_DUMP_DAG=<file>` and `scripts/inkling2-overlap-sim.py`: the layer DAGs,
-  and a two-cluster schedule simulation over them.
+- `INKLING2_DUMP_DAG=<file>`: the layer DAGs, one op node per line. The two-cluster
+  schedule simulation that read them was `scripts/inkling2-overlap-sim.py`, since deleted
+  (`git show f39c3e78b:apps/teeny-llm/scripts/inkling2-overlap-sim.py`).
 - `test_rolling_back_junk_tokens_matches_plain_decoding` (ignored; needs the checkpoint): generation
   through step, rollback and per-row logits matches plain decoding.
 - On the board, `perf record` attributes samples to the kernel `.so` files in the kernel
@@ -721,8 +722,9 @@ checkpoint and are ignored). [Tests](#tests) lists what they cover.
 
 **Against the reference, with the checkpoint.** The ignored tests in `test_inkling2_model` compare
 layers and a whole token with `transformers`' own modules, from dumps made by
-`scripts/inkling2-ref-layer.py` and `scripts/inkling2-ref-model.py`. Set `INKLING2_MODEL_DIR` and run
-them with `--ignored`.
+`scripts/inkling2-ref-layer.py` and `scripts/inkling2-ref-model.py`. Both scripts and the tests read
+the checkpoint from `INKLING2_MODEL_DIR`. The scripts write `/tmp/inkling2-ref-layer<N>.bin` and
+`/tmp/inkling2-ref-full.bin`, where the tests look; run the tests with `--ignored`.
 
 **Speed, with teeny-bench.** Inkling-2 is `Model::Inkling2Mini` (`inkling2:mini`). `models::inkling2::serve` serves it
 as a `ChatModel` from a worker thread that owns the engine, as FunctionGemma's does. A
@@ -953,7 +955,7 @@ linearly to about 22 GB/s at 8 threads.
   re-quantising the experts to the engine's int4 with block scales could change that,
   and that changes the model's numbers.
 - **Overlapping the two clusters has a 9% ceiling.** `INKLING2_DUMP_DAG` and
-  `scripts/inkling2-overlap-sim.py` list-schedule the real layer DAGs with measured
+  `scripts/inkling2-overlap-sim.py` (deleted since; it is in f39c3e78b) list-schedule the real layer DAGs with measured
   per-node times. Of 312 ms of layer kernels a token, the X100 side alone is 240 ms,
   so overlap could save at most 30 ms. Shared memory bandwidth would take part of that.
 
@@ -985,7 +987,7 @@ target features with a low-rank Markov head.
   step back, and `step_many_logits` returns logits for every row.
   `test_rolling_back_junk_tokens_matches_plain_decoding` checks that generating through a
   rollback gives the same text as plain decoding.
-- **The drafter works in a reference.** `scripts/inkling2-dspark-ref.py` is a PyTorch
+- **The drafter works in a reference.** `scripts/inkling2-dspark-ref.py` (deleted since; it is in f39c3e78b) was a PyTorch
   drafter replayed against the engine's own traces (`INKLING2_TRACE`). It accepts 1.6 of
   7 drafted tokens per step, using the target's visit *inputs* as features.
 - **On the earlier build it broke even at best.** Each extra token in a verify step

@@ -1,14 +1,15 @@
 """Ground truth for one Inkling-2 layer, from transformers' own modules driven with the
 real checkpoint weights. Experts are dequantised only for the routed slots."""
-import json, struct, sys, glob
+import json, os, struct, sys, glob
 import numpy as np, torch
 from transformers.models.inkling2_loop import modeling_inkling2_loop as M
 from transformers.models.inkling2_loop.configuration_inkling2_loop import Inkling2LoopTextConfig
 
-DIR = "/home/petr/models/Inkling-2-Mini"
+DIR = os.environ.get("INKLING2_MODEL_DIR") or sys.exit(
+    "set INKLING2_MODEL_DIR to the Inkling-2-Mini checkpoint folder")
 LAYER = int(sys.argv[1]) if len(sys.argv) > 1 else 0
 TOKEN = int(sys.argv[2]) if len(sys.argv) > 2 else 5000
-OUT = sys.argv[3] if len(sys.argv) > 3 else "/tmp/ref_layer0.bin"
+OUT = sys.argv[3] if len(sys.argv) > 3 else f"/tmp/inkling2-ref-layer{LAYER}.bin"
 
 # ---- checkpoint access ----------------------------------------------------
 HDR = {}
@@ -98,9 +99,9 @@ class LazyExperts(torch.nn.Module):
                 x = hidden_states[pos:pos + 1].float()
                 gu = torch.nn.functional.linear(x, w13)
                 # w13_weight interleaves gate and up down its rows; transformers converts
-            # it with Interleave(dim=1) rather than renaming it, so chunking into
-            # halves pairs every gate with the wrong up.
-            g, u = gu[..., 0::2], gu[..., 1::2]
+                # it with Interleave(dim=1) rather than renaming it, so chunking into
+                # halves pairs every gate with the wrong up.
+                g, u = gu[..., 0::2], gu[..., 1::2]
                 h = self.act_fn(g, u)
                 y = torch.nn.functional.linear(h, w2)
                 out[pos:pos + 1] += y * float(top_k_weights[pos, slot])
