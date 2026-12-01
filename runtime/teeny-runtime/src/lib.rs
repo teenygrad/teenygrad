@@ -514,6 +514,29 @@ pub fn copy_rows(
     }
 }
 
+/// Writes `values` to device memory at `dst`, after the queued work before it, and
+/// before anything queued later reads it.
+///
+/// # Safety
+/// `dst` must be a live allocation of at least `values.len()` f32s.
+pub unsafe fn write_words(dst: *mut f32, values: &[f32]) -> anyhow::Result<()> {
+    #[cfg(feature = "cuda")]
+    {
+        // Safety: the caller's contract; the copy is synchronous on the default stream.
+        unsafe { teeny_cuda::device::mem::copy_h_to_d(dst as _, values.as_ptr(), values.len())? };
+        Ok(())
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        #[cfg(all(feature = "xpu", not(feature = "riscv"), not(feature = "x86")))]
+        teeny_xpu::sync()?;
+        anyhow::ensure!(HOST_MEMORY, "write_words needs a backend whose memory the host can address");
+        // Safety: the caller's contract, and nothing reads it now.
+        unsafe { std::ptr::copy_nonoverlapping(values.as_ptr(), dst, values.len()) };
+        Ok(())
+    }
+}
+
 /// Reads `words` f32s of device memory at `src`, after the queued work that writes it.
 pub fn read_words(src: *const f32, words: usize) -> anyhow::Result<Vec<f32>> {
     #[cfg(feature = "cuda")]

@@ -406,6 +406,9 @@ pub struct Engine<'d> {
     /// The embedding table, `[vocab, hidden]`, when [`host_embed`]: the embedding
     /// graph is then only its norm, fed the gathered rows.
     embed_table: Option<Vec<f32>>,
+    /// Image embeddings by key token ([`IMAGE_KEY`]): each takes the place of its
+    /// token's embedding, after `embed_norm`, as the reference's do.
+    image_rows: HashMap<u32, Vec<f32>>,
     /// Each device's captured decode step ([`step_graphs`]), made on first use.
     graphs: Vec<Option<runtime::StepGraph>>,
     /// One-token steps run so far: the first runs as it is queued, which sizes the
@@ -667,6 +670,20 @@ pub fn whole_outputs() -> bool {
 /// The most tokens a step may have and still be captured as a graph: a speculative
 /// step's anchor and drafts.
 const GRAPH_MAX_TOKENS: usize = 8;
+
+/// Key tokens of image embeddings start here, above every vocabulary id: a prompt's
+/// image placeholders are replaced by keys derived from the image and the position
+/// within it, so a cached or saved prompt with one image never matches another's.
+pub const IMAGE_KEY: u32 = 1 << 31;
+
+/// The placeholder an image key embeds as (`<|unused_200054|>`, the processor's
+/// `image_token`) before its image's row replaces it.
+pub const IMAGE_TOKEN: u32 = 200_054;
+
+/// Whether `id` is an image key ([`IMAGE_KEY`]).
+pub fn is_image_key(id: u32) -> bool {
+    id >= IMAGE_KEY
+}
 
 /// Whether one-token steps are captured as CUDA graphs ([`runtime::StepGraph`]): where
 /// the backend has them, unless `INKLING2_CUDA_GRAPHS=0`. A decoded token is about two
@@ -1457,6 +1474,7 @@ impl<'d> Engine<'d> {
             graphs: (0..place.devices()).map(|_| None).collect(),
             place,
             embed_table,
+            image_rows: HashMap::new(),
             decode_steps: 0,
             graphs_failed: false,
             second,
@@ -1466,6 +1484,9 @@ impl<'d> Engine<'d> {
     /// What the embedding graph is fed for `tokens`: their rows of the table when it
     /// is on the host, else the ids themselves.
     fn embed_feed(&self, tokens: &[u32]) -> Vec<f32> {
+        // An image's key tokens embed as the placeholder, whose row its image replaces.
+        let tokens: Vec<u32> = tokens.iter().map(|&id| if is_image_key(id) { IMAGE_TOKEN } else { id }).collect();
+        let tokens = &tokens[..];
         match &self.embed_table {
             Some(table) => {
                 let hid = self.cfg.hidden_size;
@@ -1477,6 +1498,41 @@ impl<'d> Engine<'d> {
             }
             None => tokens.iter().map(|&id| id as f32).collect(),
         }
+    }
+
+    /// Gives each of `keys` ([`IMAGE_KEY`] tokens) its row of `rows`, `[keys, hidden]`:
+    /// the image embedding a step uses in place of that token's.
+    pub fn add_image_rows(&mut self, keys: &[u32], rows: &[f32]) -> anyhow::Result<()> {
+        let hid = self.cfg.hidden_size;
+        anyhow::ensure!(rows.len() == keys.len() * hid, "{} image rows for {} keys", rows.len() / hid, keys.len());
+        for (key, row) in keys.iter().zip(rows.chunks(hid)) {
+            anyhow::ensure!(is_image_key(*key), "{key} is not an image key");
+            self.image_rows.insert(*key, row.to_vec());
+        }
+        Ok(())
+    }
+
+    /// Whether every one of `keys` has its image row.
+    pub fn has_image_rows(&self, keys: &[u32]) -> bool {
+        keys.iter().all(|k| self.image_rows.contains_key(k))
+    }
+
+    /// Drops the image rows `keep` says no prompt still needs.
+    pub fn retain_image_rows(&mut self, keep: impl Fn(u32) -> bool) {
+        self.image_rows.retain(|k, _| keep(*k));
+    }
+
+    /// The image rows of the key tokens among `tokens`, in step order: `(row, values)`.
+    fn image_overrides(&self, tokens: &[u32]) -> anyhow::Result<Vec<(usize, &[f32])>> {
+        tokens
+            .iter()
+            .enumerate()
+            .filter(|(_, id)| is_image_key(**id))
+            .map(|(r, id)| {
+                let row = self.image_rows.get(id).ok_or_else(|| anyhow::anyhow!("no image row for key {id:#x}"))?;
+                Ok((r, row.as_slice()))
+            })
+            .collect()
     }
 
     /// The second device, when the model is split over two: where the vision tower
@@ -1680,6 +1736,10 @@ impl<'d> Engine<'d> {
         let feed = self.embed_feed(tokens);
         let (x0, n0) = self.embed.run_device(devices[first], &[Feed::Copy(&feed)])?.remove(0);
         anyhow::ensure!(n0 == th, "embed gave {n0} values, not {th}");
+        for (r, row) in self.image_overrides(tokens)? {
+            // Safety: row `r` of the embedding's `[t, hidden]` output.
+            unsafe { runtime::write_words(x0.cast_mut().add(r * hid), row)? };
+        }
         // The device being captured, if the step is graphed: from here to the logits.
         let mut capturing: Option<usize> = None;
         if graphed {
@@ -1965,6 +2025,9 @@ impl<'d> Engine<'d> {
 
         let feed = self.embed_feed(tokens);
         let mut x = self.embed.run(device, &[&feed])?.remove(0);
+        for (r, row) in self.image_overrides(tokens)? {
+            x[r * hid..(r + 1) * hid].copy_from_slice(row);
+        }
 
         // The messages of the pass being run, 12 loop layers by 4 each, and the states
         // the core was entered with.
@@ -2193,6 +2256,9 @@ impl<'d> Engine<'d> {
 
     /// One token's embedding after `embed_norm`: the draft model's anchor input.
     pub fn embed_row(&mut self, device: &runtime::Device<'d>, token: u32) -> anyhow::Result<Vec<f32>> {
+        if let Some(row) = self.image_rows.get(&token) {
+            return Ok(row.clone());
+        }
         self.embed.set_rows(1)?;
         let feed = self.embed_feed(&[token]);
         let on = match (self.place.layer[0], &self.second) {

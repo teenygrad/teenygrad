@@ -34,7 +34,8 @@ use teeny_test::model::runtime;
 
 use super::Inkling2Config;
 use super::chat::Chat;
-use super::engine::{Engine, MAX_TOKENS};
+use super::engine::{Engine, IMAGE_KEY, IMAGE_TOKEN, MAX_TOKENS, is_image_key};
+use super::vision::{Patches, VisionConfig, VisionTower, preprocess_within};
 use super::mtp::Drafter;
 use super::weights::Checkpoint;
 use crate::chat::{
@@ -67,7 +68,8 @@ pub(crate) fn load(model: Model, options: &LoadOptions) -> Result<LoadedModel> {
         Arc::new(HfTokenizer::from_file(&dir.join("tokenizer.json"))?);
 
     let (jobs, inbox) = mpsc::channel::<Job>();
-    let (ready_tx, ready) = mpsc::sync_channel::<Result<()>>(1);
+    // Whether the worker loaded a vision tower, once it is ready.
+    let (ready_tx, ready) = mpsc::sync_channel::<Result<bool>>(1);
     let progress = options.clone();
     std::thread::Builder::new()
         .name(format!("{model}"))
@@ -90,14 +92,14 @@ pub(crate) fn load(model: Model, options: &LoadOptions) -> Result<LoadedModel> {
                     return;
                 }
             };
-            let _ = ready_tx.send(Ok(()));
+            let _ = ready_tx.send(Ok(worker.vision.is_some()));
             // Runs until every handle is dropped, which closes the channel.
             for job in inbox {
                 worker.run(&device, job);
             }
         })
         .map_err(|e| Error::Inference(format!("starting the {model} worker thread: {e}")))?;
-    ready.recv().map_err(|_| {
+    let vision = ready.recv().map_err(|_| {
         Error::Inference(format!(
             "the {model} worker stopped while loading (it panicked)"
         ))
@@ -112,7 +114,7 @@ pub(crate) fn load(model: Model, options: &LoadOptions) -> Result<LoadedModel> {
                 .map_or(0, |d| d.as_secs()),
             owned_by: "thinkingmachines".to_owned(),
         },
-        capabilities: capabilities(context),
+        capabilities: capabilities(context, vision),
         jobs,
     });
     Ok(LoadedModel::from_chat(chat)
@@ -123,8 +125,8 @@ pub(crate) fn load(model: Model, options: &LoadOptions) -> Result<LoadedModel> {
 
 /// What this Inkling-2 build does: text in and out, greedy decoding, one choice, and
 /// the chat template's reasoning effort.
-pub fn capabilities(context_length: u32) -> Capabilities {
-    Capabilities {
+pub fn capabilities(context_length: u32, vision: bool) -> Capabilities {
+    let mut caps = Capabilities {
         context_length,
         max_choices: 1,
         reasoning: true,
@@ -138,7 +140,9 @@ pub fn capabilities(context_length: u32) -> Capabilities {
             strict: false,
         },
         ..Capabilities::default()
-    }
+    };
+    caps.input.image = vision;
+    caps
 }
 
 /// Inkling-2, loaded and served by its worker thread.
@@ -153,6 +157,8 @@ struct Job {
     /// When the request was accepted, so its timings include waiting for the worker.
     accepted: Instant,
     messages: Value,
+    /// The images the messages' placeholders stand for, in order.
+    images: Vec<Vec<u8>>,
     tools: Value,
     effort: Option<&'static str>,
     max_tokens: Option<u32>,
@@ -171,7 +177,7 @@ impl ChatModel for Inkling2Chat {
 
     fn chat(&self, request: ChatRequest) -> BoxFuture<'_, Result<ChatStream>> {
         Box::pin(async move {
-            let messages = template_messages(&request)?;
+            let (messages, images) = template_messages(&request)?;
             let tools = template_tools(&request);
             let (started, on_start) = oneshot::channel();
             let (events, stream) = async_mpsc::unbounded();
@@ -179,6 +185,7 @@ impl ChatModel for Inkling2Chat {
                 .send(Job {
                     accepted: Instant::now(),
                     messages,
+                    images,
                     tools,
                     effort: request.reasoning_effort.map(effort_name),
                     max_tokens: request.max_completion_tokens,
@@ -216,9 +223,11 @@ fn effort_name(effort: ReasoningEffort) -> &'static str {
 /// The chat template's `messages` for `request`, as OpenAI-style JSON, with the
 /// assistant's tool calls (arguments as parsed objects, as the template requires) and
 /// the tool results that answer them.
-fn template_messages(request: &ChatRequest) -> Result<Value> {
+fn template_messages(request: &ChatRequest) -> Result<(Value, Vec<Vec<u8>>)> {
     let mut call_names: std::collections::HashMap<&str, &str> = Default::default();
     let mut messages = Vec::with_capacity(request.messages.len());
+    // Each image's bytes, in the order the template writes their placeholders.
+    let mut images: Vec<Vec<u8>> = Vec::new();
     for (i, m) in request.messages.iter().enumerate() {
         let text = |parts: &[ContentPart]| -> Result<String> {
             parts
@@ -236,6 +245,29 @@ fn template_messages(request: &ChatRequest) -> Result<Value> {
         messages.push(match m {
             Message::Developer { content, .. } | Message::System { content, .. } => {
                 json!({"role": "system", "content": content})
+            }
+            Message::User { content, .. } if content.iter().any(|p| matches!(p, ContentPart::Image { .. })) => {
+                // Text and images as the template's parts, each image one placeholder.
+                let mut parts = Vec::with_capacity(content.len());
+                for (j, p) in content.iter().enumerate() {
+                    match p {
+                        ContentPart::Text(t) => parts.push(json!({"type": "text", "text": t})),
+                        ContentPart::Image { url, .. } => {
+                            images.push(image_bytes(url).map_err(|detail| Error::InvalidRequest(format!(
+                                "messages[{i}].content[{j}]: {detail}"
+                            )))?);
+                            parts.push(json!({"type": "image_url"}));
+                        }
+                        _ => {
+                            return Err(Error::UnsupportedParameter {
+                                model: request.model.clone(),
+                                parameter: format!("messages[{i}].content[{j}]"),
+                                detail: "only text and image content is supported".into(),
+                            });
+                        }
+                    }
+                }
+                json!({"role": "user", "content": parts})
             }
             Message::User { content, .. } => json!({"role": "user", "content": text(content)?}),
             Message::Assistant(a) => {
@@ -268,7 +300,51 @@ fn template_messages(request: &ChatRequest) -> Result<Value> {
             }
         });
     }
-    Ok(Value::Array(messages))
+    Ok((Value::Array(messages), images))
+}
+
+/// `Ok` when `ok`, else an invalid request saying `detail`.
+fn anyhow_ok(ok: bool, detail: impl FnOnce() -> String) -> Result<()> {
+    if ok { Ok(()) } else { Err(Error::InvalidRequest(detail())) }
+}
+
+/// The bytes of an image given as a `data:` URL (`data:image/png;base64,...`), the
+/// form chat clients send attachments in.
+fn image_bytes(url: &str) -> std::result::Result<Vec<u8>, String> {
+    let rest = url
+        .strip_prefix("data:")
+        .ok_or_else(|| "only `data:` image URLs are supported, not links to fetch".to_string())?;
+    let (meta, data) = rest.split_once(',').ok_or("a `data:` URL without a `,`")?;
+    if !meta.ends_with(";base64") {
+        return Err("the image `data:` URL is not base64".into());
+    }
+    base64_decode(data).ok_or_else(|| "the image's base64 is malformed".into())
+}
+
+/// Standard or URL-safe base64, padding and whitespace optional.
+fn base64_decode(text: &str) -> Option<Vec<u8>> {
+    let value = |c: u8| -> Option<u32> {
+        Some(match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return None,
+        } as u32)
+    };
+    let mut out = Vec::with_capacity(text.len() * 3 / 4);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for c in text.bytes().filter(|c| !c.is_ascii_whitespace() && *c != b'=') {
+        acc = (acc << 6) | value(c)?;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
 }
 
 /// The function tools the model is shown, in the template's OpenAI shape: none under
@@ -308,6 +384,43 @@ struct Worker<'d> {
     /// What a saved prefix must have been made with: the model, the context and the
     /// draft model.
     fingerprint: String,
+    /// The vision tower, when `INKLING2_VISION` names a checkpoint holding it (the
+    /// original Inkling-2-Mini, or the vision tensors `inkling2-fetch-vision.py`
+    /// fetches); see [`vision_on_second`] for where.
+    vision: Option<VisionTower<'d>>,
+}
+
+/// Whether the vision tower goes on the second device (`INKLING2_VISION_DEVICE=1`)
+/// rather than the first. The first by default: the tower copies each encoder
+/// layer's weights in as it runs, and a second consumer GPU may sit on a narrow link
+/// (a 5060 here on PCIe 3.0 x2, 0.36 s an image to copy, against 15 ms on the 5070
+/// Ti's x16).
+fn vision_on_second() -> bool {
+    std::env::var("INKLING2_VISION_DEVICE").is_ok_and(|v| v == "1")
+}
+
+/// The most image tokens one image may take (`INKLING2_VISION_MAX_TOKENS`, 2048):
+/// a larger image is scaled down to fit. 2048 holds a 2560x1280 screenshot whole.
+fn vision_max_tokens() -> usize {
+    std::env::var("INKLING2_VISION_MAX_TOKENS").ok().and_then(|v| v.parse().ok()).unwrap_or(2048)
+}
+
+/// The key tokens for an image's `n` tokens ([`IMAGE_KEY`]): from a hash of its bytes
+/// and the position within it, so the same image always keys the same and different
+/// ones (all `<|unused_200054|>` in the template) never match in the prompt cache.
+fn image_keys(bytes: &[u8], n: usize) -> Vec<u32> {
+    // FNV-1a over the bytes, then a mix per position.
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    (0..n as u64)
+        .map(|j| {
+            let mut x = h ^ j.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            x = (x ^ (x >> 31)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            IMAGE_KEY | ((x >> 33) as u32 & (IMAGE_KEY - 1))
+        })
+        .collect()
 }
 
 /// Where marked prompts are kept across requests and restarts: one file each in
@@ -407,6 +520,17 @@ impl<'d> Worker<'d> {
             std::env::var("INKLING2_MTP_VOCAB").unwrap_or_default(),
             std::env::var("INKLING2_MTP_VOCAB_SIZE").unwrap_or_default(),
         );
+        let vision = match std::env::var_os("INKLING2_VISION").filter(|v| !v.is_empty()) {
+            Some(vdir) => {
+                options.report("loading the vision tower");
+                let on = engine.second_device().filter(|_| vision_on_second()).unwrap_or(device);
+                let tower = VisionTower::load(on, std::path::Path::new(&vdir), VisionConfig::default(), vision_max_tokens())
+                    .map_err(|e| weights("loading the vision tower", e))?;
+                runtime::make_current(device).map_err(|e| weights("loading the vision tower", e))?;
+                Some(tower)
+            }
+            None => None,
+        };
         let mut worker = Self {
             chat,
             engine,
@@ -414,6 +538,7 @@ impl<'d> Worker<'d> {
             drafter,
             saved: Vec::new(),
             fingerprint,
+            vision,
         };
         worker.index_prefixes();
         if let Some((_, path)) = worker.saved.first().cloned() {
@@ -574,6 +699,7 @@ impl<'d> Worker<'d> {
         let Job {
             accepted,
             messages,
+            images,
             tools,
             effort,
             max_tokens,
@@ -581,6 +707,14 @@ impl<'d> Worker<'d> {
             events,
         } = job;
         let prompt = match self.prompt(&messages, effort, &tools) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = started.send(Err(e));
+                return;
+            }
+        };
+        // Each image's placeholder, one token, becomes its image's tokens, keyed.
+        let (prompt, pending) = match self.expand_images(prompt, &images) {
             Ok(p) => p,
             Err(e) => {
                 let _ = started.send(Err(e));
@@ -628,6 +762,12 @@ impl<'d> Worker<'d> {
         let cached = self.engine.len();
         if let Some((d, _)) = self.drafter.as_mut() {
             d.truncate(cached);
+        }
+        // Encode the images whose tokens are still to be read; keep only the rows this
+        // prompt needs.
+        if let Err(e) = self.encode_images(device, &prompt, pending, cached) {
+            let _ = started.send(Err(e));
+            return;
         }
         // INKLING2_PROMPT_LOG: how much of each prompt was already read, and where it
         // parted from the marked one, to see why a client's prompt is not reused.
@@ -927,6 +1067,86 @@ impl<'d> Worker<'d> {
         }
     }
 
+    /// Replaces each `<|unused_200054|>` the template wrote for an image with that
+    /// image's key tokens, one an image token ([`image_keys`]). Returns the prompt and,
+    /// per image, where its tokens start, its keys and its patches, for
+    /// [`Self::encode_images`].
+    #[allow(clippy::type_complexity)]
+    fn expand_images(
+        &self,
+        prompt: Vec<u32>,
+        images: &[Vec<u8>],
+    ) -> Result<(Vec<u32>, Vec<(usize, Vec<u32>, Patches)>)> {
+        if images.is_empty() {
+            return Ok((prompt, Vec::new()));
+        }
+        anyhow_ok(self.vision.is_some(), || "this model was loaded without its vision tower (INKLING2_VISION)".into())?;
+        let places: Vec<usize> = prompt.iter().enumerate().filter(|(_, t)| **t == IMAGE_TOKEN).map(|(i, _)| i).collect();
+        anyhow_ok(places.len() == images.len(), || {
+            format!("the prompt has {} image placeholders for {} images", places.len(), images.len())
+        })?;
+        let cfg = VisionConfig::default();
+        let mut out = Vec::with_capacity(prompt.len());
+        let mut pending = Vec::with_capacity(images.len());
+        let mut from = 0;
+        for (&at, bytes) in places.iter().zip(images) {
+            let patches = preprocess_within(bytes, &cfg, vision_max_tokens())
+                .map_err(|e| Error::InvalidRequest(format!("reading an image: {e:#}")))?;
+            let keys = image_keys(bytes, patches.tokens());
+            out.extend_from_slice(&prompt[from..at]);
+            pending.push((out.len(), keys.clone(), patches));
+            out.extend_from_slice(&keys);
+            from = at + 1;
+        }
+        out.extend_from_slice(&prompt[from..]);
+        if out.len() >= self.capacity {
+            return Err(Error::InvalidRequest(format!(
+                "the conversation is {} tokens with its images, which leaves no room for a reply in the \
+                 model's {}-token context",
+                out.len(),
+                self.capacity
+            )));
+        }
+        Ok((out, pending))
+    }
+
+    /// Runs the vision tower on each image with tokens at or past `cached` (those
+    /// before it are already in the cache) and gives the engine their rows; then drops
+    /// the rows of images no longer in the prompt.
+    fn encode_images(
+        &mut self,
+        device: &runtime::Device<'d>,
+        prompt: &[u32],
+        pending: Vec<(usize, Vec<u32>, Patches)>,
+        cached: usize,
+    ) -> Result<()> {
+        for (start, keys, patches) in pending {
+            if start + keys.len() <= cached || self.engine.has_image_rows(&keys) {
+                continue;
+            }
+            let tower = self.vision.as_ref().expect("checked when the images were expanded");
+            let on = self.engine.second_device().filter(|_| vision_on_second()).unwrap_or(device);
+            let t = std::time::Instant::now();
+            let rows = tower
+                .encode(on, &patches, None)
+                .map_err(|e| Error::Inference(format!("encoding an image: {e:#}")))?;
+            runtime::make_current(device).map_err(|e| Error::Inference(format!("{e:#}")))?;
+            self.engine
+                .add_image_rows(&keys, &rows)
+                .map_err(|e| Error::Inference(format!("{e:#}")))?;
+            eprintln!(
+                "encoded a {}x{} image ({} tokens) in {:.2} s",
+                patches.cols,
+                patches.rows,
+                keys.len(),
+                t.elapsed().as_secs_f64()
+            );
+        }
+        let keep: std::collections::HashSet<u32> = prompt.iter().copied().filter(|&t| is_image_key(t)).collect();
+        self.engine.retain_image_rows(|k| keep.contains(&k));
+        Ok(())
+    }
+
     /// The prompt's token ids, refused if it leaves no room in the context for a reply.
     fn prompt(&self, messages: &Value, effort: Option<&str>, tools: &Value) -> Result<Vec<u32>> {
         let prompt = self
@@ -997,4 +1217,37 @@ fn think_budget(effort: Option<&str>) -> Option<usize> {
 
 fn count(n: usize) -> u32 {
     u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_decodes_standard_and_url_safe_with_or_without_padding() {
+        assert_eq!(base64_decode("aGVsbG8=").as_deref(), Some(&b"hello"[..]));
+        assert_eq!(base64_decode("aGVsbG8").as_deref(), Some(&b"hello"[..]));
+        assert_eq!(base64_decode("+/8=").as_deref(), Some(&[0xfb, 0xff][..]));
+        assert_eq!(base64_decode("-_8").as_deref(), Some(&[0xfb, 0xff][..]));
+        assert_eq!(base64_decode("aGVs\nbG8="), Some(b"hello".to_vec()));
+        assert_eq!(base64_decode("aGV*bG8="), None);
+    }
+
+    #[test]
+    fn only_base64_data_urls_are_read() {
+        assert_eq!(image_bytes("data:image/png;base64,aGVsbG8=").unwrap(), b"hello");
+        assert!(image_bytes("https://example.com/cat.png").is_err());
+        assert!(image_bytes("data:image/png,hello").is_err());
+    }
+
+    #[test]
+    fn image_keys_are_stable_distinct_and_never_vocabulary_ids() {
+        let a = image_keys(b"one image", 64);
+        assert_eq!(a, image_keys(b"one image", 64), "the same image keys the same");
+        let b = image_keys(b"another image", 64);
+        assert!(a.iter().zip(&b).all(|(x, y)| x != y), "different images never share a key at a position");
+        let distinct: std::collections::HashSet<_> = a.iter().collect();
+        assert_eq!(distinct.len(), a.len(), "an image's positions differ");
+        assert!(a.iter().chain(&b).all(|&k| is_image_key(k)));
+    }
 }

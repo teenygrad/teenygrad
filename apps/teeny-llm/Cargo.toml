@@ -32,6 +32,7 @@ functiongemma3 = [
 hf-tokenizer = ["dep:tokenizers"]
 # Inkling-2 (thinkingmachines/Inkling-2-Mini). Needs a backend, as functiongemma does.
 inkling2 = [
+  "dep:image",
   "kernels",
   "dep:anyhow",
   "dep:half",
@@ -48,7 +49,7 @@ inkling2 = [
 # feature; on its own it builds the kernels without any model.
 kernels = ["dep:teeny-core", "dep:teeny-kvcache", "dep:teeny-macros", "dep:teeny-triton"]
 # The backend models compile and run on. Pick one, with a model feature.
-cuda = ["teeny-test?/cuda", "teeny-kernels?/cuda", "dep:teeny-cuda", "dep:image"]
+cuda = ["teeny-test?/cuda", "teeny-kernels?/cuda", "dep:teeny-cuda"]
 riscv = ["teeny-test?/riscv", "teeny-kernels?/riscv"]
 qemu = ["riscv", "teeny-test?/qemu", "teeny-kernels?/qemu"]
 # x86-64 CPU, natively (teeny-x86): `--no-default-features --features inkling2,x86`.

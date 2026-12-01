@@ -100,7 +100,7 @@ fn main() -> anyhow::Result<()> {
 
     let device = runtime::open_nth(args.device)?;
     let t0 = std::time::Instant::now();
-    let tower = VisionTower::load(&device, &args.model, cfg)?;
+    let tower = VisionTower::load(&device, &args.model, cfg, patches.tokens())?;
     println!("loaded in {:.1} s", t0.elapsed().as_secs_f64());
     let mut stages = Vec::new();
     let features = tower.encode(&device, &patches, Some(&mut stages))?;

@@ -112,7 +112,30 @@ impl Patches {
 /// Decodes `bytes` (PNG, JPEG, WebP, GIF or BMP) and cuts it as
 /// `Inkling2ImageProcessor` does.
 pub fn preprocess(bytes: &[u8], cfg: &VisionConfig) -> anyhow::Result<Patches> {
-    let img = image::load_from_memory(bytes).map_err(|e| anyhow::anyhow!("decoding the image: {e}"))?;
+    preprocess_within(bytes, cfg, usize::MAX)
+}
+
+/// [`preprocess`], first scaling an image of more than `max_tokens` image tokens down,
+/// keeping its shape, until it has no more. The reference never resizes; this bounds
+/// what one image costs the context and the vision tower's memory, as other models'
+/// APIs do (a 4K screenshot is 5184 tokens at full size).
+pub fn preprocess_within(bytes: &[u8], cfg: &VisionConfig, max_tokens: usize) -> anyhow::Result<Patches> {
+    let mut img = image::load_from_memory(bytes).map_err(|e| anyhow::anyhow!("decoding the image: {e}"))?;
+    let tile = cfg.tile() as f64;
+    let tokens = |w: u32, h: u32| (f64::from(w) / tile).ceil() * (f64::from(h) / tile).ceil();
+    if tokens(img.width(), img.height()) > max_tokens as f64 {
+        let mut scale = (max_tokens as f64 / tokens(img.width(), img.height())).sqrt();
+        let (mut w, mut h);
+        loop {
+            w = ((f64::from(img.width()) * scale).floor() as u32).max(1);
+            h = ((f64::from(img.height()) * scale).floor() as u32).max(1);
+            if tokens(w, h) <= max_tokens as f64 {
+                break;
+            }
+            scale *= 0.98;
+        }
+        img = img.resize_exact(w, h, image::imageops::FilterType::Triangle);
+    }
     let (w, h) = (img.width() as usize, img.height() as usize);
     anyhow::ensure!(w > 0 && h > 0, "the image is empty");
     // RGB on the 0-255 scale, alpha composited onto the processor's checkerboard.
@@ -211,9 +234,35 @@ pub struct VisionTower<'d> {
     cls: Vec<f32>,
     patch_w: Bf16<'d>,
     pre_ln: (F32<'d>, F32<'d>),
-    layers: Vec<Layer<'d>>,
+    /// The encoder layers' weights stay in host memory, a layer's in one array laid
+    /// out as [`LayerLayout`], and each is copied into `slot` just before it runs: 0.6
+    /// GB the second GPU could not spare, against 50-90 ms of copying an image.
+    layers: HostLayers,
+    layout: LayerLayout,
+    slot: F32<'d>,
     proj_in: Bf16<'d>,
     proj_out: Bf16<'d>,
+    /// Every buffer an image needs, made once for the largest image allowed: a model's
+    /// layers leave the second GPU little room, and what they take while serving left
+    /// none for an image's buffers made on demand.
+    ws: Workspace<'d>,
+}
+
+/// Rows of the MLP's hidden state held at once: the layer's MLP runs a chunk at a time.
+const MLP_ROWS: usize = 1024;
+
+/// [`VisionTower`]'s buffers, for up to `rows` rows (an image's patches and its class
+/// token). Some hold two things at different times: the patch values and the merger's
+/// hidden state go in `qkv`, the position embeddings in `attn`, the output in `normed`.
+struct Workspace<'d> {
+    rows: usize,
+    h: F32<'d>,
+    normed: F32<'d>,
+    attn: F32<'d>,
+    qkv: F32<'d>,
+    mlp: F32<'d>,
+    cos: F32<'d>,
+    sin: F32<'d>,
 }
 
 type F32<'d> = runtime::Buffer<'d, f32>;
@@ -225,19 +274,113 @@ struct Bf16<'d> {
     cols: usize,
 }
 
-struct Layer<'d> {
-    ln1: (F32<'d>, F32<'d>),
-    qkv: Bf16<'d>,
-    qkv_bias: F32<'d>,
-    out: Bf16<'d>,
-    out_bias: F32<'d>,
-    ls1: F32<'d>,
-    ln2: (F32<'d>, F32<'d>),
-    fc1: Bf16<'d>,
-    fc1_bias: F32<'d>,
-    fc2: Bf16<'d>,
-    fc2_bias: F32<'d>,
-    ls2: F32<'d>,
+/// The encoder layers' arrays, back to back, in page-locked host memory on CUDA: a
+/// copy from it runs at the bus's speed, where one from ordinary memory took 0.35 s an
+/// image to stage.
+struct HostLayers {
+    ptr: *mut f32,
+    words: usize,
+    count: usize,
+}
+
+impl HostLayers {
+    fn new(words: usize, count: usize) -> anyhow::Result<Self> {
+        #[cfg(feature = "cuda")]
+        let ptr = teeny_cuda::device::mem::alloc_host::<f32>(words * count)?;
+        #[cfg(not(feature = "cuda"))]
+        let ptr = Box::leak(vec![0.0f32; words * count].into_boxed_slice()).as_mut_ptr();
+        Ok(Self { ptr, words, count })
+    }
+
+    fn layer(&self, i: usize) -> &[f32] {
+        assert!(i < self.count);
+        // Safety: inside the allocation of `words * count`, which lives as long as self.
+        unsafe { std::slice::from_raw_parts(self.ptr.add(i * self.words), self.words) }
+    }
+
+    fn layer_mut(&mut self, i: usize) -> &mut [f32] {
+        assert!(i < self.count);
+        // Safety: as `layer`, and `&mut self` makes it the only view.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.add(i * self.words), self.words) }
+    }
+}
+
+impl Drop for HostLayers {
+    fn drop(&mut self) {
+        // Safety: allocated by `new` and freed once, here.
+        #[cfg(feature = "cuda")]
+        unsafe {
+            let _ = teeny_cuda::device::mem::free_host(self.ptr);
+        }
+        #[cfg(not(feature = "cuda"))]
+        unsafe {
+            drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.ptr, self.words * self.count)));
+        }
+    }
+}
+
+/// Where each of a layer's parameters sits in its one array, in f32 words: the
+/// matrices bf16 two to a word, the vectors f32, each part starting on a 16-byte
+/// boundary for the GEMM's loads.
+#[derive(Clone, Copy, Debug, Default)]
+struct LayerLayout {
+    ln1_w: usize,
+    ln1_b: usize,
+    qkv: usize,
+    qkv_bias: usize,
+    out: usize,
+    out_bias: usize,
+    ls1: usize,
+    ln2_w: usize,
+    ln2_b: usize,
+    fc1: usize,
+    fc1_bias: usize,
+    fc2: usize,
+    fc2_bias: usize,
+    ls2: usize,
+    words: usize,
+}
+
+impl LayerLayout {
+    fn new(d: usize) -> Self {
+        let mut at = 0;
+        let mut take = |words: usize| {
+            let here = at;
+            at += words.div_ceil(4) * 4;
+            here
+        };
+        let mut l = LayerLayout {
+            ln1_w: take(d),
+            ln1_b: take(d),
+            qkv: take(3 * d * d / 2),
+            qkv_bias: take(3 * d),
+            out: take(d * d / 2),
+            out_bias: take(d),
+            ls1: take(d),
+            ln2_w: take(d),
+            ln2_b: take(d),
+            fc1: take(4 * d * d / 2),
+            fc1_bias: take(4 * d),
+            fc2: take(4 * d * d / 2),
+            fc2_bias: take(d),
+            ls2: take(d),
+            words: 0,
+        };
+        l.words = at;
+        l
+    }
+}
+
+/// bf16 values (exact in f32) back to bf16, two to a word, rows padded to `cols`.
+fn pack_bf16(v: &[f32], rows: usize, src_cols: usize, cols: usize) -> Vec<f32> {
+    let mut words = vec![0.0f32; rows * cols / 2];
+    for r in 0..rows {
+        for c in (0..cols).step_by(2) {
+            let at = |c: usize| if c < src_cols { v[r * src_cols + c].to_bits() >> 16 } else { 0 };
+            words[(r * cols + c) / 2] = f32::from_bits(at(c) | (at(c + 1) << 16));
+        }
+    }
+    words
 }
 
 /// `model.visual.<name>`, widened to f32.
@@ -250,8 +393,14 @@ fn ptr(buf: &F32<'_>) -> *mut core::ffi::c_void {
 }
 
 impl<'d> VisionTower<'d> {
-    /// Loads the `model.visual.*` tensors of the checkpoint at `dir` onto `device`.
-    pub fn load(device: &runtime::Device<'d>, dir: &Path, cfg: VisionConfig) -> anyhow::Result<Self> {
+    /// Loads the `model.visual.*` tensors of the checkpoint at `dir` onto `device`, and
+    /// makes the buffers for images of up to `max_tokens` image tokens.
+    pub fn load(
+        device: &runtime::Device<'d>,
+        dir: &Path,
+        cfg: VisionConfig,
+        max_tokens: usize,
+    ) -> anyhow::Result<Self> {
         runtime::make_current(device)?;
         let mut ck = Checkpoint::open(dir)?;
         let upload = |v: &[f32]| -> anyhow::Result<F32<'d>> {
@@ -259,16 +408,8 @@ impl<'d> VisionTower<'d> {
             b.to_device(v)?;
             Ok(b)
         };
-        // bf16 values (exact in f32) back to bf16, two to a word, rows padded to `cols`.
         let bf16 = |v: &[f32], rows: usize, src_cols: usize, cols: usize| -> anyhow::Result<Bf16<'d>> {
-            let mut words = vec![0.0f32; rows * cols / 2];
-            for r in 0..rows {
-                for c in (0..cols).step_by(2) {
-                    let at = |c: usize| if c < src_cols { v[r * src_cols + c].to_bits() >> 16 } else { 0 };
-                    words[(r * cols + c) / 2] = f32::from_bits(at(c) | (at(c + 1) << 16));
-                }
-            }
-            Ok(Bf16 { buf: upload(&words)?, rows, cols })
+            Ok(Bf16 { buf: upload(&pack_bf16(v, rows, src_cols, cols))?, rows, cols })
         };
         let d = cfg.hidden;
         let pos_table = read(&mut ck, "backbone.embeddings.position_embedding")?;
@@ -277,16 +418,16 @@ impl<'d> VisionTower<'d> {
         let cls: Vec<f32> = class.iter().zip(&cls_pos).map(|(a, b)| a + b).collect();
         let pw = read(&mut ck, "backbone.embeddings.patch_embedding.weight")?;
         let patch_w = bf16(&pw, d, cfg.patch_values(), cfg.patch_width())?;
-        let norm = |ck: &mut Checkpoint, name: &str| -> anyhow::Result<(F32<'d>, F32<'d>)> {
-            Ok((upload(&read(ck, &format!("{name}.weight"))?)?, upload(&read(ck, &format!("{name}.bias"))?)?))
-        };
-        let pre_ln = norm(&mut ck, "backbone.ln_pre")?;
-        let mut layers = Vec::with_capacity(cfg.layers);
+        let pre_ln = (upload(&read(&mut ck, "backbone.ln_pre.weight")?)?, upload(&read(&mut ck, "backbone.ln_pre.bias")?)?);
+        let layout = LayerLayout::new(d);
+        let mut layers = HostLayers::new(layout.words, cfg.layers)?;
         for l in 0..cfg.layers {
             let p = format!("backbone.layers.{l}");
-            let ln1 = norm(&mut ck, &format!("{p}.ln_1"))?;
-            let ln2 = norm(&mut ck, &format!("{p}.ln_2"))?;
             let mut t = |n: &str| read(&mut ck, &format!("{p}.{n}"));
+            let w = layers.layer_mut(l);
+            let mut put = |at: usize, v: &[f32]| w[at..at + v.len()].copy_from_slice(v);
+            put(layout.ln1_w, &t("ln_1.weight")?);
+            put(layout.ln1_b, &t("ln_1.bias")?);
             // q, k and v as one [3D, D] projection, so a layer reads its input once.
             let mut qkv = Vec::with_capacity(3 * d * d);
             let mut qkv_bias = Vec::with_capacity(3 * d);
@@ -294,31 +435,53 @@ impl<'d> VisionTower<'d> {
                 qkv.extend(t(&format!("self_attn.{which}_proj.weight"))?);
                 qkv_bias.extend(t(&format!("self_attn.{which}_proj.bias"))?);
             }
-            let inter = 4 * d;
-            layers.push(Layer {
-                ln1,
-                qkv: bf16(&qkv, 3 * d, d, d)?,
-                qkv_bias: upload(&qkv_bias)?,
-                out: bf16(&t("self_attn.out_proj.weight")?, d, d, d)?,
-                out_bias: upload(&t("self_attn.out_proj.bias")?)?,
-                ls1: upload(&t("ls_1.gamma")?)?,
-                ln2,
-                fc1: bf16(&t("mlp.c_fc.weight")?, inter, d, d)?,
-                fc1_bias: upload(&t("mlp.c_fc.bias")?)?,
-                fc2: bf16(&t("mlp.c_proj.weight")?, d, inter, inter)?,
-                fc2_bias: upload(&t("mlp.c_proj.bias")?)?,
-                ls2: upload(&t("ls_2.gamma")?)?,
-            });
+            put(layout.qkv, &pack_bf16(&qkv, 3 * d, d, d));
+            put(layout.qkv_bias, &qkv_bias);
+            put(layout.out, &pack_bf16(&t("self_attn.out_proj.weight")?, d, d, d));
+            put(layout.out_bias, &t("self_attn.out_proj.bias")?);
+            put(layout.ls1, &t("ls_1.gamma")?);
+            put(layout.ln2_w, &t("ln_2.weight")?);
+            put(layout.ln2_b, &t("ln_2.bias")?);
+            put(layout.fc1, &pack_bf16(&t("mlp.c_fc.weight")?, 4 * d, d, d));
+            put(layout.fc1_bias, &t("mlp.c_fc.bias")?);
+            put(layout.fc2, &pack_bf16(&t("mlp.c_proj.weight")?, d, 4 * d, 4 * d));
+            put(layout.fc2_bias, &t("mlp.c_proj.bias")?);
+            put(layout.ls2, &t("ls_2.gamma")?);
         }
+        let slot = device.buffer::<f32>(layout.words)?;
         let merged = cfg.merge * cfg.merge * d;
         let proj_in = bf16(&read(&mut ck, "proj_in.weight")?, cfg.projection, merged, merged)?;
         let proj_out = bf16(&read(&mut ck, "proj_out.weight")?, cfg.text_hidden, cfg.projection, cfg.projection)?;
         let program = |name: &str| -> anyhow::Result<runtime::Program<'static, PackedKernel>> {
-            let path = teeny_cuda::native::kernel(name)?;
-            runtime::load_program::<PackedKernel>(&path.to_string_lossy())
+            #[cfg(feature = "cuda")]
+            {
+                let path = teeny_cuda::native::kernel(name)?;
+                runtime::load_program::<PackedKernel>(&path.to_string_lossy())
+            }
+            #[cfg(not(feature = "cuda"))]
+            {
+                anyhow::bail!("the vision tower's kernels ({name}) are CUDA's; this build has no CUDA")
+            }
+        };
+        let rows = 1 + max_tokens * cfg.merge * cfg.merge;
+        let d = cfg.hidden;
+        let alloc = |n: usize| -> anyhow::Result<F32<'d>> { Ok(device.buffer::<f32>(n.max(1))?) };
+        // `qkv` also holds the patch values and the merger's hidden state; `normed` the
+        // output.
+        anyhow::ensure!(cfg.patch_width() <= 3 * d && cfg.text_hidden <= cfg.merge * cfg.merge * d);
+        let ws = Workspace {
+            rows,
+            h: alloc(rows * d)?,
+            normed: alloc(rows * d)?,
+            attn: alloc(rows * d)?,
+            qkv: alloc(rows * 3 * d)?,
+            mlp: alloc(MLP_ROWS * 4 * d)?,
+            cos: alloc(rows * d / cfg.heads / 2)?,
+            sin: alloc(rows * d / cfg.heads / 2)?,
         };
         Ok(Self {
             cfg,
+            ws,
             gemm: program("vision_gemm")?,
             layernorm: program("vision_layernorm")?,
             rope: program("vision_rope")?,
@@ -328,6 +491,8 @@ impl<'d> VisionTower<'d> {
             patch_w,
             pre_ln,
             layers,
+            layout,
+            slot,
             proj_in,
             proj_out,
         })
@@ -355,25 +520,25 @@ impl<'d> VisionTower<'d> {
         x: *mut core::ffi::c_void,
         ldx: usize,
         m: usize,
-        w: &Bf16<'d>,
-        bias: Option<&F32<'d>>,
+        (w, n, k): (*mut core::ffi::c_void, usize, usize),
+        bias: Option<*mut core::ffi::c_void>,
         gelu: bool,
-        residual: Option<(&F32<'d>, Option<&F32<'d>>)>,
+        residual: Option<(*mut core::ffi::c_void, Option<*mut core::ffi::c_void>)>,
         y: *mut core::ffi::c_void,
         ldy: usize,
     ) -> anyhow::Result<()> {
         let null = std::ptr::null_mut();
-        let grid = [(w.rows / 64) as u32, m.div_ceil(64) as u32, 1];
+        let grid = [(n / 64) as u32, m.div_ceil(64) as u32, 1];
         self.launch(device, &self.gemm, grid, |a| {
             a.visit_ptr(x);
-            a.visit_ptr(ptr(&w.buf));
-            a.visit_ptr(bias.map_or(null, ptr));
-            a.visit_ptr(residual.map_or(null, |(r, _)| ptr(r)));
-            a.visit_ptr(residual.and_then(|(_, l)| l).map_or(null, ptr));
+            a.visit_ptr(w);
+            a.visit_ptr(bias.unwrap_or(null));
+            a.visit_ptr(residual.map_or(null, |(r, _)| r));
+            a.visit_ptr(residual.and_then(|(_, l)| l).unwrap_or(null));
             a.visit_ptr(y);
             a.visit_i32(m as i32);
-            a.visit_i32(w.rows as i32);
-            a.visit_i32(w.cols as i32);
+            a.visit_i32(n as i32);
+            a.visit_i32(k as i32);
             a.visit_i32(ldx as i32);
             a.visit_i32(ldy as i32);
             a.visit_i32(ldy as i32);
@@ -381,14 +546,21 @@ impl<'d> VisionTower<'d> {
         })
     }
 
-    fn layernorm(&self, device: &runtime::Device<'d>, x: &F32<'d>, rows: usize, (w, b): &(F32<'d>, F32<'d>), y: &F32<'d>) -> anyhow::Result<()> {
+    fn layernorm(
+        &self,
+        device: &runtime::Device<'d>,
+        x: *mut core::ffi::c_void,
+        rows: usize,
+        (w, b): (*mut core::ffi::c_void, *mut core::ffi::c_void),
+        y: *mut core::ffi::c_void,
+    ) -> anyhow::Result<()> {
         let d = self.cfg.hidden;
         let eps = self.cfg.eps;
         self.launch(device, &self.layernorm, [rows as u32, 1, 1], |a| {
-            a.visit_ptr(ptr(x));
-            a.visit_ptr(ptr(w));
-            a.visit_ptr(ptr(b));
-            a.visit_ptr(ptr(y));
+            a.visit_ptr(x);
+            a.visit_ptr(w);
+            a.visit_ptr(b);
+            a.visit_ptr(y);
             a.visit_i32(d as i32);
             a.visit_f32(eps);
         })
@@ -454,69 +626,77 @@ impl<'d> VisionTower<'d> {
         let cfg = self.cfg;
         let (d, heads) = (cfg.hidden, cfg.heads);
         let t = p.values.len() / cfg.patch_width();
-        let alloc = |n: usize| -> anyhow::Result<F32<'d>> { Ok(device.buffer::<f32>(n.max(1))?) };
-        let upload = |v: &[f32]| -> anyhow::Result<F32<'d>> {
-            let mut b = alloc(v.len())?;
-            b.to_device(v)?;
-            Ok(b)
+        let ws = &self.ws;
+        anyhow::ensure!(t <= ws.rows, "an image of {t} rows; the tower was made for {}", ws.rows);
+        let at = |b: &F32<'d>, words: usize| -> *mut core::ffi::c_void {
+            // Safety: the callers stay inside the workspace's buffers, sized above.
+            unsafe { ptr(b).cast::<f32>().add(words) }.cast()
         };
-        let x = upload(&p.values)?;
-        let add = upload(&self.additive(p))?;
-        let (cos, sin) = self.rotary(p);
-        let (cos, sin) = (upload(&cos)?, upload(&sin)?);
-        let h = alloc(t * d)?;
-        let normed = alloc(t * d)?;
-        let qkv = alloc(t * 3 * d)?;
-        let attn = alloc(t * d)?;
-        let mlp = alloc(t * 4 * d)?;
+        // Safety: each write is inside its buffer, as the sizes above and at load check.
+        unsafe {
+            runtime::write_words(ptr(&ws.qkv).cast(), &p.values)?;
+            runtime::write_words(ptr(&ws.attn).cast(), &self.additive(p))?;
+            let (cos, sin) = self.rotary(p);
+            runtime::write_words(ptr(&ws.cos).cast(), &cos)?;
+            runtime::write_words(ptr(&ws.sin).cast(), &sin)?;
+        }
+        let (h, normed, attn, qkv, mlp) = (&ws.h, &ws.normed, &ws.attn, &ws.qkv, &ws.mlp);
 
         // Patches, plus the position embeddings (and the class token's row).
-        self.linear(device, ptr(&x), cfg.patch_width(), t, &self.patch_w, None, false, Some((&add, None)), ptr(&h), d)?;
-        self.layernorm(device, &h, t, &self.pre_ln, &h)?;
+        let mat = |b: &Bf16<'d>| (ptr(&b.buf), b.rows, b.cols);
+        self.linear(device, ptr(qkv), cfg.patch_width(), t, mat(&self.patch_w), None, false, Some((ptr(attn), None)), ptr(h), d)?;
+        self.layernorm(device, ptr(h), t, (ptr(&self.pre_ln.0), ptr(&self.pre_ln.1)), ptr(h))?;
         let mut stages = stages;
         if let Some(s) = stages.as_deref_mut() {
-            s.push(runtime::read_words(ptr(&h).cast_const().cast(), t * d)?);
+            s.push(runtime::read_words(ptr(h).cast_const().cast(), t * d)?);
         }
         let scale = ((d / heads) as f32).powf(-0.5);
-        for layer in &self.layers {
-            self.layernorm(device, &h, t, &layer.ln1, &normed)?;
-            self.linear(device, ptr(&normed), d, t, &layer.qkv, Some(&layer.qkv_bias), false, None, ptr(&qkv), 3 * d)?;
+        let lo = self.layout;
+        for l in 0..cfg.layers {
+            let weights = self.layers.layer(l);
+            // This layer's weights into the slot, then the layer.
+            // Safety: `slot` holds `lo.words`, the length of every layer's array.
+            unsafe { runtime::write_words(ptr(&self.slot).cast(), weights)? };
+            let w = |off: usize| at(&self.slot, off);
+            self.layernorm(device, ptr(h), t, (w(lo.ln1_w), w(lo.ln1_b)), ptr(normed))?;
+            self.linear(device, ptr(normed), d, t, (w(lo.qkv), 3 * d, d), Some(w(lo.qkv_bias)), false, None, ptr(qkv), 3 * d)?;
             self.launch(device, &self.rope, [t as u32, 1, 1], |a| {
-                a.visit_ptr(ptr(&qkv));
-                a.visit_ptr(ptr(&cos));
-                a.visit_ptr(ptr(&sin));
+                a.visit_ptr(ptr(qkv));
+                a.visit_ptr(ptr(&ws.cos));
+                a.visit_ptr(ptr(&ws.sin));
                 a.visit_i32(d as i32);
                 a.visit_i32((d / heads) as i32);
                 a.visit_i32((3 * d) as i32);
             })?;
             self.launch(device, &self.attention, [t.div_ceil(32) as u32, heads as u32, 1], |a| {
-                a.visit_ptr(ptr(&qkv));
-                a.visit_ptr(ptr(&attn));
+                a.visit_ptr(ptr(qkv));
+                a.visit_ptr(ptr(attn));
                 a.visit_i32(t as i32);
                 a.visit_i32(d as i32);
                 a.visit_i32((3 * d) as i32);
                 a.visit_f32(scale);
             })?;
-            self.linear(device, ptr(&attn), d, t, &layer.out, Some(&layer.out_bias), false, Some((&h, Some(&layer.ls1))), ptr(&h), d)?;
-            self.layernorm(device, &h, t, &layer.ln2, &normed)?;
-            self.linear(device, ptr(&normed), d, t, &layer.fc1, Some(&layer.fc1_bias), true, None, ptr(&mlp), 4 * d)?;
-            self.linear(device, ptr(&mlp), 4 * d, t, &layer.fc2, Some(&layer.fc2_bias), false, Some((&h, Some(&layer.ls2))), ptr(&h), d)?;
+            self.linear(device, ptr(attn), d, t, (w(lo.out), d, d), Some(w(lo.out_bias)), false, Some((ptr(h), Some(w(lo.ls1)))), ptr(h), d)?;
+            self.layernorm(device, ptr(h), t, (w(lo.ln2_w), w(lo.ln2_b)), ptr(normed))?;
+            // The MLP a chunk of rows at a time, so its 4096-wide state stays small.
+            for r0 in (0..t).step_by(MLP_ROWS) {
+                let rows = MLP_ROWS.min(t - r0);
+                self.linear(device, at(normed, r0 * d), d, rows, (w(lo.fc1), 4 * d, d), Some(w(lo.fc1_bias)), true, None, ptr(mlp), 4 * d)?;
+                let hr = at(h, r0 * d);
+                self.linear(device, ptr(mlp), 4 * d, rows, (w(lo.fc2), d, 4 * d), Some(w(lo.fc2_bias)), false, Some((hr, Some(w(lo.ls2)))), hr, d)?;
+            }
             if let Some(s) = stages.as_deref_mut() {
-                s.push(runtime::read_words(ptr(&h).cast_const().cast(), t * d)?);
+                s.push(runtime::read_words(ptr(h).cast_const().cast(), t * d)?);
             }
         }
 
         // The merger: each token's four patch rows, past the class token, are one row of
-        // 4096 in place.
+        // 4096 in place. Its hidden state goes in `qkv`, its output in `normed`.
         let tokens = p.tokens();
         let merged = cfg.merge * cfg.merge * d;
-        // Safety: row 1 of `h`, inside it.
-        let patches = unsafe { ptr(&h).cast::<f32>().add(d) }.cast();
-        let z = alloc(tokens * cfg.projection)?;
-        let out = alloc(tokens * cfg.text_hidden)?;
-        self.linear(device, patches, merged, tokens, &self.proj_in, None, true, None, ptr(&z), cfg.projection)?;
-        self.linear(device, ptr(&z), cfg.projection, tokens, &self.proj_out, None, false, None, ptr(&out), cfg.text_hidden)?;
-        runtime::read_words(ptr(&out).cast_const().cast(), tokens * cfg.text_hidden)
+        self.linear(device, at(h, d), merged, tokens, mat(&self.proj_in), None, true, None, ptr(qkv), cfg.projection)?;
+        self.linear(device, ptr(qkv), cfg.projection, tokens, mat(&self.proj_out), None, false, None, ptr(normed), cfg.text_hidden)?;
+        runtime::read_words(ptr(normed).cast_const().cast(), tokens * cfg.text_hidden)
     }
 }
 
