@@ -374,7 +374,7 @@ fn test_controller_slot_names() {
     let t = 2usize;
     let g = GraphRun::new(&[t, cfg.hidden_size]);
     let msg = g.input(&[t, cfg.hidden_size]);
-    let out = build_controller::<f32>(&cfg, "attn", &g.first, &msg);
+    let out = build_controller::<f32>(&cfg, "attn", &g.first, &msg, None);
     let h = values(t * cfg.hidden_size, 131);
     let m = values(t * cfg.hidden_size, 132);
     let rank = cfg.loop_config.gate_rank;

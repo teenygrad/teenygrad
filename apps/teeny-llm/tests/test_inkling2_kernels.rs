@@ -3373,14 +3373,14 @@ fn test_fused_controller_matches_the_reference() {
     check_fused_controller(3, 200, 64);
 }
 
-/// A prompt chunk's down projection, which on CUDA takes sixteen tokens a program:
-/// ragged tokens, against the f64 projection of the normalised inputs. Checked on
-/// `g` itself, since the apply's tanh of a 64-term sum can magnify an f32 rounding
-/// past any tolerance worth having.
+/// The down projection of a prompt chunk and of decode steps (on CUDA a block a
+/// row, with four-word loads when the width allows), against the f64 projection of
+/// the normalised inputs. Checked on `g` itself, since the apply's tanh of a 64-term
+/// sum can magnify an f32 rounding past any tolerance worth having.
 #[test]
 fn test_controller_down_of_a_prompt_chunk_matches_f64() {
-    for hid in [200usize, 256] {
-        let (t, rank) = (40usize, 64usize);
+    for (t, hid) in [(40usize, 200usize), (40, 256), (1, 2304), (5, 2304), (3, 200)] {
+        let rank = 64usize;
         let bf16 = |v: &[f32]| -> Vec<f32> {
             v.iter()
                 .map(|x| f32::from_bits(x.to_bits() & 0xFFFF_0000))
@@ -3505,7 +3505,19 @@ fn check_fused_controller(t: usize, hid: usize, rank: usize) {
 /// program: ragged in both tokens and channels, against the formula in f64.
 #[test]
 fn test_controller_blend_of_a_prompt_chunk_matches_the_formula() {
-    let (t, hid, rank) = (40usize, 200usize, 64usize);
+    check_controller_blend(40, 200);
+}
+
+/// The blended apply on decode steps, which on CUDA take a warp a channel: one
+/// token at the model's width, and a few with ragged channels.
+#[test]
+fn test_controller_blend_of_a_decode_step_matches_the_formula() {
+    check_controller_blend(1, 2304);
+    check_controller_blend(5, 200);
+}
+
+fn check_controller_blend(t: usize, hid: usize) {
+    let rank = 64usize;
     let h = values(t * hid, 811);
     let m: Vec<f32> = values(t * hid, 812).iter().map(|v| v * 2.0).collect();
     let g = values(t * rank, 813);
