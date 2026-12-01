@@ -39,6 +39,11 @@ constexpr int KC = 64;                // elements staged a trip
 constexpr int MAX_SLOTS = 128;        // GEMM_LIST: one slot a token, a chunk of 128
 constexpr int KPAD = KC + 16;         // shared row pitch in bytes, against bank conflicts
 constexpr int NT = 4;                 // 8-row mma tiles a warp takes: 32 rows
+// A thread's share of a trip's loads is fixed by these sizes (see `load` below).
+static_assert(16 * (KC / 4) == 2 * THREADS, "two activation float4s a thread");
+static_assert(16 * (KC / 16) <= THREADS, "at most one activation scale a thread");
+static_assert(4 * (KC / 4) * (ROWS / 4) == 4 * THREADS, "four weight words a thread");
+static_assert((KC / 16) * TILE == 4 * THREADS, "four weight scales a thread");
 
 __device__ __forceinline__ float e4m3(uint32_t b) {
     b &= 0x7Fu;
@@ -127,50 +132,71 @@ extern "C" __global__ void __launch_bounds__(THREADS) expert_gemm_nvfp4_native(
             for (int i = 0; i < 4; ++i) acc[mt][nt][i] = 0.f;
 
     __syncthreads();
-    for (int k0 = 0; k0 < K; k0 += KC) {
-        // Activations: each slot's 64 values as int8, and its four block scales; the
-        // rows of the last slot tile past `c` are zeros.
-        for (int e = tid; e < mrows * (KC / 4); e += THREADS) {
-            const int m = e / (KC / 4);
-            const int q = (e % (KC / 4)) * 4;
-            uint32_t packed = 0;
-            if (m < c) {
-                const float4 v = __ldg(reinterpret_cast<const float4*>(xq + size_t(s_tok[m]) * X_STRIDE + k0 + q));
-                packed = (uint32_t(uint8_t(int8_t(__float2int_rn(v.x))))) |
-                         (uint32_t(uint8_t(int8_t(__float2int_rn(v.y)))) << 8) |
-                         (uint32_t(uint8_t(int8_t(__float2int_rn(v.z)))) << 16) |
-                         (uint32_t(uint8_t(int8_t(__float2int_rn(v.w)))) << 24);
-            }
-            *reinterpret_cast<uint32_t*>(&s_a[m][q]) = packed;
-        }
-        for (int e = tid; e < mrows * (KC / 16); e += THREADS) {
-            const int m = e / (KC / 16);
-            const int b = e % (KC / 16);
-            s_as[m][b] = m < c ? __ldg(xq + size_t(s_tok[m]) * X_STRIDE + K + k0 / 16 + b) : 0.f;
-        }
-        // Weights: for each pair of elements, a row block's 32 bytes, four rows a word.
-        // Two consecutive pairs of a row make one word of four int8 elements.
-        for (int e = tid; e < 4 * (KC / 4) * (ROWS / 4); e += THREADS) {
-            const int rq = e % (ROWS / 4);          // four rows
-            const int jj = (e / (ROWS / 4)) % (KC / 4);  // two pairs: elements 4jj..4jj+3
-            const int rbi = e / ((ROWS / 4) * (KC / 4));
-            const uint8_t* wb = w + (rb0 + rbi) * size_t(K / 2) * ROWS;
-            const size_t at = size_t(k0 / 2 + 2 * jj) * ROWS + rq * 4;
-            const uint32_t p0 = __ldg(reinterpret_cast<const uint32_t*>(wb + at));
-            const uint32_t p1 = __ldg(reinterpret_cast<const uint32_t*>(wb + at + ROWS));
+
+    // A trip's global loads, held in registers: each thread's fixed share of the
+    // activations (two float4s of 256), their scales (one of 64), the weights (four
+    // pairs of words of 512) and the weights' scales (four bytes of 512). The next
+    // trip's are loaded before this trip's products, so its memory latency hides
+    // behind them; loading, waiting and then computing left DRAM a third busy.
+    float4 xa[2];
+    float xs = 0.f;
+    uint32_t wp0[4], wp1[4], wsb[4];
+    auto load = [&](int k0) {
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const int r = rbi * ROWS + rq * 4 + i;
-                *reinterpret_cast<uint32_t*>(&s_b[r][4 * jj]) = e2m1x2_pair((p0 >> (8 * i)) & 0xFFu, (p1 >> (8 * i)) & 0xFFu);
+        for (int i = 0; i < 2; ++i) {
+            const int e = tid + i * THREADS;
+            const int m = e / (KC / 4), q = (e % (KC / 4)) * 4;
+            xa[i] = m < c ? __ldg(reinterpret_cast<const float4*>(xq + size_t(s_tok[m]) * X_STRIDE + k0 + q))
+                          : make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+        if (tid < 16 * (KC / 16)) {
+            const int m = tid / (KC / 16), b = tid % (KC / 16);
+            xs = m < c ? __ldg(xq + size_t(s_tok[m]) * X_STRIDE + K + k0 / 16 + b) : 0.f;
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int e = tid + i * THREADS;
+            const int rq = e % (ROWS / 4), jj = (e / (ROWS / 4)) % (KC / 4), rbi = e / ((ROWS / 4) * (KC / 4));
+            const uint8_t* wb = w + (rb0 + rbi) * size_t(K / 2) * ROWS + size_t(k0 / 2 + 2 * jj) * ROWS + rq * 4;
+            wp0[i] = __ldg(reinterpret_cast<const uint32_t*>(wb));
+            wp1[i] = __ldg(reinterpret_cast<const uint32_t*>(wb + ROWS));
+            const int b = e / TILE, r = e % TILE;
+            wsb[i] = __ldg(s + (rb0 + r / ROWS) * size_t(blocks) * ROWS + size_t(k0 / 16 + b) * ROWS + (r % ROWS));
+        }
+    };
+    // The loaded trip into shared memory: activations as int8, weights decoded.
+    auto store = [&]() {
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int e = tid + i * THREADS;
+            const int m = e / (KC / 4), q = (e % (KC / 4)) * 4;
+            const float4 v = xa[i];
+            *reinterpret_cast<uint32_t*>(&s_a[m][q]) =
+                (uint32_t(uint8_t(int8_t(__float2int_rn(v.x))))) |
+                (uint32_t(uint8_t(int8_t(__float2int_rn(v.y)))) << 8) |
+                (uint32_t(uint8_t(int8_t(__float2int_rn(v.z)))) << 16) |
+                (uint32_t(uint8_t(int8_t(__float2int_rn(v.w)))) << 24);
+        }
+        if (tid < 16 * (KC / 16)) s_as[tid / (KC / 16)][tid % (KC / 16)] = xs;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int e = tid + i * THREADS;
+            const int rq = e % (ROWS / 4), jj = (e / (ROWS / 4)) % (KC / 4), rbi = e / ((ROWS / 4) * (KC / 4));
+#pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                const int r = rbi * ROWS + rq * 4 + b;
+                *reinterpret_cast<uint32_t*>(&s_b[r][4 * jj]) =
+                    e2m1x2_pair((wp0[i] >> (8 * b)) & 0xFFu, (wp1[i] >> (8 * b)) & 0xFFu);
             }
+            s_bs[e % TILE][e / TILE] = e4m3(wsb[i]);
         }
-        for (int e = tid; e < (KC / 16) * TILE; e += THREADS) {
-            const int b = e / TILE;
-            const int r = e % TILE;
-            const uint8_t* sb = s + (rb0 + r / ROWS) * size_t(blocks) * ROWS;
-            s_bs[r][b] = e4m3(__ldg(sb + size_t(k0 / 16 + b) * ROWS + (r % ROWS)));
-        }
+    };
+
+    load(0);
+    for (int k0 = 0; k0 < K; k0 += KC) {
+        store();
         __syncthreads();
+        if (k0 + KC < K) load(k0 + KC);
 
 #pragma unroll
         for (int kb = 0; kb < KC / 16; ++kb) {
