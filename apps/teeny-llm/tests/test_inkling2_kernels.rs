@@ -3601,3 +3601,50 @@ fn test_logits_argmax_matches_the_host() {
     // Shorter than one block's stride.
     assert_eq!(pick(&x[..50]), host(&x[..50]), "a short row");
 }
+
+/// `copy_many.cu`: several copies of different lengths in one launch, each landing
+/// whole and only where it should, with the unused slots null.
+#[cfg(feature = "cuda")]
+#[test]
+fn test_copy_many_copies_each_range() {
+    use teeny_core::device::Device as _;
+    use teeny_core::device::buffer::Buffer as _;
+    use teeny_core::device::program::ArgVisitor as _;
+    use teeny_test::model::{PackedArgs, PackedKernel};
+
+    let device = runtime::open().expect("opening the device");
+    let path = teeny_cuda::native::kernel("copy_many").expect("the kernel was built");
+    let program = runtime::load_program::<PackedKernel>(&path.to_string_lossy()).expect("loading it");
+    let lens = [512usize, 2304, 1, 3000];
+    let srcs: Vec<Vec<f32>> = lens.iter().enumerate().map(|(i, &n)| values(n, 160 + i as u64)).collect();
+    let mut src_bufs = Vec::new();
+    for s in &srcs {
+        let mut b = device.buffer::<f32>(s.len()).expect("a source");
+        b.to_device(s).expect("copying a source");
+        src_bufs.push(b);
+    }
+    // Each destination has a guard word after its range, which must stay as it was.
+    let mut dst_bufs = Vec::new();
+    for &n in &lens {
+        let mut b = device.buffer::<f32>(n + 1).expect("a destination");
+        b.to_device(&vec![-7.0; n + 1]).expect("filling a destination");
+        dst_bufs.push(b);
+    }
+    let mut a = PackedArgs::default();
+    for i in 0..8 {
+        a.visit_ptr(dst_bufs.get(i).map_or(std::ptr::null_mut(), |b| b.as_device_ptr().cast()));
+    }
+    for i in 0..8 {
+        a.visit_ptr(src_bufs.get(i).map_or(std::ptr::null_mut(), |b| b.as_device_ptr().cast()));
+    }
+    for i in 0..8 {
+        a.visit_i32(lens.get(i).map_or(0, |&n| n as i32));
+    }
+    let cfg = runtime::launch_config_grid([4, lens.len() as u32, 1], &program);
+    device.launch(&program, &cfg, a).expect("launching");
+    for (i, &n) in lens.iter().enumerate() {
+        let got = runtime::read_words(dst_bufs[i].as_device_ptr().cast_const(), n + 1).expect("reading");
+        assert_eq!(&got[..n], &srcs[i][..], "copy {i}");
+        assert_eq!(got[n], -7.0, "copy {i} wrote past its range");
+    }
+}

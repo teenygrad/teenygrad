@@ -422,6 +422,8 @@ pub struct Engine<'d> {
     decode_steps: usize,
     /// Set when a captured step failed: steps run as they are queued from then on.
     graphs_failed: bool,
+    /// Each device's `copy_many` kernel ([`Self::copy_many`]), loaded on first use.
+    copiers: Vec<Option<runtime::Program<'static, teeny_test::model::PackedKernel>>>,
     /// Whether the caller only ever takes the greedy pick ([`Self::set_greedy`]).
     greedy: bool,
     /// The argmax kernel and its one-word output on the head's device, made on
@@ -923,13 +925,17 @@ impl<'d> Resident<'d> {
     /// (window ++ `x`). The rows are always appended after the window, never copied
     /// over it, so the window before them stays where it was and undoing part of the
     /// step only moves `pos` (see `undo_pos`).
+    ///
+    /// Returns the append, `(dst, src, words)`, for the caller to queue with the
+    /// layer's other copies ([`Engine::copy_many`]); a wrap back to the buffer's
+    /// start, which the append may overlap, is queued here first.
     fn roll_conv(
         &mut self,
         slot: usize,
         which: usize,
         x: *const f32,
         len: usize,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<(*mut f32, *const f32, usize)> {
         let keep = self.keep[which];
         let room = keep + CONV_SLACK * self.width[which];
         let base = dptr(&self.conv[slot][which]);
@@ -945,10 +951,9 @@ impl<'d> Resident<'d> {
             pos = 0;
         }
         self.undo_pos[slot][which] = pos;
-        // Safety: inside the buffer, checked above.
-        copy(unsafe { base.add(pos + keep) }, x, len)?;
         self.pos[slot][which] = pos + len;
-        Ok(())
+        // Safety: inside the buffer, checked above.
+        Ok((unsafe { base.add(pos + keep) }, x, len))
     }
 
     /// Block `s`'s rows, `[t, hidden]`.
@@ -1596,6 +1601,7 @@ impl<'d> Engine<'d> {
                 }
             }
         }
+        let n_devices = devices.len();
         drop(devices);
         runtime::make_current(device)?;
         Ok(Self {
@@ -1618,6 +1624,7 @@ impl<'d> Engine<'d> {
             image_rows: HashMap::new(),
             decode_steps: 0,
             graphs_failed: false,
+            copiers: (0..n_devices).map(|_| None).collect(),
             greedy: false,
             picker: None,
             device_pick: None,
@@ -1861,6 +1868,56 @@ impl<'d> Engine<'d> {
         self.greedy = greedy && cfg!(feature = "cuda");
     }
 
+    /// Queues `copies` (`(dst, src, words)`, none overlapping another) on `device` as
+    /// one launch of teeny-cuda's `copy_many` kernel, up to eight at a time: as copy
+    /// nodes of a step graph they cost about a microsecond each, 300 a token. Without
+    /// CUDA, or the kernel, they are copied one by one.
+    fn copy_many(
+        program: &mut Option<runtime::Program<'static, teeny_test::model::PackedKernel>>,
+        device: &runtime::Device<'d>,
+        copies: &[(*mut f32, *const f32, usize)],
+    ) -> anyhow::Result<()> {
+        use teeny_core::device::Device as _;
+        use teeny_core::device::program::ArgVisitor as _;
+        const MAX: usize = 8;
+        #[cfg(feature = "cuda")]
+        if program.is_none() {
+            if let Ok(path) = teeny_cuda::native::kernel("copy_many") {
+                *program = Some(runtime::load_program::<teeny_test::model::PackedKernel>(
+                    &path.to_string_lossy(),
+                )?);
+            }
+        }
+        let Some(program) = program.as_ref() else {
+            for &(dst, src, words) in copies {
+                copy(dst, src, words)?;
+            }
+            return Ok(());
+        };
+        for group in copies.chunks(MAX) {
+            if let [(dst, src, words)] = *group {
+                copy(dst, src, words)?;
+                continue;
+            }
+            let mut args = teeny_test::model::PackedArgs::default();
+            let slot = |i: usize| group.get(i).copied();
+            for i in 0..MAX {
+                args.visit_ptr(slot(i).map_or(std::ptr::null_mut(), |c| c.0.cast()));
+            }
+            for i in 0..MAX {
+                args.visit_ptr(slot(i).map_or(std::ptr::null_mut(), |c| c.1.cast_mut().cast()));
+            }
+            for i in 0..MAX {
+                args.visit_i32(i32::try_from(slot(i).map_or(0, |c| c.2))?);
+            }
+            let most = group.iter().map(|c| c.2).max().unwrap_or(0);
+            let blocks = most.div_ceil(128).clamp(1, 16) as u32;
+            let cfg = runtime::launch_config_grid([blocks, group.len() as u32, 1], program);
+            device.launch(program, &cfg, args)?;
+        }
+        Ok(())
+    }
+
     /// Queues the argmax of `n` logits at `logits` on `device`, returning where its
     /// one word (an `i32` index) will be.
     fn queue_pick(
@@ -1971,6 +2028,8 @@ impl<'d> Engine<'d> {
         }
         // Layers recorded into the current segment since the last cut.
         let mut since_cut = 0usize;
+        // Cuts made on the device the step is on now.
+        let mut cuts_here = 0usize;
         let cut_every = graph_cut_layers();
         let mut x = x0;
         // Moving the step to device `to`: the capture on the one it leaves ends and
@@ -2049,12 +2108,17 @@ impl<'d> Engine<'d> {
                     visit += 1;
                     let on = self.place.layer[step.layer];
                     if let Some(d) = capturing.filter(|&d| d == on) {
-                        if cut_every > 0 && since_cut >= cut_every {
+                        // A device's first segment is cut after one layer, so it
+                        // starts work at once; later ones after `cut_every`.
+                        let every = if cuts_here == 0 { 1 } else { cut_every };
+                        if cut_every > 0 && since_cut >= every {
                             self.graphs[d].as_mut().expect("capturing").cut()?;
                             since_cut = 0;
+                            cuts_here += 1;
                         }
                     } else {
                         since_cut = 0;
+                        cuts_here = 0;
                     }
                     since_cut += 1;
                     move_to!(on);
@@ -2137,20 +2201,24 @@ impl<'d> Engine<'d> {
                     );
                     let at = at % cap;
                     let first = words.min(cap - at);
+                    // The cache appends and window rolls, none overlapping another,
+                    // queued as one launch.
+                    let mut batch: Vec<(*mut f32, *const f32, usize)> = Vec::with_capacity(8);
                     for (buf, src) in [
                         (&self.resident.k[slot], out[1].0),
                         (&self.resident.v[slot], out[2].0),
                     ] {
                         // Safety: inside the caches, by the split above.
-                        copy(unsafe { dptr(buf).add(at) }, src, first)?;
+                        batch.push((unsafe { dptr(buf).add(at) }, src, first));
                         if first < words {
-                            copy(dptr(buf), unsafe { src.add(first) }, words - first)?;
+                            batch.push((dptr(buf), unsafe { src.add(first) }, words - first));
                         }
                     }
                     for which in 0..4 {
                         let (p, len) = out[3 + which];
-                        self.resident.roll_conv(slot, which, p, len)?;
+                        batch.push(self.resident.roll_conv(slot, which, p, len)?);
                     }
+                    Self::copy_many(&mut self.copiers[on], devices[on], &batch)?;
                     // The output is read where it lies: it stays put until this layer
                     // runs again, on the next pass, after everything that reads it.
                     x = out[0].0;
@@ -2160,7 +2228,6 @@ impl<'d> Engine<'d> {
 
         self.state.len += t;
         self.past.set(self.state.len);
-        self.device_pick = None;
         self.tokens.extend_from_slice(tokens);
         move_to!(self.place.head);
         let head_dev = devices[self.place.head];
@@ -2499,7 +2566,6 @@ impl<'d> Engine<'d> {
         }
         self.state.len += t;
         self.past.set(self.state.len);
-        self.device_pick = None;
         self.tokens.extend_from_slice(tokens);
         if all_rows {
             self.head.set_rows(t)?;
