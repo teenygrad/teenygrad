@@ -2,7 +2,8 @@
 
 The RISC-V device backend for [teenygrad](https://teenygrad.org) — Target/Capability types for
 the `mlir`/Triton compiler backend's `riscv64-generic` path, and a `libloading`-based runtime for
-loading a compiled kernel's shared library and calling its exported symbol.
+loading a compiled kernel's shared library and calling its exported symbol. Its x86_64
+counterpart is [teeny-x86](../teeny-x86), which shares this crate's design.
 
 ## Status
 

@@ -68,7 +68,7 @@ The codebase is organized as a Cargo workspace with resolver "3":
 - **core/teeny-core** - Foundation: tensor types, computational graph, neural network layers, dtype system
 - **compiler/** - LLVM backend compilation, FXGraph to optimized code transformation
 - **kernels/** - Triton-based GPU kernels (teeny-kernels, teeny-triton)
-- **drivers/** - Hardware backends: teeny-cpu, teeny-cuda, teeny-vulkan
+- **drivers/** - Hardware backends: teeny-cuda, teeny-riscv (RISC-V RVV boards, or QEMU), teeny-x86 (x86_64 CPUs: AVX2/AVX-512/AMX, run natively)
 - **torch/teeny-torch** - PyO3 Python bindings for PyTorch interoperability
 - **models/** - teeny-hf (Hugging Face integration), teeny-samples
 - **apps/** - Inference serving: teeny-llm (LLM models and API traits), teeny-audio (audio API traits, WAV/PCM codec), teeny-image (image API trait, PNG codec), teeny-api (OpenAI-compatible HTTP API, `teeny-api` bin, a feature per domain), teeny-webapp (browser UI binary; its build.rs runs npm in `ui/`, `TEENY_WEBAPP_UI=skip` builds without Node)
@@ -90,8 +90,8 @@ FXGraph (traced computation) → Compiler → Backends (LLVM/ndarray/Triton)
 
 - `teeny-core`: `std` (off by default, so the crate is `no_std`) and `training` (on by default)
 - `teeny-compiler`: `ndarray` (on by default); its egg e-graph optimizer is always built
-- `teeny-kernels` and `teeny-runtime`: a backend, `cuda` (default) or `riscv` (`qemu` runs RISC-V under QEMU); `teeny-kernels` also has `hardware`, for tests that run kernels on a device
-- `teeny-llm`, `teeny-api` and `teeny-bench`: a feature per model (`functiongemma3`) plus a backend; `teeny-api` also has a feature per domain (`llm` by default, `audio`, `image`)
+- `teeny-kernels` and `teeny-runtime`: a backend, `cuda` (default), `riscv` (`qemu` runs RISC-V under QEMU) or `x86` (x86_64, run natively); `teeny-kernels` also has `hardware`, for tests that run kernels on a device. x86 kernel snapshots are a fifth snapshot config: `-p teeny-kernels --no-default-features --features x86,training`
+- `teeny-llm`, `teeny-api` and `teeny-bench`: a feature per model (`functiongemma3`, `inkling2`) plus a backend (`cuda`, `riscv`, `qemu`, `x86`); `teeny-api` also has a feature per domain (`llm` by default, `audio`, `image`)
 - `teeny-data`: `dataset` (CSV over HTTP, on by default) and `download` (hub downloads; builds C code, so off for boards); `teeny-llm` and `teeny-api` pass `download` through
 - Multiple crates have optional `ndarray` support
 

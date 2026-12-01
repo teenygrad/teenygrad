@@ -1,8 +1,9 @@
 # Running teeny-llm models
 
-How to run a `teeny-llm` model with the `chat` example, on CUDA or on a RISC-V RVV board. Each
-model lives in `teeny_llm::models::<family>` behind a cargo feature with the family's name, and
-needs a backend feature with it: `cuda` (the default) or `riscv` (`qemu` runs RISC-V under QEMU).
+How to run a `teeny-llm` model with the `chat` example, on CUDA, on an x86_64 CPU, or on a RISC-V
+RVV board. Each model lives in `teeny_llm::models::<family>` behind a cargo feature with the
+family's name, and needs a backend feature with it: `cuda` (the default), `x86`, or `riscv`
+(`qemu` runs RISC-V under QEMU).
 A model's own kernels are in its module; the ones models share (attention, linear, RoPE, last
 row) are in `teeny_llm::kernels`. [Supported models](#supported-models) lists the models, with
 what each needs and how fast it runs, and [Reproducing the results](#reproducing-the-results) has
@@ -27,6 +28,24 @@ The weights come from the model's snapshot in the local Hugging Face cache; `--m
 <folder>` points at another copy. That is an interactive chat (`--mode chat`, the default).
 `--mode tool --prompt "..."` answers a single tool-calling request instead and prints the function
 calls the model chooses.
+
+## On an x86_64 CPU
+
+```bash
+cargo run --release -p teeny-llm --example chat --no-default-features \
+  --features $MODEL,x86 -- --model $MODEL
+```
+
+The weights come from the local Hugging Face cache, as on CUDA. The kernels run on the machine
+itself, on every core. They are compiled on first use for this CPU's own vector instructions
+(AVX2, AVX-512, and AMX for matrix multiplies where the CPU has them) and cached in
+`TEENYC_CACHE_DIR`, so the first start takes a while and later ones don't. The machine needs
+`teenyc` (`cargo teeny install-toolchain`) to compile them. Linux only.
+
+`TEENYC_CAPABILITY` picks a CPU level other than this machine's: `x86-64-v3` (AVX2), `x86-64-v4`
+(AVX-512), or an LLVM cpu name such as `znver4` or `sapphirerapids`. To build kernels for
+another machine, use `cargo teeny aot --device x86 --options capability=x86-64-v3`. `TEENY_X86_THREADS=<n>` sets the number of threads (default: one per
+core), and `TEENY_X86_SPIN_US` how long an idle thread spins before it sleeps (default 200 µs).
 
 ## On a RISC-V board (SpacemiT K3)
 
@@ -143,8 +162,8 @@ reads every weight for every token, so extra cores help decode only a little.
 
 | Model | Feature and `--model` tag | Module | Backends |
 |---|---|---|---|
-| [FunctionGemma](#functiongemma3) (Gemma 3 270M) | `functiongemma3` (`functiongemma3:270m`) | `models::functiongemma` | CUDA, RISC-V RVV |
-| [Inkling-2-Mini](#inkling2) (looped MoE, 22B) | `inkling2` (`inkling2:mini`) | `models::inkling2` | RISC-V RVV |
+| [FunctionGemma](#functiongemma3) (Gemma 3 270M) | `functiongemma3` (`functiongemma3:270m`) | `models::functiongemma` | CUDA, x86_64, RISC-V RVV |
+| [Inkling-2-Mini](#inkling2) (looped MoE, 22B) | `inkling2` (`inkling2:mini`) | `models::inkling2` | x86_64, RISC-V RVV |
 
 ### functiongemma3
 
