@@ -341,6 +341,36 @@ fn test_parse_header_makes_offsets_absolute() {
     let base = 8 + header.len() as u64;
     assert_eq!((w.start, w.end), (base + 4, base + 16));
     assert!(tensor::parse_header("f", b"[1]").is_err());
+    let max = u64::MAX;
+    let wraps = format!(r#"{{"w":{{"dtype":"U8","shape":[1],"data_offsets":[0,{max}]}}}}"#);
+    let err = tensor::parse_header("f", wraps.as_bytes()).unwrap_err();
+    assert!(format!("{err:#}").contains("overflow"), "{err:#}");
+}
+
+#[test]
+fn test_a_tensor_past_the_end_of_its_file_is_refused() {
+    let dir = temp("past-end");
+    // A header claiming a terabyte for a tensor in a file of a few bytes.
+    let header =
+        br#"{"w":{"dtype":"U8","shape":[1099511627776],"data_offsets":[0,1099511627776]}}"#;
+    let mut file = (header.len() as u64).to_le_bytes().to_vec();
+    file.extend_from_slice(header);
+    file.extend_from_slice(&[0; 4]);
+    std::fs::write(dir.join("model.safetensors"), &file).unwrap();
+    let out = temp("past-end-out");
+    let err = tensor::convert_source(
+        &tensor::LocalDir(&dir),
+        &out,
+        &Scale {
+            begun: Arc::default(),
+            version: 1,
+        },
+        &|_| {},
+    )
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("past the end"), "{err:#}");
+    std::fs::remove_dir_all(&dir).unwrap();
+    let _ = std::fs::remove_dir_all(&out);
 }
 
 #[cfg(feature = "download")]
@@ -361,9 +391,17 @@ mod download {
     /// A request the server saw: the path and its `Range` header.
     type Seen = Arc<Mutex<Vec<(String, Option<String>)>>>;
 
-    /// Serves the files in `dir` as `org/model` at commit `c0ffee`, listing `sha_override`
+    /// The commit the test server lists.
+    const COMMIT: &str = "c0ffee0000000000000000000000000000000000";
+
+    /// Serves the files in `dir` as `org/model` at [`COMMIT`], listing `sha_override`
     /// in place of a file's real hash when given. Returns the endpoint and the request log.
     fn serve(dir: &Path, sha_override: Option<(&str, &str)>) -> (String, Seen) {
+        serve_at(dir, sha_override, COMMIT)
+    }
+
+    /// [`serve`], listing `commit` as the commit.
+    fn serve_at(dir: &Path, sha_override: Option<(&str, &str)>, commit: &str) -> (String, Seen) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let mut files: HashMap<String, Vec<u8>> = HashMap::new();
@@ -386,11 +424,11 @@ mod download {
                 if name.ends_with(".safetensors") {
                     serde_json::json!({"rfilename": name, "size": bytes.len(), "lfs": {"sha256": sha, "size": bytes.len()}})
                 } else {
-                    serde_json::json!({"rfilename": name, "size": bytes.len(), "blobId": format!("git{}", &sha[..12])})
+                    serde_json::json!({"rfilename": name, "size": bytes.len(), "blobId": sha[..40].to_owned()})
                 }
             })
             .collect();
-        let listing = serde_json::json!({"sha": "c0ffee", "siblings": siblings}).to_string();
+        let listing = serde_json::json!({"sha": commit, "siblings": siblings}).to_string();
         let seen: Seen = Arc::default();
         let log = Arc::clone(&seen);
         std::thread::spawn(move || {
@@ -418,7 +456,9 @@ mod download {
                 let (status, body): (&str, Vec<u8>) =
                     if path.starts_with("/api/models/org/model/revision/main") {
                         ("200 OK", listing.clone().into_bytes())
-                    } else if let Some(name) = path.strip_prefix("/org/model/resolve/c0ffee/") {
+                    } else if let Some(name) =
+                        path.strip_prefix(format!("/org/model/resolve/{COMMIT}/").as_str())
+                    {
                         match files.get(name) {
                             Some(bytes) => {
                                 match range.as_deref().and_then(|r| r.strip_prefix("bytes=")) {
@@ -469,10 +509,13 @@ mod download {
         let (endpoint, seen) = serve(&src, None);
         let repo = Repo::new("org/model");
         let remote = RemoteRepo::open(&repo, &options(&endpoint, &hub)).unwrap();
-        assert_eq!(remote.commit(), "c0ffee");
+        assert_eq!(remote.commit(), COMMIT);
 
         let snap = fetch(&remote, &|n| n != "README.md", &|_| {}).unwrap();
-        assert_eq!(snap, hub.join("models--org--model/snapshots/c0ffee"));
+        assert_eq!(
+            snap,
+            hub.join(format!("models--org--model/snapshots/{COMMIT}"))
+        );
         assert_eq!(
             locate_in(&hub, &repo).unwrap(),
             snap,
@@ -551,7 +594,10 @@ mod download {
         let opts = PrepareOptions::default().with_cache_dir(&cache);
 
         let out = prepare(Input::Remote(&remote), &converters, &opts).unwrap();
-        assert_eq!(out, cache.join("models/models--org--model/c0ffee/scale-v1"));
+        assert_eq!(
+            out,
+            cache.join(format!("models/models--org--model/{COMMIT}/scale-v1"))
+        );
         assert_eq!(read(&out, "a"), [20.0, 40.0, 60.0, 80.0]);
         assert_eq!(read(&out, "scale"), [200.0]);
         assert!(
@@ -580,6 +626,33 @@ mod download {
     }
 
     #[test]
+    fn test_a_listing_that_could_leave_the_cache_is_refused() {
+        let src = temp("hostile-src");
+        let hub = temp("hostile-hub");
+        checkpoint(&src);
+        let repo = Repo::new("org/model");
+        // A commit that is a path, and a file hash that is a path.
+        let (endpoint, _) = serve_at(&src, None, "../../../escape");
+        let err = RemoteRepo::open(&repo, &options(&endpoint, &hub))
+            .err()
+            .unwrap();
+        assert!(
+            format!("{err:#}").contains("not a 40-character hex commit"),
+            "{err:#}"
+        );
+        let (endpoint, _) = serve(
+            &src,
+            Some(("model-00001-of-00002.safetensors", "../../../escape")),
+        );
+        let err = RemoteRepo::open(&repo, &options(&endpoint, &hub))
+            .err()
+            .unwrap();
+        assert!(format!("{err:#}").contains("not a hex hash"), "{err:#}");
+        assert!(!hub.exists() || std::fs::read_dir(&hub).unwrap().next().is_none());
+        let _ = std::fs::remove_dir_all(&src);
+    }
+
+    #[test]
     fn test_a_corrupt_stream_is_refused_and_leaves_no_cache() {
         let src = temp("corrupt-src");
         let cache = temp("corrupt-cache");
@@ -597,7 +670,7 @@ mod download {
         assert!(format!("{err:#}").contains("corrupt"), "{err:#}");
         assert!(
             !cache
-                .join("models/models--org--model/c0ffee/scale-v1")
+                .join(format!("models/models--org--model/{COMMIT}/scale-v1"))
                 .exists()
         );
         assert_eq!(lookup(&repo, &converters, &opts), None);

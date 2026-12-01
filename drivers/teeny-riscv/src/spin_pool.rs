@@ -27,7 +27,10 @@
 //! its cores busy.
 //!
 //! The calling thread runs the job too, then waits for the workers to finish it, so
-//! a pool of `n` threads has `n - 1` workers.
+//! a pool of `n` threads has `n - 1` workers. It waits even while unwinding from a
+//! panic in its own share of the job, and a worker that panics still counts itself
+//! out; [`SpinPool::run`] then panics too, so no panic is lost and no job outlives
+//! the borrow it was handed.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -62,6 +65,21 @@ struct Shared {
     spin: Duration,
     /// Set when the pool is dropped.
     shutdown: std::sync::atomic::AtomicBool,
+    /// Set by a worker whose run of the current job panicked.
+    panicked: std::sync::atomic::AtomicBool,
+}
+
+/// Waits, when dropped, until every worker has finished the current job. Dropped on
+/// every way out of [`SpinPool::run`], unwinding included, so the job's borrow cannot
+/// end while a worker still runs it.
+struct WaitForWorkers<'a>(&'a Shared);
+
+impl Drop for WaitForWorkers<'_> {
+    fn drop(&mut self) {
+        while self.0.pending.load(Ordering::Acquire) != 0 {
+            std::hint::spin_loop();
+        }
+    }
 }
 
 /// See the module docs.
@@ -89,6 +107,7 @@ impl SpinPool {
             wake: Condvar::new(),
             spin,
             shutdown: std::sync::atomic::AtomicBool::new(false),
+            panicked: std::sync::atomic::AtomicBool::new(false),
         });
         let start = Arc::new(start);
         let workers = (0..threads.saturating_sub(1))
@@ -118,6 +137,10 @@ impl SpinPool {
 
     /// Runs `job` on every thread of the pool, the caller included, and returns once
     /// all of them have finished it.
+    ///
+    /// # Panics
+    /// If `job` panics on any thread: on the caller, once the workers have finished;
+    /// on a worker, after the job is done everywhere.
     pub fn run(&self, job: &(dyn Fn() + Sync)) {
         let _one_job = self.running.lock().unwrap_or_else(PoisonError::into_inner);
         let shared = &self.shared;
@@ -126,8 +149,9 @@ impl SpinPool {
             return;
         }
         // Safety: erases the borrow's lifetime. The pointer is only dereferenced by
-        // workers that count themselves out through `pending`, and this function
-        // waits for `pending` to reach zero before `job`'s borrow ends.
+        // workers that count themselves out through `pending`, even when the job
+        // panics, and `WaitForWorkers` waits for `pending` to reach zero before
+        // `job`'s borrow ends, on every way out of this function.
         let ptr: *const (dyn Fn() + Sync + 'static) =
             unsafe { std::mem::transmute(job as *const (dyn Fn() + Sync)) };
         *shared.job.lock().unwrap_or_else(PoisonError::into_inner) = Some(JobPtr(ptr));
@@ -138,11 +162,13 @@ impl SpinPool {
             shared.wake.notify_all();
         }
 
+        let wait = WaitForWorkers(shared);
         job();
-
-        while shared.pending.load(Ordering::Acquire) != 0 {
-            std::hint::spin_loop();
-        }
+        drop(wait);
+        assert!(
+            !shared.panicked.swap(false, Ordering::SeqCst),
+            "a launcher thread panicked while running a job"
+        );
     }
 }
 
@@ -201,8 +227,14 @@ fn worker(shared: &Shared) {
         }
         let job = *shared.job.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(JobPtr(ptr)) = job {
+            // Caught, so this worker still counts itself out below: otherwise the
+            // caller would wait for it forever. `run` reports the panic.
             // Safety: see `SpinPool::run`.
-            unsafe { (*ptr)() };
+            let ran =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { (*ptr)() }));
+            if ran.is_err() {
+                shared.panicked.store(true, Ordering::SeqCst);
+            }
         }
         shared.pending.fetch_sub(1, Ordering::Release);
     }
@@ -223,6 +255,50 @@ mod tests {
             });
         }
         assert_eq!(count.load(Ordering::Relaxed), 4 * 1000);
+    }
+
+    #[test]
+    fn a_panic_on_the_caller_waits_for_the_workers() {
+        let pool = SpinPool::new(4, Duration::from_micros(50), |_| {});
+        let caller = std::thread::current().id();
+        let finished = AtomicU64::new(0);
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pool.run(&|| {
+                if std::thread::current().id() == caller {
+                    panic!("the caller's share");
+                }
+                // Outlast the caller's panic, so an early return would be seen.
+                std::thread::sleep(Duration::from_millis(20));
+                finished.fetch_add(1, Ordering::SeqCst);
+            });
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(finished.load(Ordering::SeqCst), 3);
+        // The pool still works afterwards.
+        let count = AtomicU64::new(0);
+        pool.run(&|| {
+            count.fetch_add(1, Ordering::Relaxed);
+        });
+        assert_eq!(count.load(Ordering::Relaxed), 4);
+    }
+
+    #[test]
+    fn a_panic_on_a_worker_is_reported_not_hung_on() {
+        let pool = SpinPool::new(4, Duration::from_micros(50), |_| {});
+        let caller = std::thread::current().id();
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pool.run(&|| {
+                if std::thread::current().id() != caller {
+                    panic!("a worker's share");
+                }
+            });
+        }));
+        assert!(unwound.is_err());
+        let count = AtomicU64::new(0);
+        pool.run(&|| {
+            count.fetch_add(1, Ordering::Relaxed);
+        });
+        assert_eq!(count.load(Ordering::Relaxed), 4);
     }
 
     #[test]
