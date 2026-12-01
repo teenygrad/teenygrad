@@ -43,6 +43,10 @@ use crate::kernels::linear_ime::quantize_ime_i8;
 pub enum Source {
     /// Read this tensor and pass it through [`Checkpoint::param`].
     Tensor(String),
+    /// Rows `start .. end` of what the inner source reads: part of the unembedding,
+    /// for a head split across two GPUs by vocabulary. The `unembed_rows_<start>_<end>`
+    /// slots.
+    Rows(Box<Source>, usize, usize),
     /// Compute the per-expert scale from `<prefix>_amax` and the layer's
     /// denominator.
     ExpertScale(String),
@@ -95,6 +99,19 @@ pub fn resolve(slots: &[String], layer: usize) -> Vec<(String, Source)> {
         .collect()
 }
 
+/// The rows of an `unembed_rows_<start>_<end>.weight` slot.
+fn unembed_rows(slot: &str) -> Option<(usize, usize)> {
+    let range = slot.strip_prefix("unembed_rows_")?.strip_suffix(".weight")?;
+    let (a, b) = range.split_once('_')?;
+    Some((a.parse().ok()?, b.parse().ok()?))
+}
+
+/// The scope a head's unembedding of rows `start .. end` is recorded in, so its slot
+/// reads those rows of the checkpoint's (see [`Source::Rows`]).
+pub fn unembed_rows_scope(start: usize, end: usize) -> String {
+    format!("unembed_rows_{start}_{end}")
+}
+
 /// Where one slot of a layer comes from.
 fn resolve_slot(slot: &str, layer: usize) -> Source {
     // A packed bf16 weight reads whatever the plain `.weight` slot would.
@@ -109,6 +126,9 @@ fn resolve_slot(slot: &str, layer: usize) -> Source {
     }
     if let Some(stem) = slot.strip_suffix(".weight_i8") {
         return Source::LanesI8(Box::new(resolve_slot(&format!("{stem}.weight"), layer)));
+    }
+    if let Some((start, end)) = unembed_rows(slot) {
+        return Source::Rows(Box::new(resolve_slot("unembed.weight", layer)), start, end);
     }
     if let Some(stem) = slot.strip_suffix(".weight_lanes") {
         return Source::LanesBf16(Box::new(resolve_slot(&format!("{stem}.weight"), layer)));
@@ -192,7 +212,8 @@ fn missing_tensor(ck: &Checkpoint, src: &Source) -> Option<String> {
         | Source::LanesBf16(inner)
         | Source::LanesI8(inner)
         | Source::ImeI8(inner)
-        | Source::Vnni(inner) => missing_tensor(ck, inner),
+        | Source::Vnni(inner)
+        | Source::Rows(inner, _, _) => missing_tensor(ck, inner),
     }
 }
 
@@ -323,6 +344,24 @@ pub fn read_shared<'a>(
 }
 
 /// Reads the values one slot's source describes. `declared` is the slot's shape.
+/// Rows `start .. end` of a whole int8 lanes buffer of `k` inputs
+/// (`[N / 32][K][32]` bytes, then `N` scales): their lane blocks, then their scales.
+fn lanes_i8_rows(buf: &[f32], k: usize, start: usize, end: usize) -> anyhow::Result<Vec<f32>> {
+    let lanes = crate::kernels::linear::I8_LANES;
+    anyhow::ensure!(
+        start % lanes == 0 && end % lanes == 0 && start < end,
+        "rows {start}..{end} are not whole blocks of {lanes}"
+    );
+    let row_words = k / 4;
+    anyhow::ensure!(buf.len() % (row_words + 1) == 0, "a lanes buffer of {} words", buf.len());
+    let n = buf.len() / (row_words + 1);
+    anyhow::ensure!(end <= n, "rows {start}..{end} of {n}");
+    let mut out = Vec::with_capacity((end - start) * (row_words + 1));
+    out.extend_from_slice(&buf[start * row_words..end * row_words]);
+    out.extend_from_slice(&buf[n * row_words + start..n * row_words + end]);
+    Ok(out)
+}
+
 fn read_source(
     ck: &mut Checkpoint,
     slot: &str,
@@ -370,14 +409,25 @@ fn read_source(
                 "slot {slot} is declared {declared:?}, expected [rows, words + 1]"
             );
             let (n, k) = (declared[0], (declared[1] - 1) * 4);
+            // Part of the rows: of a stored buffer, the lane blocks and scales they
+            // own; quantised per row, so the same values as the whole one's.
+            let (inner, rows) = match inner.as_ref() {
+                Source::Rows(inner, start, end) => (inner.as_ref(), Some((*start, *end))),
+                other => (other, None),
+            };
             // A converted checkpoint may carry the buffer already (inkling2_convert
             // --add-int8), which turns seconds of quantising into a read.
-            if let Source::Tensor(name) = inner.as_ref() {
+            if let Source::Tensor(name) = inner {
                 let stored = int8_name(name);
                 if ck.has(&stored) {
                     let buf = ck
                         .param(&stored)
                         .map_err(|e| anyhow::anyhow!("slot {slot} reads {stored}: {e}"))?;
+                    let buf = match rows {
+                        Some((start, end)) => lanes_i8_rows(&buf, k, start, end)
+                            .map_err(|e| anyhow::anyhow!("slot {slot}: {e}"))?,
+                        None => buf,
+                    };
                     anyhow::ensure!(
                         buf.len() == n * (k / 4 + 1),
                         "slot {slot}: {stored} holds {} words, expected {}",
@@ -393,7 +443,14 @@ fn read_source(
                     return Ok(buf);
                 }
             }
-            let values = read_source(ck, slot, inner, &[n, k])?;
+            let values = match rows {
+                Some((start, end)) => {
+                    let all = read_source(ck, slot, inner, &[0, k])?;
+                    anyhow::ensure!(end * k <= all.len(), "slot {slot}: rows {start}..{end} past the tensor");
+                    all[start * k..end * k].to_vec()
+                }
+                None => read_source(ck, slot, inner, &[n, k])?,
+            };
             let mut buf =
                 quantize_lanes_i8(&values, n, k).map_err(|e| anyhow::anyhow!("slot {slot}: {e}"))?;
             if crate::kernels::linear::vnni_lanes_layout() && k % 16 == 0 {
@@ -426,6 +483,13 @@ fn read_source(
         Source::Tensor(name) => ck
             .param(name)
             .map_err(|e| anyhow::anyhow!("slot {slot} reads {name}: {e}"))?,
+        // Rows of a plain `[rows, width]` tensor: the declared width is the row's.
+        Source::Rows(inner, start, end) => {
+            let width = *declared.last().ok_or_else(|| anyhow::anyhow!("slot {slot} has no shape"))?;
+            let all = read_source(ck, slot, inner, declared)?;
+            anyhow::ensure!(end * width <= all.len(), "slot {slot}: rows {start}..{end} past the tensor");
+            all[start * width..end * width].to_vec()
+        }
         Source::ExpertScale(prefix) => ck
             .expert_scale2(prefix)
             .map_err(|e| anyhow::anyhow!("slot {slot} scales from {prefix}: {e}"))?,
@@ -521,4 +585,35 @@ fn expert_rows(slot: &str, declared: &[usize]) -> anyhow::Result<(usize, usize)>
          multiple of {ROWS}"
     );
     Ok((declared[0], declared[1]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unembed_rows_slots_name_their_range() {
+        let slot = format!("{}.weight", unembed_rows_scope(64, 192));
+        assert_eq!(unembed_rows(&slot), Some((64, 192)));
+        assert_eq!(unembed_rows("unembed.weight"), None);
+        assert!(matches!(
+            resolve_slot(&format!("{}.weight_i8", unembed_rows_scope(0, 32)), 0),
+            Source::LanesI8(inner) if matches!(inner.as_ref(), Source::Rows(_, 0, 32))
+        ));
+    }
+
+    /// Rows of a lanes buffer are the buffer of those rows alone: quantised per row,
+    /// so slicing the whole one's blocks and scales gives the same words.
+    #[test]
+    fn lanes_i8_rows_matches_quantising_the_rows() {
+        let (n, k) = (96usize, 16usize);
+        let values: Vec<f32> = (0..n * k).map(|i| ((i * 37 % 101) as f32 - 50.0) / 7.0).collect();
+        let whole = quantize_lanes_i8(&values, n, k).expect("quantising all rows");
+        let (start, end) = (32, 96);
+        let part = quantize_lanes_i8(&values[start * k..end * k], end - start, k).expect("quantising some");
+        let sliced = lanes_i8_rows(&whole, k, start, end).expect("slicing");
+        assert_eq!(sliced.len(), part.len());
+        assert!(sliced.iter().zip(&part).all(|(a, b)| a.to_bits() == b.to_bits()));
+        assert!(lanes_i8_rows(&whole, k, 8, 40).is_err(), "rows off a block");
+    }
 }

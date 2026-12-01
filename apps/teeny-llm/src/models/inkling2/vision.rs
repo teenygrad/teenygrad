@@ -36,6 +36,8 @@
 
 use std::path::Path;
 
+use anyhow::Context as _;
+
 use teeny_core::device::Device as _;
 use teeny_core::device::buffer::Buffer as _;
 use teeny_core::device::program::ArgVisitor;
@@ -234,12 +236,10 @@ pub struct VisionTower<'d> {
     cls: Vec<f32>,
     patch_w: Bf16<'d>,
     pre_ln: (F32<'d>, F32<'d>),
-    /// The encoder layers' weights stay in host memory, a layer's in one array laid
-    /// out as [`LayerLayout`], and each is copied into `slot` just before it runs: 0.6
-    /// GB the second GPU could not spare, against 50-90 ms of copying an image.
-    layers: HostLayers,
+    /// The encoder layers' weights, a layer's in one array laid out as
+    /// [`LayerLayout`]: on the device when it has room, else in host memory.
+    layers: LayerWeights<'d>,
     layout: LayerLayout,
-    slot: F32<'d>,
     proj_in: Bf16<'d>,
     proj_out: Bf16<'d>,
     /// Every buffer an image needs, made once for the largest image allowed: a model's
@@ -277,6 +277,20 @@ struct Bf16<'d> {
 /// The encoder layers' arrays, back to back, in page-locked host memory on CUDA: a
 /// copy from it runs at the bus's speed, where one from ordinary memory took 0.35 s an
 /// image to stage.
+/// Where the encoder layers' 0.55 GB of weights live.
+enum LayerWeights<'d> {
+    /// All of them on the device, read in place.
+    Device(F32<'d>),
+    /// In pinned host memory, each layer copied into `slot` just before it runs: for
+    /// a device that cannot spare the memory, at 50-90 ms of copying an image (more
+    /// behind a narrow PCIe link).
+    Host { layers: HostLayers, slot: F32<'d> },
+}
+
+/// Device memory the vision tower leaves free when it keeps its layers on the
+/// device: what the language model's prompts still allocate.
+const RESIDENT_SPARE_BYTES: usize = 512 << 20;
+
 struct HostLayers {
     ptr: *mut f32,
     words: usize,
@@ -286,7 +300,8 @@ struct HostLayers {
 impl HostLayers {
     fn new(words: usize, count: usize) -> anyhow::Result<Self> {
         #[cfg(feature = "cuda")]
-        let ptr = teeny_cuda::device::mem::alloc_host::<f32>(words * count)?;
+        let ptr = teeny_cuda::device::mem::alloc_host::<f32>(words * count)
+            .with_context(|| format!("pinning {} MB of host memory for the layers", words * count * 4 >> 20))?;
         #[cfg(not(feature = "cuda"))]
         let ptr = Box::leak(vec![0.0f32; words * count].into_boxed_slice()).as_mut_ptr();
         Ok(Self { ptr, words, count })
@@ -404,8 +419,8 @@ impl<'d> VisionTower<'d> {
         runtime::make_current(device)?;
         let mut ck = Checkpoint::open(dir)?;
         let upload = |v: &[f32]| -> anyhow::Result<F32<'d>> {
-            let mut b = device.buffer::<f32>(v.len().max(1))?;
-            b.to_device(v)?;
+            let mut b = device.buffer::<f32>(v.len().max(1)).context("allocating a weight")?;
+            b.to_device(v).context("uploading a weight")?;
             Ok(b)
         };
         let bf16 = |v: &[f32], rows: usize, src_cols: usize, cols: usize| -> anyhow::Result<Bf16<'d>> {
@@ -420,11 +435,11 @@ impl<'d> VisionTower<'d> {
         let patch_w = bf16(&pw, d, cfg.patch_values(), cfg.patch_width())?;
         let pre_ln = (upload(&read(&mut ck, "backbone.ln_pre.weight")?)?, upload(&read(&mut ck, "backbone.ln_pre.bias")?)?);
         let layout = LayerLayout::new(d);
-        let mut layers = HostLayers::new(layout.words, cfg.layers)?;
+        let mut all = vec![0f32; layout.words * cfg.layers];
         for l in 0..cfg.layers {
             let p = format!("backbone.layers.{l}");
             let mut t = |n: &str| read(&mut ck, &format!("{p}.{n}"));
-            let w = layers.layer_mut(l);
+            let w = &mut all[l * layout.words..(l + 1) * layout.words];
             let mut put = |at: usize, v: &[f32]| w[at..at + v.len()].copy_from_slice(v);
             put(layout.ln1_w, &t("ln_1.weight")?);
             put(layout.ln1_b, &t("ln_1.bias")?);
@@ -448,7 +463,19 @@ impl<'d> VisionTower<'d> {
             put(layout.fc2_bias, &t("mlp.c_proj.bias")?);
             put(layout.ls2, &t("ls_2.gamma")?);
         }
-        let slot = device.buffer::<f32>(layout.words)?;
+        let bytes = all.len() * 4;
+        let room = runtime::memory().is_some_and(|(free, _)| free as usize >= bytes + RESIDENT_SPARE_BYTES);
+        let layers = if room {
+            LayerWeights::Device(upload(&all).context("keeping the layers on the device")?)
+        } else {
+            let mut layers = HostLayers::new(layout.words, cfg.layers)?;
+            for l in 0..cfg.layers {
+                layers.layer_mut(l).copy_from_slice(&all[l * layout.words..(l + 1) * layout.words]);
+            }
+            let slot = device.buffer::<f32>(layout.words).context("allocating the layer slot")?;
+            LayerWeights::Host { layers, slot }
+        };
+        drop(all);
         let merged = cfg.merge * cfg.merge * d;
         let proj_in = bf16(&read(&mut ck, "proj_in.weight")?, cfg.projection, merged, merged)?;
         let proj_out = bf16(&read(&mut ck, "proj_out.weight")?, cfg.text_hidden, cfg.projection, cfg.projection)?;
@@ -457,6 +484,7 @@ impl<'d> VisionTower<'d> {
             {
                 let path = teeny_cuda::native::kernel(name)?;
                 runtime::load_program::<PackedKernel>(&path.to_string_lossy())
+                    .with_context(|| format!("loading the {name} kernel"))
             }
             #[cfg(not(feature = "cuda"))]
             {
@@ -465,7 +493,9 @@ impl<'d> VisionTower<'d> {
         };
         let rows = 1 + max_tokens * cfg.merge * cfg.merge;
         let d = cfg.hidden;
-        let alloc = |n: usize| -> anyhow::Result<F32<'d>> { Ok(device.buffer::<f32>(n.max(1))?) };
+        let alloc = |n: usize| -> anyhow::Result<F32<'d>> {
+            device.buffer::<f32>(n.max(1)).with_context(|| format!("allocating {} MB of workspace", n * 4 >> 20))
+        };
         // `qkv` also holds the patch values and the merger's hidden state; `normed` the
         // output.
         anyhow::ensure!(cfg.patch_width() <= 3 * d && cfg.text_hidden <= cfg.merge * cfg.merge * d);
@@ -492,7 +522,6 @@ impl<'d> VisionTower<'d> {
             pre_ln,
             layers,
             layout,
-            slot,
             proj_in,
             proj_out,
         })
@@ -653,11 +682,17 @@ impl<'d> VisionTower<'d> {
         let scale = ((d / heads) as f32).powf(-0.5);
         let lo = self.layout;
         for l in 0..cfg.layers {
-            let weights = self.layers.layer(l);
-            // This layer's weights into the slot, then the layer.
-            // Safety: `slot` holds `lo.words`, the length of every layer's array.
-            unsafe { runtime::write_words(ptr(&self.slot).cast(), weights)? };
-            let w = |off: usize| at(&self.slot, off);
+            let base = match &self.layers {
+                LayerWeights::Device(all) => at(all, l * lo.words),
+                LayerWeights::Host { layers, slot } => {
+                    // This layer's weights into the slot, then the layer.
+                    // Safety: `slot` holds `lo.words`, the length of every layer's array.
+                    unsafe { runtime::write_words(ptr(slot).cast(), layers.layer(l))? };
+                    ptr(slot)
+                }
+            };
+            // Safety: every offset of the layout is inside a layer's array.
+            let w = |off: usize| -> *mut core::ffi::c_void { unsafe { base.cast::<f32>().add(off) }.cast() };
             self.layernorm(device, ptr(h), t, (w(lo.ln1_w), w(lo.ln1_b)), ptr(normed))?;
             self.linear(device, ptr(normed), d, t, (w(lo.qkv), 3 * d, d), Some(w(lo.qkv_bias)), false, None, ptr(qkv), 3 * d)?;
             self.launch(device, &self.rope, [t as u32, 1, 1], |a| {

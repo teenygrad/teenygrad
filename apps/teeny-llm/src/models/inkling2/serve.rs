@@ -390,13 +390,14 @@ struct Worker<'d> {
     vision: Option<VisionTower<'d>>,
 }
 
-/// Whether the vision tower goes on the second device (`INKLING2_VISION_DEVICE=1`)
-/// rather than the first. The first by default: the tower copies each encoder
-/// layer's weights in as it runs, and a second consumer GPU may sit on a narrow link
-/// (a 5060 here on PCIe 3.0 x2, 0.36 s an image to copy, against 15 ms on the 5070
-/// Ti's x16).
+/// Whether the vision tower goes on the second device rather than the first:
+/// `INKLING2_VISION_DEVICE=0` or `1`, the second by default. The first holds the
+/// core and two thirds of the split head, with too little room left for an image's
+/// prompt; on the second, which a split head leaves half a gigabyte to spare, the
+/// tower keeps its layers on the device, so a narrow link (a 5060 here on PCIe 3.0
+/// x2) never carries them.
 fn vision_on_second() -> bool {
-    std::env::var("INKLING2_VISION_DEVICE").is_ok_and(|v| v == "1")
+    std::env::var("INKLING2_VISION_DEVICE").map_or(true, |v| v != "0")
 }
 
 /// The most image tokens one image may take (`INKLING2_VISION_MAX_TOKENS`, 2048):

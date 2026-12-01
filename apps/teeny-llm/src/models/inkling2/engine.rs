@@ -52,7 +52,8 @@ use super::kernels::attention::PastLen;
 use super::kernels::kv_pack16::{KvPack16Op, kv_pack16_words};
 use super::kernels::kv_quant::{KvQuantOp, kv_quant_words};
 use super::model::{
-    LayerInputs, build_embed, build_head_parts, build_layer, build_message_block, build_norm,
+    LayerInputs, build_embed, build_head_norm, build_head_parts, build_head_rows, build_layer,
+    build_message_block, build_norm,
 };
 use super::naming::RecordNamed;
 use super::runner::{State, argmax, cache_slots, checkpoint_name, plan, slot_layer};
@@ -390,7 +391,8 @@ pub struct Engine<'d> {
     layers: Vec<Compiled<'d>>,
     messages: Compiled<'d>,
     embed: Compiled<'d>,
-    head: Compiled<'d>,
+    /// The whole head, unless it is split ([`Self::split_head`]).
+    head: Option<Compiled<'d>>,
     past: PastLen,
     state: State,
     /// Tokens whose keys and values are in the cache.
@@ -428,7 +430,10 @@ pub struct Engine<'d> {
     greedy: bool,
     /// The argmax kernel and its one-word output on the head's device, made on
     /// first use.
-    picker: Option<DevicePicker<'d>>,
+    pickers: Vec<Option<DevicePicker<'d>>>,
+    /// The head split across the two GPUs by vocabulary ([`split_head_rows`]), for
+    /// greedy decode steps; the whole `head` serves every other step.
+    split_head: Option<SplitHead<'d>>,
     /// The last step's greedy pick, when the device made it rather than returning
     /// the logits: [`Self::pick`] of the step's empty logits gives it.
     device_pick: Option<u32>,
@@ -444,6 +449,48 @@ pub struct Engine<'d> {
 struct DevicePicker<'d> {
     program: runtime::Program<'static, teeny_test::model::PackedKernel>,
     out: runtime::Buffer<'d, f32>,
+}
+
+/// The head of a model split over two GPUs, split again by vocabulary: the second
+/// GPU (which runs the last layers) forms the normed hidden state and the logits of
+/// rows `start ..`, the first those of rows `.. start` from a copy of the state, at
+/// the same time. The unembedding is a 460 MB read a token; on the 5060 alone, at
+/// its bandwidth, it was 1.1 ms of the step while the 5070 Ti waited.
+struct SplitHead<'d> {
+    /// The last block-attention residual and the norm, on the head's device.
+    norm: Compiled<'d>,
+    /// Rows `start ..` of the unembedding, on the head's device.
+    hi: Compiled<'d>,
+    /// Rows `.. start`, on [`SPLIT_HEAD_LO_DEVICE`].
+    lo: Compiled<'d>,
+    /// The normed hidden state of up to [`MAX_TOKENS`] rows, copied to the first
+    /// device for `lo`.
+    lo_in: runtime::Buffer<'d, f32>,
+    start: usize,
+}
+
+/// The device the first rows of a split head run on: the caller's, the faster.
+const SPLIT_HEAD_LO_DEVICE: usize = 0;
+
+/// Where to split the head's vocabulary between the two GPUs, if it is split: on
+/// CUDA with the head on the second device, unless `INKLING2_SPLIT_HEAD=0`. The first
+/// device takes `INKLING2_HEAD_SHARE` of the rows, in whole blocks of the int8
+/// linear's lanes: by default two thirds, the 5070 Ti's share of the two cards'
+/// memory bandwidth, so both halves take about as long.
+fn split_head_rows(cfg: &Inkling2TextConfig, place: &Placement) -> Option<usize> {
+    if !cfg!(feature = "cuda")
+        || place.head == SPLIT_HEAD_LO_DEVICE
+        || std::env::var("INKLING2_SPLIT_HEAD").is_ok_and(|v| v == "0")
+    {
+        return None;
+    }
+    let share: f64 = std::env::var("INKLING2_HEAD_SHARE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2.0 / 3.0);
+    let lanes = crate::kernels::linear::I8_LANES;
+    let start = ((cfg.vocab_size as f64 * share) as usize / lanes) * lanes;
+    (start > 0 && start < cfg.vocab_size && cfg.vocab_size % lanes == 0).then_some(start)
 }
 
 /// Blocks the argmax kernel spreads a vocabulary over (at most its `MAX_BLOCKS`).
@@ -1304,7 +1351,10 @@ impl<'d> Engine<'d> {
         let t_load = std::time::Instant::now();
         let (job_tx, job_rx) = std::sync::mpsc::channel::<ReadJob>();
         let job_rx = std::sync::Mutex::new(job_rx);
-        let (embed, layers, messages, head) = std::thread::scope(|scope| -> anyhow::Result<_> {
+        // The head split by vocabulary across the two GPUs, rows `0 .. split` on the
+        // first: for greedy decode steps, where both halves then run at once.
+        let split = split_head_rows(&cfg, &place);
+        let (embed, layers, messages, head, split_graphs) = std::thread::scope(|scope| -> anyhow::Result<_> {
             let (res_tx, res_rx) = std::sync::mpsc::channel::<ReadDone<'_>>();
             for _ in 0..LOAD_WORKERS {
                 let (jobs, results) = (&job_rx, res_tx.clone());
@@ -1503,7 +1553,12 @@ impl<'d> Engine<'d> {
             let per = cfg.n_layers_per_attn_res_block;
             let head_states = (0..cfg.num_hidden_layers).filter(|l| l % per == 0).count();
             // Per token like the layers, so a verify step can have every row's logits.
-            let head = {
+            // A split head ([`SplitHead`]) serves every step, so the whole one is not
+            // kept: its 460 MB went to the vision tower.
+            let head = if split.is_some() {
+                None
+            } else {
+                Some({
                 let b = Builder::new_dyn(&[t, Some(head_states.max(1)), Some(hid)]);
                 let partial = b.input_dyn(&[t, Some(hid)]);
                 let (normed, out) = build_head_parts::<f32>(
@@ -1520,6 +1575,33 @@ impl<'d> Engine<'d> {
                 } else {
                     stage(g, &[&out], 0, place.head)?
                 }
+                })
+            };
+
+            let split_graphs = match split {
+                Some(start) => {
+                    let norm = {
+                        let b = Builder::new_dyn(&[t, Some(head_states.max(1)), Some(hid)]);
+                        let partial = b.input_dyn(&[t, Some(hid)]);
+                        let normed = build_head_norm::<f32>(&cfg, &partial, &b.first, head_states);
+                        let g: &Graph = &b.graph.borrow();
+                        stage(g, &[&normed], 0, place.head)?
+                    };
+                    let rows = |stage: &mut dyn FnMut(&Graph, &[&SymTensor], usize, usize) -> anyhow::Result<usize>,
+                                from: usize,
+                                to: usize,
+                                on: usize|
+                     -> anyhow::Result<usize> {
+                        let b = Builder::new_dyn(&[t, Some(hid)]);
+                        let out = build_head_rows::<f32>(&cfg, &b.first, from, to, mup_width_multiplier);
+                        let g: &Graph = &b.graph.borrow();
+                        stage(g, &[&out], 0, on)
+                    };
+                    let hi = rows(&mut stage, start, cfg.vocab_size, place.head)?;
+                    let lo = rows(&mut stage, 0, start, SPLIT_HEAD_LO_DEVICE)?;
+                    Some((norm, hi, lo))
+                }
+                None => None,
             };
 
             drop(stage);
@@ -1548,7 +1630,8 @@ impl<'d> Engine<'d> {
                 );
             }
             let layers: Vec<Compiled<'d>> = layers.into_iter().map(&mut take).collect();
-            Ok((take(embed), layers, take(messages), take(head)))
+            let split_graphs = split_graphs.map(|(n, h, l)| (take(n), take(h), take(l)));
+            Ok((take(embed), layers, take(messages), head.map(&mut take), split_graphs))
         })?;
         if timing {
             eprintln!(
@@ -1576,7 +1659,8 @@ impl<'d> Engine<'d> {
         }
         if let Ok(path) = std::env::var("INKLING2_DUMP_SHAPES") {
             let mut text = String::new();
-            for (name, graph) in [("embed", &embed), ("messages", &messages), ("head", &head)] {
+            let named = [("embed", Some(&embed)), ("messages", Some(&messages)), ("head", head.as_ref())];
+            for (name, graph) in named.into_iter().filter_map(|(n, g)| g.map(|g| (n, g))) {
                 for (node, shape) in graph.model.node_shapes() {
                     text += &format!("{name}\t{node}\t{shape:?}\n");
                 }
@@ -1602,6 +1686,21 @@ impl<'d> Engine<'d> {
             }
         }
         let n_devices = devices.len();
+        let split_head = match split_graphs {
+            Some((norm, hi, lo)) => {
+                use teeny_core::device::Device as _;
+                runtime::make_current(devices[SPLIT_HEAD_LO_DEVICE])?;
+                let lo_in = devices[SPLIT_HEAD_LO_DEVICE].buffer::<f32>(MAX_TOKENS * cfg.hidden_size)?;
+                Some(SplitHead {
+                    norm,
+                    hi,
+                    lo,
+                    lo_in,
+                    start: split.expect("split graphs come from a split"),
+                })
+            }
+            None => None,
+        };
         drop(devices);
         runtime::make_current(device)?;
         Ok(Self {
@@ -1626,7 +1725,8 @@ impl<'d> Engine<'d> {
             graphs_failed: false,
             copiers: (0..n_devices).map(|_| None).collect(),
             greedy: false,
-            picker: None,
+            pickers: (0..n_devices).map(|_| None).collect(),
+            split_head,
             device_pick: None,
             second,
         })
@@ -1861,6 +1961,53 @@ impl<'d> Engine<'d> {
         Ok(rows)
     }
 
+    /// Every row's logits from a split head ([`SplitHead`]), and where its normed
+    /// hidden state is on the head's device: the state and the last rows there, the
+    /// first rows on `lo_dev` from a copy, each row's two parts joined. `feeds` are the
+    /// head's (block states, hidden). A capture under way on the head's device ends
+    /// with the state and the copy.
+    #[allow(clippy::too_many_arguments)]
+    fn split_logits(
+        split: &mut SplitHead<'d>,
+        graphs: &mut [Option<runtime::StepGraph>],
+        capturing: Option<usize>,
+        head_dev: &runtime::Device<'d>,
+        lo_dev: &runtime::Device<'d>,
+        feeds: &[Feed<'_>],
+        rows: usize,
+        hid: usize,
+    ) -> anyhow::Result<(Vec<f32>, *const f32)> {
+        for c in [&mut split.norm, &mut split.hi, &mut split.lo] {
+            c.set_rows(rows)?;
+        }
+        let (normed, _) = split.norm.model.run_feeds_device(head_dev, feeds, &split.norm.outs)?.remove(0);
+        let lo_in = dptr(&split.lo_in);
+        copy(lo_in, normed, rows * hid)?;
+        let (hi, n_hi) = split
+            .hi
+            .model
+            .run_feeds_device(head_dev, &[Feed::Device(normed, rows * hid)], &split.hi.outs)?
+            .remove(0);
+        if let Some(d) = capturing {
+            Self::launch_graph(graphs, d)?;
+        }
+        let hi = runtime::read_words(hi, n_hi)?;
+        runtime::make_current(lo_dev)?;
+        let (lo, n_lo) = split
+            .lo
+            .model
+            .run_feeds_device(lo_dev, &[Feed::Device(lo_in, rows * hid)], &split.lo.outs)?
+            .remove(0);
+        let lo = runtime::read_words(lo, n_lo)?;
+        let (w_lo, w_hi) = (n_lo / rows, n_hi / rows);
+        let mut out = Vec::with_capacity(n_lo + n_hi);
+        for row in 0..rows {
+            out.extend_from_slice(&lo[row * w_lo..(row + 1) * w_lo]);
+            out.extend_from_slice(&hi[row * w_hi..(row + 1) * w_hi]);
+        }
+        Ok((out, normed))
+    }
+
     /// Has every later step whose logits stay on the device (a graphed decode step)
     /// return no logits, its greedy pick made by the device: for a caller that only
     /// ever takes [`Self::pick`] of a step's logits. Off without CUDA.
@@ -1938,7 +2085,8 @@ impl<'d> Engine<'d> {
             anyhow::bail!("the device's greedy pick needs CUDA");
             #[cfg(feature = "cuda")]
             {
-                *picker = Some(DevicePicker { program, out: device.buffer::<f32>(1)? });
+                // The index and its value.
+                *picker = Some(DevicePicker { program, out: device.buffer::<f32>(2)? });
             }
         }
         let picker = picker.as_ref().expect("made above");
@@ -2239,19 +2387,26 @@ impl<'d> Engine<'d> {
                 "taps: {} of the tap visits ran",
                 taps.len()
             );
-            self.head.set_rows(t)?;
             let blocks = r.interleaved(&r.s().stack, 0, n, t, hid)?;
-            // On the device, so a graphed step runs to the end before anything is read.
-            let outs = self.head.model.run_feeds_device(
-                head_dev,
-                &[blocks, Feed::Device(x, th)],
-                &self.head.outs,
-            )?;
-            if let Some(d) = capturing {
-                Self::launch_graph(&mut self.graphs, d)?;
-            }
-            let logits = runtime::read_words(outs[0].0, outs[0].1)?;
-            let normed = runtime::read_words(outs[1].0, outs[1].1)?;
+            let feeds = [blocks, Feed::Device(x, th)];
+            let (logits, normed) = match self.split_head.as_mut() {
+                Some(split) => {
+                    let (logits, normed) =
+                        Self::split_logits(split, &mut self.graphs, capturing, head_dev, device, &feeds, t, hid)?;
+                    runtime::make_current(head_dev)?;
+                    (logits, runtime::read_words(normed, th)?)
+                }
+                None => {
+                    let head = self.head.as_mut().expect("a whole head when it is not split");
+                    head.set_rows(t)?;
+                    // On the device, so a graphed step runs to the end before anything is read.
+                    let outs = head.model.run_feeds_device(head_dev, &feeds, &head.outs)?;
+                    if let Some(d) = capturing {
+                        Self::launch_graph(&mut self.graphs, d)?;
+                    }
+                    (runtime::read_words(outs[0].0, outs[0].1)?, runtime::read_words(outs[1].0, outs[1].1)?)
+                }
+            };
             let taps: Vec<Vec<f32>> = taps
                 .iter()
                 .map(|&p| runtime::read_words(p, th))
@@ -2287,23 +2442,27 @@ impl<'d> Engine<'d> {
             });
         }
         if all_rows {
-            self.head.set_rows(t)?;
             let blocks = r.interleaved(&r.s().stack, 0, n, t, hid)?;
-            let (ptr, len) = self
-                .head
-                .model
-                .run_feeds_device(head_dev, &[blocks, Feed::Device(x, th)], &self.head.outs)?
-                .remove(0);
-            if let Some(d) = capturing {
-                Self::launch_graph(&mut self.graphs, d)?;
-            }
-            let logits = runtime::read_words(ptr, len)?;
+            let feeds = [blocks, Feed::Device(x, th)];
+            let logits = match self.split_head.as_mut() {
+                Some(split) => {
+                    Self::split_logits(split, &mut self.graphs, capturing, head_dev, device, &feeds, t, hid)?.0
+                }
+                None => {
+                    let head = self.head.as_mut().expect("a whole head when it is not split");
+                    head.set_rows(t)?;
+                    let (ptr, len) = head.model.run_feeds_device(head_dev, &feeds, &head.outs)?.remove(0);
+                    if let Some(d) = capturing {
+                        Self::launch_graph(&mut self.graphs, d)?;
+                    }
+                    runtime::read_words(ptr, len)?
+                }
+            };
             runtime::make_current(device)?;
             let vocab = logits.len() / t;
             return Ok(logits.chunks(vocab).map(<[f32]>::to_vec).collect());
         }
         let queued = started.elapsed();
-        self.head.set_rows(1)?;
         // Only the last token's: each block's last row, gathered.
         let base = dptr(&r.s().stack);
         for s in 0..n {
@@ -2321,15 +2480,66 @@ impl<'d> Engine<'d> {
         ];
         let logits = match capturing {
             // The logits stay on the device until the graph has run.
-            Some(d) => {
-                let (ptr, n) = self
-                    .head
+            Some(d) if self.greedy && self.split_head.is_some() && d == self.place.head => {
+                // The split head: the normed state, then this device's rows and their
+                // pick queued behind it; once the state is done, a copy of it runs the
+                // first device's rows while this device's still run.
+                let split = self.split_head.as_mut().expect("checked above");
+                let unpadded = self.cfg.unpadded_vocab_size;
+                for c in [&mut split.norm, &mut split.hi, &mut split.lo] {
+                    c.set_rows(1)?;
+                }
+                let (normed, _) = split
+                    .norm
                     .model
-                    .run_feeds_device(head_dev, &feeds, &self.head.outs)?
+                    .run_feeds_device(head_dev, &feeds, &split.norm.outs)?
                     .remove(0);
+                // The copy to the first device goes in the same segment: issued after
+                // the graph, it would wait on this device's stream for the rows below.
+                let lo_in = dptr(&split.lo_in);
+                copy(lo_in, normed, hid)?;
+                let g = self.graphs[d].as_mut().expect("capturing");
+                g.cut()?;
+                g.mark()?;
+                let (hi, n_hi) = split
+                    .hi
+                    .model
+                    .run_feeds_device(head_dev, &[Feed::Device(normed, hid)], &split.hi.outs)?
+                    .remove(0);
+                let hi_n = unpadded.saturating_sub(split.start).min(n_hi);
+                let hi_pick = Self::queue_pick(&mut self.pickers[self.place.head], head_dev, hi, hi_n.max(1))?;
+                Self::launch_graph(&mut self.graphs, d)?;
+                self.graphs[d].as_ref().expect("capturing").wait_mark()?;
+                runtime::make_current(device)?;
+                let (lo, n_lo) = split
+                    .lo
+                    .model
+                    .run_feeds_device(device, &[Feed::Device(lo_in, hid)], &split.lo.outs)?
+                    .remove(0);
+                let lo_pick =
+                    Self::queue_pick(&mut self.pickers[SPLIT_HEAD_LO_DEVICE], device, lo, n_lo.min(unpadded))?;
+                let lo_w = runtime::read_words(lo_pick, 2)?;
+                runtime::make_current(head_dev)?;
+                let hi_w = runtime::read_words(hi_pick, 2)?;
+                // The first of tied maxima wins, as the host's argmax: the first rows'.
+                self.device_pick = Some(if hi_n > 0 && hi_w[1] > lo_w[1] {
+                    (split.start + hi_w[0].to_bits() as usize) as u32
+                } else {
+                    lo_w[0].to_bits()
+                });
+                Vec::new()
+            }
+            _ if self.split_head.is_some() => {
+                let split = self.split_head.as_mut().expect("checked above");
+                Self::split_logits(split, &mut self.graphs, capturing, head_dev, device, &feeds, 1, hid)?.0
+            }
+            Some(d) => {
+                let head = self.head.as_mut().expect("a whole head when it is not split");
+                head.set_rows(1)?;
+                let (ptr, n) = head.model.run_feeds_device(head_dev, &feeds, &head.outs)?.remove(0);
                 let picked = if self.greedy {
                     Some(Self::queue_pick(
-                        &mut self.picker,
+                        &mut self.pickers[self.place.head],
                         head_dev,
                         ptr,
                         n.min(self.cfg.unpadded_vocab_size),
@@ -2347,11 +2557,11 @@ impl<'d> Engine<'d> {
                     None => runtime::read_words(ptr, n)?,
                 }
             }
-            None => self
-                .head
-                .model
-                .run_feeds(head_dev, &feeds, &self.head.outs)?
-                .remove(0),
+            None => {
+                let head = self.head.as_mut().expect("a whole head when it is not split");
+                head.set_rows(1)?;
+                head.model.run_feeds(head_dev, &feeds, &head.outs)?.remove(0)
+            }
         };
         runtime::make_current(device)?;
         // INKLING2_STEP_TIMING: how long the host took to queue the step, against the
@@ -2567,20 +2777,21 @@ impl<'d> Engine<'d> {
         self.state.len += t;
         self.past.set(self.state.len);
         self.tokens.extend_from_slice(tokens);
+        let head = self.head.as_mut().ok_or_else(|| {
+            anyhow::anyhow!("the host path needs the whole head: run with INKLING2_SPLIT_HEAD=0")
+        })?;
         if all_rows {
-            self.head.set_rows(t)?;
+            head.set_rows(t)?;
             let head_blocks = interleave_blocks(&self.state.blocks, t, hid);
-            let logits = self.head.run(device, &[&head_blocks, &x])?.remove(0);
+            let logits = head.run(device, &[&head_blocks, &x])?.remove(0);
             let vocab = logits.len() / t;
             return Ok(logits.chunks(vocab).map(<[f32]>::to_vec).collect());
         }
         // Only the last token's logits are wanted: its block states and hidden state.
-        self.head.set_rows(1)?;
+        head.set_rows(1)?;
         let last = |v: &[f32]| v[(t - 1) * hid..t * hid].to_vec();
         let head_blocks: Vec<f32> = self.state.blocks.iter().flat_map(|b| last(b)).collect();
-        Ok(vec![
-            self.head.run(device, &[&head_blocks, &last(&x)])?.remove(0),
-        ])
+        Ok(vec![head.run(device, &[&head_blocks, &last(&x)])?.remove(0)])
     }
 
     /// Greedy speculative decoding's step: runs `next` with `draft` after it in one

@@ -3,7 +3,8 @@
 // The index of the largest of n logits (teeny-llm, models/inkling2/engine.rs), the
 // first if several tie, as the host's `argmax` picks: a greedy decode needs only
 // that, and copying the whole row back cost more than computing it, on a GPU behind
-// a narrow PCIe link.
+// a narrow PCIe link. out[0] is the index (an int) and out[1] its value, so the picks
+// of a vocabulary split across two GPUs can be compared.
 //
 // Each block finds its share's best, leaves it in `g_best`, and the last block to
 // finish (counted in `g_count`) reduces them, writes `out[0]`, and clears the count
@@ -92,6 +93,7 @@ extern "C" __global__ void __launch_bounds__(THREADS) logits_argmax_native(
     if (threadIdx.x == 0) {
         // All NaN or empty: index 0, as the host's argmax.
         out[0] = i == 0x7fffffff ? 0 : i;
+        reinterpret_cast<float*>(out)[1] = v;
         g_count = 0;
     }
 }

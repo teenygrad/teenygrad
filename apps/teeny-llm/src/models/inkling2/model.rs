@@ -1086,16 +1086,52 @@ pub fn build_head_parts<D: FloatBytes + Send + Sync + 'static>(
     n_states: usize,
     mup_width_multiplier: f64,
 ) -> (SymTensor, SymTensor) {
-    // One last block-attention residual before the norm, with its own query:
-    // `TextModel.forward` ends `hidden = self.final_input(block_states, hidden)[0]`.
-    // Skipping it feeds the head a hidden state the model never produces.
-    let x = build_attn_res::<D>(cfg, "output_query", block_states, x, n_states, 1).remove(0);
-    let x = build_norm::<D>("norm", &x, cfg.hidden_size);
+    let x = build_head_norm::<D>(cfg, x, block_states, n_states);
     // Every row the caller passes gets logits: decode passes one, verification all.
     let logits = {
         let _g = name_scope("unembed");
         linear::<D>(&x, cfg.hidden_size, cfg.vocab_size)
     };
+    (x.clone(), build_logit_cap::<D>(cfg, &logits, mup_width_multiplier))
+}
+
+/// The head up to the unembedding: the last block-attention residual and the norm.
+pub fn build_head_norm<D: FloatBytes + Send + Sync + 'static>(
+    cfg: &Inkling2TextConfig,
+    x: &SymTensor,
+    block_states: &SymTensor,
+    n_states: usize,
+) -> SymTensor {
+    // One last block-attention residual before the norm, with its own query:
+    // `TextModel.forward` ends `hidden = self.final_input(block_states, hidden)[0]`.
+    // Skipping it feeds the head a hidden state the model never produces.
+    let x = build_attn_res::<D>(cfg, "output_query", block_states, x, n_states, 1).remove(0);
+    build_norm::<D>("norm", &x, cfg.hidden_size)
+}
+
+/// The logits of vocabulary rows `start .. end` from the head's normed hidden state
+/// ([`build_head_norm`]): part of the head, for one split across two GPUs. Its slot
+/// reads those rows of the unembedding ([`super::load::unembed_rows_scope`]).
+pub fn build_head_rows<D: FloatBytes + Send + Sync + 'static>(
+    cfg: &Inkling2TextConfig,
+    normed: &SymTensor,
+    start: usize,
+    end: usize,
+    mup_width_multiplier: f64,
+) -> SymTensor {
+    let logits = {
+        let _g = name_scope(super::load::unembed_rows_scope(start, end));
+        linear::<D>(normed, cfg.hidden_size, end - start)
+    };
+    build_logit_cap::<D>(cfg, &logits, mup_width_multiplier)
+}
+
+/// The muP scale and the final softcap on raw logits.
+fn build_logit_cap<D: FloatBytes + Send + Sync + 'static>(
+    cfg: &Inkling2TextConfig,
+    logits: &SymTensor,
+    mup_width_multiplier: f64,
+) -> SymTensor {
     // muP: the trained width multiplier divides the logits before the cap.
     let scaled = logits.record_named(
         CustomData::new(ScaleOp::<D>::new(1.0 / mup_width_multiplier as f32)),
@@ -1108,5 +1144,5 @@ pub fn build_head_parts<D: FloatBytes + Send + Sync + 'static>(
         }
         None => scaled,
     };
-    (x, logits)
+    logits
 }

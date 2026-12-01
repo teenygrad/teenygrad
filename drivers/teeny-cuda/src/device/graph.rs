@@ -299,6 +299,8 @@ pub struct StepGraph {
     segments: Vec<Vec<Built>>,
     /// The segment the next recording is.
     segment: usize,
+    /// The event [`Self::mark`] records, made on first use.
+    event: cuda::CUevent,
     /// How many times the graph was captured and instantiated, for diagnostics:
     /// once, and again whenever a step's work changed shape (a ring cache wrapping).
     pub instantiated: usize,
@@ -316,6 +318,7 @@ impl StepGraph {
             stream,
             segments: Vec::new(),
             segment: 0,
+            event: std::ptr::null_mut(),
             instantiated: 0,
             patched: 0,
         })
@@ -539,6 +542,24 @@ impl StepGraph {
     pub fn synchronize(&self) -> Result<()> {
         check(unsafe { cuda::cuStreamSynchronize(self.stream) })
     }
+
+    /// Marks the stream after what has been launched so far, for
+    /// [`Self::wait_mark`]: a host waits for one segment while those launched after
+    /// it run on.
+    pub fn mark(&mut self) -> Result<()> {
+        if self.event.is_null() {
+            check(unsafe {
+                cuda::cuEventCreate(&mut self.event, cuda::CUevent_flags_enum_CU_EVENT_DISABLE_TIMING)
+            })?;
+        }
+        check(unsafe { cuda::cuEventRecord(self.event, self.stream) })
+    }
+
+    /// Waits for the work launched before the last [`Self::mark`].
+    pub fn wait_mark(&self) -> Result<()> {
+        anyhow::ensure!(!self.event.is_null(), "no mark to wait for");
+        check(unsafe { cuda::cuEventSynchronize(self.event) })
+    }
 }
 
 impl Drop for StepGraph {
@@ -547,6 +568,9 @@ impl Drop for StepGraph {
             self.abort();
         }
         self.segments.clear();
+        if !self.event.is_null() {
+            unsafe { cuda::cuEventDestroy_v2(self.event) };
+        }
         unsafe { cuda::cuStreamDestroy_v2(self.stream) };
     }
 }
