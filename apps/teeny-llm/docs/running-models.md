@@ -327,7 +327,8 @@ converts it as it arrives, so only the converted copy reaches the disk. The feat
 builds C code, so boards leave it off: prepare the model on the host and copy the converted folder
 across, then pass it with `--model-dir`, which loads a converted folder as it is.
 `chat --model inkling2 --prepare-only` prepares it without a device (a host build for `riscv` works)
-and prints the folder. Converting on the
+and prints the folder, then the files in it that loading reads. `cargo teeny package --model inkling2`
+(cargo-teeny 0.1.6 and later) runs that and puts those files in the package's `data/models/`. Converting on the
 board works too, but takes a K3 over six minutes and needs room for both copies.
 
 About 22 GB of parameters stay resident, so a board needs 32 GB.

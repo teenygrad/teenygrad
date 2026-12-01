@@ -165,10 +165,10 @@ struct Args {
     /// ahead-of-time build without loading the weights.
     #[arg(long)]
     compile_only: bool,
-    /// Find, download (with the `download` feature) and convert the model's weights,
-    /// print the folder ready to load on stdout, and exit. Needs no device, so a host can
-    /// prepare a board's weights: `cargo teeny package --model` copies the folder into
-    /// the package's `data/`.
+    /// Find, download (with the `download` feature) and convert the model's weights, and
+    /// exit. Prints the folder ready to load on stdout's first line, then the files in it
+    /// that loading reads, one per line. Needs no device, so a host can prepare a board's
+    /// weights: `cargo teeny package --model` copies those files into the package's `data/`.
     #[arg(long, conflicts_with_all = ["compile_only", "prompt"])]
     prepare_only: bool,
     #[command(flatten)]
@@ -517,6 +517,9 @@ fn main() -> anyhow::Result<()> {
     if args.prepare_only {
         let dir = model.prepare(&load_options(&args))?;
         println!("{}", dir.display());
+        for file in model.weight_files(&dir)? {
+            println!("{file}");
+        }
         return Ok(());
     }
     if let Some(device) = &args.aot.device {

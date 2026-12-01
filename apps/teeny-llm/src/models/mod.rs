@@ -169,6 +169,28 @@ impl Model {
         }
     }
 
+    /// The files in the weights folder `dir` that loading reads: [`Model::required_files`]
+    /// and every safetensors shard, sorted. What to copy to a board, without the rest of a
+    /// Hugging Face snapshot (READMEs, other runtimes' formats).
+    pub fn weight_files(self, dir: &Path) -> Result<Vec<String>> {
+        let mut files: Vec<String> = self
+            .required_files()
+            .iter()
+            .map(|f| f.to_string())
+            .collect();
+        let listing = std::fs::read_dir(dir)
+            .map_err(|e| Error::Weights(format!("cannot list {} ({e})", dir.display())))?;
+        files.extend(
+            listing
+                .filter_map(|e| e.ok())
+                .filter_map(|e| e.file_name().to_str().map(str::to_owned))
+                .filter(|n| n.ends_with(".safetensors")),
+        );
+        files.sort();
+        files.dedup();
+        Ok(files)
+    }
+
     /// Every tag `--model` accepts in this build: each model's `family:size`, and each
     /// family alone (meaning its default size).
     pub fn tags() -> Vec<&'static str> {
@@ -523,6 +545,30 @@ mod tests {
         assert!(
             err.contains("broken.safetensors") && err.contains("not JSON"),
             "{err}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(feature = "functiongemma3")]
+    #[test]
+    fn test_weight_files_are_the_required_files_and_the_shards() {
+        let dir = std::env::temp_dir().join(format!("teeny-llm-ship-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in [
+            "model.safetensors",
+            "extra-00002.safetensors",
+            "README.md",
+            "tokenizer.json",
+        ] {
+            std::fs::write(dir.join(f), b"").unwrap();
+        }
+        let files = Model::FunctionGemma3.weight_files(&dir).unwrap();
+        assert!(files.contains(&"extra-00002.safetensors".to_string()));
+        assert!(files.contains(&"chat_template.jinja".to_string()));
+        assert!(!files.contains(&"README.md".to_string()));
+        assert_eq!(
+            files.iter().filter(|f| *f == "model.safetensors").count(),
+            1
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }
