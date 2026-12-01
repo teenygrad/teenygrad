@@ -3269,7 +3269,44 @@ fn test_one_model_runs_at_any_row_count_up_to_its_own() {
 /// `(1 - tanh(forget(g))) * h + tanh(gain(g)) * m`, against an f64 host reference.
 #[test]
 fn test_fused_controller_matches_the_reference() {
-    let (t, hid, rank) = (3usize, 200usize, 64usize);
+    check_fused_controller(3, 200, 64);
+}
+
+/// A prompt chunk's down projection, which on CUDA takes sixteen tokens a program:
+/// ragged tokens, against the f64 projection of the normalised inputs. Checked on
+/// `g` itself, since the apply's tanh of a 64-term sum can magnify an f32 rounding
+/// past any tolerance worth having.
+#[test]
+fn test_controller_down_of_a_prompt_chunk_matches_f64() {
+    for hid in [200usize, 256] {
+        let (t, rank) = (40usize, 64usize);
+        let bf16 = |v: &[f32]| -> Vec<f32> { v.iter().map(|x| f32::from_bits(x.to_bits() & 0xFFFF_0000)).collect() };
+        let h = values(t * hid, 801);
+        let m: Vec<f32> = values(t * hid, 802).iter().map(|v| v * 2.0).collect();
+        let wd = bf16(&values(rank * 2 * hid, 803));
+        let op = OneOp::new(&[t, hid]);
+        let m_in = op.input(&[t, hid]);
+        let got = op.run(
+            ControllerDownOp::<f32>::new(hid, rank),
+            &[&m_in],
+            &[&h, &m],
+            &[&pack_bf16_halves(&wd, rank, 2 * hid).expect("pack down")],
+        );
+        let mut want = vec![0.0f32; t * rank];
+        for tok in 0..t {
+            let inv = |x: &[f32]| 1.0 / (x.iter().map(|v| (*v as f64).powi(2)).sum::<f64>() / hid as f64 + 1e-6).sqrt();
+            let (hr, mr) = (&h[tok * hid..(tok + 1) * hid], &m[tok * hid..(tok + 1) * hid]);
+            let (nh, nm) = (inv(hr), inv(mr));
+            for r in 0..rank {
+                let dot = |x: &[f32], off: usize| -> f64 { (0..hid).map(|k| wd[r * 2 * hid + off + k] as f64 * x[k] as f64).sum() };
+                want[tok * rank + r] = (dot(hr, 0) * nh + dot(mr, hid) * nm) as f32;
+            }
+        }
+        assert_close(&format!("controller down, {t} tokens of {hid}"), &got, &want, 2e-5);
+    }
+}
+
+fn check_fused_controller(t: usize, hid: usize, rank: usize) {
     let bf16 = |v: &[f32]| -> Vec<f32> {
         v.iter()
             .map(|x| f32::from_bits(x.to_bits() & 0xFFFF_0000))
@@ -3381,3 +3418,4 @@ fn test_controller_blend_of_a_prompt_chunk_matches_the_formula() {
     );
     assert_close("blended controller, prompt chunk", &got, &want, 2e-4);
 }
+
