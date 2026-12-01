@@ -18,9 +18,15 @@
 //! device (CUDA, or RISC-V under qemu) and compared with a host reference of the
 //! formula in the kernel's module docs. Needs no model weights.
 
+// Wherever kernels can launch: CUDA, qemu, or natively on a riscv64 host (the board).
+// `riscv` alone on another host only compiles kernels, so these compile out there.
 #![cfg(all(
     feature = "inkling2",
-    any(feature = "cuda", feature = "qemu", feature = "riscv")
+    any(
+        feature = "cuda",
+        feature = "qemu",
+        all(feature = "riscv", target_arch = "riscv64")
+    )
 ))]
 use std::cell::RefCell;
 use std::rc::Rc;
