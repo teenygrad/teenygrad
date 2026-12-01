@@ -649,6 +649,18 @@ impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for ExpertGemvMxfp8Runtime
         }
     }
 
+    /// On CUDA, teeny-cuda's `native/expert_gemv_mxfp8.cu` for a decoded token: the
+    /// tiled kernel's arguments and grid, a warp reading 256 contiguous bytes a step
+    /// where Triton's ran at about 40% of the 5060's bandwidth.
+    /// `INKLING2_CUDA_NATIVE=0` keeps Triton's.
+    #[cfg(feature = "cuda")]
+    fn native_library(&self) -> Option<std::path::PathBuf> {
+        if !self.lists || std::env::var("INKLING2_CUDA_NATIVE").is_ok_and(|v| v == "0") {
+            return None;
+        }
+        teeny_cuda::native::kernel("expert_gemv_mxfp8").ok()
+    }
+
     /// On CUDA, teeny-cuda's `native/expert_gemm_mxfp8.cu` for a prompt chunk: the
     /// batched kernel's arguments on f16 tensor cores, with f32 activations split into
     /// two f16 halves so the sums keep f32 accuracy.
