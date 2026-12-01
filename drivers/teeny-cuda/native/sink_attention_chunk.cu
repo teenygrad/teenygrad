@@ -65,8 +65,10 @@ extern "C" __global__ void __launch_bounds__(THREADS) sink_attention_chunk_nativ
     (void)hd;
     (void)global_scratch;
     (void)profile_scratch;
-    __shared__ float s_q[TQ * MAXG][HD];
-    __shared__ float s_kt[HD][KT + 1];
+    __shared__ __align__(16) float s_q[TQ * MAXG][HD];
+    // Keys row-major, rows padded so sixteen lanes' float4 reads of sixteen keys
+    // spread over the banks.
+    __shared__ __align__(16) float s_k[KT][HD + 4];
     __shared__ float s_v[KT][HD];
 
     const int G = H / KVH;
@@ -144,7 +146,7 @@ extern "C" __global__ void __launch_bounds__(THREADS) sink_attention_chunk_nativ
                     kvv = vn[size_t(j - P) * kv_row + er];
                 }
             }
-            s_kt[d][jj] = kvk;
+            s_k[jj][d] = kvk;
             s_v[jj][d] = kvv;
         }
         __syncthreads();
@@ -154,11 +156,20 @@ extern "C" __global__ void __launch_bounds__(THREADS) sink_attention_chunk_nativ
         float sc[HALF], p[HALF];
 #pragma unroll
         for (int i = 0; i < HALF; ++i) sc[i] = 0.f;
-        for (int d = 0; d < HD; ++d) {
-            const float kd = s_kt[d][key];
+        // Four dimensions a step: one float4 of the key and one of each row's query,
+        // where one dimension a step took a load for every multiply.
+        for (int d = 0; d < HD; d += 4) {
+            const float4 kd = *reinterpret_cast<const float4*>(&s_k[key][d]);
 #pragma unroll
-            for (int i = 0; i < HALF; ++i)
-                if (i < RW / 2) sc[i] = fmaf(s_q[wr0 + hr0 + i][d], kd, sc[i]);
+            for (int i = 0; i < HALF; ++i) {
+                if (i < RW / 2) {
+                    const float4 qd = *reinterpret_cast<const float4*>(&s_q[wr0 + hr0 + i][d]);
+                    sc[i] = fmaf(qd.x, kd.x, sc[i]);
+                    sc[i] = fmaf(qd.y, kd.y, sc[i]);
+                    sc[i] = fmaf(qd.z, kd.z, sc[i]);
+                    sc[i] = fmaf(qd.w, kd.w, sc[i]);
+                }
+            }
         }
 #pragma unroll
         for (int i = 0; i < HALF; ++i) {

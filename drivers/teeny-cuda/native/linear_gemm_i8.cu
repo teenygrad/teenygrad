@@ -34,6 +34,9 @@ constexpr int MT = 64;               // rows a block takes
 constexpr int NT = 64;               // outputs a block takes: two lane blocks
 constexpr int KC = 64;               // elements staged a trip
 constexpr int KP = KC + 8;           // shared row pitch in halves, against bank conflicts
+// A thread's share of a trip's loads is fixed by these sizes (see `load` below).
+static_assert(MT * (KC / 4) == 8 * THREADS, "eight activation float4s a thread");
+static_assert((NT / LANES) * (KC / 2) * (LANES / 4) == 4 * THREADS, "four weight words a thread");
 // The split partials the buffers hold: kernels/linear.rs keeps a launch within.
 constexpr int MAX_PARTS = 1 << 20;
 constexpr int MAX_TILES = 4096;
@@ -95,40 +98,61 @@ extern "C" __global__ void __launch_bounds__(THREADS) linear_gemm_i8_native(
 #pragma unroll
             for (int i = 0; i < 4; ++i) acc[a][b][i] = 0.f;
 
-    for (int k0 = kbeg; k0 < kbeg + per; k0 += KC) {
-        // Activations: 64 rows of 64, four a thread a trip, split into f16 halves.
-        for (int e = tid; e < MT * (KC / 4); e += THREADS) {
-            const int m = e / (KC / 4);
-            const int q = (e % (KC / 4)) * 4;
-            float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
-            if (m < rows) v = __ldg(reinterpret_cast<const float4*>(x + size_t(m0 + m) * K + k0 + q));
+    // A trip's global loads in registers, each thread's fixed share: eight
+    // activation float4s and four pairs of weight words. The next trip's are loaded
+    // before this trip's products, so their latency hides behind them.
+    float4 xa[8];
+    uint32_t wq0[4], wq1[4];
+    auto load = [&](int k0) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int e = tid + i * THREADS;
+            const int m = e / (KC / 4), q = (e % (KC / 4)) * 4;
+            xa[i] = m < rows ? __ldg(reinterpret_cast<const float4*>(x + size_t(m0 + m) * K + k0 + q))
+                             : make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int e = tid + i * THREADS;
+            const int lq = e % (LANES / 4), kp = (e / (LANES / 4)) % (KC / 2), lb = e / ((LANES / 4) * (KC / 2));
+            const uint8_t* base = w + (size_t(n0 / LANES + lb) * K + k0 + 2 * kp) * LANES + lq * 4;
+            wq0[i] = __ldg(reinterpret_cast<const uint32_t*>(base));
+            wq1[i] = __ldg(reinterpret_cast<const uint32_t*>(base + LANES));
+        }
+    };
+    // The loaded trip into shared memory: activations split into f16 halves, each
+    // pair of k of a lane one f16 pair.
+    auto store = [&]() {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int e = tid + i * THREADS;
+            const int m = e / (KC / 4), q = (e % (KC / 4)) * 4;
+            const float4 v = xa[i];
             const __half2 h01 = __floats2half2_rn(v.x, v.y);
             const __half2 h23 = __floats2half2_rn(v.z, v.w);
             const float2 f01 = __half22float2(h01);
             const float2 f23 = __half22float2(h23);
-            const __half2 l01 = __floats2half2_rn(v.x - f01.x, v.y - f01.y);
-            const __half2 l23 = __floats2half2_rn(v.z - f23.x, v.w - f23.y);
             *reinterpret_cast<__half2*>(&s_hi[m][q]) = h01;
             *reinterpret_cast<__half2*>(&s_hi[m][q + 2]) = h23;
-            *reinterpret_cast<__half2*>(&s_lo[m][q]) = l01;
-            *reinterpret_cast<__half2*>(&s_lo[m][q + 2]) = l23;
+            *reinterpret_cast<__half2*>(&s_lo[m][q]) = __floats2half2_rn(v.x - f01.x, v.y - f01.y);
+            *reinterpret_cast<__half2*>(&s_lo[m][q + 2]) = __floats2half2_rn(v.z - f23.x, v.w - f23.y);
         }
-        // Weights: for each k, a lane block's 32 bytes; a thread takes four lanes of
-        // two consecutive k, so each pair of k becomes one f16 pair per lane.
-        for (int e = tid; e < (NT / LANES) * (KC / 2) * (LANES / 4); e += THREADS) {
-            const int lq = e % (LANES / 4);
-            const int kp = (e / (LANES / 4)) % (KC / 2);
-            const int lb = e / ((LANES / 4) * (KC / 2));
-            const uint8_t* base = w + (size_t(n0 / LANES + lb) * K + k0 + 2 * kp) * LANES + lq * 4;
-            const uint32_t q0 = __ldg(reinterpret_cast<const uint32_t*>(base));
-            const uint32_t q1 = __ldg(reinterpret_cast<const uint32_t*>(base + LANES));
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const uint32_t pair = bytes_to_half2((q0 >> (8 * i)) & 0xFFu, (q1 >> (8 * i)) & 0xFFu);
-                *reinterpret_cast<uint32_t*>(&s_w[lb * LANES + lq * 4 + i][2 * kp]) = pair;
-            }
+        for (int i = 0; i < 4; ++i) {
+            const int e = tid + i * THREADS;
+            const int lq = e % (LANES / 4), kp = (e / (LANES / 4)) % (KC / 2), lb = e / ((LANES / 4) * (KC / 2));
+#pragma unroll
+            for (int b = 0; b < 4; ++b)
+                *reinterpret_cast<uint32_t*>(&s_w[lb * LANES + lq * 4 + b][2 * kp]) =
+                    bytes_to_half2((wq0[i] >> (8 * b)) & 0xFFu, (wq1[i] >> (8 * b)) & 0xFFu);
         }
+    };
+
+    load(kbeg);
+    for (int k0 = kbeg; k0 < kbeg + per; k0 += KC) {
+        store();
         __syncthreads();
+        if (k0 + KC < kbeg + per) load(k0 + KC);
 
 #pragma unroll
         for (int kk = 0; kk < KC; kk += 16) {
