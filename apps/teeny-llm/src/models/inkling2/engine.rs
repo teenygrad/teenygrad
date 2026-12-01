@@ -376,7 +376,7 @@ pub fn block_counts(cfg: &Inkling2TextConfig) -> anyhow::Result<Vec<usize>> {
 /// The most tokens one [`Engine::step_many`] processes: what every per-token graph
 /// is compiled for. A compiled graph runs at any count up to this with one copy of
 /// its weights, so this sizes only the activation buffers.
-pub const MAX_TOKENS: usize = 64;
+pub const MAX_TOKENS: usize = 128;
 
 /// A loaded model, ready to generate.
 pub struct Engine<'d> {
@@ -1199,6 +1199,8 @@ impl<'d> Engine<'d> {
                 t_fill.set(t_fill.get() + t.elapsed().as_secs_f64());
                 Ok(())
             };
+            // The first graph compiled on each device, whose pool the rest share.
+            let mut first_on: HashMap<usize, usize> = HashMap::new();
             let mut stage =
                 |g: &Graph, outs: &[&SymTensor], layer: usize, on: usize| -> anyhow::Result<usize> {
                     let index = pending.len();
@@ -1207,6 +1209,17 @@ impl<'d> Engine<'d> {
                     runtime::make_current(devices[on])?;
                     let (mut p, job) = Pending::compile(devices[on], g, outs, MAX_TOKENS, ck, layer, index)?;
                     p.on = on;
+                    // One pool of activation buffers a device: the graphs run one at a
+                    // time, and a pool each held every layer's activations at once.
+                    match first_on.get(&on) {
+                        Some(&first) => {
+                            let owner = pending[first].as_ref().expect("the first graph is still pending");
+                            p.model.share_pool(&owner.model);
+                        }
+                        None => {
+                            first_on.insert(on, index);
+                        }
+                    }
                     if timing && let Some((free, _)) = runtime::memory() {
                         eprintln!(
                             "load: graph {index} (layer {layer}) on device {on}: {:.2} GiB free",

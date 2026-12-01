@@ -36,7 +36,7 @@ constexpr int THREADS = 128;
 constexpr int ROWS = 32;              // a row block of the weights' layout
 constexpr int TILE = 4 * ROWS;        // rows a program takes
 constexpr int KC = 64;                // elements staged a trip
-constexpr int MAX_SLOTS = 64;         // GEMM_LIST: one slot a token, a chunk of 64
+constexpr int MAX_SLOTS = 128;        // GEMM_LIST: one slot a token, a chunk of 128
 constexpr int KPAD = KC + 16;         // shared row pitch in bytes, against bank conflicts
 constexpr int NT = 4;                 // 8-row mma tiles a warp takes: 32 rows
 

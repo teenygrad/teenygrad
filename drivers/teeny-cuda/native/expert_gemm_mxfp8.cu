@@ -31,7 +31,7 @@ constexpr int ROWS = 32;
 constexpr int TILE = 4 * ROWS;
 constexpr int KC = 64;
 constexpr int KP = KC + 8;
-constexpr int MAX_SLOTS = 64;
+constexpr int MAX_SLOTS = 128;  // GEMM_LIST: one slot a token, a chunk of 128
 constexpr int NT = 4;
 
 __device__ __forceinline__ void mma_f16(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {

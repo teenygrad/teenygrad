@@ -543,8 +543,8 @@ fn native_gemm(n: usize) -> bool {
     }
     #[cfg(feature = "cuda")]
     {
-        // The kernel holds a list of up to 64 slots in shared memory.
-        super::expert_gemv_nvfp4::GEMM_LIST == 64 && teeny_cuda::native::kernel("expert_gemm_mxfp8").is_ok()
+        // The kernel reads lists of 128 slots, a chunk of 128 tokens.
+        super::expert_gemv_nvfp4::GEMM_LIST == 128 && teeny_cuda::native::kernel("expert_gemm_mxfp8").is_ok()
     }
     #[cfg(not(feature = "cuda"))]
     {

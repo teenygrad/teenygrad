@@ -104,10 +104,10 @@ use teeny_core::graph::{CustomOp, Shape};
 use teeny_core::model::{RawPtr, RuntimeOp};
 
 /// The most slots listed for one expert: a chunk's most tokens.
-pub const ROUTE_LIST: usize = 64;
+pub const ROUTE_LIST: usize = 128;
 
 /// The most routed slots one list reads: a chunk of [`ROUTE_LIST`] tokens of eight.
-pub const ROUTE_SLOTS: usize = 512;
+pub const ROUTE_SLOTS: usize = 1024;
 
 /// Graph-level listing of each expert's slots, from the router's packed row (or the
 /// down projection's ids): input `[T, >= top_k]` with the ids last, output

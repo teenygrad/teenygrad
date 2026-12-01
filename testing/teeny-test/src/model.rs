@@ -455,7 +455,8 @@ pub struct RuntimeModel<'a> {
     borrowed: HashMap<usize, RawPtr>,
     /// Activation buffers, kept from one run to the next: a model step is dozens of
     /// runs, and a pool per run allocated and freed every node's buffer every time.
-    pool: BufferPool<'a>,
+    /// Shared with other models by [`Self::share_pool`].
+    pool: Rc<std::cell::RefCell<BufferPool<'a>>>,
     /// The row count the model was compiled for, which sized every buffer.
     max_rows: usize,
     /// The row count runs use now; see [`Self::set_rows`].
@@ -701,7 +702,7 @@ impl<'a> RuntimeModel<'a> {
             profile: std::env::var_os("TEENY_RUNTIME_PROFILE").is_some(),
             buffers: BufferStats::default(),
             borrowed: HashMap::new(),
-            pool: BufferPool::default(),
+            pool: Rc::new(std::cell::RefCell::new(BufferPool::default())),
             max_rows: batch_size,
             rows: batch_size,
             graph: {
@@ -739,6 +740,19 @@ impl<'a> RuntimeModel<'a> {
     ///
     /// Nothing is allocated. Buffers were sized for the compiled count, and each node
     /// now asks the pool for what `rows` needs, so one compiled model, with one copy
+    /// Takes its activation buffers from `other`'s pool from now on, rather than a pool
+    /// of its own: for models on one device that run one after another, as a model's
+    /// layers do. A run's buffers go back to the pool as it finishes with them, and the
+    /// outputs it keeps for its caller go back at the start of its next run, so they
+    /// stay untouched however many other models run in between.
+    ///
+    /// Each pool keeps the most its model ever held, so 24 layers with pools of their
+    /// own held 24 layers' worth of activations where one at a time is used: a 5070 Ti
+    /// ran out of memory reading 128-token prompt chunks at a 96K context.
+    pub fn share_pool(&mut self, other: &RuntimeModel<'a>) {
+        self.pool = Rc::clone(&other.pool);
+    }
+
     /// Stops zeroing outputs before their ops run, for a model whose every kernel
     /// stores each element of its output (padded outputs excepted, which keep
     /// their zeroing). An op declares this itself with
@@ -1224,7 +1238,8 @@ fn profile_add(name: &str, elapsed: std::time::Duration) {
         // Anything the caller asks for is kept, whatever reads it; everything else goes
         // back in the pool once the last node that reads it has run.
         let pinned: BTreeSet<usize> = outputs.iter().copied().collect();
-        let mut pool = std::mem::take(&mut self.pool);
+        let shared = Rc::clone(&self.pool);
+        let mut pool = shared.borrow_mut();
         pool.begin_run();
         // What the last run kept for its caller goes back first: its outputs were read
         // when it returned, and this run hands out buffers afresh.
@@ -1292,7 +1307,7 @@ fn profile_add(name: &str, elapsed: std::time::Duration) {
         }
 
         self.buffers = pool.stats();
-        self.pool = pool;
+        drop(pool);
         if self.trace {
             eprintln!(
                 "buffers: {} handed out, {} reused, {:.2} MiB allocated, {:.2} MiB peak",
