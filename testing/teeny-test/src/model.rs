@@ -507,26 +507,6 @@ fn loaded_program(path: &str) -> Result<Rc<Program<'static, PackedKernel>>> {
 }
 
 impl<'a> RuntimeModel<'a> {
-    /// Every op node in run order as `(node, name, parents, native library)`, for
-    /// analysing a schedule offline: the name is the recorded one or `#<node>`, the
-    /// parents are DAG node indices (inputs included), and the library is set for ops
-    /// that launch a prebuilt one ([`teeny_core::model::RuntimeOp::native_library`]).
-    pub fn dag(&self) -> Vec<(usize, String, Vec<usize>, Option<String>)> {
-        self.topo
-            .iter()
-            .filter_map(|&idx| {
-                let op = self.nodes[idx].op.as_ref()?;
-                let name = self
-                    .names
-                    .get(&idx)
-                    .cloned()
-                    .unwrap_or_else(|| format!("#{idx}"));
-                let lib = op.runtime_op.native_library();
-                Some((idx, name, self.parents[idx].clone(), lib))
-            })
-            .collect()
-    }
-
     /// Which DAG node each graph node lowered to, as the lowering reported it.
     pub fn graph_to_dag(&self) -> &[usize] {
         &self.graph_to_dag
@@ -601,11 +581,8 @@ impl<'a> RuntimeModel<'a> {
                 op.name()
             );
             let t_lookup = Instant::now();
-            let path = match runtime_op.native_library() {
-                Some(lib) => lib,
-                None => teeny_runtime::compile_kernel(&ExecKernel(op), target, force, false)
-                    .with_context(|| format!("compiling node {idx} ({})", op.name()))?,
-            };
+            let path = teeny_runtime::compile_kernel(&ExecKernel(op), target, force, false)
+                .with_context(|| format!("compiling node {idx} ({})", op.name()))?;
             Self::profile_add("\0compile:lookup", t_lookup.elapsed());
             let t_program = Instant::now();
             let program = loaded_program(&path)?;

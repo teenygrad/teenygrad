@@ -938,8 +938,9 @@ alignment, clocks and other load were all ruled out; every later run scales abou
 linearly to about 22 GB/s at 8 threads.
 
 - **What went in (`a4edee2ff`, opt-in, `INKLING2_IME=1`), and came out again.** The
-  hand-written C kernels, `build.rs` and `INKLING2_IME` were removed until the kernel
-  compiler supports the matrix engine natively; `a4edee2ff` has them.
+  hand-written C kernels, `build.rs`, `INKLING2_IME`, `RuntimeOp::native_library` and
+  teeny-riscv's A100 pool were removed until the kernel compiler supports the matrix
+  engine natively; `a4edee2ff` has them.
   - A `RuntimeOp` can launch a prebuilt native library (`RuntimeOp::native_library`).
     `build.rs` cross-compiles `native/*.c` and the crate embeds the libraries.
   - `teeny-riscv` sends `*_a100_entry_point` kernels to a pool on the A100 cores, and
@@ -1047,8 +1048,7 @@ The commands are [above](#inkling2-on-the-k3). Round 2 added tests for:
 - NVFP4 with E4M3 scale bytes, subnormals included;
 - the bf16 embedding, exactly;
 - the fused key/value norms (static and dynamic convolutions);
-- the fused relative bias against a host reference;
-- a `SpinPool` mode that never runs a job on the caller.
+- the fused relative bias against a host reference.
 
 Round 1's tests include:
 
