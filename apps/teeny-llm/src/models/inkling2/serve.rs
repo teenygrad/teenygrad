@@ -68,7 +68,7 @@ pub(crate) fn load(model: Model, options: &LoadOptions) -> Result<LoadedModel> {
     let (jobs, inbox) = mpsc::channel::<Job>();
     let (ready_tx, ready) = mpsc::sync_channel::<Result<()>>(1);
     let progress = options.clone();
-    std::thread::Builder::new()
+    let worker = std::thread::Builder::new()
         .name(format!("{model}"))
         .stack_size(WORKER_STACK)
         .spawn(move || {
@@ -113,6 +113,7 @@ pub(crate) fn load(model: Model, options: &LoadOptions) -> Result<LoadedModel> {
         },
         capabilities: capabilities(context),
         jobs,
+        worker: Some(worker),
     });
     Ok(LoadedModel::from_chat(chat)
         .with_model(model)
@@ -136,6 +137,22 @@ pub struct Inkling2Chat {
     info: ModelInfo,
     capabilities: Capabilities,
     jobs: mpsc::Sender<Job>,
+    /// The worker thread, joined when the last handle goes.
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Inkling2Chat {
+    /// Closes the job channel, which ends the worker, and waits for it to free the device.
+    /// Without the wait, a process that drops the model and exits races the worker's
+    /// cleanup against the driver's own shutdown.
+    fn drop(&mut self) {
+        let (closed, _) = mpsc::channel();
+        drop(std::mem::replace(&mut self.jobs, closed));
+        if let Some(worker) = self.worker.take() {
+            // A worker that panicked has nothing left to free.
+            let _ = worker.join();
+        }
+    }
 }
 
 /// A request for the worker.

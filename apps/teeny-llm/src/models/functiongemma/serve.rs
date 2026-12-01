@@ -49,8 +49,26 @@ use crate::{Error, ModelInfo, Result};
 pub const DEFAULT_CONTEXT: u32 = 1024;
 
 /// Tokens per prompt-processing step: prompts run through a step compiled for this many
-/// tokens while a whole chunk remains, then a token at a time.
-const CHUNK: usize = 16;
+/// tokens while a whole chunk remains, then a token at a time. Public so an ahead-of-time
+/// build compiles the steps loading will use.
+pub const CHUNK: usize = 16;
+
+/// A fresh tool call id. OpenAI's contract is that ids are unique within a conversation,
+/// and a conversation spans many replies, so numbering a reply's calls from 0 would give
+/// a later call the id of an earlier one. Ids count up for the life of the process, after
+/// a tag from its start time so a restarted server does not reuse them either.
+fn next_call_id() -> String {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TAG: OnceLock<u64> = OnceLock::new();
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let tag = TAG.get_or_init(|| {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as u64)
+    });
+    format!("call_{tag:x}_{}", NEXT.fetch_add(1, Ordering::Relaxed))
+}
 
 /// Token ids that end a reply besides the config's EOS: `<eos>`,
 /// `<start_function_response>` (the model waits for a tool's result) and `<end_of_turn>`.
@@ -72,7 +90,7 @@ pub(crate) fn load(model: Model, options: &LoadOptions) -> Result<LoadedModel> {
     let (jobs, inbox) = mpsc::channel::<Job>();
     let (ready_tx, ready) = mpsc::sync_channel::<Result<()>>(1);
     let progress = options.clone();
-    std::thread::Builder::new()
+    let worker = std::thread::Builder::new()
         .name(format!("{model}"))
         .stack_size(WORKER_STACK)
         .spawn(move || {
@@ -117,6 +135,7 @@ pub(crate) fn load(model: Model, options: &LoadOptions) -> Result<LoadedModel> {
         },
         capabilities: capabilities(context),
         jobs,
+        worker: Some(worker),
     });
     Ok(LoadedModel::from_chat(chat)
         .with_model(model)
@@ -147,6 +166,22 @@ pub struct FunctionGemmaChat {
     info: ModelInfo,
     capabilities: Capabilities,
     jobs: mpsc::Sender<Job>,
+    /// The worker thread, joined when the last handle goes.
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for FunctionGemmaChat {
+    /// Closes the job channel, which ends the worker, and waits for it to free the device.
+    /// Without the wait, a process that drops the model and exits races the worker's
+    /// cleanup against the driver's own shutdown.
+    fn drop(&mut self) {
+        let (closed, _) = mpsc::channel();
+        drop(std::mem::replace(&mut self.jobs, closed));
+        if let Some(worker) = self.worker.take() {
+            // A worker that panicked has nothing left to free.
+            let _ = worker.join();
+        }
+    }
 }
 
 /// A request for the worker: the chat template's inputs, how to shape the reply, and
@@ -682,7 +717,7 @@ impl ReplyAssembler {
                 delta: Delta {
                     tool_calls: vec![ToolCallDelta {
                         index: count(index),
-                        id: Some(format!("call_{index}")),
+                        id: Some(next_call_id()),
                         name: Some(name),
                         kind: Some(ToolCallKind::Function),
                         input: call.args.to_string(),
@@ -887,6 +922,14 @@ mod tests {
         assert_eq!(c.choices[0].finish_reason, ChatFinishReason::Length);
     }
 
+    /// Ids must stay unique across replies, not just within one: a conversation that
+    /// calls a tool twice answers both calls, and answering one id twice is invalid.
+    #[test]
+    fn test_tool_call_ids_are_unique_across_replies() {
+        let ids: std::collections::HashSet<String> = (0..100).map(|_| next_call_id()).collect();
+        assert_eq!(ids.len(), 100);
+    }
+
     #[tokio::test]
     async fn test_reply_assembler_turns_function_calls_into_tool_calls() {
         let plan = ReplyPlan {
@@ -910,19 +953,27 @@ mod tests {
         let ch = &c.choices[0];
         assert_eq!(ch.finish_reason, ChatFinishReason::ToolCalls);
         assert_eq!(ch.message.content, None);
-        let calls: Vec<(&str, &str, &str)> = ch
+        let calls: Vec<(&str, &str)> = ch
             .message
             .tool_calls
             .iter()
-            .map(|t| (t.id.as_str(), t.name.as_str(), t.input.as_str()))
+            .map(|t| (t.name.as_str(), t.input.as_str()))
             .collect();
         assert_eq!(
             calls,
             [
-                ("call_0", "get_weather", r#"{"city":"Paris"}"#),
-                ("call_1", "get_weather", r#"{"city":"Lima"}"#),
+                ("get_weather", r#"{"city":"Paris"}"#),
+                ("get_weather", r#"{"city":"Lima"}"#),
             ]
         );
+        let ids: Vec<&str> = ch
+            .message
+            .tool_calls
+            .iter()
+            .map(|t| t.id.as_str())
+            .collect();
+        assert!(ids.iter().all(|id| id.starts_with("call_")), "{ids:?}");
+        assert_ne!(ids[0], ids[1], "a reply's calls need distinct ids");
     }
 
     #[tokio::test]
