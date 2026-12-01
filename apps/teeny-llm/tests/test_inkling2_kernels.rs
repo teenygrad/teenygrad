@@ -1336,6 +1336,26 @@ fn test_sink_attention_short_chunk_splits_each_token() {
     assert_close("five-token chunk", &got, &want, 1e-4);
 }
 
+/// A prompt chunk on the chunk kernel, ragged against its sixteen-token blocks,
+/// through a window that cuts across a key tile, with some keys from the cache and
+/// some from this step.
+#[test]
+fn test_sink_attention_chunk_kernel_keeps_to_window_and_tokens() {
+    let c = inkling_attn(40, 300, 512, Some(50));
+    let sinks = values(c.t * c.h, 119);
+    let (got, want) = run_sink_attention(&c, &sinks, 118);
+    assert_close("40-token windowed chunk", &got, &want, 1e-4);
+}
+
+/// The same over a full layer's whole context.
+#[test]
+fn test_sink_attention_chunk_kernel_reads_the_whole_context() {
+    let c = inkling_attn(33, 700, 1024, None);
+    let sinks = values(c.t * c.h, 121);
+    let (got, want) = run_sink_attention(&c, &sinks, 120);
+    assert_close("33-token chunk over 733 keys", &got, &want, 1e-4);
+}
+
 /// A chunk long enough that its blocks fill the GPU unsplit.
 #[test]
 fn test_sink_attention_long_chunk_runs_unsplit() {
@@ -3322,4 +3342,42 @@ fn test_fused_controller_matches_the_reference() {
         ],
     );
     assert_close("fused controller", &got, &want, 2e-4);
+}
+
+/// The blended apply on a prompt chunk, which on CUDA takes sixteen tokens a
+/// program: ragged in both tokens and channels, against the formula in f64.
+#[test]
+fn test_controller_blend_of_a_prompt_chunk_matches_the_formula() {
+    let (t, hid, rank) = (40usize, 200usize, 64usize);
+    let h = values(t * hid, 811);
+    let m: Vec<f32> = values(t * hid, 812).iter().map(|v| v * 2.0).collect();
+    let g = values(t * rank, 813);
+    let s: Vec<f32> = values(t * hid, 814).iter().map(|v| 0.5 + 0.5 * v).collect();
+    let bf = |v: Vec<f32>| -> Vec<f32> { v.iter().map(|x| f32::from_bits(x.to_bits() & 0xFFFF_0000)).collect() };
+    let wf = bf(values(hid * rank, 815).iter().map(|v| v * 4.0).collect());
+    let wg = bf(values(hid * rank, 816).iter().map(|v| v * 4.0).collect());
+    let mut want = vec![0.0f32; t * hid];
+    for tok in 0..t {
+        for c in 0..hid {
+            let dot = |w: &[f32]| -> f64 { (0..rank).map(|r| w[c * rank + r] as f64 * g[tok * rank + r] as f64).sum() };
+            let (f, a) = (dot(&wf), dot(&wg));
+            let i = tok * hid + c;
+            let (hv, mv, sv) = (h[i] as f64, m[i] as f64, s[i] as f64);
+            want[i] = ((1.0 - sv) * hv + sv * ((1.0 - f.tanh()) * hv + a.tanh() * mv)) as f32;
+        }
+    }
+    let op = OneOp::new(&[t, hid]);
+    let m_in = op.input(&[t, hid]);
+    let g_in = op.input(&[t, rank]);
+    let s_in = op.input(&[t, hid]);
+    let got = op.run(
+        ControllerApplyOp::<f32>::blended(hid, rank),
+        &[&m_in, &g_in, &s_in],
+        &[&h, &m, &g, &s],
+        &[
+            &pack_bf16_halves(&wf, hid, rank).expect("pack forget"),
+            &pack_bf16_halves(&wg, hid, rank).expect("pack gain"),
+        ],
+    );
+    assert_close("blended controller, prompt chunk", &got, &want, 2e-4);
 }

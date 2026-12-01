@@ -544,6 +544,16 @@ const NATIVE_MAX_GROUP: usize = 8;
 /// and `(token, kv head)`: a launch that would need more runs unsplit.
 const NATIVE_MAX_PARTS: usize = 2048;
 const NATIVE_MAX_COUNTERS: usize = 1024;
+/// teeny-cuda's chunk kernel (`native/sink_attention_chunk.cu`): tokens a block, the
+/// fewest a launch takes it for, and the most query heads to a kv head it holds.
+const NATIVE_CHUNK_TOKENS: usize = 16;
+const NATIVE_CHUNK_MIN_ROWS: usize = 16;
+const NATIVE_CHUNK_MAX_GROUP: usize = 3;
+/// Keys a split of the chunk kernel aims for, and the partials and counters its
+/// buffers hold, as `(token block, kv head, split)` and `(token block, kv head)`.
+const NATIVE_CHUNK_SPLIT_KEYS: usize = 256;
+const NATIVE_CHUNK_MAX_PARTS: usize = 512;
+const NATIVE_CHUNK_MAX_COUNTERS: usize = 256;
 
 /// Whether teeny-cuda's sink attention applies: on CUDA, for its head shape, unless
 /// `INKLING2_CUDA_NATIVE=0` asks for Triton's.
@@ -572,6 +582,21 @@ impl<D: FloatBytes + Send + Sync + 'static> SinkAttentionRuntimeOp<D> {
     /// rather than per step, so a CUDA graph's launch keeps its shape as the context
     /// grows: a sliding layer sees at most its window, a full layer the whole
     /// context. A prompt chunk has blocks enough without splitting.
+    /// How many ways the chunk kernel splits a chunk of `tokens` tokens' keys: one
+    /// per [`NATIVE_CHUNK_SPLIT_KEYS`] of the widest key range, within its buffers.
+    fn chunk_splits(&self, tokens: usize) -> usize {
+        let past = self.past.get();
+        let keys = match self.spec.window {
+            Some(w) => (w + tokens).min(past + tokens),
+            None => past + tokens,
+        };
+        let pairs = tokens.div_ceil(NATIVE_CHUNK_TOKENS) * self.spec.kv_heads;
+        if pairs > NATIVE_CHUNK_MAX_COUNTERS {
+            return 1;
+        }
+        keys.div_ceil(NATIVE_CHUNK_SPLIT_KEYS).clamp(1, NATIVE_CHUNK_MAX_PARTS / pairs)
+    }
+
     fn native_splits(&self, tokens: usize) -> usize {
         let pairs = tokens * self.spec.kv_heads;
         let splits = if self.spec.window.is_some() { 16 } else { 64 };
@@ -655,10 +680,38 @@ impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for SinkAttentionRuntimeOp
         };
         visitor.visit_i32(qkv);
         visitor.visit_f32(s.scale);
+        // The chunk kernel takes sixteen tokens a block, so it needs their count.
+        if self.prefer_alternate(output_shape) {
+            visitor.visit_i32(t as i32);
+        }
+    }
+
+    /// A prompt chunk: teeny-cuda's chunk kernel, which reads each key tile once for
+    /// sixteen tokens where the decode kernel reads it once a token.
+    fn prefer_alternate(&self, output_shape: &[usize]) -> bool {
+        self.native
+            && output_shape[0] >= NATIVE_CHUNK_MIN_ROWS
+            && self.spec.heads / self.spec.kv_heads <= NATIVE_CHUNK_MAX_GROUP
+    }
+
+    #[cfg(feature = "cuda")]
+    fn alternate_native_library(&self) -> Option<std::path::PathBuf> {
+        if !self.native || self.spec.heads / self.spec.kv_heads > NATIVE_CHUNK_MAX_GROUP {
+            return None;
+        }
+        teeny_cuda::native::kernel("sink_attention_chunk").ok()
     }
 
     fn grid(&self, output_shape: &[usize]) -> [u32; 3] {
         let t = output_shape[0];
+        if self.prefer_alternate(output_shape) {
+            // Sixteen tokens and one kv head a block.
+            return [
+                t.div_ceil(NATIVE_CHUNK_TOKENS) as u32,
+                self.spec.kv_heads as u32,
+                self.chunk_splits(t) as u32,
+            ];
+        }
         if self.native {
             // A (token, kv head) a block, each token's keys split across blocks.
             return [(t * self.spec.kv_heads) as u32, self.native_splits(t) as u32, 1];

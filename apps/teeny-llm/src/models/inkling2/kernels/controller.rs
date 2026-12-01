@@ -741,6 +741,7 @@ impl<D: FloatBytes + Send + Sync + 'static> CustomOp for ControllerApplyOp<D> {
                 hid: self.hid,
                 rank: self.rank,
                 blend: self.blend,
+                native_chunks: self.blend && native_blend(self.rank),
                 _phantom: PhantomData,
             }),
         ))
@@ -752,7 +753,38 @@ pub struct ControllerApplyRuntimeOp<D: FloatBytes + Send + Sync + 'static> {
     hid: usize,
     rank: usize,
     blend: bool,
+    /// Whether prompt chunks of the blend run teeny-cuda's `native/controller_blend.cu`.
+    native_chunks: bool,
     _phantom: PhantomData<D>,
+}
+
+/// Channels and tokens a program of teeny-cuda's blend takes, and the widest rank
+/// its shared memory holds.
+const NATIVE_BLEND_CHANNELS: usize = 128;
+const NATIVE_BLEND_TOKENS: usize = 16;
+const NATIVE_BLEND_MAX_RANK: usize = 256;
+/// Rows above which a blend is a prompt chunk rather than a decoded token.
+const NATIVE_BLEND_MIN_ROWS: usize = 8;
+
+/// Whether prompt chunks of the blend run teeny-cuda's kernel, which reads each
+/// weight once for sixteen tokens where Triton's reads it once a token: on CUDA, for
+/// a rank it holds, with the kernel built. `INKLING2_CUDA_NATIVE=0` keeps Triton's.
+fn native_blend(rank: usize) -> bool {
+    if !cfg!(feature = "cuda")
+        || std::env::var("INKLING2_CUDA_NATIVE").is_ok_and(|v| v == "0")
+        || rank > NATIVE_BLEND_MAX_RANK
+        || !rank.is_multiple_of(2)
+    {
+        return false;
+    }
+    #[cfg(feature = "cuda")]
+    {
+        teeny_cuda::native::kernel("controller_blend").is_ok()
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        false
+    }
 }
 
 impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for ControllerApplyRuntimeOp<D> {
@@ -797,9 +829,29 @@ impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for ControllerApplyRuntime
         visitor.visit_ptr(output);
         visitor.visit_i32(self.hid as i32);
         visitor.visit_i32(self.rank as i32);
+        // The native kernel takes several tokens a program, so it needs their count.
+        if self.prefer_alternate(_output_shape) {
+            visitor.visit_i32(_output_shape[0] as i32);
+        }
+    }
+
+    fn prefer_alternate(&self, output_shape: &[usize]) -> bool {
+        self.native_chunks && output_shape[0] > NATIVE_BLEND_MIN_ROWS
+    }
+
+    #[cfg(feature = "cuda")]
+    fn alternate_native_library(&self) -> Option<std::path::PathBuf> {
+        self.native_chunks.then(|| teeny_cuda::native::kernel("controller_blend").ok()).flatten()
     }
 
     fn grid(&self, output_shape: &[usize]) -> [u32; 3] {
+        if self.prefer_alternate(output_shape) {
+            return [
+                self.hid.div_ceil(NATIVE_BLEND_CHANNELS) as u32,
+                output_shape[0].div_ceil(NATIVE_BLEND_TOKENS) as u32,
+                1,
+            ];
+        }
         [
             self.hid.div_ceil(APPLY_BLOCK as usize) as u32,
             output_shape[0] as u32,
