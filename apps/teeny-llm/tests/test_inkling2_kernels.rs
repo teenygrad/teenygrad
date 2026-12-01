@@ -3041,7 +3041,11 @@ fn test_int8_vnni_linear_matches_the_f32_linear_on_dequantised_operands() {
 /// The MXFP8 projection against the f32 gather on the same weights, for `ids` routed
 /// over `t` tokens of `top_k` slots.
 fn check_mxfp8_against_the_gather(t: usize, ids: &[usize], tol: f32) {
-    let (e, n, k, top_k) = (3usize, 64usize, 256usize, ids.len() / t);
+    check_mxfp8_against_the_gather_at(t, ids, tol, 64);
+}
+
+fn check_mxfp8_against_the_gather_at(t: usize, ids: &[usize], tol: f32, n: usize) {
+    let (e, k, top_k) = (3usize, 256usize, ids.len() / t);
     let rows = e * n;
     let wbytes: Vec<u8> = (0..rows * k)
         .map(|i| ((i * 37 + 11) % 256) as u8)
@@ -3105,6 +3109,15 @@ fn test_mxfp8_projection_of_a_prompt_chunk_matches_the_f32_gather() {
     let t = 12;
     let ids: Vec<usize> = (0..t).flat_map(|tok| [tok % 3, (tok + 1) % 3]).collect();
     check_mxfp8_against_the_gather(t, &ids, 1e-4);
+}
+
+/// A full 64-token chunk with one expert routed a slot of every token, over two of
+/// the native kernel's 128-row tiles: several slot tiles and staged trips.
+#[test]
+fn test_mxfp8_projection_of_a_full_chunk_matches_the_f32_gather() {
+    let t = 64;
+    let ids: Vec<usize> = (0..t).flat_map(|tok| [0, 1 + tok % 2]).collect();
+    check_mxfp8_against_the_gather_at(t, &ids, 1e-4, 256);
 }
 
 /// One compiled model serves every row count up to the one it was built for: the

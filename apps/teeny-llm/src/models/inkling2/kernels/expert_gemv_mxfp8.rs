@@ -518,9 +518,37 @@ impl<D: FloatBytes + Send + Sync + 'static> CustomOp for ExpertGemvMxfp8Op<D> {
                 k: self.k,
                 top_k: self.top_k,
                 lists: super::expert_gemv_nvfp4::expert_lists(),
+                native_gemm: native_gemm(self.n),
                 _phantom: PhantomData,
             }),
         ))
+    }
+}
+
+/// Rows of weights a program of teeny-cuda's prompt kernel (`native/expert_gemm_mxfp8.cu`)
+/// takes: four row blocks, so each slot's activations are read once for 128 rows.
+pub const NATIVE_GEMM_ROWS: usize = 4 * ROWS;
+
+/// Whether a prompt chunk's projection of `n` rows runs teeny-cuda's kernel: on CUDA,
+/// with the batched kernel on, for whole programs of rows, and the kernel built.
+/// `INKLING2_CUDA_NATIVE=0` keeps Triton's.
+fn native_gemm(n: usize) -> bool {
+    if !cfg!(feature = "cuda")
+        || !super::expert_gemv_nvfp4::expert_lists()
+        || std::env::var("INKLING2_CUDA_GEMM").is_ok_and(|v| v == "0")
+        || std::env::var("INKLING2_CUDA_NATIVE").is_ok_and(|v| v == "0")
+        || !n.is_multiple_of(NATIVE_GEMM_ROWS)
+    {
+        return false;
+    }
+    #[cfg(feature = "cuda")]
+    {
+        // The kernel holds a list of up to 64 slots in shared memory.
+        super::expert_gemv_nvfp4::GEMM_LIST == 64 && teeny_cuda::native::kernel("expert_gemm_mxfp8").is_ok()
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        false
     }
 }
 
@@ -533,6 +561,8 @@ pub struct ExpertGemvMxfp8RuntimeOp<D: FloatBytes + Send + Sync + 'static> {
     /// Whether the op takes the slot lists and runs [`expert_gemm_mxfp8_forward`] for
     /// prompt chunks (on CUDA).
     lists: bool,
+    /// Whether those run teeny-cuda's kernel, [`NATIVE_GEMM_ROWS`] rows a program.
+    native_gemm: bool,
     _phantom: PhantomData<D>,
 }
 
@@ -619,9 +649,18 @@ impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for ExpertGemvMxfp8Runtime
         }
     }
 
+    /// On CUDA, teeny-cuda's `native/expert_gemm_mxfp8.cu` for a prompt chunk: the
+    /// batched kernel's arguments on f16 tensor cores, with f32 activations split into
+    /// two f16 halves so the sums keep f32 accuracy.
+    #[cfg(feature = "cuda")]
+    fn alternate_native_library(&self) -> Option<std::path::PathBuf> {
+        self.native_gemm.then(|| teeny_cuda::native::kernel("expert_gemm_mxfp8").ok()).flatten()
+    }
+
     fn grid(&self, output_shape: &[usize]) -> [u32; 3] {
         if self.prefer_alternate(output_shape) {
-            return [(self.n / ROWS) as u32, self.experts as u32, 1];
+            let rows = if self.native_gemm { NATIVE_GEMM_ROWS } else { ROWS };
+            return [(self.n / rows) as u32, self.experts as u32, 1];
         }
         [(self.n / ROWS) as u32, output_shape[0] as u32, 1]
     }
