@@ -68,6 +68,12 @@ struct Args {
     #[arg(long)]
     context: Option<u32>,
 
+    /// Give a chat model a note in text for each image, audio or file part it cannot
+    /// read, instead of rejecting the request: a client that resends the conversation
+    /// with every turn then keeps working after an attachment the model cannot see.
+    #[arg(long)]
+    text_for_unreadable_content: bool,
+
     /// A browser origin allowed to call the API (`http://localhost:8080`, teeny-webapp's
     /// default). Repeat it for several. Without it, any origin may: the API takes no
     /// credentials, so cross-origin calls can do nothing a direct one couldn't.
@@ -236,6 +242,7 @@ async fn main() -> anyhow::Result<()> {
     } else {
         Vec::new()
     })?);
+    engine.text_for_unreadable(args.text_for_unreadable_content);
     let events = Events::new();
 
     let listener = tokio::net::TcpListener::bind(addr)

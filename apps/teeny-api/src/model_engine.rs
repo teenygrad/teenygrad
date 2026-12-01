@@ -279,6 +279,9 @@ impl From<LoadedModel> for ServedModel {
 #[derive(Debug, Default)]
 pub struct ModelEngine {
     models: RwLock<Vec<ServedModel>>,
+    /// Whether a chat message's parts the model cannot read become a note in text
+    /// rather than an error: see [`ModelEngine::text_for_unreadable`].
+    text_for_unreadable: std::sync::atomic::AtomicBool,
 }
 
 /// Checks that each of `model`'s API handles reports its id.
@@ -303,6 +306,14 @@ impl ModelEngine {
             engine.add(m)?;
         }
         Ok(engine)
+    }
+
+    /// From now on, gives a chat model a note in text for each part of a user message
+    /// it cannot read (an image to a text-only model, say), instead of rejecting the
+    /// request. A client that resends a conversation's history then keeps working
+    /// after one attachment the model could not take.
+    pub fn text_for_unreadable(&self, on: bool) {
+        self.text_for_unreadable.store(on, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Starts serving `model`, as [`ModelEngine::new`] would: its id must be new, and each
@@ -410,6 +421,12 @@ impl Engine for ModelEngine {
             self.handle(&request.model, "chat completions", |m| m.chat.as_ref())?;
         // The model sees its canonical id, whatever tag the request used.
         request.model.clone_from(&served.info.id);
+        if self.text_for_unreadable.load(std::sync::atomic::Ordering::Relaxed) {
+            let n = chat::replace_unreadable(&model.capabilities(), &mut request);
+            if n > 0 {
+                tracing::info!(parts = n, "gave the model a note for content it cannot read");
+            }
+        }
         chat::validate(&served.info.id, &model.capabilities(), &request)?;
         let started = async move { model.chat(request).await };
         Ok(Box::pin(futures::stream::once(started).try_flatten()))

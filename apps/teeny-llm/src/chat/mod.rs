@@ -34,7 +34,7 @@ mod response;
 
 pub use capabilities::{
     Capabilities, InputModalities, MAX_STOP_STRINGS, MAX_TOP_LOGPROBS, SamplingSupport,
-    StructuredOutput, ToolSupport, validate,
+    StructuredOutput, ToolSupport, replace_unreadable, validate,
 };
 pub use echo::EchoChatModel;
 pub use model::ChatModel;

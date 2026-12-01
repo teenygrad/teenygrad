@@ -132,6 +132,43 @@ fn invalid(parameter: impl Into<String>, detail: impl Into<String>) -> Error {
     }
 }
 
+/// Replaces each part of a user message the model cannot read (an image, audio or a
+/// file) with a note in text saying so, and returns how many it replaced.
+///
+/// A client that keeps a conversation's history resends a picture with every later
+/// turn, so one rejected image made every later request fail; with this the model
+/// is told the attachment was there and that it cannot see it, and the conversation
+/// goes on. [`validate`] still rejects such parts for a caller that does not ask.
+pub fn replace_unreadable(caps: &Capabilities, request: &mut ChatRequest) -> usize {
+    let mut replaced = 0;
+    for m in request.messages.iter_mut() {
+        let Message::User { content, .. } = m else {
+            continue;
+        };
+        for part in content.iter_mut() {
+            let readable = match part {
+                ContentPart::Text(_) => true,
+                ContentPart::Image { .. } => caps.input.image,
+                ContentPart::Audio { .. } => caps.input.audio,
+                ContentPart::File { .. } => caps.input.file,
+            };
+            if !readable {
+                let what = match part {
+                    ContentPart::Image { .. } => "an image",
+                    ContentPart::Audio { .. } => "audio",
+                    _ => "a file",
+                };
+                *part = ContentPart::Text(format!(
+                    "[The user attached {what} here, which this model cannot see. \
+                     Say so if it matters, and ask for it as text.]"
+                ));
+                replaced += 1;
+            }
+        }
+    }
+    replaced
+}
+
 /// Checks `request` for the model `model` with capabilities `caps`: first that it is
 /// well formed whatever the model (ranges, references between messages and tools), then
 /// that the model can serve every part of it. The first problem found is returned, naming
