@@ -728,6 +728,10 @@ pub fn expert_gemm_nvfp4_forward<
 /// Slots [`expert_gemm_nvfp4_forward`] takes at a time, the dots' rows.
 pub const GEMM_SLOTS: usize = 16;
 
+/// The most routed slots a launch runs the per-slot kernel for: eight tokens' eight,
+/// a speculative step's most.
+pub const GEMV_MAX_SLOTS: usize = 64;
+
 /// The most slots [`expert_gemm_nvfp4_forward`] takes for one expert, as
 /// [`super::route_list`] lists them.
 pub const GEMM_LIST: usize = super::route_list::ROUTE_LIST;
@@ -1416,9 +1420,12 @@ impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for ExpertGemvNvfp4Runtime
         })
     }
 
-    /// The batched kernel for a chunk of prompt: more rows than one token's slots.
+    /// The batched kernel for a chunk of prompt: more slots than a speculative step's
+    /// eight tokens route. A speculative step keeps the per-slot kernel so each of
+    /// its tokens' sums is the same as decoding it alone, and its greedy output the
+    /// same as that decoding's.
     fn prefer_alternate(&self, output_shape: &[usize]) -> bool {
-        self.gemm && output_shape[0] > 16
+        self.gemm && output_shape[0] > GEMV_MAX_SLOTS
     }
 
     /// On CUDA, teeny-cuda's `native/expert_gemm_nvfp4.cu` for a prompt chunk: the

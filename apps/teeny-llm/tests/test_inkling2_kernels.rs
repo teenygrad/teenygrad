@@ -2749,9 +2749,9 @@ fn test_nvfp4_gemv_matches_the_integer_host_reference() {
     assert!(want.iter().any(|v| v.abs() > 1e-3), "non-trivial output");
 }
 
-/// A chunk of prompt: more rows than one token's slots, which on CUDA takes the
-/// batched kernel, with each expert routed several slots across the tokens, and the
-/// same exact integer reference as one token.
+/// Several tokens at once, each expert routed several slots across them, against the
+/// same exact integer reference as one token. Twelve tokens are a speculative step's
+/// size, which keeps the per-slot kernel; the full-chunk test covers the batched one.
 #[test]
 fn test_nvfp4_projection_of_a_prompt_chunk_matches_the_integer_reference() {
     let (t, e, n, k, top_k) = (12usize, 3usize, 64usize, 64usize, 2usize);

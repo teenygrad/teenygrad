@@ -285,9 +285,10 @@ impl Drop for Built {
 
 /// Instantiated graphs a [`StepGraph`] keeps. A model's buffers alternate between
 /// steps -- a run's outputs are still held while the next run takes its own -- so
-/// one step's work matches the step before last far better than the last one: with
-/// a graph for each, a step patches only what really moved.
-const VARIANTS: usize = 2;
+/// one step's work matches the step before last far better than the last one, and a
+/// speculative step's size changes with how many drafts it checks: with a graph for
+/// each, a step patches only what really moved rather than capturing again.
+const VARIANTS: usize = 8;
 
 /// A step's graphs for one context: its stream and the graphs, reused from step to
 /// step. Create, use and drop it with that context current.

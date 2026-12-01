@@ -566,6 +566,10 @@ struct Shared<'d> {
     stack: runtime::Buffer<'d, f32>,
     stack2: runtime::Buffer<'d, f32>,
     saved_x: runtime::Buffer<'d, f32>,
+    /// The hidden states a speculative step taps for the draft model
+    /// ([`TAP_VISITS`]), copied here during the step and read once it has run, so a
+    /// graphed step need not stop to read them.
+    taps: runtime::Buffer<'d, f32>,
     /// Where the hidden state lands when a step moves onto this device.
     landing: runtime::Buffer<'d, f32>,
     /// Zeros enough for any feed, and ones for `msg_scale`.
@@ -660,6 +664,10 @@ pub fn whole_outputs() -> bool {
     cfg!(feature = "cuda") && std::env::var("INKLING2_ZERO_OUTPUTS").map_or(true, |v| v != "1")
 }
 
+/// The most tokens a step may have and still be captured as a graph: a speculative
+/// step's anchor and drafts.
+const GRAPH_MAX_TOKENS: usize = 8;
+
 /// Whether one-token steps are captured as CUDA graphs ([`runtime::StepGraph`]): where
 /// the backend has them, unless `INKLING2_CUDA_GRAPHS=0`. A decoded token is about two
 /// thousand launches and copies, whose driver time on the host exceeded the GPUs' own.
@@ -731,6 +739,7 @@ impl<'d> Resident<'d> {
                     stack: alloc(d, big)?,
                     stack2: alloc(d, big)?,
                     saved_x: alloc(d, MAX_TOKENS * hid)?,
+                    taps: alloc(d, TAP_VISITS.len() * MAX_TOKENS * hid)?,
                     landing: alloc(d, MAX_TOKENS * hid)?,
                     zeros: alloc(d, big)?,
                     ones,
@@ -1586,8 +1595,10 @@ impl<'d> Engine<'d> {
         all_rows: bool,
     ) -> anyhow::Result<Vec<Vec<f32>>> {
         let t = tokens.len();
-        let plain = t == 1 && !all_rows && !(dump_taps().is_some() || mtp_enabled());
-        if plain && step_graphs() && !self.graphs_failed && self.decode_steps > 0 {
+        // A decoded token, or a speculative step's few, taps and all: each is
+        // captured as a graph once the first decoded token has run plainly.
+        let graphable = t <= GRAPH_MAX_TOKENS && dump_taps().is_none();
+        if graphable && step_graphs() && !self.graphs_failed && self.decode_steps > 0 {
             // What a failed capture must put back: the windows' positions and the
             // sequence, which a step moves on as it queues its work.
             let r = &self.resident;
@@ -1612,7 +1623,7 @@ impl<'d> Engine<'d> {
             }
         }
         let rows = self.step_rows_resident_queued(device, tokens, all_rows, false)?;
-        if plain {
+        if graphable {
             self.decode_steps += 1;
         }
         Ok(rows)
@@ -1695,7 +1706,8 @@ impl<'d> Engine<'d> {
         let dump = dump_taps();
         let capture = dump.is_some() || mtp_enabled();
         let mut visit = 0usize;
-        let mut taps: Vec<Vec<f32>> = Vec::new();
+        // Where each tap was copied, read once the step has run.
+        let mut taps: Vec<*const f32> = Vec::new();
 
         for action in actions(&self.cfg) {
             match action {
@@ -1728,7 +1740,10 @@ impl<'d> Engine<'d> {
                 }
                 Action::Run(step) => {
                     if capture && TAP_VISITS.contains(&visit) {
-                        taps.push(runtime::read_words(x, th)?);
+                        // Safety: tap `i` of up to MAX_TOKENS rows, inside `taps`.
+                        let dst = unsafe { dptr(&self.resident.s().taps).add(taps.len() * MAX_TOKENS * hid) };
+                        copy(dst, x, th)?;
+                        taps.push(dst.cast_const());
                     }
                     visit += 1;
                     let on = self.place.layer[step.layer];
@@ -1821,10 +1836,15 @@ impl<'d> Engine<'d> {
             anyhow::ensure!(taps.len() == TAP_VISITS.len(), "taps: {} of the tap visits ran", taps.len());
             self.head.set_rows(t)?;
             let blocks = r.interleaved(&r.s().stack, 0, n, t, hid)?;
-            let mut outs = self.head.model.run_feeds(head_dev, &[blocks, Feed::Device(x, th)], &self.head.outs)?;
+            // On the device, so a graphed step runs to the end before anything is read.
+            let outs = self.head.model.run_feeds_device(head_dev, &[blocks, Feed::Device(x, th)], &self.head.outs)?;
+            if let Some(d) = capturing {
+                Self::launch_graph(&mut self.graphs, d)?;
+            }
+            let logits = runtime::read_words(outs[0].0, outs[0].1)?;
+            let normed = runtime::read_words(outs[1].0, outs[1].1)?;
+            let taps: Vec<Vec<f32>> = taps.iter().map(|&p| runtime::read_words(p, th)).collect::<anyhow::Result<_>>()?;
             runtime::make_current(device)?;
-            let normed = outs.remove(1);
-            let logits = outs.remove(0);
             // Each row's four states together: [T, 4, hidden].
             self.last_taps.clear();
             for row in 0..t {
@@ -1849,7 +1869,11 @@ impl<'d> Engine<'d> {
         if all_rows {
             self.head.set_rows(t)?;
             let blocks = r.interleaved(&r.s().stack, 0, n, t, hid)?;
-            let logits = self.head.model.run_feeds(head_dev, &[blocks, Feed::Device(x, th)], &self.head.outs)?.remove(0);
+            let (ptr, len) = self.head.model.run_feeds_device(head_dev, &[blocks, Feed::Device(x, th)], &self.head.outs)?.remove(0);
+            if let Some(d) = capturing {
+                Self::launch_graph(&mut self.graphs, d)?;
+            }
+            let logits = runtime::read_words(ptr, len)?;
             runtime::make_current(device)?;
             let vocab = logits.len() / t;
             return Ok(logits.chunks(vocab).map(<[f32]>::to_vec).collect());

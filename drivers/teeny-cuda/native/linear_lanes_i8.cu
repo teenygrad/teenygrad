@@ -22,10 +22,11 @@ namespace {
 constexpr int LANES = 32;
 constexpr int THREADS = 128;
 constexpr int KLANES = THREADS / 2;
-// A split launch has at most 512 programs (kernels/linear.rs, i8_k_splits): partials of
-// 512 * 32 outputs, and a count per (row, lane block).
-constexpr int MAX_PARTS = 512 * LANES;
-constexpr int MAX_COUNTERS = 512;
+// A split launch has at most 4096 programs (kernels/linear.rs, i8_k_splits: 512 for a
+// row, and a speculative step's up to eight rows split as one row is): partials of
+// 4096 * 32 outputs, and a count per (row, lane block).
+constexpr int MAX_PARTS = 4096 * LANES;
+constexpr int MAX_COUNTERS = 4096;
 
 __device__ float g_part[MAX_PARTS];
 __device__ unsigned int g_count[MAX_COUNTERS];

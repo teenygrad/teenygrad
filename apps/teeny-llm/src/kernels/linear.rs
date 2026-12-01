@@ -2305,6 +2305,9 @@ pub struct LinearLanesI8RuntimeOp<D: FloatBytes + Send + Sync + 'static> {
     _phantom: PhantomData<D>,
 }
 
+/// Rows a step may have and still split `K` as one row does: a speculative step's.
+const SAME_SPLIT_ROWS: usize = 8;
+
 /// Rows above which an int8 linear is a prompt chunk, for the GEMM, rather than a
 /// decoded token or a speculative step's few.
 const LINEAR_GEMM_MIN_ROWS: usize = 8;
@@ -2354,8 +2357,14 @@ fn native_linear_gemm(n: usize, k: usize) -> bool {
 
 impl<D: FloatBytes + Send + Sync + 'static> LinearLanesI8RuntimeOp<D> {
     /// [`i8_k_splits`] for this projection.
+    /// A step of up to [`SAME_SPLIT_ROWS`] rows splits each row's `K` as one row
+    /// alone does, so each row's sum is the same as a single token's: a speculative
+    /// step then checks its drafts against exactly what decoding one token at a time
+    /// computes, and its greedy output matches that decoding's. Splitting by the row
+    /// count changed the order of the sums and flipped near ties.
     fn splits(&self, rows: usize) -> usize {
-        i8_k_splits(rows, self.n, self.k / i8_tile_rows(self.k))
+        let as_rows = if rows <= SAME_SPLIT_ROWS { 1 } else { rows };
+        i8_k_splits(as_rows, self.n, self.k / i8_tile_rows(self.k))
     }
 }
 
@@ -2442,8 +2451,8 @@ impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for LinearLanesI8RuntimeOp
         if self.tiled {
             let rows = output_shape[0];
             let splits = self.splits(rows);
-            // The native kernel's partial-sum buffer holds 512 programs' worth.
-            debug_assert!(splits == 1 || (self.n / I8_LANES) * rows * splits <= 512);
+            // The native kernel's partial-sum buffer holds 4096 programs' worth.
+            debug_assert!(splits == 1 || (self.n / I8_LANES) * rows * splits <= 4096);
             return [(self.n / I8_LANES) as u32, rows as u32, splits as u32];
         }
         [(self.n / I8_LANES) as u32, output_shape[0].div_ceil(ROW_TILE) as u32, 1]

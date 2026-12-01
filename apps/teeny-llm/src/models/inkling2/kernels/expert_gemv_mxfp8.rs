@@ -591,7 +591,10 @@ impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for ExpertGemvMxfp8Runtime
 
     /// The batched kernel for a chunk of prompt, unless `INKLING2_CUDA_GEMM=0`.
     fn prefer_alternate(&self, output_shape: &[usize]) -> bool {
-        self.lists && output_shape[0] > 16 && std::env::var("INKLING2_CUDA_GEMM").map_or(true, |v| v != "0")
+        // More slots than a speculative step routes: see the NVFP4 projection's.
+        self.lists
+            && output_shape[0] > super::expert_gemv_nvfp4::GEMV_MAX_SLOTS
+            && std::env::var("INKLING2_CUDA_GEMM").map_or(true, |v| v != "0")
     }
 
     /// One row per (token, slot): `top_k` times the input's rows, which a graph that
