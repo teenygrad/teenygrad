@@ -20,6 +20,10 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::Arc;
+
+use teeny_data::convert::{self, Converter, Input, PrepareOptions};
+use teeny_data::hub::{self, LocateError, Repo};
 
 use crate::{Error, Result};
 
@@ -32,7 +36,7 @@ mod load;
 #[cfg(feature = "functiongemma3")]
 mod scope;
 
-pub use load::{LoadOptions, LoadedModel, Progress};
+pub use load::{Download, LoadOptions, LoadedModel, Progress};
 
 /// A model this build of teeny-llm can run: one variant per model family (and
 /// version) whose feature is enabled, so a binary only offers what it was built with.
@@ -40,7 +44,8 @@ pub use load::{LoadOptions, LoadedModel, Progress};
 /// Command lines take it as `--model <tag>`, Ollama style: `family:size`
 /// (`functiongemma3:270m`), or the family alone for its default size (`functiongemma3`).
 /// [`Model::tags`] lists the choices, [`Model::spec`] describes a model without loading
-/// it, and [`Model::locate`] finds its weights. A family that comes in one size, like
+/// it, [`Model::locate`] finds its weights and [`Model::prepare`] downloads and converts
+/// them. A family that comes in one size, like
 /// FunctionGemma 3, is a plain variant; one that comes in several carries a size enum of
 /// its own (`Qwen3(Qwen3Size)`), so variant names stay short and only real sizes exist.
 ///
@@ -183,15 +188,39 @@ impl Model {
         parameter_count(dir)
     }
 
+    /// The model's repository on the Hugging Face hub, at `main`.
+    pub fn repo(self) -> Repo {
+        Repo::new(self.hf_repo())
+    }
+
+    /// The conversions the model's weights go through before loading, in order: none
+    /// for a model that loads its checkpoint as shipped. [`Model::prepare`] runs them
+    /// once and caches the result.
+    pub fn converters(self) -> Vec<Box<dyn Converter>> {
+        match self {
+            #[cfg(feature = "functiongemma3")]
+            Model::FunctionGemma3 => Vec::new(),
+            #[cfg(feature = "inkling2")]
+            Model::Inkling2Mini => vec![Box::new(inkling2::convert::Inkling2Converter::new())],
+        }
+    }
+
     /// The folder holding this model's weights: `dir` when given (a `--model-dir`),
     /// otherwise the snapshot of [`Model::hf_repo`] in the local Hugging Face cache
     /// (`$HF_HUB_CACHE`, else `$HF_HOME/hub`, else `~/.cache/huggingface/hub`). Nothing is
-    /// downloaded. Either way the folder must hold [`Model::required_files`].
+    /// downloaded or converted; see [`Model::prepare`] for that. Either way the folder
+    /// must hold [`Model::required_files`].
     pub fn locate(self, dir: Option<&Path>) -> Result<PathBuf> {
         let folder = match dir {
             Some(d) => d.to_path_buf(),
-            None => self.cached_snapshot()?,
+            None => hub::locate(&self.repo()).map_err(|e| self.locate_error(e))?,
         };
+        self.check_folder(&folder)?;
+        Ok(folder)
+    }
+
+    /// Checks `folder` holds [`Model::required_files`].
+    fn check_folder(self, folder: &Path) -> Result<()> {
         let missing: Vec<&str> = self
             .required_files()
             .iter()
@@ -206,63 +235,121 @@ impl Model {
                 missing.join(", ")
             )));
         }
-        Ok(folder)
+        Ok(())
     }
 
-    /// The cached snapshot of [`Model::hf_repo`]: the one `refs/main` names, or the only
-    /// one there is.
-    fn cached_snapshot(self) -> Result<PathBuf> {
-        let hub = hf_hub_cache().ok_or_else(|| {
-            Error::Weights(format!(
+    /// Why no cached snapshot was found, in terms of the command line.
+    fn locate_error(self, e: LocateError) -> Error {
+        Error::Weights(match e {
+            LocateError::NoCache => format!(
                 "no --model-dir given for {self} and no Hugging Face cache to look in \
                  (set HF_HUB_CACHE, HF_HOME or HOME)"
-            ))
-        })?;
-        let repo = hub.join(format!("models--{}", self.hf_repo().replace('/', "--")));
-        let not_cached = || {
-            Error::Weights(format!(
+            ),
+            LocateError::NotCached { hub, .. } => format!(
                 "no --model-dir given for {self}, and {} is not in the Hugging Face cache \
-                 at {}; download it (`hf download {}`) or pass --model-dir",
+                 at {}; download it (`hf download {}`{}) or pass --model-dir",
                 self.hf_repo(),
                 hub.display(),
-                self.hf_repo()
-            ))
-        };
-        let snapshots = repo.join("snapshots");
-        if let Ok(commit) = std::fs::read_to_string(repo.join("refs").join("main")) {
-            let pinned = snapshots.join(commit.trim());
-            if pinned.is_dir() {
-                return Ok(pinned);
-            }
-        }
-        let mut found: Vec<PathBuf> = std::fs::read_dir(&snapshots)
-            .map_err(|_| not_cached())?
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.is_dir())
-            .collect();
-        match found.len() {
-            0 => Err(not_cached()),
-            1 => Ok(found.remove(0)),
-            n => Err(Error::Weights(format!(
-                "{} has {n} cached snapshots under {} and no refs/main to choose between \
+                self.hf_repo(),
+                if cfg!(feature = "download") {
+                    ", or allow downloads"
+                } else {
+                    ", or build with the `download` feature"
+                }
+            ),
+            LocateError::Ambiguous {
+                count, snapshots, ..
+            } => format!(
+                "{} has {count} cached snapshots under {} and no refs/main to choose between \
                  them; pass --model-dir",
                 self.hf_repo(),
                 snapshots.display()
-            ))),
-        }
+            ),
+        })
     }
-}
 
-/// The Hugging Face hub cache folder, as the `huggingface_hub` library finds it.
-fn hf_hub_cache() -> Option<PathBuf> {
-    let var = |k: &str| {
-        std::env::var_os(k)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    };
-    var("HF_HUB_CACHE")
-        .or_else(|| var("HF_HOME").map(|h| h.join("hub")))
-        .or_else(|| var("HOME").map(|h| h.join(".cache").join("huggingface").join("hub")))
+    /// The folder to load this model from, ready: its weights found ([`Model::locate`]),
+    /// or downloaded when [`LoadOptions::download`] allows and the build has the
+    /// `download` feature, then converted by [`Model::converters`] and cached
+    /// (`$TEENY_CACHE`, else `~/.cache/teeny`). Later calls return the cached folder at
+    /// once, without the network.
+    ///
+    /// A model whose first converter works per tensor is streamed from the hub and
+    /// converted as it arrives, so only the converted form is written to disk.
+    pub fn prepare(self, options: &LoadOptions) -> Result<PathBuf> {
+        let converters = self.converters();
+        let mut prep = PrepareOptions::default();
+        if let Some(p) = &options.progress {
+            prep = prep.with_progress(Arc::clone(p));
+        }
+        let failed = |e: anyhow::Error| Error::Weights(format!("preparing {self}: {e:#}"));
+        let found = match options.model_dir.as_deref() {
+            Some(dir) => Some(self.locate(Some(dir))?),
+            None => match hub::locate(&self.repo()) {
+                Ok(dir) => {
+                    self.check_folder(&dir)?;
+                    Some(dir)
+                }
+                Err(e @ LocateError::NotCached { .. }) => {
+                    if let Some(dir) = convert::lookup(&self.repo(), &converters, &prep) {
+                        return Ok(dir);
+                    }
+                    if options.download == Download::Never || !cfg!(feature = "download") {
+                        return Err(self.locate_error(e));
+                    }
+                    None
+                }
+                Err(e) => return Err(self.locate_error(e)),
+            },
+        };
+        let dir = match found {
+            Some(dir) => convert::prepare(Input::Dir(&dir), &converters, &prep).map_err(failed)?,
+            None => self.download(&converters, &prep, options).map_err(failed)?,
+        };
+        self.check_folder(&dir)?;
+        Ok(dir)
+    }
+
+    /// Downloads the model from the hub and converts it: streamed straight into the
+    /// converted cache when its first converter works per tensor, otherwise fetched
+    /// into the Hugging Face cache first.
+    #[cfg(feature = "download")]
+    fn download(
+        self,
+        converters: &[Box<dyn Converter>],
+        prep: &PrepareOptions,
+        options: &LoadOptions,
+    ) -> anyhow::Result<PathBuf> {
+        let remote = hub::RemoteRepo::open(&self.repo(), &hub::FetchOptions::default())?;
+        options.report(&format!(
+            "downloading {self} from {} at {}",
+            self.hf_repo(),
+            remote.commit()
+        ));
+        if converters.first().is_some_and(|c| c.tensors().is_some()) {
+            return convert::prepare(Input::Remote(&remote), converters, prep);
+        }
+        let report = |s: &str| options.report(s);
+        let wanted = |n: &str| {
+            convert::tensor::default_wants_file(n)
+                || self.required_files().contains(&n)
+                || (!n.contains('/') && n.ends_with(".safetensors"))
+        };
+        let dir = hub::fetch(&remote, &wanted, &report)?;
+        convert::prepare(Input::Dir(&dir), converters, prep)
+    }
+
+    #[cfg(not(feature = "download"))]
+    fn download(
+        self,
+        _: &[Box<dyn Converter>],
+        _: &PrepareOptions,
+        _: &LoadOptions,
+    ) -> anyhow::Result<PathBuf> {
+        anyhow::bail!(
+            "{self} is not cached and this build cannot download; build with the `download` feature"
+        )
+    }
 }
 
 impl fmt::Display for Model {

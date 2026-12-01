@@ -32,6 +32,8 @@ inkling2 = ["llm", "teeny-llm/inkling2"]
 cuda = ["teeny-llm?/cuda"]
 riscv = ["teeny-llm?/riscv"]
 qemu = ["teeny-llm?/qemu"]
+# Download models that are not cached from the Hugging Face hub (not for boards).
+download = ["teeny-llm?/download"]
 
 [dependencies]
 teeny-llm = { workspace = true, optional = true }

@@ -73,7 +73,7 @@ The codebase is organized as a Cargo workspace with resolver "3":
 - **models/** - teeny-hf (Hugging Face integration), teeny-samples
 - **apps/** - Inference serving: teeny-llm (LLM models and API traits), teeny-audio (audio API traits, WAV/PCM codec), teeny-image (image API trait, PNG codec), teeny-api (OpenAI-compatible HTTP API, `teeny-api` bin, a feature per domain), teeny-webapp (browser UI binary; its build.rs runs npm in `ui/`, `TEENY_WEBAPP_UI=skip` builds without Node)
 - **testing/** - teeny-test (kernel/model test harness), teeny-bench (llama-bench-style model benchmarks: `pp`/`tg` tests, in-process or via teeny-api's `timings`)
-- **utilities/** - Helper crates: teeny-cli (AOT compilation helpers), teeny-data (dataset/safetensors loading), teeny-quant (model quantization)
+- **utilities/** - Helper crates: teeny-cli (AOT compilation helpers), teeny-data (model download from the Hugging Face hub, converted-checkpoint cache via the `Converter` trait, safetensors and dataset loading), teeny-quant (model quantization)
 - **macros/teeny-macros** - Procedural macros (Edition 2021 for macro crate compatibility)
 - **support/teeny-onnx** - ONNX model format support
 - **support/teeny-kvcache** - Pluggable KV caches for the LLMs: the `KvCache` trait, `HostKvCache`, and `PrefixCache` (prefix reuse across turns); the cache owns the `PastLen` attention ops read
@@ -92,6 +92,7 @@ FXGraph (traced computation) → Compiler → Backends (LLVM/ndarray/Triton)
 - `teeny-compiler`: `ndarray` (on by default); its egg e-graph optimizer is always built
 - `teeny-kernels` and `teeny-runtime`: a backend, `cuda` (default) or `riscv` (`qemu` runs RISC-V under QEMU); `teeny-kernels` also has `hardware`, for tests that run kernels on a device
 - `teeny-llm`, `teeny-api` and `teeny-bench`: a feature per model (`functiongemma3`) plus a backend; `teeny-api` also has a feature per domain (`llm` by default, `audio`, `image`)
+- `teeny-data`: `dataset` (CSV over HTTP, on by default) and `download` (hub downloads; builds C code, so off for boards); `teeny-llm` and `teeny-api` pass `download` through
 - Multiple crates have optional `ndarray` support
 
 ### Dependencies

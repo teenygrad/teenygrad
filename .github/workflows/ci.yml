@@ -123,6 +123,9 @@ jobs:
       - name: Clippy teeny-llm models (cuda, riscv)
         run: |
           cargo clippy -p teeny-llm --all-targets -- -D warnings
+          cargo clippy -p teeny-llm --all-targets --features download -- -D warnings
+          cargo clippy -p teeny-data --all-targets --no-default-features -- -D warnings
+          cargo clippy -p teeny-data --all-targets --features download -- -D warnings
           cargo clippy -p teeny-llm --all-targets --no-default-features --features functiongemma3,riscv -- -D warnings
           # Inkling-2 targets RISC-V only. `qemu` compiles its kernel and model tests,
           # which `riscv` alone compiles out on this x86 runner.

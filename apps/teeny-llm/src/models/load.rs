@@ -31,15 +31,15 @@ use crate::{Error, ModelInfo, Result};
 
 /// Called with a line of loading progress (`"compiling the 1-token step"`), for frontends
 /// to show while a model loads: it can take minutes on a board.
-pub type Progress = Arc<dyn Fn(&str) + Send + Sync>;
+pub type Progress = Arc<teeny_data::convert::Progress>;
 
 /// How to load a [`Model`]. The defaults cover the common case; set what differs with
 /// the `with_` methods.
 #[derive(Clone, Default)]
 #[non_exhaustive]
 pub struct LoadOptions {
-    /// The weights folder; `None` looks in the Hugging Face cache (see
-    /// [`Model::locate`]).
+    /// The weights folder; `None` looks in the Hugging Face cache, and downloads when
+    /// allowed (see [`Model::prepare`]).
     pub model_dir: Option<PathBuf>,
     /// The longest conversation, in tokens, the model keeps (its KV cache). `None`
     /// takes the model's own default; it may not exceed the context the model was
@@ -47,6 +47,19 @@ pub struct LoadOptions {
     pub context_length: Option<u32>,
     /// Told what loading is doing.
     pub progress: Option<Progress>,
+    /// Whether loading may download weights that are not cached. Only builds with the
+    /// `download` feature can.
+    pub download: Download,
+}
+
+/// Whether [`Model::load`] may fetch weights from the Hugging Face hub.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Download {
+    /// Download what the caches lack (with the `download` feature).
+    #[default]
+    IfMissing,
+    /// Use only what is on disk.
+    Never,
 }
 
 impl fmt::Debug for LoadOptions {
@@ -55,6 +68,7 @@ impl fmt::Debug for LoadOptions {
             .field("model_dir", &self.model_dir)
             .field("context_length", &self.context_length)
             .field("progress", &self.progress.as_ref().map(|_| "..."))
+            .field("download", &self.download)
             .finish()
     }
 }
@@ -69,6 +83,12 @@ impl LoadOptions {
     /// Keeps conversations of up to `tokens` tokens.
     pub fn with_context_length(mut self, tokens: u32) -> Self {
         self.context_length = Some(tokens);
+        self
+    }
+
+    /// Sets whether loading may download weights that are not cached.
+    pub fn with_download(mut self, download: Download) -> Self {
+        self.download = download;
         self
     }
 

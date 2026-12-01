@@ -308,29 +308,31 @@ It targets RISC-V only, and differs from FunctionGemma in three ways:
   2026-12-01 (`1.100.0 (d92804779 2026-12-01)`) and later. `cargo teeny install-toolchain` installs
   it.
 
-**Weights.** Download the checkpoint, then convert it once. Loading the shipped checkpoint expands
-bf16 and repacks and folds the quantised tensors at every start. The converter does that ahead of
-time, keeping only the tensors the text model reads; two more passes add compact int8 and byte-scale
-tensors, which take a K3's load from about 60 s to 12 s:
+**Weights.** The shipped checkpoint needs bf16 widened and its quantised tensors repacked and
+folded, and loading it does that at every start. So teeny-llm converts it once, the first time it
+loads, and caches the converted copy in `~/.cache/teeny` (`$TEENY_CACHE`); every later load reads
+that, which takes a K3's load from about 60 s to 12 s. The copy keeps only the text model's
+tensors, plus int8 linears, E4M3 scale bytes and a bf16 embedding precomputed for the loader. It
+is about 25 GB, and is converted again, into a new folder, when the converter's format changes.
+
+Get the checkpoint into the Hugging Face cache, or anywhere with `--model-dir`:
 
 ```bash
-huggingface-cli download thinkingmachines/Inkling-2-Mini --local-dir ~/models/Inkling-2-Mini
-F="--no-default-features --features inkling2,riscv"
-cargo run --release -p teeny-llm $F --example inkling2_convert -- \
-  --model ~/models/Inkling-2-Mini --out ~/models/Inkling-2-Mini-converted
-cargo run --release -p teeny-llm $F --example inkling2_convert -- \
-  --model ~/models/Inkling-2-Mini-converted --add-int8
-cargo run --release -p teeny-llm $F --example inkling2_convert -- \
-  --model ~/models/Inkling-2-Mini --add-compact ~/models/Inkling-2-Mini-converted
+hf download thinkingmachines/Inkling-2-Mini
 MODEL=inkling2
-MODEL_DIR=~/models/Inkling-2-Mini-converted
 ```
+
+Or build with the `download` feature, and the first load streams the checkpoint from the hub and
+converts it as it arrives, so only the converted copy reaches the disk. The feature's TLS stack
+builds C code, so boards leave it off: prepare the model on the host and copy the converted folder
+across, then pass it with `--model-dir`, which loads a converted folder as it is. Converting on the
+board works too, but takes a K3 over six minutes and needs room for both copies.
 
 About 22 GB of parameters stay resident, so a board needs 32 GB.
 
-**The chat.** Run the `chat` example with `--model inkling2 --model-dir $MODEL_DIR`. Without
-`--model-dir` it loads the unconverted checkpoint from the Hugging Face cache, which works but is much
-slower to load.
+**The chat.** Run the `chat` example with `--model inkling2`, adding `--model-dir <folder>` for a
+checkpoint outside the Hugging Face cache, original or converted. `--offline` stops a `download`
+build from fetching anything.
 
 - `--prompt "..."` answers one prompt and exits; without it the chat is interactive.
 - `--effort none` asks for the least thinking: none, minimal, low, medium or high. The checkpoint's
@@ -901,7 +903,8 @@ Decode reads every weight once per token, so its speed is bytes over bandwidth.
   - Each kernel program loads once per process, not once per layer.
 - **The checkpoint gains compact tensors in place.**
   `inkling2_convert --model <converted> --add-int8` and
-  `inkling2_convert --model <original> --add-compact <converted>` add extra shards:
+  `inkling2_convert --model <original> --add-compact <converted>` add extra shards (both
+  since folded into the converter teeny-llm runs and caches itself):
   int8 linears, E4M3 scale bytes and a bf16 embedding. Existing tensors are untouched,
   so older builds still load it. With fewer bytes read, the load fits in page cache
   beside the 22 GB of parameters, and a repeated load no longer reads the SSD.

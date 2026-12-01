@@ -18,7 +18,6 @@ default = ["functiongemma3", "cuda"]
 # One feature per model; each turns on the shared kernels and its own dependencies.
 functiongemma3 = [
   "kernels",
-  "dep:anyhow",
   "dep:half",
   "dep:minijinja",
   "dep:minijinja-contrib",
@@ -33,7 +32,6 @@ hf-tokenizer = ["dep:tokenizers"]
 # Inkling-2 (thinkingmachines/Inkling-2-Mini). Needs a backend, as functiongemma does.
 inkling2 = [
   "kernels",
-  "dep:anyhow",
   "dep:half",
   "dep:memmap2",
   "dep:minijinja",
@@ -51,15 +49,21 @@ kernels = ["dep:teeny-core", "dep:teeny-kvcache", "dep:teeny-macros", "dep:teeny
 cuda = ["teeny-test?/cuda", "teeny-kernels?/cuda"]
 riscv = ["teeny-test?/riscv", "teeny-kernels?/riscv"]
 qemu = ["riscv", "teeny-test?/qemu", "teeny-kernels?/qemu"]
+# Download weights the caches lack from the Hugging Face hub (`Model::prepare`). Its TLS
+# stack builds C code, so leave it off for boards: prepare on the host and ship the folder.
+download = ["teeny-data/download"]
 
 [dependencies]
 futures = { workspace = true }
 # PNG encoding and decoding for the images API (pure Rust).
 serde_json = { workspace = true }
 thiserror = { workspace = true, features = ["std"] }
+# Finding, downloading and converting checkpoints. Without `download` it is pure Rust.
+# A normal dependency, so it needs a version requirement and must be released first.
+teeny-data = { path = "../../utilities/teeny-data", version = "0.3.2", default-features = false }
 
 # Model and kernel dependencies, all behind the features above.
-anyhow = { workspace = true, optional = true }
+anyhow = { workspace = true, features = ["std"] }
 half = { workspace = true, optional = true }
 minijinja = { workspace = true, optional = true }
 minijinja-contrib = { workspace = true, optional = true }
@@ -88,10 +92,6 @@ tokio = { workspace = true }
 # Runs whichever models the build includes, so it needs no model feature of its own.
 [[example]]
 name = "chat"
-
-[[example]]
-name = "inkling2_convert"
-required-features = ["inkling2"]
 
 [[test]]
 name = "test_functiongemma"

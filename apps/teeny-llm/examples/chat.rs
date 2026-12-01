@@ -22,13 +22,16 @@
 //! cargo run --release -p teeny-llm --example chat -- --mode tool \
 //!     --prompt "What is the weather in Paris?"
 //! cargo run --release -p teeny-llm --no-default-features --features inkling2,riscv \
-//!     --example chat -- --model inkling2 --model-dir <converted checkpoint> --effort none
+//!     --example chat -- --model inkling2 --model-dir <checkpoint> --effort none
 //! ```
 //!
 //! `--model` picks the model by tag, `family:size` or the family alone for its default size
 //! (`functiongemma3` for `functiongemma3:270m`, `inkling2` for `inkling2:mini`); it defaults
 //! to the first model the build includes. The weights come from the local Hugging Face cache
-//! unless `--model-dir` names a folder. The model is loaded with [`Model::load`] and driven
+//! unless `--model-dir` names a folder; built with the `download` feature, a model that is
+//! not cached is downloaded (`--offline` stops that). A model whose checkpoint needs
+//! converting, like Inkling-2, is converted once and cached in `~/.cache/teeny`
+//! (`$TEENY_CACHE`). The model is loaded with [`Model::load`] and driven
 //! through [`ChatModel`], as `teeny-api` serves it, so every model chats the same way.
 //!
 //! **`chat`** (the default) is an interactive conversation in the terminal. Type a request.
@@ -75,7 +78,7 @@ use teeny_llm::chat::{
     AssistantMessage, Capabilities, ChatEvent, ChatModel, ChatRequest, ChatUsage, Message,
     ReasoningEffort, Tool, ToolCall, ToolCallKind, ToolKind,
 };
-use teeny_llm::models::{LoadOptions, Model};
+use teeny_llm::models::{Download, LoadOptions, Model};
 use teeny_llm::timings::Timings;
 
 /// `--model`'s parser: the tags of the models in this build, as [`Model`]s.
@@ -122,9 +125,12 @@ struct Args {
     #[arg(long, ignore_case = true, value_parser = model_parser())]
     model: Option<Model>,
     /// The model's weights folder. Defaults to the model's snapshot in the local Hugging
-    /// Face cache. For Inkling-2, pass the checkpoint `inkling2_convert` wrote.
+    /// Face cache. A checkpoint that needs converting is converted once and cached.
     #[arg(long)]
     model_dir: Option<PathBuf>,
+    /// Never download weights, even in a build with the `download` feature.
+    #[arg(long)]
+    offline: bool,
     /// `chat` for a conversation, `tool` for a single request's function calls.
     #[arg(long, value_enum, default_value_t = Mode::Chat)]
     mode: Mode,
@@ -236,6 +242,18 @@ fn aot(args: &Args, model: Model, device: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// How to find, download and load the model, from the command line.
+fn load_options(args: &Args) -> LoadOptions {
+    let mut options = LoadOptions::default().with_progress(|what| eprintln!("  [{what}]"));
+    if let Some(dir) = &args.model_dir {
+        options = options.with_model_dir(dir);
+    }
+    if args.offline {
+        options = options.with_download(Download::Never);
+    }
+    options
+}
+
 /// Compiles `model`'s step kernels into the cache, returning the context length they were
 /// compiled at. Each model that supports ahead-of-time builds has an arm here.
 fn precompile(args: &Args, model: Model, device: &str) -> anyhow::Result<u32> {
@@ -254,7 +272,7 @@ fn precompile(args: &Args, model: Model, device: &str) -> anyhow::Result<u32> {
                 runtime::BACKEND_NAME
             );
             let context = args.context.unwrap_or(DEFAULT_CONTEXT);
-            let model_dir = model.locate(args.model_dir.as_deref())?;
+            let model_dir = model.prepare(&load_options(args))?;
             let cfg = GemmaConfig::load(&model_dir.join("config.json"))?;
             let device = runtime::open()?;
             for tokens in [CHUNK, 1] {
@@ -493,10 +511,7 @@ fn main() -> anyhow::Result<()> {
         return aot(&args, model, device);
     }
 
-    let mut options = LoadOptions::default().with_progress(|what| eprintln!("  [{what}]"));
-    if let Some(dir) = &args.model_dir {
-        options = options.with_model_dir(dir);
-    }
+    let mut options = load_options(&args);
     if let Some(tokens) = args.context {
         options = options.with_context_length(tokens);
     }

@@ -56,10 +56,10 @@ const WORKER_STACK: usize = 32 * 1024 * 1024;
 /// Loads Inkling-2 for [`Model::load`]: the device, every layer graph and the weights, on
 /// a worker thread that then serves chat requests.
 ///
-/// `model_dir` must be a checkpoint converted by `inkling2_convert`; the original
-/// checkpoint loads too, but converts on every start.
+/// The original checkpoint is converted once ([`super::convert`]) and the converted copy
+/// cached, so every later start reads it rather than converting.
 pub(crate) fn load(model: Model, options: &LoadOptions) -> Result<LoadedModel> {
-    let dir = model.locate(options.model_dir.as_deref())?;
+    let dir = model.prepare(options)?;
     let parameters = model.parameter_count(&dir)?;
     let context = options.context_length_for(model, DEFAULT_CONTEXT)?;
     let tokenizer: Arc<dyn Tokenizer> =

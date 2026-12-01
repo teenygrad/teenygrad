@@ -102,9 +102,10 @@
 //!
 //! The shipped checkpoint needs bf16 expanded, quantised tensors repacked four bytes
 //! to an f32 container, and the NVFP4 scales folded -- none of which depends on the
-//! run. The `inkling2_convert` example does it once and writes a converted
-//! checkpoint; [`weights::CONVERTED_FORMAT`] guards it against going stale. That
-//! takes the board's load from 195 s to 66 s for ~26 GB of parameters.
+//! run. [`convert::Inkling2Converter`] does it once, through teeny-data, which caches
+//! the converted checkpoint; [`weights::CONVERTED_FORMAT`] versions it, so a format
+//! change converts again. That takes the board's load from 195 s to 66 s for ~26 GB of
+//! parameters.
 //!
 //! # Verification
 //!
@@ -148,6 +149,7 @@ use teeny_test as _;
 
 pub mod chat;
 pub mod config;
+pub mod convert;
 #[cfg(any(feature = "cuda", feature = "qemu", feature = "riscv"))]
 pub mod engine;
 pub mod kernels;

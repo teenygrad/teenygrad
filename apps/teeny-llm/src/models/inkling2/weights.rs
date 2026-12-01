@@ -43,7 +43,7 @@ pub struct Checkpoint {
     index: HashMap<String, String>,
     /// Shards mapped so far, by file name.
     shards: HashMap<String, Mmap>,
-    /// Whether this checkpoint has already been through `inkling2_convert`, so the
+    /// Whether this checkpoint has already been converted ([`super::convert`]), so the
     /// tensors are the f32 the engine loads and need no packing, folding or
     /// expansion.
     converted: bool,
@@ -150,9 +150,9 @@ impl Checkpoint {
             anyhow::ensure!(
                 found == CONVERTED_FORMAT as f32,
                 "{} was converted in format {found}, but this build reads format {}. \
-                 Re-run inkling2_convert over the original checkpoint; the converted \
-                 tensors are a cache of how the loader packed and folded them, and \
-                 reading stale ones silently produces wrong output.",
+                 Load the original checkpoint instead, which is converted and cached \
+                 again; the converted tensors are a cache of how the loader packed and \
+                 folded them, and reading stale ones silently produces wrong output.",
                 dir.display(),
                 CONVERTED_FORMAT
             );
@@ -247,47 +247,7 @@ impl Checkpoint {
             .tensor(name)
             .map_err(|e| anyhow::anyhow!("reading tensor {name}: {e}"))?;
         let shape = view.shape().to_vec();
-        let raw = view.data();
-        let (values, enc) = match view.dtype() {
-            Dtype::F32 => (
-                raw.as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|c| f32::from_le_bytes(*c))
-                    .collect(),
-                Encoding::Float,
-            ),
-            Dtype::BF16 => (
-                raw.as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|c| half::bf16::from_le_bytes(*c).to_f32())
-                    .collect(),
-                Encoding::Float,
-            ),
-            Dtype::F16 => (
-                raw.as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|c| half::f16::from_le_bytes(*c).to_f32())
-                    .collect(),
-                Encoding::Float,
-            ),
-            // Quantised payloads: the packed nibbles and the E4M3 / MXFP8 scales. The
-            // kernel decodes them, so each byte travels as its own value.
-            Dtype::U8 | Dtype::F8_E4M3 | Dtype::F8_E5M2 => {
-                (raw.iter().map(|b| *b as f32).collect(), Encoding::Bytes)
-            }
-            Dtype::I64 => (
-                raw.as_chunks::<8>()
-                    .0
-                    .iter()
-                    .map(|c| i64::from_le_bytes(*c) as f32)
-                    .collect(),
-                Encoding::Float,
-            ),
-            other => anyhow::bail!("tensor {name}: unsupported dtype {other:?}"),
-        };
+        let (values, enc) = decode(name, view.dtype(), view.data())?;
         Ok((values, shape, enc))
     }
 }
@@ -360,15 +320,67 @@ impl Checkpoint {
     pub fn expert_scale2(&mut self, prefix: &str) -> anyhow::Result<Vec<f32>> {
         let (amax, _, _) = self.tensor(&format!("{prefix}_amax"))?;
         let (denom, _, _) = self.tensor(&format!("{prefix}_outer_scale_denominator"))?;
-        let d = *denom
-            .first()
-            .ok_or_else(|| anyhow::anyhow!("{prefix}_outer_scale_denominator is empty"))?;
-        anyhow::ensure!(
-            d != 0.0 && d.is_finite(),
-            "{prefix}_outer_scale_denominator is {d}, which cannot divide"
-        );
-        Ok(amax.iter().map(|a| a / d).collect())
+        expert_scale2(prefix, &amax, &denom)
     }
+}
+
+/// Decodes the stored bytes of tensor `name`: floats widened to f32, quantised payloads
+/// (packed nibbles, E4M3 and MXFP8 scales) passed through one byte per value, for the
+/// kernel to decode.
+pub fn decode(name: &str, dtype: Dtype, raw: &[u8]) -> anyhow::Result<(Vec<f32>, Encoding)> {
+    Ok(match dtype {
+        Dtype::F32 => (
+            raw.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect(),
+            Encoding::Float,
+        ),
+        Dtype::BF16 => (
+            raw.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| half::bf16::from_le_bytes(*c).to_f32())
+                .collect(),
+            Encoding::Float,
+        ),
+        Dtype::F16 => (
+            raw.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| half::f16::from_le_bytes(*c).to_f32())
+                .collect(),
+            Encoding::Float,
+        ),
+        // Quantised payloads: the packed nibbles and the E4M3 / MXFP8 scales. The kernel
+        // decodes them, so each byte travels as its own value.
+        Dtype::U8 | Dtype::F8_E4M3 | Dtype::F8_E5M2 => {
+            (raw.iter().map(|b| *b as f32).collect(), Encoding::Bytes)
+        }
+        Dtype::I64 => (
+            raw.as_chunks::<8>()
+                .0
+                .iter()
+                .map(|c| i64::from_le_bytes(*c) as f32)
+                .collect(),
+            Encoding::Float,
+        ),
+        other => anyhow::bail!("tensor {name}: unsupported dtype {other:?}"),
+    })
+}
+
+/// NVFP4's per-expert scale for the projection `prefix`: each expert's `amax` over the
+/// layer's single `denominator`.
+pub fn expert_scale2(prefix: &str, amax: &[f32], denominator: &[f32]) -> anyhow::Result<Vec<f32>> {
+    let d = *denominator
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("{prefix}_outer_scale_denominator is empty"))?;
+    anyhow::ensure!(
+        d != 0.0 && d.is_finite(),
+        "{prefix}_outer_scale_denominator is {d}, which cannot divide"
+    );
+    Ok(amax.iter().map(|a| a / d).collect())
 }
 
 /// The conversion format [`Checkpoint`] understands, stored in a converted

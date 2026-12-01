@@ -81,7 +81,7 @@ const WORKER_STACK: usize = 32 * 1024 * 1024;
 /// Loads FunctionGemma for [`Model::load`]: the weights, the device and both step graphs,
 /// on a worker thread that then serves chat requests.
 pub(crate) fn load(model: Model, options: &LoadOptions) -> Result<LoadedModel> {
-    let dir = model.locate(options.model_dir.as_deref())?;
+    let dir = model.prepare(options)?;
     let parameters = model.parameter_count(&dir)?;
     let context = options.context_length_for(model, DEFAULT_CONTEXT)?;
     let tokenizer: Arc<dyn Tokenizer> =

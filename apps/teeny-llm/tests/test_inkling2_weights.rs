@@ -638,9 +638,178 @@ fn test_a_stale_converted_checkpoint_is_refused() {
         Err(e) => format!("{e}"),
     };
     assert!(
-        msg.contains("inkling2_convert"),
+        msg.contains("original checkpoint"),
         "the error should say how to fix it, got: {msg}"
     );
 
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Writes a small checkpoint under the real config: a bf16 embedding and linear, an
+/// NVFP4 expert projection in layer 0 and an MXFP8 one in layer 20, and a tensor outside
+/// the text model.
+fn convertible(dir: &Path) -> anyhow::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    std::fs::copy(
+        fixtures().join("inkling2-mini-config.json"),
+        dir.join("config.json"),
+    )?;
+    let bf16 = |n: usize, seed: f32| -> Vec<u8> {
+        (0..n)
+            .flat_map(|i| {
+                half::bf16::from_f32(((i as f32 * 0.37 + seed).sin()) * 2.0).to_le_bytes()
+            })
+            .collect()
+    };
+    let bytes =
+        |n: usize, mul: u8| -> Vec<u8> { (0..n).map(|i| (i as u8).wrapping_mul(mul)).collect() };
+    let f32s = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+    let (experts, rows) = (2, 32);
+    let embed = bf16(4 * 8, 0.1);
+    let q = bf16(32 * 8, 0.7);
+    // NVFP4: 16 weights a row, so 8 bytes, and one E4M3 scale per 16-weight block.
+    let w13 = bytes(experts * rows * 8, 13);
+    let scale: Vec<u8> = (0..experts * rows).map(|i| 0x30 + (i % 16) as u8).collect();
+    let amax = f32s(&[3.0, 5.0]);
+    let denom = f32s(&[2.0]);
+    // MXFP8: 128 weights a row, one E8M0 scale per 32.
+    let mx = bytes(experts * rows * 128, 29);
+    let mx_scale: Vec<u8> = (0..experts * rows * 4)
+        .map(|i| 120 + (i % 9) as u8)
+        .collect();
+    let visual = f32s(&[1.0]);
+    let t = |dtype, shape: Vec<usize>, data| TensorView::new(dtype, shape, data);
+    let l0 = "model.llm.layers.0.";
+    let l20 = "model.llm.layers.20.";
+    let one = HashMap::from([
+        (
+            "model.llm.embed.weight".to_string(),
+            t(Dtype::BF16, vec![4, 8], &embed)?,
+        ),
+        (
+            format!("{l0}attn.q_proj.weight"),
+            t(Dtype::BF16, vec![32, 8], &q)?,
+        ),
+        (
+            "model.visual.patch.weight".to_string(),
+            t(Dtype::F32, vec![1], &visual)?,
+        ),
+    ]);
+    let two = HashMap::from([
+        (
+            format!("{l0}mlp.experts.w13_weight"),
+            t(Dtype::U8, vec![experts, rows, 8], &w13)?,
+        ),
+        (
+            format!("{l0}mlp.experts.w13_weight_scale"),
+            t(Dtype::F8_E4M3, vec![experts, rows, 1], &scale)?,
+        ),
+        (
+            format!("{l0}mlp.experts.w13_weight_amax"),
+            t(Dtype::F32, vec![experts], &amax)?,
+        ),
+        (
+            format!("{l0}mlp.experts.w13_weight_outer_scale_denominator"),
+            t(Dtype::F32, vec![1], &denom)?,
+        ),
+        (
+            format!("{l20}mlp.experts.w13_weight"),
+            t(Dtype::U8, vec![experts, rows, 128], &mx)?,
+        ),
+        (
+            format!("{l20}mlp.experts.w13_weight_scale"),
+            t(Dtype::U8, vec![experts, rows, 4], &mx_scale)?,
+        ),
+    ]);
+    let mut weight_map = serde_json::Map::new();
+    for (shard, tensors) in [
+        ("model-00001-of-00002.safetensors", &one),
+        ("model-00002-of-00002.safetensors", &two),
+    ] {
+        std::fs::write(dir.join(shard), safetensors::serialize(tensors, None)?)?;
+        for name in tensors.keys() {
+            weight_map.insert(name.clone(), shard.into());
+        }
+    }
+    std::fs::write(
+        dir.join("model.safetensors.index.json"),
+        serde_json::json!({ "weight_map": weight_map }).to_string(),
+    )?;
+    Ok(())
+}
+
+/// The converted checkpoint `Model::prepare` caches must load exactly as the original
+/// does: every slot the converter touches, read both ways, is equal.
+#[test]
+fn test_the_converted_checkpoint_reads_as_the_original() {
+    use teeny_data::convert::{Input, PrepareOptions, prepare};
+    use teeny_llm::models::Model;
+    use teeny_llm::models::inkling2::load::{bf16_name, read};
+
+    let root = std::env::temp_dir().join(format!("inkling2-convert-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let src = root.join("original");
+    convertible(&src).expect("writing the checkpoint");
+    let opts = PrepareOptions::default().with_cache_dir(root.join("cache"));
+    let converters = Model::Inkling2Mini.converters();
+    let out = prepare(Input::Dir(&src), &converters, &opts).expect("converting");
+    assert_ne!(out, src);
+    assert_eq!(
+        prepare(Input::Dir(&out), &converters, &opts).expect("a converted folder"),
+        out,
+        "a converted checkpoint is used as it is"
+    );
+
+    let mut orig = Checkpoint::open(&src).expect("opening the original");
+    let mut conv = Checkpoint::open(&out).expect("opening the converted copy");
+    assert!(conv.is_converted() && !orig.is_converted());
+    assert!(
+        !conv.has("model.visual.patch.weight"),
+        "only the text model is kept"
+    );
+    assert!(out.join("config.json").is_file(), "config.json is copied");
+
+    type Slots<'a> = &'a [(&'a str, Vec<usize>)];
+    let cases: [(usize, Slots); 2] = [
+        (
+            0,
+            &[
+                ("attn.q_proj.weight", vec![32, 8]),
+                ("attn.q_proj.weight_i8", vec![32, 3]),
+                ("mlp.experts.weight_rows", vec![2, 32, 2]),
+                ("mlp.experts.folded_scale_rows", vec![2, 32, 1]),
+                ("mlp.experts.byte_scale_rows", vec![2, 32, 1]),
+                ("mlp.experts.scale2", vec![2]),
+            ],
+        ),
+        (
+            20,
+            &[
+                ("mlp.experts.weight_rows", vec![2, 32, 32]),
+                ("mlp.experts.scale_rows", vec![2, 32, 1]),
+            ],
+        ),
+    ];
+    for (layer, slots) in cases {
+        let names: Vec<String> = slots.iter().map(|(s, _)| s.to_string()).collect();
+        let shapes: Vec<Vec<usize>> = slots.iter().map(|(_, d)| d.clone()).collect();
+        let a = read(&mut orig, &names, &shapes, layer).expect("reading the original");
+        let b = read(&mut conv, &names, &shapes, layer).expect("reading the converted copy");
+        for ((slot, x), (_, y)) in a.iter().zip(&b) {
+            assert_eq!(x.len(), y.len(), "layer {layer} {slot}: lengths differ");
+            assert!(
+                x.iter().zip(y).all(|(p, q)| p.to_bits() == q.to_bits()),
+                "layer {layer} {slot}: values differ"
+            );
+        }
+    }
+    // The converter stores what loading would otherwise compute.
+    for stored in [
+        "model.llm.layers.0.attn.q_proj.weight.i8x32".to_string(),
+        "model.llm.layers.0.mlp.experts.w13_weight_scale.e4m3rows".to_string(),
+        bf16_name("model.llm.embed.weight"),
+    ] {
+        assert!(conv.has(&stored), "{stored} is stored");
+    }
+    let _ = std::fs::remove_dir_all(&root);
 }

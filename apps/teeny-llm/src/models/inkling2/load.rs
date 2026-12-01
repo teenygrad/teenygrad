@@ -67,7 +67,7 @@ pub enum Source {
     /// NVFP4's E4M3 block scale bytes interleaved by rows, then each expert's outer
     /// scale halved ([`byte_scale_rows`]): from the raw bytes of an original
     /// checkpoint, or stored as `<prefix>_scale.e4m3rows` in a converted one
-    /// (`inkling2_convert --add-compact`).
+    /// ([`super::convert`]).
     ByteScale(String),
     /// Read what the inner source reads, then pack it as bf16, two values to a word,
     /// for [`crate::kernels::linear::Linear4Bf16Op`]. The `.weight_bf16` slots.
@@ -219,13 +219,13 @@ pub fn read(
 }
 
 /// The name a converted checkpoint stores a linear's A100 matrix-engine int8 buffer
-/// under (`inkling2_convert --add-int8`).
+/// under.
 pub fn ime_name(name: &str) -> String {
     format!("{name}.i8ime")
 }
 
 /// The name a converted checkpoint stores a weight already packed as bf16 pairs
-/// under (`inkling2_convert --add-compact`).
+/// under ([`super::convert`]).
 pub fn bf16_name(name: &str) -> String {
     format!("{name}.bf16")
 }
@@ -354,8 +354,8 @@ fn read_source(
                 "slot {slot} is declared {declared:?}, expected [rows, words + 1]"
             );
             let (n, k) = (declared[0], (declared[1] - 1) * 4);
-            // A converted checkpoint may carry the buffer already (inkling2_convert
-            // --add-int8), which turns seconds of quantising into a read.
+            // A converted checkpoint carries the buffer already ([`super::convert`]),
+            // which turns seconds of quantising into a read.
             if let Source::Tensor(name) = inner.as_ref() {
                 let stored = int8_name(name);
                 if ck.has(&stored) {
@@ -429,8 +429,9 @@ fn read_source(
             }
             anyhow::ensure!(
                 !ck.is_converted(),
-                "slot {slot}: this converted checkpoint has no {stored}; run \
-                 inkling2_convert --model <original> --add-compact <converted> once"
+                "slot {slot}: this converted checkpoint has no {stored}, so an older \
+                 converter wrote it; load the original checkpoint instead, which is \
+                 converted and cached again"
             );
             let (bytes, shape, enc) = ck
                 .tensor(&format!("{prefix}_scale"))
