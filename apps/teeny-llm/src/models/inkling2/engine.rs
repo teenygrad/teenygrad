@@ -469,6 +469,12 @@ impl<'d> Engine<'d> {
         let t_load = std::time::Instant::now();
         let (job_tx, job_rx) = std::sync::mpsc::channel::<ReadJob>();
         let job_rx = std::sync::Mutex::new(job_rx);
+        // Every graph's parameter buffers, which the loader threads write through raw
+        // pointers (`HostDst`). Declared outside the scope so they outlive its threads:
+        // `thread::scope` joins them only after the closure returns, and a closure that
+        // returned early with an error would otherwise free the buffers while a thread
+        // was still writing into one.
+        let mut pending: Vec<Option<Pending<'d>>> = Vec::new();
         let (embed, layers, messages, head) = std::thread::scope(|scope| -> anyhow::Result<_> {
             let (res_tx, res_rx) = std::sync::mpsc::channel::<ReadDone<'_>>();
             for _ in 0..LOAD_WORKERS {
@@ -488,7 +494,6 @@ impl<'d> Engine<'d> {
             }
             drop(res_tx);
 
-            let mut pending: Vec<Option<Pending<'d>>> = Vec::new();
             let mut filled = 0usize;
             // Where the main thread's time goes, for INKLING2_LOAD_TIMING.
             let (t_compile, t_fill) = (std::cell::Cell::new(0.0f64), std::cell::Cell::new(0.0f64));
