@@ -31,7 +31,8 @@
 //! unless `--model-dir` names a folder; built with the `download` feature, a model that is
 //! not cached is downloaded (`--offline` stops that). A model whose checkpoint needs
 //! converting, like Inkling-2, is converted once and cached in `~/.cache/teeny`
-//! (`$TEENY_CACHE`). The model is loaded with [`Model::load`] and driven
+//! (`$TEENY_CACHE`); `--prepare-only` does just that and prints the folder, with no device,
+//! so a host can prepare a board's weights. The model is loaded with [`Model::load`] and driven
 //! through [`ChatModel`], as `teeny-api` serves it, so every model chats the same way.
 //!
 //! **`chat`** (the default) is an interactive conversation in the terminal. Type a request.
@@ -164,6 +165,12 @@ struct Args {
     /// ahead-of-time build without loading the weights.
     #[arg(long)]
     compile_only: bool,
+    /// Find, download (with the `download` feature) and convert the model's weights,
+    /// print the folder ready to load on stdout, and exit. Needs no device, so a host can
+    /// prepare a board's weights: `cargo teeny package --model` copies the folder into
+    /// the package's `data/`.
+    #[arg(long, conflicts_with_all = ["compile_only", "prompt"])]
+    prepare_only: bool,
     #[command(flatten)]
     aot: Aot,
 }
@@ -507,6 +514,11 @@ fn main() -> anyhow::Result<()> {
              inkling2,riscv)"
         ),
     };
+    if args.prepare_only {
+        let dir = model.prepare(&load_options(&args))?;
+        println!("{}", dir.display());
+        return Ok(());
+    }
     if let Some(device) = &args.aot.device {
         return aot(&args, model, device);
     }

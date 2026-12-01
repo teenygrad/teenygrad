@@ -325,7 +325,9 @@ MODEL=inkling2
 Or build with the `download` feature, and the first load streams the checkpoint from the hub and
 converts it as it arrives, so only the converted copy reaches the disk. The feature's TLS stack
 builds C code, so boards leave it off: prepare the model on the host and copy the converted folder
-across, then pass it with `--model-dir`, which loads a converted folder as it is. Converting on the
+across, then pass it with `--model-dir`, which loads a converted folder as it is.
+`chat --model inkling2 --prepare-only` prepares it without a device (a host build for `riscv` works)
+and prints the folder. Converting on the
 board works too, but takes a K3 over six minutes and needs room for both copies.
 
 About 22 GB of parameters stay resident, so a board needs 32 GB.
