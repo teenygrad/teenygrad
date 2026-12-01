@@ -313,14 +313,19 @@ pub fn parse_header(file: &str, header: &[u8]) -> anyhow::Result<BTreeMap<String
             start <= end,
             "{file}: tensor {name} ends before it starts ({start}..{end})"
         );
+        // Checked: the offsets are the file's own numbers, and a hostile header could
+        // pick ones that overflow and wrap past the start.
+        let (Some(start), Some(end)) = (base.checked_add(start), base.checked_add(end)) else {
+            bail!("{file}: tensor {name}'s offsets {start}..{end} overflow");
+        };
         out.insert(
             name,
             TensorInfo {
                 dtype: e.dtype,
                 shape: e.shape,
                 file: file.to_owned(),
-                start: base + start,
-                end: base + end,
+                start,
+                end,
             },
         );
     }
@@ -339,7 +344,18 @@ fn read_header(
         "{file}: header length {len} is above the {MAX_HEADER}-byte limit; is it a safetensors file?"
     );
     let header = source.read_range(file, 8, len)?;
-    Ok((len, parse_header(file, &header)?))
+    let tensors = parse_header(file, &header)?;
+    // Every tensor's bytes are allocated at the size its header gives, so a header that
+    // claims more than the file holds is refused here rather than at the allocation.
+    if let Some(size) = source.size(file)
+        && let Some((name, t)) = tensors.iter().find(|(_, t)| t.end > size)
+    {
+        bail!(
+            "{file}: tensor {name} ends at byte {}, past the end of the {size}-byte file",
+            t.end
+        );
+    }
+    Ok((len, tensors))
 }
 
 /// A reader that hashes what passes through it.
@@ -540,9 +556,19 @@ pub fn convert_source(
             let gap = info.start - r.read;
             std::io::copy(&mut (&mut r).take(gap), &mut std::io::sink())
                 .with_context(|| format!("reading {shard}"))?;
-            let mut data = vec![0u8; (info.end - info.start) as usize];
-            r.read_exact(&mut data)
+            // Grown as the stream delivers it, not reserved at the size the header
+            // claims: a header can claim more than the stream holds.
+            let want = info.end - info.start;
+            let mut data = Vec::with_capacity(want.min(64 << 20) as usize);
+            (&mut r)
+                .take(want)
+                .read_to_end(&mut data)
                 .with_context(|| format!("reading tensor {name} from {shard}"))?;
+            ensure!(
+                data.len() as u64 == want,
+                "{shard} ended inside tensor {name}: {} of its {want} bytes",
+                data.len()
+            );
             let out = job
                 .convert(
                     TensorRef {
