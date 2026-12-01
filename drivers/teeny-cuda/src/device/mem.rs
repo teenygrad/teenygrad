@@ -77,6 +77,14 @@ pub unsafe fn copy_d_to_h<T>(dst: *mut T, src: DevicePtr, count: usize) -> Resul
 /// `src` and `dst` must be valid device allocations of at least
 /// `count * size_of::<T>()` bytes, and must not overlap.
 pub unsafe fn copy_d_to_d<T>(dst: DevicePtr, src: DevicePtr, count: usize) -> Result<()> {
+    if super::graph::recording() {
+        super::graph::record(super::graph::Work::Copy {
+            dst,
+            src,
+            bytes: count * std::mem::size_of::<T>(),
+        });
+        return Ok(());
+    }
     // Queued on the current stream: the default one, or a step graph's capture.
     let status = unsafe {
         cuda::cuMemcpyAsync(dst, src, count * std::mem::size_of::<T>(), super::graph::current_stream())
@@ -93,6 +101,10 @@ pub unsafe fn copy_d_to_d<T>(dst: DevicePtr, src: DevicePtr, count: usize) -> Re
 /// # Safety
 /// `dst` must be a valid device allocation of at least `words * 4` bytes.
 pub unsafe fn zero_words(dst: DevicePtr, words: usize) -> Result<()> {
+    if super::graph::recording() {
+        super::graph::record(super::graph::Work::Fill { dst, words });
+        return Ok(());
+    }
     let status = unsafe { cuda::cuMemsetD32Async(dst, 0, words, super::graph::current_stream()) };
     if status != cuda::cudaError_enum_CUDA_SUCCESS {
         return Err(Error::from_cuda_error(status).into());
@@ -115,6 +127,17 @@ pub unsafe fn copy_2d_d_to_d(
     width: usize,
     rows: usize,
 ) -> Result<()> {
+    if super::graph::recording() {
+        super::graph::record(super::graph::Work::Copy2d {
+            dst,
+            dst_pitch,
+            src,
+            src_pitch,
+            width,
+            rows,
+        });
+        return Ok(());
+    }
     let params = cuda::CUDA_MEMCPY2D {
         srcMemoryType: cuda::CUmemorytype_enum_CU_MEMORYTYPE_DEVICE,
         srcDevice: src,

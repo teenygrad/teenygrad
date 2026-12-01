@@ -1099,6 +1099,59 @@ fn test_sink_attention_window_cuts_a_trip_of_keys() {
     assert_close("sink attention, window across trips", &got, &want, 1e-4);
 }
 
+/// Steps run as a CUDA step graph, each reading its input from a different device
+/// buffer: the graph is built once or twice and then patched, and every step still
+/// computes from its own input rather than an earlier step's.
+#[cfg(feature = "cuda")]
+#[test]
+fn test_step_graph_patches_each_steps_arguments() {
+    use teeny_core::device::buffer::Buffer as _;
+    use teeny_core::device::Device as _;
+    use teeny_test::model::Feed;
+
+    let width = 256usize;
+    let (first, graph) = SymTensor::input(DtypeRepr::F32, vec![Some(1), Some(width)]);
+    let out = {
+        let _scope = name_scope("op");
+        first.record_named(CustomData::new(SoftcapOp::<f32>::new(4.0)), &[], None)
+    };
+    let graph: &Graph = &graph.borrow();
+    let lowering = TritonLowering::new();
+    let (_, graph_to_dag) = lowering
+        .lower_with_mapping(graph, LoweringMode::Inference)
+        .expect("lowering the one-op graph");
+    let device = runtime::open().expect("opening the device");
+    let target = runtime::default_target(&device).expect("the device's target");
+    let mut model = RuntimeModel::compile(&device, graph, &lowering, LoweringMode::Inference, &target, 1, false)
+        .expect("compiling the op through teenyc");
+    model.assume_whole_outputs();
+    let outs = [graph_to_dag[out.node_id]];
+
+    // Three inputs in their own buffers, visited out of order.
+    let inputs: Vec<Vec<f32>> = (0..3).map(|i| values(width, 120 + i)).collect();
+    let mut buffers = Vec::new();
+    for x in &inputs {
+        let mut b = device.buffer::<f32>(width).expect("an input buffer");
+        b.to_device(x).expect("copying an input");
+        buffers.push(b);
+    }
+    let mut step = runtime::StepGraph::new().expect("a step graph");
+    for &i in &[0usize, 1, 2, 1, 0, 2, 2] {
+        step.begin().expect("recording");
+        let (ptr, n) = model
+            .run_feeds_device(&device, &[Feed::Device(buffers[i].as_device_ptr().cast_const(), width)], &outs)
+            .expect("recording a step")
+            .remove(0);
+        step.end_and_launch().expect("launching the step");
+        step.synchronize().expect("waiting for the step");
+        let got = runtime::read_words(ptr, n).expect("reading the output");
+        let want: Vec<f32> = inputs[i].iter().map(|v| (v / 4.0).tanh() * 4.0).collect();
+        assert_close(&format!("step on input {i}"), &got, &want, 1e-5);
+    }
+    assert!(step.instantiated <= 2, "built {} graphs for one shape of work", step.instantiated);
+    assert!(step.patched > 0, "no step patched its graph");
+}
+
 /// A graph compiled for several rows, run first on fewer and then on all of them,
 /// with its input copied in each time: the input's buffer, made at its first copy,
 /// must hold the most rows the graph was compiled for, not the rows of that run.
@@ -1237,6 +1290,59 @@ fn test_sink_attention_reads_a_bf16_cache() {
         &[],
     );
     assert_close("sink attention over bf16", &got, &want, 1e-4);
+}
+
+/// Inkling-2's own attention shape, which on CUDA runs teeny-cuda's kernel: 24 query
+/// heads over 8 kv heads of 128.
+fn inkling_attn(t: usize, past: usize, cache: usize, window: Option<usize>) -> AttnCase {
+    AttnCase {
+        t,
+        h: 24,
+        kvh: 8,
+        hd: 128,
+        past,
+        cache,
+        window,
+    }
+}
+
+/// A decode step over a long context: one token whose keys are split across blocks,
+/// each kv head read once for its three query heads.
+#[test]
+fn test_sink_attention_decode_splits_a_long_context() {
+    let c = inkling_attn(1, 1500, 2048, None);
+    let sinks = values(c.t * c.h, 111);
+    let (got, want) = run_sink_attention(&c, &sinks, 110);
+    assert_close("decode over 1500 keys", &got, &want, 1e-4);
+}
+
+/// The sliding window at decode: only the last `window` keys count, though the
+/// cache holds many more.
+#[test]
+fn test_sink_attention_decode_keeps_to_the_window() {
+    let c = inkling_attn(1, 900, 1024, Some(300));
+    let sinks = values(c.t * c.h, 113);
+    let (got, want) = run_sink_attention(&c, &sinks, 112);
+    assert_close("windowed decode", &got, &want, 1e-4);
+}
+
+/// A short prompt chunk, still split: each token's keys end at its own position,
+/// and some come from the cache and some from this step.
+#[test]
+fn test_sink_attention_short_chunk_splits_each_token() {
+    let c = inkling_attn(5, 300, 512, Some(200));
+    let sinks = values(c.t * c.h, 115);
+    let (got, want) = run_sink_attention(&c, &sinks, 114);
+    assert_close("five-token chunk", &got, &want, 1e-4);
+}
+
+/// A chunk long enough that its blocks fill the GPU unsplit.
+#[test]
+fn test_sink_attention_long_chunk_runs_unsplit() {
+    let c = inkling_attn(160, 40, 256, None);
+    let sinks = values(c.t * c.h, 117);
+    let (got, want) = run_sink_attention(&c, &sinks, 116);
+    assert_close("160-token chunk", &got, &want, 1e-4);
 }
 
 /// A very negative sink takes almost no mass, so the output matches ordinary

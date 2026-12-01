@@ -169,6 +169,9 @@ impl<'d> Pending<'d> {
             rows,
             false,
         )?;
+        if whole_outputs() {
+            model.assume_whole_outputs();
+        }
         let slots: Vec<(String, usize, usize)> = model.param_info_named().collect();
         let names: Vec<String> = slots.iter().map(|(n, _, _)| n.clone()).collect();
         let missing = super::load::missing(ck, &names, layer);
@@ -646,6 +649,15 @@ fn parse_layers(v: &str) -> anyhow::Result<Vec<usize>> {
         }
     }
     Ok(out)
+}
+
+/// Whether the compiled graphs skip zeroing outputs (see
+/// [`RuntimeModel::assume_whole_outputs`]): on CUDA, where every kernel Inkling-2 runs
+/// stores its whole output -- the int8 linear combines a split `K` itself rather than
+/// adding into its output -- and greedy output is identical either way, decode and a
+/// 4K-token prompt alike. `INKLING2_ZERO_OUTPUTS=1` zeroes them again.
+pub fn whole_outputs() -> bool {
+    cfg!(feature = "cuda") && std::env::var("INKLING2_ZERO_OUTPUTS").map_or(true, |v| v != "1")
 }
 
 /// Whether one-token steps are captured as CUDA graphs ([`runtime::StepGraph`]): where

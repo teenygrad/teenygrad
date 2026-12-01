@@ -340,6 +340,17 @@ impl<'a> BufferPool<'a> {
         self.peak_words = 0;
     }
 
+    /// Orders the free buffers so they are handed out lowest address first, once a run
+    /// has taken back everything the last one kept. A run that asks for the same sizes
+    /// in the same order then gets the same buffers as the run before, where the order
+    /// the last run happened to release them in moved every activation from one step to
+    /// the next, and a CUDA step graph had to patch most of its nodes.
+    fn settle(&mut self) {
+        for bufs in self.free.values_mut() {
+            bufs.sort_unstable_by_key(|b| std::cmp::Reverse(ptr(b) as usize));
+        }
+    }
+
     /// Takes a buffer back, filed under the capacity `acquire` reported for it.
     fn release(&mut self, capacity: usize, buf: Buffer<'a, f32>) {
         self.live_words = self.live_words.saturating_sub(capacity);
@@ -728,6 +739,25 @@ impl<'a> RuntimeModel<'a> {
     ///
     /// Nothing is allocated. Buffers were sized for the compiled count, and each node
     /// now asks the pool for what `rows` needs, so one compiled model, with one copy
+    /// Stops zeroing outputs before their ops run, for a model whose every kernel
+    /// stores each element of its output (padded outputs excepted, which keep
+    /// their zeroing). An op declares this itself with
+    /// [`RuntimeOp::writes_whole_output`]; this is for a caller that knows it of a
+    /// whole model, as a model's own tests can establish, rather than op by op.
+    ///
+    /// A decoded token's fills were 40% of its CUDA graph's nodes and a tenth of its
+    /// GPU time. An op that accumulates into its output reads whatever the buffer
+    /// last held instead of zeros once this is set.
+    pub fn assume_whole_outputs(&mut self) {
+        for node in self.nodes.iter_mut() {
+            if let Some(op) = node.op.as_mut()
+                && op.padded.is_none()
+            {
+                op.zero_output = false;
+            }
+        }
+    }
+
     /// of its weights, serves any row count up to the one it was built for. Inputs are
     /// fed, and outputs read, at the new shapes.
     ///
@@ -1206,6 +1236,7 @@ fn profile_add(name: &str, elapsed: std::time::Duration) {
                 pool.release(capacity, buffer);
             }
         }
+        pool.settle();
 
         let total = self.topo.len();
         for step in 0..total {

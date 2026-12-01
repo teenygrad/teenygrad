@@ -5,8 +5,12 @@
 //
 // Weights: [N / 32][K][32] bytes, each q + 128, then N f32 scales at word N * K / 4
 // (w and s are the same buffer). Output y[m, n] = scale[n] * sum_k (q[n, k]) x[m, k].
-// Grid: x = N / 32 lane blocks, y = rows M, z = KS programs sharing a lane block's K,
-// which add into the zeroed output when KS > 1.
+// Grid: x = N / 32 lane blocks, y = rows M, z = KS programs sharing a lane block's K.
+// With KS > 1 each leaves its partial sums in `g_part`, and the last of a lane block's
+// KS to finish -- counted in `g_count` -- adds them in order and stores the output, then
+// clears the count. Adding into the output with atomics instead made the sum's order,
+// and so the model's greedy text, change from run to run, and needed the output zeroed
+// before every launch. Launches on one stream run in order, so they never share these.
 //
 // A lane block's 32 bytes at one k are two 16-byte loads: two threads take a k, and
 // the block's 128 threads 64 k at a time, so each warp reads 512 contiguous bytes a
@@ -18,6 +22,13 @@ namespace {
 constexpr int LANES = 32;
 constexpr int THREADS = 128;
 constexpr int KLANES = THREADS / 2;
+// A split launch has at most 512 programs (kernels/linear.rs, i8_k_splits): partials of
+// 512 * 32 outputs, and a count per (row, lane block).
+constexpr int MAX_PARTS = 512 * LANES;
+constexpr int MAX_COUNTERS = 512;
+
+__device__ float g_part[MAX_PARTS];
+__device__ unsigned int g_count[MAX_COUNTERS];
 
 __device__ __forceinline__ void fma4(float* a, uint32_t q, float xv) {
     a[0] = fmaf(float(int(q & 0xFFu) - 128), xv, a[0]);
@@ -62,16 +73,31 @@ extern "C" __global__ void __launch_bounds__(THREADS) linear_lanes_i8_native(
 #pragma unroll
     for (int i = 0; i < 16; ++i) red[kl][16 * g + i] = a[i];
     __syncthreads();
+    __shared__ bool last;
+    const int n = nb * LANES + tid;
+    const int pair = m * (N / LANES) + nb;
+    float out = 0.f;
     if (tid < LANES) {
         float sum = 0.f;
         for (int l = 0; l < KLANES; ++l) sum += red[l][tid];
-        const int n = nb * LANES + tid;
-        const float out = sum * __ldg(s + size_t(N) * size_t(K) / 4 + n);
-        float* dst = y + size_t(m) * N + n;
+        out = sum * __ldg(s + size_t(N) * size_t(K) / 4 + n);
         if (KS == 1) {
-            *dst = out;
-        } else {
-            atomicAdd(dst, out);
+            y[size_t(m) * N + n] = out;
+            return;
         }
+        g_part[(pair * KS + z) * LANES + tid] = out;
     }
+    if (KS == 1) return;
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) last = atomicAdd(&g_count[pair], 1u) == unsigned(KS - 1);
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    if (tid < LANES) {
+        float sum = 0.f;
+        for (int j = 0; j < KS; ++j) sum += __ldcg(&g_part[(pair * KS + j) * LANES + tid]);
+        y[size_t(m) * N + n] = sum;
+    }
+    if (tid == 0) g_count[pair] = 0;
 }

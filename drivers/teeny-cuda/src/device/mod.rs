@@ -423,6 +423,25 @@ impl<'a> Device<'a> for CudaDevice<'a> {
         args.visit_args(&mut packer);
         packer.check_pointer_alignment()?;
 
+        // A step graph is recording: keep the launch as data for it.
+        if graph::recording() {
+            anyhow::ensure!(
+                program.metadata.global_scratch_size == 0,
+                "a kernel that needs a scratch pad cannot be part of a step graph"
+            );
+            Self::ensure_dynamic_shared(program.function, program.metadata.shared)?;
+            packer.visit_ptr(std::ptr::null_mut());
+            packer.visit_ptr(std::ptr::null_mut());
+            graph::record(graph::Work::Kernel {
+                func: program.function as usize,
+                grid: cfg.grid,
+                block: cfg.block,
+                shared: program.metadata.shared,
+                args: packer.values,
+            });
+            return Ok(());
+        }
+
         // Allocate global scratch memory for TMA descriptors if the kernel requires it.
         // Total scratch = per-CTA scratch * number of CTAs in the launch grid.
         let num_ctas = (cfg.grid[0] * cfg.grid[1] * cfg.grid[2]) as u64;

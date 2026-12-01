@@ -2360,10 +2360,20 @@ impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for LinearLanesI8RuntimeOp
         }
     }
 
+    /// The native kernel stores every output once, combining a split launch's partial
+    /// sums itself rather than adding them into the output, so it needs no zeroing.
+    #[cfg(feature = "cuda")]
+    fn writes_whole_output(&self) -> bool {
+        self.native_library().is_some()
+    }
+
     fn grid(&self, output_shape: &[usize]) -> [u32; 3] {
         if self.tiled {
             let rows = output_shape[0];
-            return [(self.n / I8_LANES) as u32, rows as u32, self.splits(rows) as u32];
+            let splits = self.splits(rows);
+            // The native kernel's partial-sum buffer holds 512 programs' worth.
+            debug_assert!(splits == 1 || (self.n / I8_LANES) * rows * splits <= 512);
+            return [(self.n / I8_LANES) as u32, rows as u32, splits as u32];
         }
         [(self.n / I8_LANES) as u32, output_shape[0].div_ceil(ROW_TILE) as u32, 1]
     }

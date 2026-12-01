@@ -519,6 +519,7 @@ impl<D: FloatBytes + Send + Sync + 'static> CustomOp for SinkAttentionOp<D> {
                 spec: self.spec,
                 past: self.past.clone(),
                 rel_extent: self.rel_extent,
+                native: tiled && native_attention(&self.spec),
                 _phantom: PhantomData,
             }),
         ))
@@ -530,7 +531,56 @@ pub struct SinkAttentionRuntimeOp<D: FloatBytes + Send + Sync + 'static> {
     spec: AttentionSpec,
     past: PastLen,
     rel_extent: usize,
+    /// Whether teeny-cuda's kernel runs in place of Triton's, which changes the grid.
+    native: bool,
     _phantom: PhantomData<D>,
+}
+
+/// teeny-cuda's sink attention (`native/sink_attention.cu`) handles 128-wide heads
+/// with at most this many query heads to a kv head.
+const NATIVE_HEAD_DIM: usize = 128;
+const NATIVE_MAX_GROUP: usize = 8;
+/// The partial softmaxes and counters its buffers hold, as `(token, kv head, split)`
+/// and `(token, kv head)`: a launch that would need more runs unsplit.
+const NATIVE_MAX_PARTS: usize = 2048;
+const NATIVE_MAX_COUNTERS: usize = 1024;
+
+/// Whether teeny-cuda's sink attention applies: on CUDA, for its head shape, unless
+/// `INKLING2_CUDA_NATIVE=0` asks for Triton's.
+fn native_attention(spec: &AttentionSpec) -> bool {
+    cfg!(feature = "cuda")
+        && std::env::var("INKLING2_CUDA_NATIVE").map_or(true, |v| v != "0")
+        && spec.head_dim == NATIVE_HEAD_DIM
+        && spec.heads / spec.kv_heads <= NATIVE_MAX_GROUP
+        && native_kernel_built()
+}
+
+/// Whether the build made the native kernel; without nvcc it did not, and the op
+/// keeps Triton's kernel and grid.
+#[cfg(feature = "cuda")]
+fn native_kernel_built() -> bool {
+    teeny_cuda::native::kernel("sink_attention").is_ok()
+}
+
+#[cfg(not(feature = "cuda"))]
+fn native_kernel_built() -> bool {
+    false
+}
+
+impl<D: FloatBytes + Send + Sync + 'static> SinkAttentionRuntimeOp<D> {
+    /// How many blocks share one token's keys in the native kernel. Fixed per layer
+    /// rather than per step, so a CUDA graph's launch keeps its shape as the context
+    /// grows: a sliding layer sees at most its window, a full layer the whole
+    /// context. A prompt chunk has blocks enough without splitting.
+    fn native_splits(&self, tokens: usize) -> usize {
+        let pairs = tokens * self.spec.kv_heads;
+        let splits = if self.spec.window.is_some() { 16 } else { 64 };
+        if pairs > NATIVE_MAX_COUNTERS || pairs * splits > NATIVE_MAX_PARTS {
+            1
+        } else {
+            splits
+        }
+    }
 }
 
 impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for SinkAttentionRuntimeOp<D> {
@@ -608,7 +658,28 @@ impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for SinkAttentionRuntimeOp
     }
 
     fn grid(&self, output_shape: &[usize]) -> [u32; 3] {
-        [(output_shape[0] * self.spec.heads) as u32, 1, 1]
+        let t = output_shape[0];
+        if self.native {
+            // A (token, kv head) a block, each token's keys split across blocks.
+            return [(t * self.spec.kv_heads) as u32, self.native_splits(t) as u32, 1];
+        }
+        [(t * self.spec.heads) as u32, 1, 1]
+    }
+
+    /// On CUDA, teeny-cuda's hand-written kernel: the same arguments and output on the
+    /// grid above, each block reading a kv head's keys once for all its query heads.
+    #[cfg(feature = "cuda")]
+    fn native_library(&self) -> Option<std::path::PathBuf> {
+        if !self.native {
+            return None;
+        }
+        match teeny_cuda::native::kernel("sink_attention") {
+            Ok(path) => Some(path),
+            Err(e) => {
+                eprintln!("sink_attention: {e:#}; using Triton's");
+                None
+            }
+        }
     }
 
     /// The SYCL kernel writes every output element, so the buffer needs no zeroing.
