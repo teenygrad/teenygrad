@@ -147,12 +147,20 @@ mod execution {
             let target = teeny_runtime::default_target(&device).expect("target");
             (device, target)
         }
-        #[cfg(not(feature = "cuda"))]
+        #[cfg(all(feature = "riscv", not(feature = "cuda")))]
         {
             use teeny_riscv::compiler::target::Capability;
             (
                 teeny_runtime::Device::new(Default::default()),
                 Target::new(Capability::GenericRvv1_0),
+            )
+        }
+        #[cfg(all(feature = "x86", not(any(feature = "cuda", feature = "riscv"))))]
+        {
+            use teeny_x86::compiler::target::Capability;
+            (
+                teeny_runtime::Device::new(Default::default()),
+                Target::new(Capability::Native),
             )
         }
     }

@@ -166,7 +166,7 @@ fn try_onnx(
     outputs: &[Expected],
     freeze_int_inputs: bool,
 ) -> Result<Outcome, Outcome> {
-    let mut import = stage("import", || Ok(Onnx::import_from_path(model_path)?))?;
+    let mut import = stage("import", || Onnx::import_from_path(model_path))?;
     // The conformance suite passes every operand as a graph input, including what real
     // models carry as constants: metadata (a Reduce's axes, a Reshape's shape, a Split's
     // sizes, a Resize's scales) and weights (a LayerNorm's scale, a Conv's kernel). Those
@@ -222,9 +222,7 @@ fn try_onnx(
         }
         if !constants.is_empty() {
             import = stage("import", || {
-                Ok(Onnx::import_from_path_with_constants(
-                    model_path, &constants,
-                )?)
+                Onnx::import_from_path_with_constants(model_path, &constants)
             })?;
         }
     }
@@ -240,7 +238,7 @@ fn try_onnx(
     constants.extend(folded);
     let lowering = TritonLowering::new().with_constants(constants);
     let (dag, graph_to_dag) = stage("lower", || {
-        Ok(lowering.lower_with_mapping(&import.graph, LoweringMode::Inference)?)
+        lowering.lower_with_mapping(&import.graph, LoweringMode::Inference)
     })?;
     // Elided constants have no DAG node, and their `graph_to_dag` entry is a leftover
     // 0, so they are skipped: inverting them too would make DAG node 0 (usually a model
@@ -274,7 +272,7 @@ fn try_onnx(
         }
     }
 
-    let device = stage("device", || teeny_runtime::open())?;
+    let device = stage("device", teeny_runtime::open)?;
     let mut model = stage("compile", || {
         let target = teeny_runtime::default_target(&device)?;
         RuntimeModel::compile(
@@ -801,7 +799,7 @@ fn test_onnx_node_conformance() {
     }
     println!("\n  most common reasons:");
     let mut top: Vec<_> = reasons.into_iter().collect();
-    top.sort_by(|a, b| b.1.cmp(&a.1));
+    top.sort_by_key(|a| std::cmp::Reverse(a.1));
     for (r, n) in top.iter().take(40) {
         println!("  {n:>5}  {r}");
     }

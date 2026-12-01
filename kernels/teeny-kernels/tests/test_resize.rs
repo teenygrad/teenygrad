@@ -126,7 +126,10 @@ fn test_an_unimplemented_mode_is_refused_by_name() {
 // Execution
 // ---------------------------------------------------------------------------
 
-#[cfg(all(feature = "hardware", any(feature = "cuda", feature = "riscv")))]
+#[cfg(all(
+    feature = "hardware",
+    any(feature = "cuda", feature = "riscv", feature = "x86")
+))]
 mod execution {
     use super::*;
     use teeny_core::graph::{ResizeCoords, ResizeMode, ResizeNearest, resize_axis_plan};
@@ -146,6 +149,15 @@ mod execution {
         (
             teeny_runtime::Device::new(Default::default()),
             Target::new(Capability::SpacemitK3),
+        )
+    }
+
+    #[cfg(all(feature = "x86", not(any(feature = "cuda", feature = "riscv"))))]
+    fn device_and_target<'a>() -> (teeny_runtime::Device<'a>, Target) {
+        use teeny_x86::compiler::target::Capability;
+        (
+            teeny_runtime::Device::new(Default::default()),
+            Target::new(Capability::Native),
         )
     }
 
@@ -178,7 +190,7 @@ mod execution {
 
         let n_out: usize = out_shape.iter().product();
         let mut want = vec![0.0f32; n_out];
-        for flat in 0..n_out {
+        for (flat, want) in want.iter_mut().enumerate() {
             // The output's coordinates, and the prefix the resize does not touch.
             let mut rest = flat;
             let mut coord = vec![0usize; rank];
@@ -206,7 +218,7 @@ mod execution {
                 }
                 acc += weight * x[offset] as f64;
             }
-            want[flat] = acc as f32;
+            *want = acc as f32;
         }
         want
     }

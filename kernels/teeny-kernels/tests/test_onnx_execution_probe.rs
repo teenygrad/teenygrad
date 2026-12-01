@@ -65,6 +65,14 @@ fn test_probe_onnx_execution() {
             Target::new(Capability::SpacemitK3),
         )
     };
+    #[cfg(all(feature = "x86", not(any(feature = "cuda", feature = "riscv"))))]
+    let (device, target) = {
+        use teeny_x86::compiler::target::Capability;
+        (
+            teeny_runtime::Device::new(Default::default()),
+            Target::new(Capability::Native),
+        )
+    };
     let lowering = TritonLowering::new();
 
     let mut model = RuntimeModel::compile(

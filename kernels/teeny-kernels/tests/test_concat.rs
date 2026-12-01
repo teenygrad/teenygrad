@@ -137,7 +137,10 @@ fn test_operands_that_do_not_add_up_are_refused() {
 // Execution
 // ---------------------------------------------------------------------------
 
-#[cfg(all(feature = "hardware", any(feature = "cuda", feature = "riscv")))]
+#[cfg(all(
+    feature = "hardware",
+    any(feature = "cuda", feature = "riscv", feature = "x86")
+))]
 mod execution {
     use super::*;
     use teeny_runtime::Target;
@@ -159,6 +162,15 @@ mod execution {
         )
     }
 
+    #[cfg(all(feature = "x86", not(any(feature = "cuda", feature = "riscv"))))]
+    fn device_and_target<'a>() -> (teeny_runtime::Device<'a>, Target) {
+        use teeny_x86::compiler::target::Capability;
+        (
+            teeny_runtime::Device::new(Default::default()),
+            Target::new(Capability::Native),
+        )
+    }
+
     /// Concatenation on the host, by walking the output's coordinates.
     ///
     /// Independent of the kernel's block arithmetic: it finds which operand owns each
@@ -168,7 +180,7 @@ mod execution {
         let out = out_shape(shapes, axis);
         let n: usize = out.iter().product();
         let mut want = vec![0.0f32; n];
-        for flat in 0..n {
+        for (flat, want) in want.iter_mut().enumerate() {
             // Unflatten the output position.
             let mut rest = flat;
             let mut coords = vec![0usize; out.len()];
@@ -188,7 +200,7 @@ mod execution {
                 let c = if d == axis { along } else { coords[d] };
                 src = src * shapes[which][d] + c;
             }
-            want[flat] = inputs[which][src];
+            *want = inputs[which][src];
         }
         want
     }

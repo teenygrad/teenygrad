@@ -153,7 +153,10 @@ fn test_another_mode_is_refused_by_name() {
 // Execution
 // ---------------------------------------------------------------------------
 
-#[cfg(all(feature = "hardware", any(feature = "cuda", feature = "riscv")))]
+#[cfg(all(
+    feature = "hardware",
+    any(feature = "cuda", feature = "riscv", feature = "x86")
+))]
 mod execution {
     use super::*;
     use teeny_runtime::Target;
@@ -175,6 +178,15 @@ mod execution {
         )
     }
 
+    #[cfg(all(feature = "x86", not(any(feature = "cuda", feature = "riscv"))))]
+    fn device_and_target<'a>() -> (teeny_runtime::Device<'a>, Target) {
+        use teeny_x86::compiler::target::Capability;
+        (
+            teeny_runtime::Device::new(Default::default()),
+            Target::new(Capability::Native),
+        )
+    }
+
     /// Padding on the host, by walking the output's coordinates and shifting each.
     fn reference(x: &[f32], shape: &[usize], pads: &[i64], value: f32) -> Vec<f32> {
         let rank = shape.len();
@@ -185,7 +197,7 @@ mod execution {
         for ax in (0..rank.saturating_sub(1)).rev() {
             in_strides[ax] = in_strides[ax + 1] * shape[ax + 1];
         }
-        for flat in 0..n {
+        for (flat, want) in want.iter_mut().enumerate() {
             let mut rest = flat;
             let mut inside = true;
             let mut src = 0usize;
@@ -200,7 +212,7 @@ mod execution {
                 }
             }
             if inside {
-                want[flat] = x[src];
+                *want = x[src];
             }
         }
         want

@@ -140,7 +140,10 @@ fn test_both_denominators_lower() {
 // Execution
 // ---------------------------------------------------------------------------
 
-#[cfg(all(feature = "hardware", any(feature = "cuda", feature = "riscv")))]
+#[cfg(all(
+    feature = "hardware",
+    any(feature = "cuda", feature = "riscv", feature = "x86")
+))]
 mod execution {
     use super::*;
     use teeny_runtime::Target;
@@ -159,6 +162,15 @@ mod execution {
         (
             teeny_runtime::Device::new(Default::default()),
             Target::new(Capability::SpacemitK3),
+        )
+    }
+
+    #[cfg(all(feature = "x86", not(any(feature = "cuda", feature = "riscv"))))]
+    fn device_and_target<'a>() -> (teeny_runtime::Device<'a>, Target) {
+        use teeny_x86::compiler::target::Capability;
+        (
+            teeny_runtime::Device::new(Default::default()),
+            Target::new(Capability::Native),
         )
     }
 
