@@ -2455,16 +2455,15 @@ fn infer_output_shape(op: &Op, inputs: &[&Shape]) -> Shape {
             vec![m, n]
         }
 
-        Op::MatMul | Op::MatMulInteger | Op::QLinearMatMul => {
-            if inputs.len() >= 2 && !input.is_empty() {
-                let other = inputs[1];
-                let mut out = input[..input.len() - 1].to_vec();
-                out.push(other.last().copied().unwrap_or(None));
-                out
-            } else {
-                input.clone()
-            }
-        }
+        Op::MatMul | Op::MatMulInteger => match inputs.get(1) {
+            Some(b) => matmul_output_shape(input, b),
+            None => input.clone(),
+        },
+        // QLinearMatMul's right operand follows the left one's scale and zero point.
+        Op::QLinearMatMul => match inputs.get(3) {
+            Some(b) => matmul_output_shape(input, b),
+            None => input.clone(),
+        },
 
         Op::Einsum { .. }
         | Op::Det
@@ -2717,6 +2716,39 @@ fn infer_output_shape(op: &Op, inputs: &[&Shape]) -> Shape {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+/// The output shape of an ONNX `MatMul` of `a` by `b`, which follows `numpy.matmul`.
+///
+/// The batch prefixes broadcast against each other, right-aligned, as [`matmul_plan`]
+/// plans them: `[1, m, k]` by `[4, k, n]` is `[4, m, n]`. A 1-D `a` is a row (`[1, k]`)
+/// and a 1-D `b` a column (`[k, 1]`), and that axis is dropped from the result. An
+/// unknown extent broadcast against 1 stays unknown; against a known extent it takes
+/// that extent, the only one a valid model can have there.
+fn matmul_output_shape(a: &Shape, b: &Shape) -> Shape {
+    if a.is_empty() || b.is_empty() {
+        return a.clone();
+    }
+    let m = (a.len() >= 2).then(|| a[a.len() - 2]);
+    let n = (b.len() >= 2).then(|| b[b.len() - 1]);
+    let a_prefix = &a[..a.len().saturating_sub(2)];
+    let b_prefix = &b[..b.len().saturating_sub(2)];
+    let rank = a_prefix.len().max(b_prefix.len());
+    let at = |p: &[Option<usize>], i: usize| -> Option<usize> {
+        let offset = rank - p.len();
+        if i < offset { Some(1) } else { p[i - offset] }
+    };
+    let mut out: Shape = (0..rank)
+        .map(|i| match (at(a_prefix, i), at(b_prefix, i)) {
+            (Some(1), y) => y,
+            (x, Some(1)) => x,
+            (Some(x), _) => Some(x),
+            (None, y) => y,
+        })
+        .collect();
+    out.extend(m);
+    out.extend(n);
+    out
+}
 
 #[cfg(test)]
 mod tests {
@@ -2983,5 +3015,75 @@ mod tests {
             noop_with_empty_axes: false,
         };
         assert_eq!(infer_output_shape(&dropped, &[&shape]), vec![]);
+    }
+
+    /// MatMul's shape follows `numpy.matmul`: batch prefixes broadcast, and a 1-D
+    /// operand's missing axis is dropped.
+    #[test]
+    fn test_matmul_output_shape_broadcasts_like_numpy() {
+        let s = |d: &[Option<usize>]| d.to_vec();
+        let (one, four) = (Some(1), Some(4));
+        let cases: [(Shape, Shape, Shape); 8] = [
+            // A plain product.
+            (
+                s(&[Some(7), Some(8)]),
+                s(&[Some(8), Some(9)]),
+                s(&[Some(7), Some(9)]),
+            ),
+            // A shared left operand broadcast across a batched right one.
+            (
+                s(&[one, Some(7), Some(8)]),
+                s(&[four, Some(8), Some(9)]),
+                s(&[four, Some(7), Some(9)]),
+            ),
+            // Prefixes of different ranks align on the right.
+            (
+                s(&[Some(2), one, Some(7), Some(8)]),
+                s(&[four, Some(8), Some(9)]),
+                s(&[Some(2), four, Some(7), Some(9)]),
+            ),
+            // A 2-D weight shared across the batch.
+            (
+                s(&[Some(3), Some(7), Some(8)]),
+                s(&[Some(8), Some(9)]),
+                s(&[Some(3), Some(7), Some(9)]),
+            ),
+            // A 1-D left operand is a row, and its axis goes.
+            (s(&[Some(8)]), s(&[Some(8), Some(9)]), s(&[Some(9)])),
+            // A 1-D right operand is a column, and its axis goes.
+            (s(&[Some(7), Some(8)]), s(&[Some(8)]), s(&[Some(7)])),
+            // An unknown batch against 1 stays unknown...
+            (
+                s(&[None, Some(7), Some(8)]),
+                s(&[one, Some(8), Some(9)]),
+                s(&[None, Some(7), Some(9)]),
+            ),
+            // ...and against a known extent takes it.
+            (
+                s(&[None, Some(7), Some(8)]),
+                s(&[four, Some(8), Some(9)]),
+                s(&[four, Some(7), Some(9)]),
+            ),
+        ];
+        for (a, b, want) in cases {
+            assert_eq!(
+                infer_output_shape(&Op::MatMul, &[&a, &b]),
+                want,
+                "{a:?} @ {b:?}"
+            );
+        }
+    }
+
+    /// QLinearMatMul's right operand is its fourth input, after the left one's scale and
+    /// zero point.
+    #[test]
+    fn test_qlinear_matmul_reads_its_right_operand_from_input_three() {
+        let a = vec![Some(7), Some(8)];
+        let scalar = vec![];
+        let b = vec![Some(8), Some(9)];
+        assert_eq!(
+            infer_output_shape(&Op::QLinearMatMul, &[&a, &scalar, &scalar, &b]),
+            vec![Some(7), Some(9)]
+        );
     }
 }
