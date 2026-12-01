@@ -1327,6 +1327,7 @@ impl<D: FloatBytes + Send + Sync + 'static> CustomOp for ExpertGemvNvfp4Op<D> {
                 // Prompt chunks batch each expert's slots on CUDA, unless
                 // INKLING2_CUDA_GEMM=0.
                 gemm: expert_lists() && std::env::var("INKLING2_CUDA_GEMM").map_or(true, |v| v != "0"),
+                native_gemm: native_gemm(self.n),
                 lists: expert_lists(),
                 _phantom: PhantomData,
             }),
@@ -1342,9 +1343,39 @@ pub struct ExpertGemvNvfp4RuntimeOp<D: FloatBytes + Send + Sync + 'static> {
     top_k: usize,
     /// Whether prompt chunks run [`expert_gemm_nvfp4_forward`] (on CUDA).
     gemm: bool,
+    /// Whether they run it as teeny-cuda's kernel, which takes [`NATIVE_GEMM_ROWS`]
+    /// rows a program rather than [`ROWS`].
+    native_gemm: bool,
     /// Whether the op takes the slot lists ([`expert_lists`]).
     lists: bool,
     _phantom: PhantomData<D>,
+}
+
+/// Rows of weights a program of teeny-cuda's prompt kernel (`native/expert_gemm_nvfp4.cu`)
+/// takes: four row blocks, so each slot's activations are read once for 128 rows.
+pub const NATIVE_GEMM_ROWS: usize = 4 * ROWS;
+
+/// Whether a prompt chunk's projection of `n` rows runs teeny-cuda's kernel: on CUDA,
+/// with the batched kernel on, for whole programs of rows, and the kernel built.
+/// `INKLING2_CUDA_NATIVE=0` keeps Triton's.
+fn native_gemm(n: usize) -> bool {
+    if !cfg!(feature = "cuda")
+        || !expert_lists()
+        || std::env::var("INKLING2_CUDA_GEMM").is_ok_and(|v| v == "0")
+        || std::env::var("INKLING2_CUDA_NATIVE").is_ok_and(|v| v == "0")
+        || !n.is_multiple_of(NATIVE_GEMM_ROWS)
+    {
+        return false;
+    }
+    #[cfg(feature = "cuda")]
+    {
+        // The kernel holds a list of up to 64 slots in shared memory.
+        GEMM_LIST == 64 && teeny_cuda::native::kernel("expert_gemm_nvfp4").is_ok()
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        false
+    }
 }
 
 /// Output rows above which a launch is a prompt chunk rather than one decoded token:
@@ -1388,6 +1419,25 @@ impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for ExpertGemvNvfp4Runtime
     /// The batched kernel for a chunk of prompt: more rows than one token's slots.
     fn prefer_alternate(&self, output_shape: &[usize]) -> bool {
         self.gemm && output_shape[0] > 16
+    }
+
+    /// On CUDA, teeny-cuda's `native/expert_gemm_nvfp4.cu` for a prompt chunk: the
+    /// batched kernel's arguments and grid on int8 tensor cores, each 16-element block
+    /// an exact integer product as in decode, where the Triton kernel took f32 (or,
+    /// with `INKLING2_CUDA_GEMM_TF32=1`, TF32) dots on the CUDA cores.
+    /// `INKLING2_CUDA_NATIVE=0` keeps Triton's.
+    #[cfg(feature = "cuda")]
+    fn alternate_native_library(&self) -> Option<std::path::PathBuf> {
+        if !self.native_gemm {
+            return None;
+        }
+        match teeny_cuda::native::kernel("expert_gemm_nvfp4") {
+            Ok(path) => Some(path),
+            Err(e) => {
+                eprintln!("expert_gemm_nvfp4: {e:#}; using Triton's");
+                None
+            }
+        }
     }
 
     fn n_activation_inputs(&self) -> usize {
@@ -1472,7 +1522,8 @@ impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for ExpertGemvNvfp4Runtime
                 "expert gemm: {} routed slots, more than a chunk of {GEMM_LIST} tokens",
                 output_shape[0]
             );
-            return [(self.n / ROWS) as u32, self.experts as u32, 1];
+            let rows = if self.native_gemm { NATIVE_GEMM_ROWS } else { ROWS };
+            return [(self.n / rows) as u32, self.experts as u32, 1];
         }
         [(self.n / ROWS) as u32, output_shape[0] as u32, 1]
     }

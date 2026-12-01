@@ -2787,6 +2787,50 @@ fn test_nvfp4_projection_of_a_prompt_chunk_matches_the_integer_reference() {
     assert_close("integer nvfp4 projection, prompt chunk", &got, &want, tol);
 }
 
+/// A full chunk of 64 tokens with one expert routed a slot of every token, the most a
+/// chunk can give one expert, and the rest shared: several tiles of slots, several
+/// staged trips along `K` and two of the native kernel's 128-row tiles, against the
+/// exact integer reference.
+#[test]
+fn test_nvfp4_projection_of_a_full_chunk_matches_the_integer_reference() {
+    let (t, e, n, k, top_k) = (64usize, 4usize, 256usize, 192usize, 2usize);
+    let (words, w, scales, flat) = nvfp4_case(e, n, k, 405);
+    let x = values(t * k, 406);
+    let ids: Vec<usize> = (0..t).flat_map(|tok| [0, 1 + tok % 3]).collect();
+    let got = run_gemv_nvfp4(
+        &x,
+        &packed_router_ids(&ids, t, top_k),
+        &words,
+        &scales,
+        (t, e, n, k, top_k),
+    );
+
+    let xq = host_q8_rows(&x, k);
+    let stride = k + k / 16;
+    let mut want = vec![0.0f32; t * top_k * n];
+    for (slot_row, &ex) in ids.iter().enumerate() {
+        let tok = slot_row / top_k;
+        for row in 0..n {
+            let r = ex * n + row;
+            let mut acc = 0.0f64;
+            for b in 0..k / 16 {
+                let sc = flat[r * k / 16 + b];
+                let isum: i64 = (0..16)
+                    .map(|i| {
+                        let col = b * 16 + i;
+                        let w2 = if sc == 0.0 { 0 } else { (w[r * k + col] / sc * 2.0).round() as i64 };
+                        w2 * xq[tok * stride + col] as i64
+                    })
+                    .sum();
+                acc += isum as f64 * (sc * 0.5) as f64 * xq[tok * stride + k + b] as f64;
+            }
+            want[slot_row * n + row] = acc as f32;
+        }
+    }
+    let tol = if expert_lists() && gemm_tf32() { 2e-3 } else { 1e-5 };
+    assert_close("integer nvfp4 projection, full chunk", &got, &want, tol);
+}
+
 /// Against the f32 gather on the same weights, the only difference is the int8
 /// rounding of the activations: at most half a step of 1/127 of each block's
 /// largest value, summed over the row.
