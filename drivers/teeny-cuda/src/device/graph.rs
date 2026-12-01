@@ -294,7 +294,11 @@ const VARIANTS: usize = 8;
 /// step. Create, use and drop it with that context current.
 pub struct StepGraph {
     stream: cuda::CUstream,
-    built: Vec<Built>,
+    /// The kept graphs of each segment of a step: a step may be launched in pieces
+    /// ([`Self::cut`], [`Self::resume`]), each with graphs of its own, all on the one stream.
+    segments: Vec<Vec<Built>>,
+    /// The segment the next recording is.
+    segment: usize,
     /// How many times the graph was captured and instantiated, for diagnostics:
     /// once, and again whenever a step's work changed shape (a ring cache wrapping).
     pub instantiated: usize,
@@ -310,19 +314,33 @@ impl StepGraph {
         check(unsafe { cuda::cuStreamCreate(&mut stream, 0) })?;
         Ok(Self {
             stream,
-            built: Vec::new(),
+            segments: Vec::new(),
+            segment: 0,
             instantiated: 0,
             patched: 0,
         })
     }
 
-    /// Starts recording this thread's work, which from now on is kept rather than run.
+    /// Starts recording a step's work on this thread, which from now on is kept
+    /// rather than run, as the step's first segment.
     pub fn begin(&mut self) -> Result<()> {
+        self.segment = 0;
+        self.resume()
+    }
+
+    /// Starts recording the next segment of the step under way: after [`Self::cut`],
+    /// or when a step comes back to this device after running on another.
+    pub fn resume(&mut self) -> Result<()> {
         anyhow::ensure!(
             !recording(),
             "a step graph is already recording on this thread"
         );
-        let capacity = self.built.first().map_or(0, |b| b.work.len());
+        if self.segments.len() <= self.segment {
+            self.segments.resize_with(self.segment + 1, Vec::new);
+        }
+        let capacity = self.segments[self.segment]
+            .first()
+            .map_or(0, |b| b.work.len());
         RECORD.with(|r| *r.borrow_mut() = Some(Vec::with_capacity(capacity)));
         STREAM.with(|s| s.set(self.stream));
         Ok(())
@@ -332,9 +350,26 @@ impl StepGraph {
     /// to it, or capturing a new one when none is close.
     pub fn end_and_launch(&mut self) -> Result<()> {
         let work = self.take()?;
+        let segment = self.segment;
+        self.segment += 1;
+        let mut built = std::mem::take(&mut self.segments[segment]);
+        let launched = self.launch_in(&mut built, work);
+        self.segments[segment] = built;
+        launched
+    }
+
+    /// Ends the recording, launches it as the current segment, and starts recording
+    /// the next: the GPU starts on the step's first part while the host records the
+    /// rest, rather than waiting for the whole step to be recorded.
+    pub fn cut(&mut self) -> Result<()> {
+        self.end_and_launch()?;
+        self.resume()
+    }
+
+    /// [`Self::end_and_launch`] with `built` the segment's kept graphs.
+    fn launch_in(&mut self, built: &mut Vec<Built>, work: Vec<Work>) -> Result<()> {
         // The kept graph needing the fewest patches, if any has this shape.
-        let best = self
-            .built
+        let best = built
             .iter()
             .enumerate()
             .filter(|(_, b)| {
@@ -344,36 +379,36 @@ impl StepGraph {
             .min_by_key(|&(_, n)| n);
         // Heavy patching while there is room for another graph builds one instead:
         // the cost is paid once, where patching would be paid every other step.
-        let roomy = self.built.len() < VARIANTS;
+        let roomy = built.len() < VARIANTS;
         let index = match best {
             Some((i, n)) if !(roomy && n * 8 > work.len()) => {
-                match Self::patch(&mut self.built[i], &work) {
+                match Self::patch(&mut built[i], &work) {
                     Ok(n) => {
                         self.patched += n;
-                        self.built[i].work = work;
+                        built[i].work = work;
                         Some(i)
                     }
                     Err(_) => {
-                        self.built.remove(i);
-                        self.install(work)?
+                        built.remove(i);
+                        self.install(built, work)?
                     }
                 }
             }
-            _ => self.install(work)?,
+            _ => self.install(built, work)?,
         };
-        let exec = self.built[index.expect("a graph to launch")].exec;
+        let exec = built[index.expect("a graph to launch")].exec;
         check(unsafe { cuda::cuGraphLaunch(exec, self.stream) })
     }
 
     /// Captures `work` as a new kept graph, making room by dropping the oldest.
-    fn install(&mut self, work: Vec<Work>) -> Result<Option<usize>> {
-        if self.built.len() >= VARIANTS {
-            self.built.remove(0);
+    fn install(&mut self, built: &mut Vec<Built>, work: Vec<Work>) -> Result<Option<usize>> {
+        if built.len() >= VARIANTS {
+            built.remove(0);
         }
-        let built = self.build(work)?;
-        self.built.push(built);
+        let new = self.build(work)?;
+        built.push(new);
         self.instantiated += 1;
-        Ok(Some(self.built.len() - 1))
+        Ok(Some(built.len() - 1))
     }
 
     /// Ends a recording and throws away what it kept, after an error part way.
@@ -511,7 +546,7 @@ impl Drop for StepGraph {
         if recording() && current_stream() == self.stream {
             self.abort();
         }
-        self.built.clear();
+        self.segments.clear();
         unsafe { cuda::cuStreamDestroy_v2(self.stream) };
     }
 }

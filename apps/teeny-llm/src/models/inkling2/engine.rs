@@ -31,7 +31,13 @@
 //! prompt would need a second set of graphs compiled for its length, and so a second
 //! copy of every weight; at a few seconds a token that is the wrong trade here.
 
-#![cfg(any(feature = "cuda", feature = "qemu", feature = "riscv", feature = "x86", feature = "xpu"))]
+#![cfg(any(
+    feature = "cuda",
+    feature = "qemu",
+    feature = "riscv",
+    feature = "x86",
+    feature = "xpu"
+))]
 
 use std::collections::HashMap;
 
@@ -45,14 +51,14 @@ use super::config::Inkling2TextConfig;
 use super::kernels::attention::PastLen;
 use super::kernels::kv_pack16::{KvPack16Op, kv_pack16_words};
 use super::kernels::kv_quant::{KvQuantOp, kv_quant_words};
-use super::naming::RecordNamed;
-use teeny_core::graph::CustomData;
 use super::model::{
     LayerInputs, build_embed, build_head_parts, build_layer, build_message_block, build_norm,
 };
+use super::naming::RecordNamed;
 use super::runner::{State, argmax, cache_slots, checkpoint_name, plan, slot_layer};
 use super::session::{Action, actions, message_states};
 use super::weights::Checkpoint;
+use teeny_core::graph::CustomData;
 
 /// A compiled graph with its outputs, ready to run.
 pub(super) struct Compiled<'d> {
@@ -428,7 +434,9 @@ pub struct Engine<'d> {
 /// state. Records are `u32` token, then `4 * hidden` `f32`, little-endian. For
 /// measuring the draft model offline; it slows every step.
 fn dump_taps() -> Option<std::path::PathBuf> {
-    std::env::var_os("INKLING2_DUMP_TAPS").filter(|v| !v.is_empty()).map(Into::into)
+    std::env::var_os("INKLING2_DUMP_TAPS")
+        .filter(|v| !v.is_empty())
+        .map(Into::into)
 }
 
 /// Whether the speculative draft model is on (`INKLING2_MTP` names its file): then
@@ -685,6 +693,17 @@ pub fn is_image_key(id: u32) -> bool {
     id >= IMAGE_KEY
 }
 
+/// How many layer runs a graphed step's segment holds before it is launched and the
+/// next one recorded (`INKLING2_GRAPH_CUT`, 0 for one graph a device). Recording a
+/// step costs the host about a third of the GPUs' time; launched in pieces, the GPU
+/// runs the first layers while the host records the rest instead of waiting for all.
+fn graph_cut_layers() -> usize {
+    std::env::var("INKLING2_GRAPH_CUT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3)
+}
+
 /// Whether one-token steps are captured as CUDA graphs ([`runtime::StepGraph`]): where
 /// the backend has them, unless `INKLING2_CUDA_GRAPHS=0`. A decoded token is about two
 /// thousand launches and copies, whose driver time on the host exceeded the GPUs' own.
@@ -715,7 +734,12 @@ pub(crate) fn write_words(w: &mut impl std::io::Write, words: &[f32]) -> anyhow:
 pub(crate) fn read_words(r: &mut impl std::io::Read, n: usize) -> anyhow::Result<Vec<f32>> {
     let mut bytes = vec![0u8; n * 4];
     r.read_exact(&mut bytes)?;
-    Ok(bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect())
+    Ok(bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes(*b))
+        .collect())
 }
 
 fn dptr(b: &runtime::Buffer<'_, f32>) -> *mut f32 {
@@ -763,7 +787,9 @@ impl<'d> Resident<'d> {
                 })
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
-        let slot_dev: Vec<usize> = (0..host.k.len()).map(|slot| place.layer[slot_layer(cfg, slot)]).collect();
+        let slot_dev: Vec<usize> = (0..host.k.len())
+            .map(|slot| place.layer[slot_layer(cfg, slot)])
+            .collect();
         let kv = cfg.num_key_value_heads * cfg.head_dim;
         let width = [kv, kv, hid, hid];
         let keep = [0, 1, 2, 3].map(|w| host.conv.first().map_or(0, |c| c[w].len()));
@@ -771,7 +797,9 @@ impl<'d> Resident<'d> {
         let mut mark = Vec::new();
         for slot in 0..host.conv.len() {
             let d = slot_dev[slot];
-            let m: Vec<_> = (0..4).map(|w| alloc(d, keep[w])).collect::<anyhow::Result<_>>()?;
+            let m: Vec<_> = (0..4)
+                .map(|w| alloc(d, keep[w]))
+                .collect::<anyhow::Result<_>>()?;
             mark.push(m.try_into().map_err(|_| anyhow::anyhow!("four windows"))?);
             let mut w = Vec::new();
             for which in 0..4 {
@@ -780,7 +808,10 @@ impl<'d> Resident<'d> {
             conv.push(w.try_into().map_err(|_| anyhow::anyhow!("four windows"))?);
         }
         let per_slot = |bufs: &[Vec<f32>]| -> anyhow::Result<Vec<runtime::Buffer<'d, f32>>> {
-            bufs.iter().enumerate().map(|(slot, c)| alloc(slot_dev[slot], c.len())).collect()
+            bufs.iter()
+                .enumerate()
+                .map(|(slot, c)| alloc(slot_dev[slot], c.len()))
+                .collect()
         };
         let out = Self {
             k: per_slot(&host.k)?,
@@ -801,11 +832,16 @@ impl<'d> Resident<'d> {
                 .iter()
                 .enumerate()
                 .map(|(slot, c)| -> anyhow::Result<_> {
-                    Ok(if cache_rows(cfg, slot_layer(cfg, slot), capacity) < capacity {
-                        Some([alloc(slot_dev[slot], c.len())?, alloc(slot_dev[slot], c.len())?])
-                    } else {
-                        None
-                    })
+                    Ok(
+                        if cache_rows(cfg, slot_layer(cfg, slot), capacity) < capacity {
+                            Some([
+                                alloc(slot_dev[slot], c.len())?,
+                                alloc(slot_dev[slot], c.len())?,
+                            ])
+                        } else {
+                            None
+                        },
+                    )
                 })
                 .collect::<anyhow::Result<_>>()?,
             ring: (0..host.k.len())
@@ -844,7 +880,11 @@ impl<'d> Resident<'d> {
         copy(landing, x, words)?;
         let blocks = self.n_blocks * t * hid;
         if blocks > 0 {
-            copy(dptr(&self.sh[to].blocks), dptr(&self.sh[self.cur].blocks), blocks)?;
+            copy(
+                dptr(&self.sh[to].blocks),
+                dptr(&self.sh[self.cur].blocks),
+                blocks,
+            )?;
         }
         self.cur = to;
         Ok(landing)
@@ -864,12 +904,21 @@ impl<'d> Resident<'d> {
     /// (window ++ `x`). The rows are always appended after the window, never copied
     /// over it, so the window before them stays where it was and undoing part of the
     /// step only moves `pos` (see `undo_pos`).
-    fn roll_conv(&mut self, slot: usize, which: usize, x: *const f32, len: usize) -> anyhow::Result<()> {
+    fn roll_conv(
+        &mut self,
+        slot: usize,
+        which: usize,
+        x: *const f32,
+        len: usize,
+    ) -> anyhow::Result<()> {
         let keep = self.keep[which];
         let room = keep + CONV_SLACK * self.width[which];
         let base = dptr(&self.conv[slot][which]);
         let mut pos = self.pos[slot][which];
-        anyhow::ensure!(len <= MAX_TOKENS * self.width[which], "convolution rows: {len} words");
+        anyhow::ensure!(
+            len <= MAX_TOKENS * self.width[which],
+            "convolution rows: {len} words"
+        );
         if pos + keep + len > room {
             // Back to the start; `pos` is far past `keep`, so the ranges do not overlap.
             anyhow::ensure!(pos >= keep, "convolution window slack too small");
@@ -891,7 +940,14 @@ impl<'d> Resident<'d> {
 
     /// Blocks `from..to` interleaved as `[t, to - from, hidden]`, the layout the
     /// graphs read: in place for one token, else copied into `into`.
-    fn interleaved(&self, into: &runtime::Buffer<'d, f32>, from: usize, to: usize, t: usize, hid: usize) -> anyhow::Result<Feed<'static>> {
+    fn interleaved(
+        &self,
+        into: &runtime::Buffer<'d, f32>,
+        from: usize,
+        to: usize,
+        t: usize,
+        hid: usize,
+    ) -> anyhow::Result<Feed<'static>> {
         let n = to - from;
         if n == 0 {
             return Ok(Feed::Device(dptr(&self.s().zeros), 0));
@@ -903,12 +959,18 @@ impl<'d> Resident<'d> {
         for s in 0..n {
             // Block s's t rows to every n-th row from s: one strided copy.
             // Safety: within `into`'s `MAX_BLOCKS * MAX_TOKENS * hidden` words.
-            runtime::copy_rows(unsafe { base.add(s * hid) }, n * hid, self.block(from + s, t, hid), hid, hid, t)?;
+            runtime::copy_rows(
+                unsafe { base.add(s * hid) },
+                n * hid,
+                self.block(from + s, t, hid),
+                hid,
+                hid,
+                t,
+            )?;
         }
         Ok(Feed::Device(base, t * n * hid))
     }
 }
-
 
 /// What a step changed that cannot be undone by shortening the sequence: the
 /// convolution windows. The KV caches need no record, since attention reads only up
@@ -960,7 +1022,11 @@ impl<'d> Engine<'d> {
         let r = &mut self.resident;
         for slot in 0..r.conv.len() {
             for which in 0..4 {
-                copy(dptr(&r.mark[slot][which]), r.window_ptr(slot, which), r.keep[which])?;
+                copy(
+                    dptr(&r.mark[slot][which]),
+                    r.window_ptr(slot, which),
+                    r.keep[which],
+                )?;
             }
         }
         for slot in 0..r.k.len() {
@@ -983,11 +1049,18 @@ impl<'d> Engine<'d> {
     /// when [`Self::mark`] was called.
     pub fn rewind_to_mark(&mut self) -> anyhow::Result<()> {
         let r = &mut self.resident;
-        let tokens = r.mark_tokens.clone().ok_or_else(|| anyhow::anyhow!("no mark set"))?;
+        let tokens = r
+            .mark_tokens
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("no mark set"))?;
         for slot in 0..r.conv.len() {
             for which in 0..4 {
                 r.pos[slot][which] = 0;
-                copy(dptr(&r.conv[slot][which]), dptr(&r.mark[slot][which]), r.keep[which])?;
+                copy(
+                    dptr(&r.conv[slot][which]),
+                    dptr(&r.mark[slot][which]),
+                    r.keep[which],
+                )?;
             }
         }
         for slot in 0..r.k.len() {
@@ -1012,10 +1085,17 @@ impl<'d> Engine<'d> {
     /// first rows. The tokens themselves are the caller's to keep. Fails without a mark.
     pub fn save_mark(&self, capacity: usize, w: &mut impl std::io::Write) -> anyhow::Result<()> {
         let r = &self.resident;
-        let n = r.mark_tokens.as_ref().ok_or_else(|| anyhow::anyhow!("no mark set"))?.len();
+        let n = r
+            .mark_tokens
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("no mark set"))?
+            .len();
         for slot in 0..r.conv.len() {
             for which in 0..4 {
-                write_words(w, &runtime::read_words(dptr(&r.mark[slot][which]), r.keep[which])?)?;
+                write_words(
+                    w,
+                    &runtime::read_words(dptr(&r.mark[slot][which]), r.keep[which])?,
+                )?;
             }
         }
         for slot in 0..r.k.len() {
@@ -1032,9 +1112,18 @@ impl<'d> Engine<'d> {
 
     /// Takes up a sequence [`Self::save_mark`] wrote, for `tokens`, by an engine of the
     /// same model and `capacity`: it becomes the mark, and the sequence is put there.
-    pub fn load_mark(&mut self, capacity: usize, tokens: Vec<u32>, rd: &mut impl std::io::Read) -> anyhow::Result<()> {
+    pub fn load_mark(
+        &mut self,
+        capacity: usize,
+        tokens: Vec<u32>,
+        rd: &mut impl std::io::Read,
+    ) -> anyhow::Result<()> {
         use teeny_core::device::buffer::Buffer as _;
-        anyhow::ensure!(tokens.len() < capacity, "{} tokens do not fit", tokens.len());
+        anyhow::ensure!(
+            tokens.len() < capacity,
+            "{} tokens do not fit",
+            tokens.len()
+        );
         let n = tokens.len();
         let r = &mut self.resident;
         for slot in 0..r.conv.len() {
@@ -1046,7 +1135,11 @@ impl<'d> Engine<'d> {
         for slot in 0..r.k.len() {
             let all = self.state.k[slot].len();
             let ring = r.mark_kv[slot].is_some();
-            let words = if ring { all } else { (n * (all / capacity)).min(all) };
+            let words = if ring {
+                all
+            } else {
+                (n * (all / capacity)).min(all)
+            };
             let (k, v) = (read_words(rd, words)?, read_words(rd, words)?);
             match &mut r.mark_kv[slot] {
                 Some([mk, mv]) => {
@@ -1132,7 +1225,9 @@ impl<'d> Engine<'d> {
         // A layer reads its block states plus the one a boundary adds; the head reads
         // one per boundary.
         let most = blocks.iter().max().copied().unwrap_or(0) + 1;
-        let boundaries = (0..cfg.num_hidden_layers).filter(|l| l % cfg.n_layers_per_attn_res_block == 0).count();
+        let boundaries = (0..cfg.num_hidden_layers)
+            .filter(|l| l % cfg.n_layers_per_attn_res_block == 0)
+            .count();
         anyhow::ensure!(
             most.max(boundaries) < MAX_BLOCKS,
             "{} block states exceed the {MAX_BLOCKS} the engine keeps room for",
@@ -1145,11 +1240,18 @@ impl<'d> Engine<'d> {
         // otherwise: the model's weights are split over the two.
         let listed = runtime::device_count()?;
         let place = Placement::new(&cfg, listed)?;
-        let second = if place.devices() > 1 { Some(runtime::open_nth(1)?) } else { None };
+        let second = if place.devices() > 1 {
+            Some(runtime::open_nth(1)?)
+        } else {
+            None
+        };
         runtime::make_current(device)?;
-        let devices: Vec<&runtime::Device<'d>> = std::iter::once(device).chain(second.as_ref()).collect();
+        let devices: Vec<&runtime::Device<'d>> =
+            std::iter::once(device).chain(second.as_ref()).collect();
         if second.is_some() {
-            let on: Vec<usize> = (0..cfg.num_hidden_layers).filter(|&l| place.layer[l] == 1).collect();
+            let on: Vec<usize> = (0..cfg.num_hidden_layers)
+                .filter(|&l| place.layer[l] == 1)
+                .collect();
             eprintln!("inkling2: split over two devices, layers {on:?} and the head on the second");
         }
 
@@ -1227,44 +1329,50 @@ impl<'d> Engine<'d> {
             };
             // The first graph compiled on each device, whose pool the rest share.
             let mut first_on: HashMap<usize, usize> = HashMap::new();
-            let mut stage =
-                |g: &Graph, outs: &[&SymTensor], layer: usize, on: usize| -> anyhow::Result<usize> {
-                    let index = pending.len();
-                    let t = std::time::Instant::now();
-                    // Compiled, its buffers allocated and its programs loaded, on `on`.
-                    runtime::make_current(devices[on])?;
-                    let (mut p, job) = Pending::compile(devices[on], g, outs, MAX_TOKENS, ck, layer, index)?;
-                    p.on = on;
-                    // One pool of activation buffers a device: the graphs run one at a
-                    // time, and a pool each held every layer's activations at once.
-                    match first_on.get(&on) {
-                        Some(&first) => {
-                            let owner = pending[first].as_ref().expect("the first graph is still pending");
-                            p.model.share_pool(&owner.model);
-                        }
-                        None => {
-                            first_on.insert(on, index);
-                        }
+            let mut stage = |g: &Graph,
+                             outs: &[&SymTensor],
+                             layer: usize,
+                             on: usize|
+             -> anyhow::Result<usize> {
+                let index = pending.len();
+                let t = std::time::Instant::now();
+                // Compiled, its buffers allocated and its programs loaded, on `on`.
+                runtime::make_current(devices[on])?;
+                let (mut p, job) =
+                    Pending::compile(devices[on], g, outs, MAX_TOKENS, ck, layer, index)?;
+                p.on = on;
+                // One pool of activation buffers a device: the graphs run one at a
+                // time, and a pool each held every layer's activations at once.
+                match first_on.get(&on) {
+                    Some(&first) => {
+                        let owner = pending[first]
+                            .as_ref()
+                            .expect("the first graph is still pending");
+                        p.model.share_pool(&owner.model);
                     }
-                    if timing && let Some((free, _)) = runtime::memory() {
-                        eprintln!(
-                            "load: graph {index} (layer {layer}) on device {on}: {:.2} GiB free",
-                            free as f64 / (1u64 << 30) as f64
-                        );
+                    None => {
+                        first_on.insert(on, index);
                     }
-                    t_compile.set(t_compile.get() + t.elapsed().as_secs_f64());
-                    pending.push(Some(p));
-                    job_tx
-                        .send(job)
-                        .map_err(|_| anyhow::anyhow!("the loader threads stopped"))?;
-                    // Copy what the workers have finished meanwhile, so the pages they
-                    // faulted in are still cached when they are copied.
-                    while let Ok(done) = res_rx.try_recv() {
-                        fill(&mut pending, done)?;
-                        filled += 1;
-                    }
-                    Ok(index)
-                };
+                }
+                if timing && let Some((free, _)) = runtime::memory() {
+                    eprintln!(
+                        "load: graph {index} (layer {layer}) on device {on}: {:.2} GiB free",
+                        free as f64 / (1u64 << 30) as f64
+                    );
+                }
+                t_compile.set(t_compile.get() + t.elapsed().as_secs_f64());
+                pending.push(Some(p));
+                job_tx
+                    .send(job)
+                    .map_err(|_| anyhow::anyhow!("the loader threads stopped"))?;
+                // Copy what the workers have finished meanwhile, so the pages they
+                // faulted in are still cached when they are copied.
+                while let Ok(done) = res_rx.try_recv() {
+                    fill(&mut pending, done)?;
+                    filled += 1;
+                }
+                Ok(index)
+            };
             let t = None;
             let embed = if embed_table.is_some() {
                 let b = Builder::new_dyn(&[t, Some(hid)]);
@@ -1326,10 +1434,16 @@ impl<'d> Engine<'d> {
                 let (kvh, hd) = (cfg.num_key_value_heads, cfg.head_dim);
                 let (k_keep, v_keep) = if row_words == kv_pack16_words(kvh, hd) {
                     let q = || CustomData::new(KvPack16Op::<f32>::new(kvh, hd));
-                    (out.k.record_named(q(), &[], None), out.v.record_named(q(), &[], None))
+                    (
+                        out.k.record_named(q(), &[], None),
+                        out.v.record_named(q(), &[], None),
+                    )
                 } else if row_words != kv {
                     let q = || CustomData::new(KvQuantOp::<f32>::new(kvh, hd));
-                    (out.k.record_named(q(), &[], None), out.v.record_named(q(), &[], None))
+                    (
+                        out.k.record_named(q(), &[], None),
+                        out.v.record_named(q(), &[], None),
+                    )
                 } else {
                     (out.k.clone(), out.v.clone())
                 };
@@ -1368,8 +1482,13 @@ impl<'d> Engine<'d> {
             let head = {
                 let b = Builder::new_dyn(&[t, Some(head_states.max(1)), Some(hid)]);
                 let partial = b.input_dyn(&[t, Some(hid)]);
-                let (normed, out) =
-                    build_head_parts::<f32>(&cfg, &partial, &b.first, head_states, mup_width_multiplier);
+                let (normed, out) = build_head_parts::<f32>(
+                    &cfg,
+                    &partial,
+                    &b.first,
+                    head_states,
+                    mup_width_multiplier,
+                );
                 let g: &Graph = &b.graph.borrow();
                 // INKLING2_DUMP_TAPS keeps the normed hidden state as a second output.
                 if dump_taps().is_some() || mtp_enabled() {
@@ -1451,7 +1570,10 @@ impl<'d> Engine<'d> {
             for (d, dev) in devices.iter().enumerate() {
                 runtime::make_current(dev)?;
                 if let Some((free, _)) = runtime::memory() {
-                    eprintln!("load: device {d} after the caches: {:.2} GiB free", free as f64 / (1u64 << 30) as f64);
+                    eprintln!(
+                        "load: device {d} after the caches: {:.2} GiB free",
+                        free as f64 / (1u64 << 30) as f64
+                    );
                 }
             }
         }
@@ -1485,7 +1607,10 @@ impl<'d> Engine<'d> {
     /// is on the host, else the ids themselves.
     fn embed_feed(&self, tokens: &[u32]) -> Vec<f32> {
         // An image's key tokens embed as the placeholder, whose row its image replaces.
-        let tokens: Vec<u32> = tokens.iter().map(|&id| if is_image_key(id) { IMAGE_TOKEN } else { id }).collect();
+        let tokens: Vec<u32> = tokens
+            .iter()
+            .map(|&id| if is_image_key(id) { IMAGE_TOKEN } else { id })
+            .collect();
         let tokens = &tokens[..];
         match &self.embed_table {
             Some(table) => {
@@ -1504,7 +1629,12 @@ impl<'d> Engine<'d> {
     /// the image embedding a step uses in place of that token's.
     pub fn add_image_rows(&mut self, keys: &[u32], rows: &[f32]) -> anyhow::Result<()> {
         let hid = self.cfg.hidden_size;
-        anyhow::ensure!(rows.len() == keys.len() * hid, "{} image rows for {} keys", rows.len() / hid, keys.len());
+        anyhow::ensure!(
+            rows.len() == keys.len() * hid,
+            "{} image rows for {} keys",
+            rows.len() / hid,
+            keys.len()
+        );
         for (key, row) in keys.iter().zip(rows.chunks(hid)) {
             anyhow::ensure!(is_image_key(*key), "{key} is not an image key");
             self.image_rows.insert(*key, row.to_vec());
@@ -1529,7 +1659,10 @@ impl<'d> Engine<'d> {
             .enumerate()
             .filter(|(_, id)| is_image_key(**id))
             .map(|(r, id)| {
-                let row = self.image_rows.get(id).ok_or_else(|| anyhow::anyhow!("no image row for key {id:#x}"))?;
+                let row = self
+                    .image_rows
+                    .get(id)
+                    .ok_or_else(|| anyhow::anyhow!("no image row for key {id:#x}"))?;
                 Ok((r, row.as_slice()))
             })
             .collect()
@@ -1619,8 +1752,10 @@ impl<'d> Engine<'d> {
         let dev = &self.resident;
         for slot in 0..self.state.k.len() {
             let rows = (self.state.len * kv).min(self.state.k[slot].len());
-            self.state.k[slot][..rows].copy_from_slice(&runtime::read_words(dptr(&dev.k[slot]), rows)?);
-            self.state.v[slot][..rows].copy_from_slice(&runtime::read_words(dptr(&dev.v[slot]), rows)?);
+            self.state.k[slot][..rows]
+                .copy_from_slice(&runtime::read_words(dptr(&dev.k[slot]), rows)?);
+            self.state.v[slot][..rows]
+                .copy_from_slice(&runtime::read_words(dptr(&dev.v[slot]), rows)?);
             for which in 0..4 {
                 let w = &mut self.state.conv[slot][which];
                 let len = w.len();
@@ -1664,7 +1799,13 @@ impl<'d> Engine<'d> {
             // What a failed capture must put back: the windows' positions and the
             // sequence, which a step moves on as it queues its work.
             let r = &self.resident;
-            let saved = (r.pos.clone(), r.undo_pos.clone(), r.undo_start, self.state.len, self.tokens.len());
+            let saved = (
+                r.pos.clone(),
+                r.undo_pos.clone(),
+                r.undo_start,
+                self.state.len,
+                self.tokens.len(),
+            );
             match self.step_rows_resident_queued(device, tokens, all_rows, true) {
                 Ok(rows) => return Ok(rows),
                 Err(e) => {
@@ -1691,12 +1832,22 @@ impl<'d> Engine<'d> {
         Ok(rows)
     }
 
-    /// Starts capturing device `d`'s share of a step.
-    fn begin_graph(graphs: &mut [Option<runtime::StepGraph>], d: usize) -> anyhow::Result<()> {
+    /// Starts capturing device `d`'s share of a step: its first segment, or the next
+    /// if the step has been on `d` already (`begun`).
+    fn begin_graph(
+        graphs: &mut [Option<runtime::StepGraph>],
+        begun: &mut [bool],
+        d: usize,
+    ) -> anyhow::Result<()> {
         if graphs[d].is_none() {
             graphs[d] = Some(runtime::StepGraph::new()?);
         }
-        graphs[d].as_mut().expect("made above").begin()
+        let g = graphs[d].as_mut().expect("made above");
+        if std::mem::replace(&mut begun[d], true) {
+            g.resume()
+        } else {
+            g.begin()
+        }
     }
 
     /// Ends device `d`'s capture and launches it.
@@ -1727,14 +1878,19 @@ impl<'d> Engine<'d> {
         self.past.set(self.state.len);
         self.resident.n_blocks = 0;
         self.host_stale = true;
-        let devices: Vec<&runtime::Device<'d>> = std::iter::once(device).chain(self.second.as_ref()).collect();
+        let devices: Vec<&runtime::Device<'d>> = std::iter::once(device)
+            .chain(self.second.as_ref())
+            .collect();
         // The embedding runs where layer 0 does.
         let first = self.place.layer[0];
         runtime::make_current(devices[first])?;
         self.resident.cur = first;
 
         let feed = self.embed_feed(tokens);
-        let (x0, n0) = self.embed.run_device(devices[first], &[Feed::Copy(&feed)])?.remove(0);
+        let (x0, n0) = self
+            .embed
+            .run_device(devices[first], &[Feed::Copy(&feed)])?
+            .remove(0);
         anyhow::ensure!(n0 == th, "embed gave {n0} values, not {th}");
         for (r, row) in self.image_overrides(tokens)? {
             // Safety: row `r` of the embedding's `[t, hidden]` output.
@@ -1742,10 +1898,16 @@ impl<'d> Engine<'d> {
         }
         // The device being captured, if the step is graphed: from here to the logits.
         let mut capturing: Option<usize> = None;
+        // The devices whose graphs this step has begun: a device the step comes back
+        // to resumes its step rather than beginning another.
+        let mut begun = vec![false; self.graphs.len()];
         if graphed {
-            Self::begin_graph(&mut self.graphs, first)?;
+            Self::begin_graph(&mut self.graphs, &mut begun, first)?;
             capturing = Some(first);
         }
+        // Layers recorded into the current segment since the last cut.
+        let mut since_cut = 0usize;
+        let cut_every = graph_cut_layers();
         let mut x = x0;
         // Moving the step to device `to`: the capture on the one it leaves ends and
         // runs, the copies across run as they are queued, and a capture starts on `to`.
@@ -1758,7 +1920,7 @@ impl<'d> Engine<'d> {
                 }
                 x = self.resident.cross(&devices, to, x, th, t, hid)?;
                 if graphed && capturing.is_none() {
-                    Self::begin_graph(&mut self.graphs, to)?;
+                    Self::begin_graph(&mut self.graphs, &mut begun, to)?;
                     capturing = Some(to);
                 }
             }};
@@ -1783,20 +1945,27 @@ impl<'d> Engine<'d> {
                     saved_n = Some(self.resident.n_blocks);
                 }
                 Action::RestoreCore => {
-                    anyhow::ensure!(self.resident.cur == self.place.core, "the core left its device");
+                    anyhow::ensure!(
+                        self.resident.cur == self.place.core,
+                        "the core left its device"
+                    );
                     x = dptr(&self.resident.s().saved_x);
-                    self.resident.n_blocks = saved_n.expect("the core was saved before a later pass");
+                    self.resident.n_blocks =
+                        saved_n.expect("the core was saved before a later pass");
                 }
                 Action::Messages(_) => {
                     move_to!(self.place.core);
                     let want = message_states(&self.cfg).max(1);
                     let n = self.resident.n_blocks;
                     let states = if n >= want {
-                        self.resident.interleaved(&self.resident.s().stack, n - want, n, t, hid)?
+                        self.resident
+                            .interleaved(&self.resident.s().stack, n - want, n, t, hid)?
                     } else {
                         Feed::Device(dptr(&self.resident.s().zeros), t * want * hid)
                     };
-                    messages = self.messages.run_device(devices[self.place.core], &[states, Feed::Device(x, th)])?;
+                    messages = self
+                        .messages
+                        .run_device(devices[self.place.core], &[states, Feed::Device(x, th)])?;
                 }
                 Action::PushBlock(_) => {
                     let n = self.resident.n_blocks;
@@ -1807,12 +1976,23 @@ impl<'d> Engine<'d> {
                 Action::Run(step) => {
                     if capture && TAP_VISITS.contains(&visit) {
                         // Safety: tap `i` of up to MAX_TOKENS rows, inside `taps`.
-                        let dst = unsafe { dptr(&self.resident.s().taps).add(taps.len() * MAX_TOKENS * hid) };
+                        let dst = unsafe {
+                            dptr(&self.resident.s().taps).add(taps.len() * MAX_TOKENS * hid)
+                        };
                         copy(dst, x, th)?;
                         taps.push(dst.cast_const());
                     }
                     visit += 1;
                     let on = self.place.layer[step.layer];
+                    if let Some(d) = capturing.filter(|&d| d == on) {
+                        if cut_every > 0 && since_cut >= cut_every {
+                            self.graphs[d].as_mut().expect("capturing").cut()?;
+                            since_cut = 0;
+                        }
+                    } else {
+                        since_cut = 0;
+                    }
+                    since_cut += 1;
                     move_to!(on);
                     let r = &self.resident;
                     layer_input = x;
@@ -1832,9 +2012,23 @@ impl<'d> Engine<'d> {
                             // row: a strided copy each.
                             for s in 0..n {
                                 // Safety: inside `stack2`.
-                                runtime::copy_rows(unsafe { base.add(s * hid) }, (n + 1) * hid, r.block(s, t, hid), hid, hid, t)?;
+                                runtime::copy_rows(
+                                    unsafe { base.add(s * hid) },
+                                    (n + 1) * hid,
+                                    r.block(s, t, hid),
+                                    hid,
+                                    hid,
+                                    t,
+                                )?;
                             }
-                            runtime::copy_rows(unsafe { base.add(n * hid) }, (n + 1) * hid, x, hid, hid, t)?;
+                            runtime::copy_rows(
+                                unsafe { base.add(n * hid) },
+                                (n + 1) * hid,
+                                x,
+                                hid,
+                                hid,
+                                t,
+                            )?;
                             Feed::Device(base, t * (n + 1) * hid)
                         }
                     } else {
@@ -1861,7 +2055,10 @@ impl<'d> Engine<'d> {
                                 _ => Feed::Device(dptr(&r.s().zeros), th),
                             });
                         }
-                        feeds.push(Feed::Device(dptr(if on_pass { &r.s().ones } else { &r.s().zeros }), th));
+                        feeds.push(Feed::Device(
+                            dptr(if on_pass { &r.s().ones } else { &r.s().zeros }),
+                            th,
+                        ));
                     }
                     let out = self.layers[step.layer].run_device(devices[on], &feeds)?;
                     // Outputs: x, then the new keys and values, then the four windows' rows.
@@ -1870,10 +2067,16 @@ impl<'d> Engine<'d> {
                     // Words a token's row takes in this slot: f32 or int8.
                     let words = out[1].1;
                     let at = self.state.len * (words / t);
-                    anyhow::ensure!(self.resident.ring[slot] || at + words <= cap, "slot {slot} is full");
+                    anyhow::ensure!(
+                        self.resident.ring[slot] || at + words <= cap,
+                        "slot {slot} is full"
+                    );
                     let at = at % cap;
                     let first = words.min(cap - at);
-                    for (buf, src) in [(&self.resident.k[slot], out[1].0), (&self.resident.v[slot], out[2].0)] {
+                    for (buf, src) in [
+                        (&self.resident.k[slot], out[1].0),
+                        (&self.resident.v[slot], out[2].0),
+                    ] {
                         // Safety: inside the caches, by the split above.
                         copy(unsafe { dptr(buf).add(at) }, src, first)?;
                         if first < words {
@@ -1899,28 +2102,43 @@ impl<'d> Engine<'d> {
         let r = &self.resident;
         let n = r.n_blocks;
         if capture {
-            anyhow::ensure!(taps.len() == TAP_VISITS.len(), "taps: {} of the tap visits ran", taps.len());
+            anyhow::ensure!(
+                taps.len() == TAP_VISITS.len(),
+                "taps: {} of the tap visits ran",
+                taps.len()
+            );
             self.head.set_rows(t)?;
             let blocks = r.interleaved(&r.s().stack, 0, n, t, hid)?;
             // On the device, so a graphed step runs to the end before anything is read.
-            let outs = self.head.model.run_feeds_device(head_dev, &[blocks, Feed::Device(x, th)], &self.head.outs)?;
+            let outs = self.head.model.run_feeds_device(
+                head_dev,
+                &[blocks, Feed::Device(x, th)],
+                &self.head.outs,
+            )?;
             if let Some(d) = capturing {
                 Self::launch_graph(&mut self.graphs, d)?;
             }
             let logits = runtime::read_words(outs[0].0, outs[0].1)?;
             let normed = runtime::read_words(outs[1].0, outs[1].1)?;
-            let taps: Vec<Vec<f32>> = taps.iter().map(|&p| runtime::read_words(p, th)).collect::<anyhow::Result<_>>()?;
+            let taps: Vec<Vec<f32>> = taps
+                .iter()
+                .map(|&p| runtime::read_words(p, th))
+                .collect::<anyhow::Result<_>>()?;
             runtime::make_current(device)?;
             // Each row's four states together: [T, 4, hidden].
             self.last_taps.clear();
             for row in 0..t {
                 for tap in taps.iter().chain(std::iter::once(&normed)) {
-                    self.last_taps.extend_from_slice(&tap[row * hid..(row + 1) * hid]);
+                    self.last_taps
+                        .extend_from_slice(&tap[row * hid..(row + 1) * hid]);
                 }
             }
             if let Some(path) = &dump {
                 use std::io::Write as _;
-                let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+                let mut f = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)?;
                 for (row, &tok) in tokens.iter().enumerate() {
                     f.write_all(&tok.to_le_bytes())?;
                     for v in &self.last_taps[row * 4 * hid..(row + 1) * 4 * hid] {
@@ -1930,12 +2148,20 @@ impl<'d> Engine<'d> {
             }
             let vocab = logits.len() / t;
             let rows: Vec<Vec<f32>> = logits.chunks(vocab).map(<[f32]>::to_vec).collect();
-            return Ok(if all_rows { rows } else { vec![rows[t - 1].clone()] });
+            return Ok(if all_rows {
+                rows
+            } else {
+                vec![rows[t - 1].clone()]
+            });
         }
         if all_rows {
             self.head.set_rows(t)?;
             let blocks = r.interleaved(&r.s().stack, 0, n, t, hid)?;
-            let (ptr, len) = self.head.model.run_feeds_device(head_dev, &[blocks, Feed::Device(x, th)], &self.head.outs)?.remove(0);
+            let (ptr, len) = self
+                .head
+                .model
+                .run_feeds_device(head_dev, &[blocks, Feed::Device(x, th)], &self.head.outs)?
+                .remove(0);
             if let Some(d) = capturing {
                 Self::launch_graph(&mut self.graphs, d)?;
             }
@@ -1950,7 +2176,11 @@ impl<'d> Engine<'d> {
         let base = dptr(&r.s().stack);
         for s in 0..n {
             // Safety: inside `stack` and the block store.
-            copy(unsafe { base.add(s * hid) }, unsafe { r.block(s, t, hid).add((t - 1) * hid) }, hid)?;
+            copy(
+                unsafe { base.add(s * hid) },
+                unsafe { r.block(s, t, hid).add((t - 1) * hid) },
+                hid,
+            )?;
         }
         let feeds = [
             Feed::Device(base, n * hid),
@@ -1960,11 +2190,19 @@ impl<'d> Engine<'d> {
         let logits = match capturing {
             // The logits stay on the device until the graph has run.
             Some(d) => {
-                let (ptr, n) = self.head.model.run_feeds_device(head_dev, &feeds, &self.head.outs)?.remove(0);
+                let (ptr, n) = self
+                    .head
+                    .model
+                    .run_feeds_device(head_dev, &feeds, &self.head.outs)?
+                    .remove(0);
                 Self::launch_graph(&mut self.graphs, d)?;
                 runtime::read_words(ptr, n)?
             }
-            None => self.head.model.run_feeds(head_dev, &feeds, &self.head.outs)?.remove(0),
+            None => self
+                .head
+                .model
+                .run_feeds(head_dev, &feeds, &self.head.outs)?
+                .remove(0),
         };
         runtime::make_current(device)?;
         // INKLING2_STEP_TIMING: how long the host took to queue the step, against the
@@ -2255,7 +2493,11 @@ impl<'d> Engine<'d> {
     }
 
     /// One token's embedding after `embed_norm`: the draft model's anchor input.
-    pub fn embed_row(&mut self, device: &runtime::Device<'d>, token: u32) -> anyhow::Result<Vec<f32>> {
+    pub fn embed_row(
+        &mut self,
+        device: &runtime::Device<'d>,
+        token: u32,
+    ) -> anyhow::Result<Vec<f32>> {
         if let Some(row) = self.image_rows.get(&token) {
             return Ok(row.clone());
         }

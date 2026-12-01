@@ -1105,8 +1105,8 @@ fn test_sink_attention_window_cuts_a_trip_of_keys() {
 #[cfg(feature = "cuda")]
 #[test]
 fn test_step_graph_patches_each_steps_arguments() {
-    use teeny_core::device::buffer::Buffer as _;
     use teeny_core::device::Device as _;
+    use teeny_core::device::buffer::Buffer as _;
     use teeny_test::model::Feed;
 
     let width = 256usize;
@@ -1122,8 +1122,16 @@ fn test_step_graph_patches_each_steps_arguments() {
         .expect("lowering the one-op graph");
     let device = runtime::open().expect("opening the device");
     let target = runtime::default_target(&device).expect("the device's target");
-    let mut model = RuntimeModel::compile(&device, graph, &lowering, LoweringMode::Inference, &target, 1, false)
-        .expect("compiling the op through teenyc");
+    let mut model = RuntimeModel::compile(
+        &device,
+        graph,
+        &lowering,
+        LoweringMode::Inference,
+        &target,
+        1,
+        false,
+    )
+    .expect("compiling the op through teenyc");
     model.assume_whole_outputs();
     let outs = [graph_to_dag[out.node_id]];
 
@@ -1139,7 +1147,11 @@ fn test_step_graph_patches_each_steps_arguments() {
     for &i in &[0usize, 1, 2, 1, 0, 2, 2] {
         step.begin().expect("recording");
         let (ptr, n) = model
-            .run_feeds_device(&device, &[Feed::Device(buffers[i].as_device_ptr().cast_const(), width)], &outs)
+            .run_feeds_device(
+                &device,
+                &[Feed::Device(buffers[i].as_device_ptr().cast_const(), width)],
+                &outs,
+            )
             .expect("recording a step")
             .remove(0);
         step.end_and_launch().expect("launching the step");
@@ -1148,8 +1160,89 @@ fn test_step_graph_patches_each_steps_arguments() {
         let want: Vec<f32> = inputs[i].iter().map(|v| (v / 4.0).tanh() * 4.0).collect();
         assert_close(&format!("step on input {i}"), &got, &want, 1e-5);
     }
-    assert!(step.instantiated <= 2, "built {} graphs for one shape of work", step.instantiated);
-    assert!(step.patched > 0, "no step patched its graph");
+    // A one-node step differs wholly between inputs, so while there is room each
+    // input gets a graph of its own; the steps after must reuse them, not capture.
+    let steps = 7;
+    assert!(
+        step.instantiated < steps,
+        "captured all {steps} steps afresh"
+    );
+    assert!(
+        step.instantiated <= 4,
+        "built {} graphs for three inputs",
+        step.instantiated
+    );
+}
+
+/// Steps launched in two segments ([`runtime::StepGraph::cut`]), the second reading
+/// the first's output: each segment keeps graphs of its own, so the steps reuse them,
+/// and the second segment runs after the first on the one stream.
+#[cfg(feature = "cuda")]
+#[test]
+fn test_step_graph_segments_run_in_order() {
+    use teeny_core::device::Device as _;
+    use teeny_core::device::buffer::Buffer as _;
+    use teeny_test::model::Feed;
+
+    let width = 4096usize;
+    let (first, graph) = SymTensor::input(DtypeRepr::F32, vec![Some(1), Some(width)]);
+    let out = {
+        let _scope = name_scope("op");
+        first.record_named(CustomData::new(SoftcapOp::<f32>::new(4.0)), &[], None)
+    };
+    let graph: &Graph = &graph.borrow();
+    let lowering = TritonLowering::new();
+    let (_, graph_to_dag) = lowering
+        .lower_with_mapping(graph, LoweringMode::Inference)
+        .expect("lowering the one-op graph");
+    let device = runtime::open().expect("opening the device");
+    let target = runtime::default_target(&device).expect("the device's target");
+    let mut model = RuntimeModel::compile(
+        &device,
+        graph,
+        &lowering,
+        LoweringMode::Inference,
+        &target,
+        1,
+        false,
+    )
+    .expect("compiling the op through teenyc");
+    model.assume_whole_outputs();
+    let outs = [graph_to_dag[out.node_id]];
+
+    let inputs: Vec<Vec<f32>> = (0..2).map(|i| values(width, 140 + i)).collect();
+    let mut buffers = Vec::new();
+    for x in &inputs {
+        let mut b = device.buffer::<f32>(width).expect("an input buffer");
+        b.to_device(x).expect("copying an input");
+        buffers.push(b);
+    }
+    let softcap = |v: f32| (v / 4.0).tanh() * 4.0;
+    let mut step = runtime::StepGraph::new().expect("a step graph");
+    let order = [0usize, 1, 0, 1, 1, 0];
+    for &i in &order {
+        step.begin().expect("recording");
+        let x = Feed::Device(buffers[i].as_device_ptr().cast_const(), width);
+        let (mid, n) = model
+            .run_feeds_device(&device, &[x], &outs)
+            .expect("recording the first run")
+            .remove(0);
+        step.cut().expect("launching the first segment");
+        let (ptr, n2) = model
+            .run_feeds_device(&device, &[Feed::Device(mid, n)], &outs)
+            .expect("recording the second run")
+            .remove(0);
+        step.end_and_launch().expect("launching the second segment");
+        step.synchronize().expect("waiting for the step");
+        let got = runtime::read_words(ptr, n2).expect("reading the output");
+        let want: Vec<f32> = inputs[i].iter().map(|&v| softcap(softcap(v))).collect();
+        assert_close(&format!("two segments on input {i}"), &got, &want, 1e-5);
+    }
+    assert!(
+        step.instantiated < 2 * order.len(),
+        "captured every segment of every step afresh ({} graphs)",
+        step.instantiated
+    );
 }
 
 /// A graph compiled for several rows, run first on fewer and then on all of them,
@@ -2838,7 +2931,11 @@ fn test_nvfp4_projection_of_a_full_chunk_matches_the_integer_reference() {
                 let isum: i64 = (0..16)
                     .map(|i| {
                         let col = b * 16 + i;
-                        let w2 = if sc == 0.0 { 0 } else { (w[r * k + col] / sc * 2.0).round() as i64 };
+                        let w2 = if sc == 0.0 {
+                            0
+                        } else {
+                            (w[r * k + col] / sc * 2.0).round() as i64
+                        };
                         w2 * xq[tok * stride + col] as i64
                     })
                     .sum();
@@ -2847,7 +2944,11 @@ fn test_nvfp4_projection_of_a_full_chunk_matches_the_integer_reference() {
             want[slot_row * n + row] = acc as f32;
         }
     }
-    let tol = if expert_lists() && gemm_tf32() { 2e-3 } else { 1e-5 };
+    let tol = if expert_lists() && gemm_tf32() {
+        2e-3
+    } else {
+        1e-5
+    };
     assert_close("integer nvfp4 projection, full chunk", &got, &want, tol);
 }
 
@@ -3280,7 +3381,11 @@ fn test_fused_controller_matches_the_reference() {
 fn test_controller_down_of_a_prompt_chunk_matches_f64() {
     for hid in [200usize, 256] {
         let (t, rank) = (40usize, 64usize);
-        let bf16 = |v: &[f32]| -> Vec<f32> { v.iter().map(|x| f32::from_bits(x.to_bits() & 0xFFFF_0000)).collect() };
+        let bf16 = |v: &[f32]| -> Vec<f32> {
+            v.iter()
+                .map(|x| f32::from_bits(x.to_bits() & 0xFFFF_0000))
+                .collect()
+        };
         let h = values(t * hid, 801);
         let m: Vec<f32> = values(t * hid, 802).iter().map(|v| v * 2.0).collect();
         let wd = bf16(&values(rank * 2 * hid, 803));
@@ -3294,15 +3399,30 @@ fn test_controller_down_of_a_prompt_chunk_matches_f64() {
         );
         let mut want = vec![0.0f32; t * rank];
         for tok in 0..t {
-            let inv = |x: &[f32]| 1.0 / (x.iter().map(|v| (*v as f64).powi(2)).sum::<f64>() / hid as f64 + 1e-6).sqrt();
-            let (hr, mr) = (&h[tok * hid..(tok + 1) * hid], &m[tok * hid..(tok + 1) * hid]);
+            let inv = |x: &[f32]| {
+                1.0 / (x.iter().map(|v| (*v as f64).powi(2)).sum::<f64>() / hid as f64 + 1e-6)
+                    .sqrt()
+            };
+            let (hr, mr) = (
+                &h[tok * hid..(tok + 1) * hid],
+                &m[tok * hid..(tok + 1) * hid],
+            );
             let (nh, nm) = (inv(hr), inv(mr));
             for r in 0..rank {
-                let dot = |x: &[f32], off: usize| -> f64 { (0..hid).map(|k| wd[r * 2 * hid + off + k] as f64 * x[k] as f64).sum() };
+                let dot = |x: &[f32], off: usize| -> f64 {
+                    (0..hid)
+                        .map(|k| wd[r * 2 * hid + off + k] as f64 * x[k] as f64)
+                        .sum()
+                };
                 want[tok * rank + r] = (dot(hr, 0) * nh + dot(mr, hid) * nm) as f32;
             }
         }
-        assert_close(&format!("controller down, {t} tokens of {hid}"), &got, &want, 2e-5);
+        assert_close(
+            &format!("controller down, {t} tokens of {hid}"),
+            &got,
+            &want,
+            2e-5,
+        );
     }
 }
 
@@ -3390,13 +3510,21 @@ fn test_controller_blend_of_a_prompt_chunk_matches_the_formula() {
     let m: Vec<f32> = values(t * hid, 812).iter().map(|v| v * 2.0).collect();
     let g = values(t * rank, 813);
     let s: Vec<f32> = values(t * hid, 814).iter().map(|v| 0.5 + 0.5 * v).collect();
-    let bf = |v: Vec<f32>| -> Vec<f32> { v.iter().map(|x| f32::from_bits(x.to_bits() & 0xFFFF_0000)).collect() };
+    let bf = |v: Vec<f32>| -> Vec<f32> {
+        v.iter()
+            .map(|x| f32::from_bits(x.to_bits() & 0xFFFF_0000))
+            .collect()
+    };
     let wf = bf(values(hid * rank, 815).iter().map(|v| v * 4.0).collect());
     let wg = bf(values(hid * rank, 816).iter().map(|v| v * 4.0).collect());
     let mut want = vec![0.0f32; t * hid];
     for tok in 0..t {
         for c in 0..hid {
-            let dot = |w: &[f32]| -> f64 { (0..rank).map(|r| w[c * rank + r] as f64 * g[tok * rank + r] as f64).sum() };
+            let dot = |w: &[f32]| -> f64 {
+                (0..rank)
+                    .map(|r| w[c * rank + r] as f64 * g[tok * rank + r] as f64)
+                    .sum()
+            };
             let (f, a) = (dot(&wf), dot(&wg));
             let i = tok * hid + c;
             let (hv, mv, sv) = (h[i] as f64, m[i] as f64, s[i] as f64);
@@ -3418,4 +3546,3 @@ fn test_controller_blend_of_a_prompt_chunk_matches_the_formula() {
     );
     assert_close("blended controller, prompt chunk", &got, &want, 2e-4);
 }
-

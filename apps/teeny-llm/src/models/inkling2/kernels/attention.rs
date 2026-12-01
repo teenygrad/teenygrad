@@ -543,6 +543,18 @@ const NATIVE_MAX_GROUP: usize = 8;
 /// The partial softmaxes and counters its buffers hold, as `(token, kv head, split)`
 /// and `(token, kv head)`: a launch that would need more runs unsplit.
 const NATIVE_MAX_PARTS: usize = 2048;
+
+/// Splits of a decode token's keys for sliding-window and full-attention layers:
+/// `INKLING2_ATTN_SPLITS=<window>,<full>`, else 16 and 64.
+fn attn_splits() -> (usize, usize) {
+    std::env::var("INKLING2_ATTN_SPLITS")
+        .ok()
+        .and_then(|v| {
+            let (a, b) = v.split_once(',')?;
+            Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+        })
+        .unwrap_or((16, 64))
+}
 const NATIVE_MAX_COUNTERS: usize = 1024;
 /// teeny-cuda's chunk kernel (`native/sink_attention_chunk.cu`): tokens a block, the
 /// fewest a launch takes it for, and the most query heads to a kv head it holds.
@@ -594,16 +606,25 @@ impl<D: FloatBytes + Send + Sync + 'static> SinkAttentionRuntimeOp<D> {
         if pairs > NATIVE_CHUNK_MAX_COUNTERS {
             return 1;
         }
-        keys.div_ceil(NATIVE_CHUNK_SPLIT_KEYS).clamp(1, NATIVE_CHUNK_MAX_PARTS / pairs)
+        keys.div_ceil(NATIVE_CHUNK_SPLIT_KEYS)
+            .clamp(1, NATIVE_CHUNK_MAX_PARTS / pairs)
     }
 
     fn native_splits(&self, tokens: usize) -> usize {
         let pairs = tokens * self.spec.kv_heads;
-        let splits = if self.spec.window.is_some() { 16 } else { 64 };
-        if pairs > NATIVE_MAX_COUNTERS || pairs * splits > NATIVE_MAX_PARTS {
+        // A warp's keys are a serial chain of loads and exponentials, so a decode
+        // step spreads each (token, kv head) over several blocks; past 16 and 64 the
+        // cost of combining the splits outweighs the parallelism gained.
+        let (window, full) = attn_splits();
+        let splits = if self.spec.window.is_some() {
+            window
+        } else {
+            full
+        };
+        if pairs > NATIVE_MAX_COUNTERS {
             1
         } else {
-            splits
+            splits.clamp(1, NATIVE_MAX_PARTS / pairs)
         }
     }
 }
@@ -714,7 +735,11 @@ impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for SinkAttentionRuntimeOp
         }
         if self.native {
             // A (token, kv head) a block, each token's keys split across blocks.
-            return [(t * self.spec.kv_heads) as u32, self.native_splits(t) as u32, 1];
+            return [
+                (t * self.spec.kv_heads) as u32,
+                self.native_splits(t) as u32,
+                1,
+            ];
         }
         [(t * self.spec.heads) as u32, 1, 1]
     }

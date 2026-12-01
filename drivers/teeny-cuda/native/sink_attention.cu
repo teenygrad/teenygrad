@@ -107,8 +107,8 @@ extern "C" __global__ void __launch_bounds__(THREADS) sink_attention_native(
         }
     }
 
-    for (int j = j0 + warp; j < j1; j += WARPS) {
-        float4 k, v;
+    // A key's row of keys and values and its query heads' biases, for the warp.
+    auto fetch = [&](int j, float4& k, float4& v, float (&b)[MAX_GROUP]) {
         if (j < P) {
             const int r = j % RING;
             k = load_row4(kc + size_t(r) * crow, er, half, packed);
@@ -120,11 +120,26 @@ extern "C" __global__ void __launch_bounds__(THREADS) sink_attention_native(
         }
         const bool near = j > qpos - EXT;
 #pragma unroll
+        for (int g = 0; g < MAX_GROUP; ++g)
+            b[g] = near && g < G ? __ldg(bias + size_t(t * H + kvh * G + g) * BSTRIDE + (j - BBASE)) : 0.f;
+    };
+
+    // Each warp's keys in turn, the next key's loads issued before this one is
+    // scored: one at a time, every key waited out its loads' latency (the bias's
+    // after the key's), and a decode step ran at a sixth of the memory's bandwidth.
+    float4 k_next, v_next;
+    float b_next[MAX_GROUP];
+    if (j0 + warp < j1) fetch(j0 + warp, k_next, v_next, b_next);
+    for (int j = j0 + warp; j < j1; j += WARPS) {
+        const float4 k = k_next, v = v_next;
+        float b[MAX_GROUP];
+#pragma unroll
+        for (int g = 0; g < MAX_GROUP; ++g) b[g] = b_next[g];
+        if (j + WARPS < j1) fetch(j + WARPS, k_next, v_next, b_next);
+#pragma unroll
         for (int g = 0; g < MAX_GROUP; ++g) {
             if (g >= G) break;
-            const int qh = t * H + kvh * G + g;
-            float s = warp_sum(qv[g][0] * k.x + qv[g][1] * k.y + qv[g][2] * k.z + qv[g][3] * k.w);
-            if (near) s += __ldg(bias + size_t(qh) * BSTRIDE + (j - BBASE));
+            const float s = warp_sum(qv[g][0] * k.x + qv[g][1] * k.y + qv[g][2] * k.z + qv[g][3] * k.w) + b[g];
             const float mn = fmaxf(m[g], s);
             const float a = __expf(m[g] - mn);
             const float p = __expf(s - mn);
