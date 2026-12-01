@@ -362,9 +362,6 @@ OpenAI-compatible API and teeny-bench benchmarks it. Build any of them with
 - `INKLING2_LOAD_TIMING=1`: per-graph compile, read and copy time at load.
 - `INKLING2_TRACE=<file>`: every layer execution's output, plus the step's token ids
   and block states, for replaying the drafter.
-- `INKLING2_DUMP_DAG=<file>`: the layer DAGs, one op node per line. The two-cluster
-  schedule simulation that read them was `scripts/inkling2-overlap-sim.py`, since deleted
-  (`git show f39c3e78b:apps/teeny-llm/scripts/inkling2-overlap-sim.py`).
 - `test_rolling_back_junk_tokens_matches_plain_decoding` (ignored; needs the checkpoint): generation
   through step, rollback and per-row logits matches plain decoding.
 - On the board, `perf record` attributes samples to the kernel `.so` files in the kernel
@@ -940,7 +937,9 @@ A first run of the prototype gave 29 GB/s at 4 threads and never reproduced. Hug
 alignment, clocks and other load were all ruled out; every later run scales about
 linearly to about 22 GB/s at 8 threads.
 
-- **What went in (`a4edee2ff`, opt-in, `INKLING2_IME=1`).**
+- **What went in (`a4edee2ff`, opt-in, `INKLING2_IME=1`), and came out again.** The
+  hand-written C kernels, `build.rs` and `INKLING2_IME` were removed until the kernel
+  compiler supports the matrix engine natively; `a4edee2ff` has them.
   - A `RuntimeOp` can launch a prebuilt native library (`RuntimeOp::native_library`).
     `build.rs` cross-compiles `native/*.c` and the crate embeds the libraries.
   - `teeny-riscv` sends `*_a100_entry_point` kernels to a pool on the A100 cores, and
@@ -955,7 +954,7 @@ linearly to about 22 GB/s at 8 threads.
   re-quantising the experts to the engine's int4 with block scales could change that,
   and that changes the model's numbers.
 - **Overlapping the two clusters has a 9% ceiling.** `INKLING2_DUMP_DAG` and
-  `scripts/inkling2-overlap-sim.py` (deleted since; it is in f39c3e78b) list-schedule the real layer DAGs with measured
+  `scripts/inkling2-overlap-sim.py` (both removed since; f39c3e78b has them) list-schedule the real layer DAGs with measured
   per-node times. Of 312 ms of layer kernels a token, the X100 side alone is 240 ms,
   so overlap could save at most 30 ms. Shared memory bandwidth would take part of that.
 
@@ -1049,11 +1048,7 @@ The commands are [above](#inkling2-on-the-k3). Round 2 added tests for:
 - the bf16 embedding, exactly;
 - the fused key/value norms (static and dynamic convolutions);
 - the fused relative bias against a host reference;
-- a `SpinPool` mode that never runs a job on the caller;
-- IME weight packing.
-
-The matrix-engine kernels need A100 hardware, which qemu does not emulate; they were
-checked on the board against a scalar reference.
+- a `SpinPool` mode that never runs a job on the caller.
 
 Round 1's tests include:
 

@@ -460,10 +460,9 @@ fn needed_tensors(src: &Source) -> Vec<String> {
             format!("{p}_amax"),
             format!("{p}_outer_scale_denominator"),
         ],
-        Source::PackedBf16(inner)
-        | Source::LanesBf16(inner)
-        | Source::LanesI8(inner)
-        | Source::ImeI8(inner) => needed_tensors(inner),
+        Source::PackedBf16(inner) | Source::LanesBf16(inner) | Source::LanesI8(inner) => {
+            needed_tensors(inner)
+        }
     }
 }
 
