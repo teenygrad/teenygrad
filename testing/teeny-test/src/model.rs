@@ -454,7 +454,18 @@ thread_local! {
 }
 
 /// The program at `path`, loaded on first use by this thread.
+///
+/// Only on RISC-V, where a program is a loaded library. A CUDA module belongs to the
+/// context it was loaded in, which dies with its device, so a program cached for one
+/// device is an invalid handle on the next (a test opening a device per case hit
+/// `CUDA error: 400`); CUDA loads it afresh for each model.
 fn loaded_program(path: &str) -> Result<Rc<Program<'static, PackedKernel>>> {
+    if teeny_runtime::BACKEND_NAME == "cuda" {
+        return Ok(Rc::new(
+            teeny_runtime::load_program::<PackedKernel>(path)
+                .with_context(|| format!("loading {path}"))?,
+        ));
+    }
     if let Some(p) = PROGRAMS.with(|m| m.borrow().get(path).cloned()) {
         return Ok(p);
     }
