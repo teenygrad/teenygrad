@@ -192,7 +192,10 @@ fn test_a_shape_that_disagrees_with_the_equation_is_refused() {
 // Execution
 // ---------------------------------------------------------------------------
 
-#[cfg(all(feature = "hardware", any(feature = "cuda", feature = "riscv")))]
+#[cfg(all(
+    feature = "hardware",
+    any(feature = "cuda", riscv_backend, x86_backend)
+))]
 mod execution {
     use super::*;
     use teeny_runtime::Target;
@@ -205,12 +208,21 @@ mod execution {
         (env.device, target)
     }
 
-    #[cfg(all(feature = "riscv", not(feature = "cuda")))]
+    #[cfg(all(riscv_backend, not(feature = "cuda")))]
     fn device_and_target<'a>() -> (teeny_runtime::Device<'a>, Target) {
         use teeny_riscv::compiler::target::Capability;
         (
             teeny_runtime::Device::new(Default::default()),
             Target::new(Capability::SpacemitK3),
+        )
+    }
+
+    #[cfg(all(x86_backend, not(any(feature = "cuda", riscv_backend))))]
+    fn device_and_target<'a>() -> (teeny_runtime::Device<'a>, Target) {
+        use teeny_x86::compiler::target::Capability;
+        (
+            teeny_runtime::Device::new(Default::default()),
+            Target::new(Capability::Native),
         )
     }
 

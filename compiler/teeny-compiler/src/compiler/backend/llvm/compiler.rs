@@ -231,14 +231,14 @@ impl LlvmCompiler {
     }
 
     /// The extension of the binary `teenyc` emits for this target, named for what the file is.
-    /// `--emit=obj` gets the backend's final binary: on RISC-V that is an ELF shared object
-    /// linked by `teenyc` and loaded with `dlopen`, so it is `.so`, since a `.o` name invites
-    /// linking it again (#120). CUDA's PTX keeps `.o`.
+    /// `--emit=obj` gets the backend's final binary: on the CPU backends (RISC-V, x86_64) that
+    /// is an ELF shared object linked by `teenyc` and loaded with `dlopen`, so it is `.so`, since
+    /// a `.o` name invites linking it again (#120). CUDA's PTX keeps `.o`.
     fn binary_extension(&self) -> &'static str {
-        if self.target_triple.starts_with("riscv") {
-            "so"
-        } else {
+        if self.target_triple.starts_with("nvptx") {
             "o"
+        } else {
+            "so"
         }
     }
 
@@ -264,8 +264,10 @@ impl Compiler for LlvmCompiler {
 
         // Hash the kernel id together with target cpu and ptx version so that
         // different targets/overrides each get their own cache entry. target_cpu's
-        // vocabulary never overlaps between backends (sm_XX for CUDA vs. chip names for
-        // RISC-V), so it alone already disambiguates target_triple too.
+        // vocabulary never overlaps between backends (sm_XX for CUDA, chip names for
+        // RISC-V, LLVM x86 cpu names for x86_64), so it alone already disambiguates
+        // target_triple too. x86_64's `native` is told apart per machine by the
+        // host features it is compiled with, which are hashed here.
         let effective_id = {
             let mut h = Sha256::new();
             h.update(kernel.id().as_bytes());
@@ -357,6 +359,10 @@ impl Compiler for LlvmCompiler {
                     .arg("--crate-type=lib")
                     .arg("-C")
                     .arg("overflow-checks=off")
+                    // Kernels are `no_core` and never unwind. The CUDA and RISC-V target specs
+                    // abort on panic already; `x86_64-unknown-linux-gnu` unwinds by default,
+                    // which would need lang items a kernel crate doesn't have.
+                    .arg("-Cpanic=abort")
                     .arg("--frontend=triton")
                     .current_dir(&self.cache_dir)
                     // `-Zcodegen-backend` is an unstable flag; `teenyc` is distributed on the

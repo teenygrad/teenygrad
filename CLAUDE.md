@@ -68,7 +68,7 @@ The codebase is organized as a Cargo workspace with resolver "3":
 - **core/teeny-core** - Foundation: tensor types, computational graph, neural network layers, dtype system
 - **compiler/** - LLVM backend compilation, FXGraph to optimized code transformation
 - **kernels/** - Triton-based GPU kernels (teeny-kernels, teeny-triton)
-- **drivers/** - Hardware backends: teeny-cpu, teeny-cuda, teeny-vulkan
+- **drivers/** - Hardware backends: teeny-cuda, teeny-riscv (RISC-V RVV boards, or QEMU), teeny-x86 (x86_64 CPUs: AVX2/AVX-512/AMX, run natively)
 - **torch/teeny-torch** - PyO3 Python bindings for PyTorch interoperability
 - **models/** - teeny-hf (Hugging Face integration), teeny-samples
 - **apps/** - Inference serving: teeny-llm (LLM models and API traits), teeny-audio (audio API traits, WAV/PCM codec), teeny-image (image API trait, PNG codec), teeny-api (OpenAI-compatible HTTP API, `teeny-api` bin, a feature per domain), teeny-webapp (browser UI binary; its build.rs runs npm in `ui/`, `TEENY_WEBAPP_UI=skip` builds without Node)
@@ -77,6 +77,7 @@ The codebase is organized as a Cargo workspace with resolver "3":
 - **macros/teeny-macros** - Procedural macros (Edition 2021 for macro crate compatibility)
 - **support/teeny-onnx** - ONNX model format support
 - **support/teeny-kvcache** - Pluggable KV caches for the LLMs: the `KvCache` trait, `HostKvCache`, and `PrefixCache` (prefix reuse across turns); the cache owns the `PastLen` attention ops read
+- **support/teeny-elf** - What the CPU drivers (teeny-x86, teeny-riscv) share: the `CpuArch` trait, the compiler generic over it, `ElfProgram`, `HostBuffer`, and the native launcher (per-ABI argument layout, spinning thread pool); each driver keeps its capability type, CPU detection and device
 
 ### Compilation Flow
 
@@ -90,8 +91,8 @@ FXGraph (traced computation) → Compiler → Backends (LLVM/ndarray/Triton)
 
 - `teeny-core`: `std` (off by default, so the crate is `no_std`) and `training` (on by default)
 - `teeny-compiler`: `ndarray` (on by default); its egg e-graph optimizer is always built
-- `teeny-kernels` and `teeny-runtime`: a backend, `cuda` (default) or `riscv` (`qemu` runs RISC-V under QEMU); `teeny-kernels` also has `hardware`, for tests that run kernels on a device
-- `teeny-llm`, `teeny-api` and `teeny-bench`: a feature per model (`functiongemma3`) plus a backend; `teeny-api` also has a feature per domain (`llm` by default, `audio`, `image`)
+- `teeny-kernels` and `teeny-runtime`: a backend, `cuda` (default), `riscv` (`qemu` runs RISC-V under QEMU) or `x86` (x86_64, run natively); `teeny-kernels` also has `hardware`, for tests that run kernels on a device. `host` picks the CPU backend for the build's architecture (x86 on x86_64, riscv on riscv64, a compile error elsewhere) and refuses a CPU without AVX2+FMA or RISC-V's V extension when the device opens; the explicit backends win over it. x86 kernel snapshots are a fifth snapshot config: `-p teeny-kernels --no-default-features --features x86,training`
+- `teeny-llm`, `teeny-api` and `teeny-bench`: a feature per model (`functiongemma3`, `inkling2`) plus a backend (`cuda`, `riscv`, `qemu`, `x86`, `host`); `teeny-api` also has a feature per domain (`llm` by default, `audio`, `image`)
 - `teeny-data`: `dataset` (CSV over HTTP, on by default) and `download` (hub downloads; builds C code, so off for boards); `teeny-llm` and `teeny-api` pass `download` through
 - Multiple crates have optional `ndarray` support
 

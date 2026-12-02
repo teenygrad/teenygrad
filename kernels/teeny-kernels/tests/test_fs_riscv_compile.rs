@@ -12,7 +12,7 @@
 //     cargo test -p teeny-kernels --no-default-features --features qemu,hardware \
 //     --test test_fs_riscv_compile -- --ignored --nocapture
 
-#![cfg(all(feature = "hardware", feature = "riscv", not(feature = "cuda")))]
+#![cfg(all(feature = "hardware", riscv_backend, not(feature = "cuda")))]
 
 use std::collections::BTreeMap;
 use std::time::Instant;

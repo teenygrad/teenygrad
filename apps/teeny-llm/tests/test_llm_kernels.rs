@@ -15,11 +15,15 @@
  */
 
 //! Each LLM kernel on its own: a one-op graph compiled through teenyc, run on the device
-//! (CUDA, or RISC-V under qemu), and compared with a host reference of the formula in the
+//! (CUDA, RISC-V under qemu, or an x86_64 CPU), and compared with a host reference of the formula in the
 //! kernel's module docs. Covers the shared kernels (`teeny_llm::kernels`) and
 //! FunctionGemma's own, without needing the gated model.
 
-#![cfg(any(feature = "cuda", feature = "qemu"))]
+#![cfg(any(
+    feature = "cuda",
+    feature = "qemu",
+    all(x86_backend, target_arch = "x86_64")
+))]
 
 use std::cell::RefCell;
 use std::rc::Rc;

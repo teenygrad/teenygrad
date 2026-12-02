@@ -5,7 +5,7 @@
 //! blocks launches nothing on RISC-V, leaving the node's buffer at the zero the pool
 //! put there, which would make everything downstream zero and is the first candidate
 //! for the all-zero disparity.
-#![cfg(feature = "riscv")]
+#![cfg(riscv_backend)]
 
 use teeny_core::model::{Lowering, LoweringMode};
 use teeny_kernels::graph::TritonLowering;

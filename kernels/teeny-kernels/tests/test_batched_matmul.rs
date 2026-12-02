@@ -226,7 +226,10 @@ fn test_an_unshaped_operand_is_refused() {
 ///
 /// So these stay ignored on CUDA until #143 is fixed, not because of anything in
 /// `matmul_forward`'s batching or K tail, both of which are exact on RISC-V.
-#[cfg(all(feature = "hardware", any(feature = "cuda", feature = "riscv")))]
+#[cfg(all(
+    feature = "hardware",
+    any(feature = "cuda", riscv_backend, x86_backend)
+))]
 mod execution {
     use super::*;
     use teeny_runtime::Target;
@@ -239,12 +242,21 @@ mod execution {
         (env.device, target)
     }
 
-    #[cfg(all(feature = "riscv", not(feature = "cuda")))]
+    #[cfg(all(riscv_backend, not(feature = "cuda")))]
     fn device_and_target<'a>() -> (teeny_runtime::Device<'a>, Target) {
         use teeny_riscv::compiler::target::Capability;
         (
             teeny_runtime::Device::new(Default::default()),
             Target::new(Capability::SpacemitK3),
+        )
+    }
+
+    #[cfg(all(x86_backend, not(any(feature = "cuda", riscv_backend))))]
+    fn device_and_target<'a>() -> (teeny_runtime::Device<'a>, Target) {
+        use teeny_x86::compiler::target::Capability;
+        (
+            teeny_runtime::Device::new(Default::default()),
+            Target::new(Capability::Native),
         )
     }
 

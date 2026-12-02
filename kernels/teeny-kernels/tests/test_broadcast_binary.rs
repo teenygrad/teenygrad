@@ -105,7 +105,10 @@ fn test_shapes_that_do_not_broadcast_are_refused() {
 // Execution
 // ---------------------------------------------------------------------------
 
-#[cfg(all(feature = "hardware", any(feature = "cuda", feature = "riscv")))]
+#[cfg(all(
+    feature = "hardware",
+    any(feature = "cuda", riscv_backend, x86_backend)
+))]
 mod execution {
     use super::*;
     use teeny_runtime::Target;
@@ -118,12 +121,21 @@ mod execution {
         (env.device, target)
     }
 
-    #[cfg(all(feature = "riscv", not(feature = "cuda")))]
+    #[cfg(all(riscv_backend, not(feature = "cuda")))]
     fn device_and_target<'a>() -> (teeny_runtime::Device<'a>, Target) {
         use teeny_riscv::compiler::target::Capability;
         (
             teeny_runtime::Device::new(Default::default()),
             Target::new(Capability::SpacemitK3),
+        )
+    }
+
+    #[cfg(all(x86_backend, not(any(feature = "cuda", riscv_backend))))]
+    fn device_and_target<'a>() -> (teeny_runtime::Device<'a>, Target) {
+        use teeny_x86::compiler::target::Capability;
+        (
+            teeny_runtime::Device::new(Default::default()),
+            Target::new(Capability::Native),
         )
     }
 
@@ -141,7 +153,7 @@ mod execution {
         let (a, b) = (pad(a), pad(b));
         let n: usize = out.iter().product();
         let mut want = vec![0.0f32; n];
-        for flat in 0..n {
+        for (flat, want) in want.iter_mut().enumerate() {
             let mut rest = flat;
             let mut coord = vec![0usize; rank];
             for ax in (0..rank).rev() {
@@ -157,7 +169,7 @@ mod execution {
                 i
             };
             let (l, r) = (x[index(&a)], y[index(&b)]);
-            want[flat] = match op {
+            *want = match op {
                 Op::Add => l + r,
                 Op::Sub => l - r,
                 Op::Mul => l * r,

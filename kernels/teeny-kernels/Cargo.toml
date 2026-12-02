@@ -25,7 +25,12 @@ riscv = ["teeny-test/riscv", "teeny-runtime/riscv"]
 # teeny-riscv's `qemu` feature); add `hardware` to run the execution tests that way. A riscv64
 # build (native, or cross-compiled and run under a qemu-user runner) needs only `riscv,hardware`.
 qemu = ["riscv", "teeny-runtime/qemu"]
-# Orthogonal to cuda/riscv, which only mean "compile for this target". hardware means a real
+# x86_64 CPU kernels; add `hardware` to run the execution tests natively on an x86_64 host.
+x86 = ["teeny-test/x86", "teeny-runtime/x86"]
+# The CPU this binary runs on: x86 in an x86_64 build, riscv in a riscv64 one (see
+# teeny-runtime's `host`). For applications; the tests use the explicit backends.
+host = ["teeny-test/host", "teeny-runtime/host"]
+# Orthogonal to cuda/riscv/x86, which only mean "compile for this target". hardware means a real
 # device for the compiled-in backend is actually present, so execution tests should run against
 # it -- keeping it separate lets CI validate compilation for both targets on a device-less runner
 # (`--features cuda` / `--features riscv`, hardware off) while a GPU-equipped runner opts in with
@@ -52,6 +57,7 @@ teeny-runtime = { path = "../../runtime/teeny-runtime", version = "0.3.2", optio
 serde_json.workspace = true
 teeny-onnx = { path = "../../support/teeny-onnx" }
 teeny-riscv = { path = "../../drivers/teeny-riscv" }
+teeny-x86 = { path = "../../drivers/teeny-x86" }
 teeny-compiler = { path = "../../compiler/teeny-compiler" }
 teeny-test.workspace = true
 dotenv.workspace = true

@@ -114,13 +114,18 @@ jobs:
 
       - name: Test teeny-kernels (riscv)
         run: cargo test -p teeny-kernels --no-default-features --features riscv,training
+      # The x86 backend runs kernels natively on this x86_64 runner, so unlike cuda and riscv
+      # its execution tests (`hardware`) run here too, alongside the x86 snapshots. Tests that
+      # need AVX-512 or AMX skip themselves on a runner without them.
+      - name: Test teeny-kernels (x86)
+        run: cargo test -p teeny-kernels --no-default-features --features x86,hardware,training
 
       # teeny-llm defaults to FunctionGemma on CUDA, so its test binaries link libcuda,
       # which this driverless runner lacks: it is excluded from the workspace Test step and
       # tested here with riscv instead. There the kernel tests (cuda or qemu only) compile out,
       # and the model tests need the gated weights and are ignored. Clippy covers both
       # backends with every target.
-      - name: Clippy teeny-llm models (cuda, riscv)
+      - name: Clippy teeny-llm models (cuda, riscv, x86)
         run: |
           cargo clippy -p teeny-llm --all-targets -- -D warnings
           cargo clippy -p teeny-llm --all-targets --features download -- -D warnings
@@ -134,6 +139,17 @@ jobs:
           cargo clippy -p teeny-api --all-targets --features functiongemma3,cuda,audio,image -- -D warnings
           cargo clippy -p teeny-api --all-targets --features functiongemma3,riscv -- -D warnings
           cargo clippy -p teeny-api --all-targets --no-default-features --features inkling2,riscv -- -D warnings
+          cargo clippy -p teeny-llm --all-targets --no-default-features --features functiongemma3,x86 -- -D warnings
+          cargo clippy -p teeny-llm --all-targets --no-default-features --features inkling2,x86 -- -D warnings
+          cargo clippy -p teeny-api --all-targets --no-default-features --features inkling2,x86 -- -D warnings
+          cargo clippy -p teeny-runtime --all-targets --no-default-features --features x86 -- -D warnings
+          cargo clippy -p teeny-cli --all-targets --features x86 -- -D warnings
+          # `host`: the x86 backend on this x86_64 runner, chosen by the build's architecture.
+          cargo clippy -p teeny-runtime --all-targets --no-default-features --features host -- -D warnings
+          cargo clippy -p teeny-llm --all-targets --no-default-features --features functiongemma3,host -- -D warnings
+          cargo clippy -p teeny-cli --all-targets --features host -- -D warnings
+          cargo clippy -p teeny-kernels --all-targets --no-default-features --features host,hardware,training -- -D warnings
+          cargo clippy -p teeny-llm --all-targets --no-default-features --features inkling2,host -- -D warnings
 
       # teeny-api's domains are features (llm by default, audio, image): the workspace Test
       # step covers the default, and this the rest, with and without each.
@@ -149,6 +165,7 @@ jobs:
           cargo clippy -p teeny-bench --all-targets -- -D warnings
           cargo clippy -p teeny-bench --all-targets --features functiongemma3,cuda -- -D warnings
           cargo clippy -p teeny-bench --all-targets --no-default-features --features inkling2,riscv -- -D warnings
+          cargo clippy -p teeny-bench --all-targets --no-default-features --features inkling2,x86 -- -D warnings
           cargo test -p teeny-bench
           cargo test -p teeny-bench --no-default-features --features inkling2,riscv
 
@@ -168,6 +185,20 @@ jobs:
         run: |
           cargo test -p teeny-llm --no-default-features --features functiongemma3,riscv
           cargo test -p teeny-llm --no-default-features --features inkling2,riscv
+      # On x86 the LLM kernel tests, and Inkling-2's kernel and model tests, run natively;
+      # the model tests that need the gated weights stay ignored.
+      - name: Test teeny-llm (x86)
+        run: |
+          cargo test -p teeny-llm --no-default-features --features functiongemma3,x86
+          cargo test -p teeny-llm --no-default-features --features inkling2,x86
+      # `host` opens the device only on a CPU it supports (AVX2 and FMA here); the test checks
+      # that against the runner's own CPU either way.
+      - name: Test the host backend
+        run: |
+          cargo test -p teeny-runtime --no-default-features --features host
+          cargo test -p teeny-cli --features host
+          cargo test -p teeny-llm --no-default-features --features functiongemma3,host
+          cargo test -p teeny-llm --no-default-features --features inkling2,host
 
       - name: Check formatting
         run: cargo fmt --all -- --check

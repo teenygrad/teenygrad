@@ -57,12 +57,20 @@ fn test_probe_onnx_execution() {
         let target = Target::new(env.capability);
         (env.device, target)
     };
-    #[cfg(all(feature = "riscv", not(feature = "cuda")))]
+    #[cfg(all(riscv_backend, not(feature = "cuda")))]
     let (device, target) = {
         use teeny_riscv::compiler::target::Capability;
         (
             teeny_runtime::Device::new(Default::default()),
             Target::new(Capability::SpacemitK3),
+        )
+    };
+    #[cfg(all(x86_backend, not(any(feature = "cuda", riscv_backend))))]
+    let (device, target) = {
+        use teeny_x86::compiler::target::Capability;
+        (
+            teeny_runtime::Device::new(Default::default()),
+            Target::new(Capability::Native),
         )
     };
     let lowering = TritonLowering::new();

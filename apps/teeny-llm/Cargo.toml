@@ -13,7 +13,8 @@ categories = ["science"]
 
 [features]
 # FunctionGemma on CUDA. A model feature needs a backend, so build for RISC-V with
-# `--no-default-features --features functiongemma3,riscv` (or `qemu`).
+# `--no-default-features --features functiongemma3,riscv` (or `qemu`), or for an x86_64
+# CPU with `--features functiongemma3,x86`.
 default = ["functiongemma3", "cuda"]
 # One feature per model; each turns on the shared kernels and its own dependencies.
 functiongemma3 = [
@@ -49,6 +50,10 @@ kernels = ["dep:teeny-core", "dep:teeny-kvcache", "dep:teeny-macros", "dep:teeny
 cuda = ["teeny-test?/cuda", "teeny-kernels?/cuda"]
 riscv = ["teeny-test?/riscv", "teeny-kernels?/riscv"]
 qemu = ["riscv", "teeny-test?/qemu", "teeny-kernels?/qemu"]
+x86 = ["teeny-test?/x86", "teeny-kernels?/x86"]
+# The CPU this binary runs on: x86 in an x86_64 build, riscv in a riscv64 one; opening the
+# device fails on a CPU without AVX2 and FMA, or without RISC-V's V extension.
+host = ["teeny-test?/host", "teeny-kernels?/host"]
 # Download weights the caches lack from the Hugging Face hub (`Model::prepare`). Its TLS
 # stack builds C code, so leave it off for boards: prepare on the host and ship the folder.
 download = ["teeny-data/download"]

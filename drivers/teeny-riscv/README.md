@@ -2,7 +2,8 @@
 
 The RISC-V device backend for [teenygrad](https://teenygrad.org) — Target/Capability types for
 the `mlir`/Triton compiler backend's `riscv64-generic` path, and a `libloading`-based runtime for
-loading a compiled kernel's shared library and calling its exported symbol.
+loading a compiled kernel's shared library and calling its exported symbol. Its x86_64
+counterpart is [teeny-x86](../teeny-x86), which shares this crate's design.
 
 ## Status
 
@@ -14,6 +15,12 @@ kernel natively; on any other host it runs it under `qemu-riscv64` with the `qem
 There is no chip-name-to-LLVM-cpu mapping yet: `Capability` values are passed to the compiler as
 the target cpu, but every one currently gets generic RV64 codegen with the vector extension, not
 chip-specific tuning.
+
+On a riscv64 host, `host::detect` (and the capability name `host`) finds the chip it runs on:
+it requires the V extension (`AT_HWCAP`), picks `spacemit-k3` for X100/A100 cores and
+`spacemit-k1` for X60 cores from `/proc/cpuinfo`, `generic-rvv1.0` for anything else, and refuses
+a CPU whose vectors (`vlenb`) are narrower than that choice assumes. teeny-runtime's `host`
+backend uses it.
 
 This crate's tests compile a real kernel and check the output is a well-formed RISC-V ELF shared
 object exporting its entry point (`test_compile_riscv.rs`), and, with the `qemu` feature, run it
