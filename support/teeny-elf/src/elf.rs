@@ -15,7 +15,8 @@
  */
 
 //! Just enough ELF64 reading to find a kernel library's entry point without loading it, so a
-//! program can be opened (and checked) on a host that can't `dlopen` an x86_64 library.
+//! program can be opened (and checked) on a host that can't `dlopen` it: a RISC-V library on
+//! an x86_64 host, for one.
 
 use std::path::Path;
 

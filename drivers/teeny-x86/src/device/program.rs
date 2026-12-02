@@ -14,53 +14,7 @@
  * limitations under the License.
  */
 
-use std::marker::PhantomData;
-use std::path::{Path, PathBuf};
-
-use teeny_core::device::program::{Kernel, Program};
-
-use crate::elf;
-use crate::errors::Result;
-
 /// A kernel `K` compiled for x86_64: the shared library `compile_kernel` produced and the entry
-/// point it exports.
-///
-/// Nothing is loaded until the first launch: [`crate::device::X86Device`]'s `launch` loads the
-/// library then, and keeps it loaded.
-pub struct X86Program<'a, K: Kernel> {
-    path: PathBuf,
-    entry_point: String,
-    _unused: PhantomData<&'a ()>,
-    _kernel: PhantomData<K>,
-}
-
-impl<'a, K: Kernel> X86Program<'a, K> {
-    /// Opens the kernel shared library at `path` and finds its entry point, the one exported
-    /// function named `*_entry_point`.
-    pub fn try_new(path: impl Into<PathBuf>) -> Result<Self> {
-        let path = path.into();
-        let entry_point = elf::find_entry_point(&path)?;
-        Ok(Self::from_parts(path, entry_point))
-    }
-
-    pub(crate) fn from_parts(path: impl Into<PathBuf>, entry_point: impl Into<String>) -> Self {
-        Self {
-            path: path.into(),
-            entry_point: entry_point.into(),
-            _unused: PhantomData,
-            _kernel: PhantomData,
-        }
-    }
-
-    /// Path to this program's shared library.
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    /// The name of the kernel's entry point in the shared library.
-    pub fn entry_point(&self) -> &str {
-        &self.entry_point
-    }
-}
-
-impl<'a, K: Kernel> Program<'a, K> for X86Program<'a, K> {}
+/// point it exports. Nothing is loaded until the first launch: [`crate::device::X86Device`]'s
+/// `launch` loads the library then, and keeps it loaded.
+pub type X86Program<'a, K> = teeny_elf::program::ElfProgram<'a, K>;

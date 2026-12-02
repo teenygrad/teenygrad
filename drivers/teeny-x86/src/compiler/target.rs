@@ -88,34 +88,49 @@ impl std::str::FromStr for Capability {
             {
                 Ok(Self::Cpu(cpu.to_string()))
             }
-            other => Err(Error::UnknownCapability(format!(
-                "'{other}' is not an LLVM cpu name; expected x86-64-v2, x86-64-v3, x86-64-v4, \
-                 native, host, or a name such as znver4"
-            ))
+            other => Err(Error::UnknownCapability {
+                arch: "x86_64",
+                detail: format!(
+                    "'{other}' is not an LLVM cpu name; expected x86-64-v2, x86-64-v3, \
+                     x86-64-v4, native, host, or a name such as znver4"
+                ),
+            }
             .to_string()),
         }
     }
 }
 
 /// An x86_64 compilation target: a single CPU [`Capability`].
+pub type Target = teeny_elf::compiler::Target<X86Arch>;
+
+/// x86_64, for [`teeny_elf`]'s generic compiler and launcher.
 ///
-/// Mirrors `teeny_riscv::compiler::target::Target`'s shape so call sites that are generic over
-/// [`teeny_core::compiler::Target`] work the same way for every backend.
-pub struct Target {
-    /// The target CPU.
-    pub capability: Capability,
-}
+/// The standard Linux triple: `teenyc`'s `mlir` codegen backend (chosen with
+/// `-Zcodegen-backend=mlir`) sends every `x86_64` target to its x86 backend, so no dedicated
+/// target spec is needed, unlike RISC-V's `riscv64-generic`. Launcher threads, and the launching
+/// thread, ask Linux for AMX first (see [`crate::host`]); `TEENY_X86_THREADS` and
+/// `TEENY_X86_SPIN_US` size the launcher's pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct X86Arch;
 
-impl Target {
-    /// Creates a target for the given CPU `capability`.
-    pub fn new(capability: Capability) -> Self {
-        Self { capability }
+impl teeny_elf::CpuArch for X86Arch {
+    const NAME: &'static str = "x86_64";
+    const TARGET_TRIPLE: &'static str = "x86_64-unknown-linux-gnu";
+    const ENV_PREFIX: &'static str = "TEENY_X86";
+    const THREAD_NAME: &'static str = "teeny-x86";
+    const EXAMPLE_CAPABILITY: &'static str = "x86-64-v3";
+    type Capability = Capability;
+
+    fn target_features(capability: &Capability) -> Vec<&'static str> {
+        capability.target_features()
     }
-}
 
-impl teeny_core::compiler::Target for Target {
-    fn target_cpu(&self) -> Option<String> {
-        Some(self.capability.to_string())
+    fn on_worker_start(_worker: usize, _workers: usize) {
+        crate::host::request_amx();
+    }
+
+    fn on_launch() {
+        crate::host::request_amx();
     }
 }
 

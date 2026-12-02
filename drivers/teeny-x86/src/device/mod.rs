@@ -16,8 +16,8 @@
 
 use std::marker::PhantomData;
 
+use teeny_core::device::Device;
 use teeny_core::device::program::Kernel;
-use teeny_core::device::{Device, LaunchConfig};
 use teeny_core::dtype::Num;
 
 use crate::device::buffer::X86Buffer;
@@ -37,27 +37,7 @@ pub mod program;
 ///
 /// [`X86Device`]'s `launch` calls the kernel once for every program id in `grid`, the same
 /// program ids a Triton launcher would pass.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct X86LaunchConfig {
-    /// The number of program ids along the x, y and z axes.
-    pub grid: [u32; 3],
-}
-
-impl X86LaunchConfig {
-    /// A launch over `grid` program ids.
-    pub fn new(grid: [u32; 3]) -> Self {
-        Self { grid }
-    }
-}
-
-impl Default for X86LaunchConfig {
-    /// A single program id.
-    fn default() -> Self {
-        Self::new([1, 1, 1])
-    }
-}
-
-impl LaunchConfig for X86LaunchConfig {}
+pub type X86LaunchConfig = teeny_elf::GridLaunchConfig;
 
 /// An x86_64 "device": there is no discrete accelerator to open, so this just represents the
 /// local machine, whose cores run the kernels.
@@ -66,7 +46,7 @@ pub struct X86Device<'a> {
     pub info: X86DeviceInfo,
     /// The kernel libraries launches have loaded.
     #[cfg(target_arch = "x86_64")]
-    libraries: crate::native::Libraries,
+    libraries: teeny_elf::launcher::Libraries,
     _unused: PhantomData<&'a ()>,
 }
 
@@ -109,7 +89,7 @@ impl<'a> Device<'a> for X86Device<'a> {
         cfg: &Self::LaunchConfig,
         args: K::Args<'a>,
     ) -> Result<()> {
-        crate::native::launch(
+        teeny_elf::launcher::launch::<crate::compiler::target::X86Arch, _>(
             &self.libraries,
             program.path(),
             program.entry_point(),

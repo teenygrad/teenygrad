@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The code shared with teeny-x86 (compiler, launcher, thread pool, buffers, programs, errors)
+  moved to the new teeny-elf crate. Public paths are unchanged: `Target`, `Options`,
+  `RiscvProgram`, `RiscvBuffer`, `RiscvLaunchConfig` and `RiscvGraphCompiler` are now aliases of
+  its generic types for `compiler::target::RiscvArch`, and `Error::UnknownCapability` and
+  `Error::InvalidOptions` name the architecture. The `rayon`, `thiserror`, `libloading` and
+  `tracing` dependencies went with it.
+
 ### Added
 
 - `host::detect` and the `host` capability: the RISC-V chip this process runs on (V extension

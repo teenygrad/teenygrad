@@ -92,8 +92,9 @@ pub struct SpinPool {
 
 impl SpinPool {
     /// A pool of `threads` threads counting the caller, so `threads - 1` workers.
-    /// `start` runs first on each worker, with its index.
+    /// `start` runs first on each worker, with its index. Workers are named `<name>-<index>`.
     pub fn new(
+        name: &str,
         threads: usize,
         spin: Duration,
         start: impl Fn(usize) + Send + Sync + 'static,
@@ -115,7 +116,7 @@ impl SpinPool {
                 let shared = Arc::clone(&shared);
                 let start = Arc::clone(&start);
                 std::thread::Builder::new()
-                    .name(format!("teeny-riscv-{i}"))
+                    .name(format!("{name}-{i}"))
                     .spawn(move || {
                         start(i);
                         worker(&shared);
@@ -247,7 +248,7 @@ mod tests {
 
     #[test]
     fn every_thread_runs_every_job() {
-        let pool = SpinPool::new(4, Duration::from_micros(50), |_| {});
+        let pool = SpinPool::new("test", 4, Duration::from_micros(50), |_| {});
         let count = AtomicU64::new(0);
         for _ in 0..1000 {
             pool.run(&|| {
@@ -259,7 +260,7 @@ mod tests {
 
     #[test]
     fn a_panic_on_the_caller_waits_for_the_workers() {
-        let pool = SpinPool::new(4, Duration::from_micros(50), |_| {});
+        let pool = SpinPool::new("test", 4, Duration::from_micros(50), |_| {});
         let caller = std::thread::current().id();
         let finished = AtomicU64::new(0);
         let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -284,7 +285,7 @@ mod tests {
 
     #[test]
     fn a_panic_on_a_worker_is_reported_not_hung_on() {
-        let pool = SpinPool::new(4, Duration::from_micros(50), |_| {});
+        let pool = SpinPool::new("test", 4, Duration::from_micros(50), |_| {});
         let caller = std::thread::current().id();
         let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             pool.run(&|| {
@@ -305,7 +306,7 @@ mod tests {
     fn workers_wake_after_sleeping() {
         // A spin budget far shorter than the pause, so the workers are asleep when
         // the second job arrives.
-        let pool = SpinPool::new(3, Duration::from_micros(1), |_| {});
+        let pool = SpinPool::new("test", 3, Duration::from_micros(1), |_| {});
         let count = AtomicU64::new(0);
         pool.run(&|| {
             count.fetch_add(1, Ordering::Relaxed);
@@ -319,7 +320,7 @@ mod tests {
 
     #[test]
     fn a_job_sees_writes_made_before_it_and_the_caller_sees_its_writes() {
-        let pool = SpinPool::new(4, Duration::from_micros(50), |_| {});
+        let pool = SpinPool::new("test", 4, Duration::from_micros(50), |_| {});
         let slots: Vec<AtomicU64> = (0..4).map(|_| AtomicU64::new(0)).collect();
         let next = AtomicUsize::new(0);
         for round in 1..=200u64 {
@@ -334,7 +335,7 @@ mod tests {
 
     #[test]
     fn a_one_thread_pool_runs_on_the_caller() {
-        let pool = SpinPool::new(1, Duration::from_micros(50), |_| {});
+        let pool = SpinPool::new("test", 1, Duration::from_micros(50), |_| {});
         let count = AtomicU64::new(0);
         pool.run(&|| {
             count.fetch_add(1, Ordering::Relaxed);

@@ -77,6 +77,7 @@ The codebase is organized as a Cargo workspace with resolver "3":
 - **macros/teeny-macros** - Procedural macros (Edition 2021 for macro crate compatibility)
 - **support/teeny-onnx** - ONNX model format support
 - **support/teeny-kvcache** - Pluggable KV caches for the LLMs: the `KvCache` trait, `HostKvCache`, and `PrefixCache` (prefix reuse across turns); the cache owns the `PastLen` attention ops read
+- **support/teeny-elf** - What the CPU drivers (teeny-x86, teeny-riscv) share: the `CpuArch` trait, the compiler generic over it, `ElfProgram`, `HostBuffer`, and the native launcher (per-ABI argument layout, spinning thread pool); each driver keeps its capability type, CPU detection and device
 
 ### Compilation Flow
 

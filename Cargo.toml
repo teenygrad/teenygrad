@@ -46,6 +46,7 @@ teeny-llm = { path = "apps/teeny-llm", version = "0.3.2", default-features = fal
 teeny-audio = { path = "apps/teeny-audio", version = "0.3.2" }
 teeny-image = { path = "apps/teeny-image", version = "0.3.2" }
 teeny-kvcache = { path = "support/teeny-kvcache", version = "0.3.2" }
+teeny-elf = { path = "support/teeny-elf", version = "0.3.2" }
 
 anyhow = { version = "1.0.100", default-features = false }
 thiserror = { version = "2.0.18", default-features = false }
@@ -82,7 +83,6 @@ tracing = "0.1.43"
 tracing-subscriber = { version = "0.3.22", features = ["env-filter"] }
 cargo_metadata = "0.23.1"
 bindgen = "0.72.1"
-rayon = "1.11.0"
 half = "2.7.1"
 derive_more = { version = "2.1.0", features = ["full"] }
 insta = "1.47.2"

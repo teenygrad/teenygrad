@@ -137,6 +137,24 @@ fn vlen_bits() -> usize {
     }
 }
 
+/// Moves the calling thread to the K3's A100 cores, through SpacemiT's `/proc/set_ai_thread`
+/// (which takes a thread id). Warns once and stays put where that is missing.
+pub(crate) fn move_to_ai_cores() {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    let tid = std::fs::read_link("/proc/thread-self")
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+    let moved = tid.map(|tid| std::fs::write("/proc/set_ai_thread", tid));
+    if !matches!(moved, Some(Ok(()))) {
+        WARNED.call_once(|| {
+            eprintln!(
+                "TEENY_RISCV_AI_THREADS: could not move a thread to the AI cores \
+                 (/proc/set_ai_thread: {moved:?}); it runs where it is"
+            );
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Capability, capability_from_cpuinfo, check_vlen, detect};

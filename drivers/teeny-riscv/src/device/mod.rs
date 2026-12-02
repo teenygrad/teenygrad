@@ -17,8 +17,8 @@
 use std::marker::PhantomData;
 use std::sync::Arc;
 
+use teeny_core::device::Device;
 use teeny_core::device::program::Kernel;
-use teeny_core::device::{Device, LaunchConfig};
 use teeny_core::dtype::Num;
 
 use crate::device::buffer::{BufferRegistry, RiscvBuffer};
@@ -38,27 +38,7 @@ pub mod program;
 ///
 /// [`RiscvDevice`]'s `launch` calls the kernel once for every program id in `grid`, the same
 /// program ids a Triton launcher would pass.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RiscvLaunchConfig {
-    /// The number of program ids along the x, y and z axes.
-    pub grid: [u32; 3],
-}
-
-impl RiscvLaunchConfig {
-    /// A launch over `grid` program ids.
-    pub fn new(grid: [u32; 3]) -> Self {
-        Self { grid }
-    }
-}
-
-impl Default for RiscvLaunchConfig {
-    /// A single program id.
-    fn default() -> Self {
-        Self::new([1, 1, 1])
-    }
-}
-
-impl LaunchConfig for RiscvLaunchConfig {}
+pub type RiscvLaunchConfig = teeny_elf::GridLaunchConfig;
 
 /// A RISC-V "device": there is no discrete accelerator to open, so this just represents the
 /// local `riscv64` machine or the `qemu-riscv64` user-mode emulation environment kernels run
@@ -70,7 +50,7 @@ pub struct RiscvDevice<'a> {
     buffers: Arc<BufferRegistry>,
     /// The kernel libraries native launches have loaded.
     #[cfg(target_arch = "riscv64")]
-    libraries: crate::native::Libraries,
+    libraries: teeny_elf::launcher::Libraries,
     _unused: PhantomData<&'a ()>,
 }
 
@@ -114,7 +94,7 @@ impl<'a> Device<'a> for RiscvDevice<'a> {
         cfg: &Self::LaunchConfig,
         args: K::Args<'a>,
     ) -> Result<()> {
-        crate::native::launch(
+        teeny_elf::launcher::launch::<crate::compiler::target::RiscvArch, _>(
             &self.libraries,
             program.path(),
             program.entry_point(),

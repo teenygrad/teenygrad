@@ -17,7 +17,8 @@
 //! The x86_64 CPU backend for [teenygrad](https://teenygrad.org) — `Target`/`Capability` types
 //! for the `mlir`/Triton compiler backend's x86_64 path ([`compiler`]), `teeny_core::device`
 //! implementations ([`device`]), and a `libloading` wrapper for calling a kernel's exported
-//! symbol ([`runtime`]).
+//! symbol ([`runtime`]). The code it shares with teeny-riscv -- compiling, the native launcher,
+//! buffers -- is in [`teeny_elf`], with [`compiler::target::X86Arch`] as its architecture.
 //!
 //! Kernels are compiled for `x86_64-unknown-linux-gnu` and an LLVM cpu ([`Capability`]), which
 //! decides their vector instructions: SSE, AVX2, AVX-512 or AMX. Built for an `x86_64` host,
@@ -33,15 +34,9 @@ pub mod compiler;
 /// `teeny_core::device` trait implementations -- a "device" here is just the local machine,
 /// not a discrete accelerator.
 pub mod device;
-mod elf;
 /// Error types.
 pub mod errors;
 /// The host CPU's vector features, and AMX permission.
 pub mod host;
-// Its frame layout is plain data and tested on every host; the launcher needs x86_64.
-#[cfg(any(target_arch = "x86_64", test))]
-mod native;
 /// Loading and calling a compiled kernel's shared library.
 pub mod runtime;
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
-mod spin_pool;

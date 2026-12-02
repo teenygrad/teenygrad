@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The code shared with teeny-riscv (compiler, launcher, thread pool, buffers, programs,
+  errors) moved to the new teeny-elf crate. Public paths are unchanged: `Target`, `Options`,
+  `X86Program`, `X86Buffer`, `X86LaunchConfig` and `X86GraphCompiler` are now aliases of its
+  generic types for `compiler::target::X86Arch`, and `Error::UnknownCapability` and
+  `Error::InvalidOptions` name the architecture.
+
 ### Added
 
 - `host::check_host_cpu` and the `host` capability: `native`, refused on a CPU without AVX2
