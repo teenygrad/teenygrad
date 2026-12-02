@@ -47,14 +47,16 @@ impl std::fmt::Display for Capability {
 impl std::str::FromStr for Capability {
     type Err = String;
 
-    /// Accepts the canonical hyphenated form, case-insensitively.
+    /// Accepts the canonical hyphenated form, case-insensitively, or `host`: the chip this
+    /// process runs on (see [`crate::host::detect`]), which fails on a CPU `host` can't use.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
+            "host" => crate::host::detect(),
             "generic-rvv1.0" | "generic-rvv1_0" => Ok(Self::GenericRvv1_0),
             "spacemit-k1" => Ok(Self::SpacemitK1),
             "spacemit-k3" => Ok(Self::SpacemitK3),
             other => Err(format!(
-                "unknown RISC-V capability '{other}'; expected one of generic-rvv1.0, spacemit-k1, spacemit-k3"
+                "unknown RISC-V capability '{other}'; expected one of generic-rvv1.0, spacemit-k1, spacemit-k3, host"
             )),
         }
     }

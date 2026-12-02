@@ -33,6 +33,7 @@ cuda = ["teeny-llm?/cuda"]
 riscv = ["teeny-llm?/riscv"]
 qemu = ["teeny-llm?/qemu"]
 x86 = ["teeny-llm?/x86"]
+host = ["teeny-llm?/host"]
 # Download models that are not cached from the Hugging Face hub (not for boards).
 download = ["teeny-llm?/download"]
 

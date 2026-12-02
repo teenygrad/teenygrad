@@ -26,6 +26,7 @@ feature it implies and picks its lowerings from them:
 | `x86-64-v3` | AVX2 + FMA, 256-bit | Haswell, Zen 1 and later; the portable choice |
 | `x86-64-v4` | AVX-512, 512-bit | Skylake-SP, Zen 4 and later; AVX-512 FMA for `tt.dot` |
 | `native` | Whatever this CPU has | The default at run time; cached per machine |
+| `host` | Whatever this CPU has | `native`, but refused on a CPU without AVX2 and FMA |
 | any LLVM cpu name | That cpu's | e.g. `znver4`, or `sapphirerapids` for AMX `tt.dot` |
 
 Vector math (`exp`, `log`, `sin`, ...) calls SLEEF, which the compiler links into each kernel, so

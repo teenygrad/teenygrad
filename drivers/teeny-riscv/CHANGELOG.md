@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `host::detect` and the `host` capability: the RISC-V chip this process runs on (V extension
+  required; SpacemiT K1/K3 recognised from `/proc/cpuinfo`; vector width checked).
+
 ## [0.3.2](https://github.com/teenygrad/teenygrad/compare/teeny-riscv-v0.3.1...teeny-riscv-v0.3.2) - 2026-11-13
 
 ### Other

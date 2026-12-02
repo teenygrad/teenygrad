@@ -14,10 +14,50 @@
  * limitations under the License.
  */
 
-//! What the x86_64 CPU this process runs on supports, for [`Capability::Native`], and the
-//! permission Linux requires before a thread may use AMX.
+//! What the x86_64 CPU this process runs on supports, for [`Capability::Native`] and the
+//! `host` target, and the permission Linux requires before a thread may use AMX.
 //!
 //! [`Capability::Native`]: crate::compiler::target::Capability::Native
+
+/// The vector features the `host` target requires: AVX2 and FMA, the vector half of
+/// `x86-64-v3`. Kernels compile for less, but `host` promises vector code, so a CPU without
+/// them is refused rather than given 128-bit kernels.
+pub const HOST_MINIMUM: &[&str] = &["avx2", "fma"];
+
+/// Checks that this process runs on an x86_64 CPU that `host` supports: one with every
+/// [`HOST_MINIMUM`] feature. The error names what is missing and what the CPU has.
+pub fn check_host_cpu() -> Result<(), String> {
+    if !cfg!(target_arch = "x86_64") {
+        return Err(format!(
+            "the x86 `host` target needs an x86_64 CPU, but this process runs on {}",
+            std::env::consts::ARCH
+        ));
+    }
+    check_features(&vector_features())
+}
+
+/// [`check_host_cpu`]'s test on a given feature list.
+fn check_features(found: &[&str]) -> Result<(), String> {
+    let missing: Vec<&str> = HOST_MINIMUM
+        .iter()
+        .copied()
+        .filter(|f| !found.contains(f))
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let found = if found.is_empty() {
+        "no vector extensions".to_string()
+    } else {
+        found.join(", ")
+    };
+    Err(format!(
+        "this CPU is not supported by the `host` target: it lacks {} (AVX2 and FMA, as in \
+         x86-64-v3, are the minimum); it has {found}. Pick a lower level explicitly with \
+         TEENYC_CAPABILITY=x86-64-v2 and the `x86` backend if 128-bit kernels will do",
+        missing.join(" and ")
+    ))
+}
 
 /// The vector features of this CPU (and OS) that choose a kernel's code: what `native`
 /// compiles for, beyond its cpu name. Empty on a host that isn't x86_64.
@@ -157,6 +197,25 @@ mod detect {
 
 #[cfg(test)]
 mod tests {
+    use super::check_features;
+
+    #[test]
+    fn host_needs_avx2_and_fma() {
+        assert!(check_features(&["sse4.2", "avx", "fma", "avx2"]).is_ok());
+        let err = check_features(&["sse4.1", "sse4.2", "avx"]).unwrap_err();
+        assert!(err.contains("lacks avx2 and fma"), "{err}");
+        assert!(err.contains("it has sse4.1, sse4.2, avx"), "{err}");
+        let err = check_features(&[]).unwrap_err();
+        assert!(err.contains("no vector extensions"), "{err}");
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn this_cpu_is_checked_against_std() {
+        let has = std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma");
+        assert_eq!(super::check_host_cpu().is_ok(), has);
+    }
+
     #[test]
     #[cfg(target_arch = "x86_64")]
     fn detection_agrees_with_std() {

@@ -19,13 +19,14 @@ path = "src/main.rs"
 [features]
 default = []
 # A model to benchmark in-process is a cargo feature, with its backend, as for teeny-api:
-# `--features functiongemma3,cuda` (or `riscv`, `qemu`, `x86`), or `inkling2,riscv`.
+# `--features functiongemma3,cuda` (or `riscv`, `qemu`, `x86`, `host`), or `inkling2,riscv`.
 functiongemma3 = ["teeny-llm/functiongemma3"]
 inkling2 = ["teeny-llm/inkling2"]
 cuda = ["teeny-llm/cuda"]
 riscv = ["teeny-llm/riscv"]
 qemu = ["teeny-llm/qemu"]
 x86 = ["teeny-llm/x86"]
+host = ["teeny-llm/host"]
 
 [dependencies]
 anyhow = { workspace = true, features = ["std"] }

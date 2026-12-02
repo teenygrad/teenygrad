@@ -33,6 +33,8 @@ pub mod device;
 mod elf;
 /// Error types.
 pub mod errors;
+/// Detecting this CPU for the `host` target.
+pub mod host;
 #[cfg(any(target_arch = "riscv64", test))]
 mod native;
 // Used by the native launcher, which exists only on riscv64; built everywhere so its

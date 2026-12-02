@@ -99,6 +99,10 @@ fn backend() -> &'static str {
         "x86"
     } else if cfg!(feature = "cuda") {
         "cuda"
+    } else if cfg!(all(feature = "host", target_arch = "x86_64")) {
+        "x86 (host)"
+    } else if cfg!(all(feature = "host", target_arch = "riscv64")) {
+        "riscv (host)"
     } else {
         "no backend"
     }

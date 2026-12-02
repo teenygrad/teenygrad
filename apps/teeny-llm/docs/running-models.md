@@ -3,7 +3,7 @@
 How to run a `teeny-llm` model with the `chat` example, on CUDA, on an x86_64 CPU, or on a RISC-V
 RVV board. Each model lives in `teeny_llm::models::<family>` behind a cargo feature with the
 family's name, and needs a backend feature with it: `cuda` (the default), `x86`, or `riscv`
-(`qemu` runs RISC-V under QEMU).
+(`qemu` runs RISC-V under QEMU), or `host` for whichever CPU the binary is built for.
 A model's own kernels are in its module; the ones models share (attention, linear, RoPE, last
 row) are in `teeny_llm::kernels`. [Supported models](#supported-models) lists the models, with
 what each needs and how fast it runs, and [Reproducing the results](#reproducing-the-results) has
@@ -41,6 +41,12 @@ itself, on every core. They are compiled on first use for this CPU's own vector 
 (AVX2, AVX-512, and AMX for matrix multiplies where the CPU has them) and cached in
 `TEENYC_CACHE_DIR`, so the first start takes a while and later ones don't. The machine needs
 `teenyc` (`cargo teeny install-toolchain`) to compile them. Linux only.
+
+`--features $MODEL,host` builds the same thing without naming the architecture: it is the x86
+backend in an x86_64 build and the RISC-V one in a riscv64 build. It refuses a CPU that lacks
+AVX2 and FMA (or, on RISC-V, the V extension) with an error naming what is missing, where `x86`
+would run there with whatever vectors the CPU has. `TEENYC_CAPABILITY=host`, and `cargo teeny
+aot --device host`, mean the same detection.
 
 `TEENYC_CAPABILITY` picks a CPU level other than this machine's: `x86-64-v3` (AVX2), `x86-64-v4`
 (AVX-512), or an LLVM cpu name such as `znver4` or `sapphirerapids`. To build kernels for

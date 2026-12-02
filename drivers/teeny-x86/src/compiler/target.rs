@@ -67,10 +67,13 @@ impl std::fmt::Display for Capability {
 impl std::str::FromStr for Capability {
     type Err = String;
 
-    /// Accepts `x86-64-v2`/`v3`/`v4`, `native`, or another LLVM cpu name, case-insensitively.
+    /// Accepts `x86-64-v2`/`v3`/`v4`, `native`, `host`, or another LLVM cpu name,
+    /// case-insensitively. `host` is `native` after checking that this CPU is one the `host`
+    /// target supports (see [`crate::host::check_host_cpu`]), so it fails on another one.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let name = s.trim().to_ascii_lowercase();
         match name.as_str() {
+            "host" => crate::host::check_host_cpu().map(|()| Self::Native),
             "x86-64-v2" => Ok(Self::X86_64V2),
             "x86-64-v3" => Ok(Self::X86_64V3),
             "x86-64-v4" => Ok(Self::X86_64V4),
@@ -87,7 +90,7 @@ impl std::str::FromStr for Capability {
             }
             other => Err(Error::UnknownCapability(format!(
                 "'{other}' is not an LLVM cpu name; expected x86-64-v2, x86-64-v3, x86-64-v4, \
-                 native, or a name such as znver4"
+                 native, host, or a name such as znver4"
             ))
             .to_string()),
         }
@@ -135,6 +138,14 @@ mod tests {
             "znver4".parse::<Capability>().unwrap(),
             Capability::Cpu("znver4".to_string())
         );
+    }
+
+    #[test]
+    fn host_is_native_on_a_supported_cpu_and_an_error_otherwise() {
+        match crate::host::check_host_cpu() {
+            Ok(()) => assert_eq!("host".parse::<Capability>().unwrap(), Capability::Native),
+            Err(e) => assert_eq!("HOST".parse::<Capability>().unwrap_err(), e),
+        }
     }
 
     #[test]

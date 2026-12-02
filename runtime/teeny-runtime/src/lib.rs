@@ -21,7 +21,12 @@
 //! crate's `cuda`/`riscv`/`x86` features is enabled, so calling code can be written once against
 //! `teeny_runtime::*` instead of hardcoding one backend.
 //!
-//! Enable at least one of `cuda`/`riscv`/`x86` -- enabling none fails with the `compile_error!`
+//! `host` picks the CPU backend for the architecture being built for -- `x86` on x86_64, `riscv`
+//! (run natively) on riscv64 -- and [`open`] then checks that the CPU is one it supports (AVX2
+//! and FMA on x86_64, the V extension on RISC-V), failing with what it lacks. Any other
+//! architecture fails to build with `host`. The explicit backends take priority over it.
+//!
+//! Enable at least one of `cuda`/`riscv`/`x86`/`host` -- enabling none fails with the `compile_error!`
 //! below. Enabling several is **not** an error: `cuda` takes priority, then `riscv` (this
 //! matches `teeny-kernels`, whose `cuda` feature is on by default, so its CPU integration tests
 //! don't have to also disable `cuda` to build).
@@ -33,8 +38,25 @@
 //! elsewhere it runs them under `qemu-riscv64` with this crate's `qemu` feature, and panics
 //! without it. `teeny-x86`'s runs them natively on an `x86_64` host.
 
-#[cfg(not(any(feature = "cuda", feature = "riscv", feature = "x86")))]
-compile_error!("teeny-runtime needs at least one of the `cuda`, `riscv` or `x86` features enabled");
+#[cfg(not(any(feature = "cuda", feature = "riscv", feature = "x86", feature = "host")))]
+compile_error!(
+    "teeny-runtime needs at least one of the `cuda`, `riscv`, `x86` or `host` features enabled"
+);
+
+// `host` depends on both CPU drivers, and uses at most one: the backend for the architecture
+// being built for, unless an explicit backend feature wins.
+#[cfg(feature = "host")]
+use {teeny_riscv as _, teeny_x86 as _};
+
+#[cfg(all(
+    feature = "host",
+    not(any(feature = "cuda", feature = "riscv", feature = "x86")),
+    not(any(target_arch = "x86_64", target_arch = "riscv64"))
+))]
+compile_error!(
+    "the `host` backend runs kernels on x86_64 and riscv64 CPUs, and this build is for neither; \
+     pick a backend explicitly (`cuda`, or `riscv`/`x86` to compile for another machine)"
+);
 
 #[cfg(feature = "cuda")]
 mod backend {
@@ -162,7 +184,13 @@ mod backend {
     }
 }
 
-#[cfg(all(feature = "riscv", not(feature = "cuda")))]
+#[cfg(all(
+    not(feature = "cuda"),
+    any(
+        feature = "riscv",
+        all(feature = "host", target_arch = "riscv64", not(feature = "x86"))
+    )
+))]
 mod backend {
     use teeny_core::device::program::Kernel;
 
@@ -192,19 +220,27 @@ mod backend {
     /// Compiles `kernel` for `target` (see `teeny_riscv::compiler::compile_kernel`).
     pub use teeny_riscv::compiler::compile_kernel;
 
+    /// Whether this backend was chosen by `host` rather than by the `riscv` feature.
+    const VIA_HOST: bool = !cfg!(feature = "riscv");
+
     pub(crate) fn context<'a>() -> anyhow::Result<Context<'a>> {
+        if VIA_HOST {
+            teeny_riscv::host::detect().map_err(anyhow::Error::msg)?;
+        }
         Context::try_new()
     }
 
-    /// [`teeny_riscv::compiler::target::Capability::GenericRvv1_0`], unless overridden via the
-    /// `TEENYC_CAPABILITY` env var (e.g. `spacemit-k3`) as for the `cuda` backend -- unlike CUDA
-    /// there is no hardware to detect a capability from; `device` is accepted only for a
-    /// signature matching the `cuda` backend's `default_target`.
+    /// The chip [`teeny_riscv::host::detect`] finds when the backend came from `host`, and
+    /// [`teeny_riscv::compiler::target::Capability::GenericRvv1_0`] otherwise, unless
+    /// overridden via the `TEENYC_CAPABILITY` env var (e.g. `spacemit-k3`, or `host`) as for
+    /// the `cuda` backend. `device` is accepted only for a signature matching the `cuda`
+    /// backend's `default_target`.
     pub fn default_target(_device: &Device<'_>) -> anyhow::Result<Target> {
         let capability = match std::env::var("TEENYC_CAPABILITY") {
             Ok(val) => val
                 .parse::<teeny_riscv::compiler::target::Capability>()
                 .map_err(|e| anyhow::anyhow!("TEENYC_CAPABILITY={val:?}: {e}"))?,
+            Err(_) if VIA_HOST => teeny_riscv::host::detect().map_err(anyhow::Error::msg)?,
             Err(_) => teeny_riscv::compiler::target::Capability::GenericRvv1_0,
         };
         Ok(Target::new(capability))
@@ -267,7 +303,10 @@ mod backend {
     }
 }
 
-#[cfg(all(feature = "x86", not(any(feature = "cuda", feature = "riscv"))))]
+#[cfg(all(
+    not(any(feature = "cuda", feature = "riscv")),
+    any(feature = "x86", all(feature = "host", target_arch = "x86_64"))
+))]
 mod backend {
     use teeny_core::device::program::Kernel;
 
@@ -297,13 +336,22 @@ mod backend {
     /// Compiles `kernel` for `target` (see `teeny_x86::compiler::compile_kernel`).
     pub use teeny_x86::compiler::compile_kernel;
 
+    /// Whether this backend was chosen by `host` rather than by the `x86` feature.
+    const VIA_HOST: bool = !cfg!(feature = "x86");
+
     pub(crate) fn context<'a>() -> anyhow::Result<Context<'a>> {
+        if VIA_HOST {
+            teeny_x86::host::check_host_cpu().map_err(anyhow::Error::msg)?;
+        }
         Context::try_new()
     }
 
     /// [`teeny_x86::compiler::target::Capability::Native`] -- every vector feature of the CPU
     /// this process runs on -- unless overridden via the `TEENYC_CAPABILITY` env var (e.g.
-    /// `x86-64-v3`, `znver4`) as for the other backends. `device` is accepted only for a
+    /// `x86-64-v3`, `znver4`, or `host`) as for the other backends. Under `host`, [`open`]
+    /// has already checked the CPU has AVX2 and FMA.
+    ///
+    /// [`open`]: crate::open `device` is accepted only for a
     /// signature matching the `cuda` backend's `default_target`.
     pub fn default_target(_device: &Device<'_>) -> anyhow::Result<Target> {
         let capability = match std::env::var("TEENYC_CAPABILITY") {

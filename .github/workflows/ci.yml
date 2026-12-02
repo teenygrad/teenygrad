@@ -144,6 +144,10 @@ jobs:
           cargo clippy -p teeny-api --all-targets --no-default-features --features inkling2,x86 -- -D warnings
           cargo clippy -p teeny-runtime --all-targets --no-default-features --features x86 -- -D warnings
           cargo clippy -p teeny-cli --all-targets --features x86 -- -D warnings
+          # `host`: the x86 backend on this x86_64 runner, chosen by the build's architecture.
+          cargo clippy -p teeny-runtime --all-targets --no-default-features --features host -- -D warnings
+          cargo clippy -p teeny-llm --all-targets --no-default-features --features functiongemma3,host -- -D warnings
+          cargo clippy -p teeny-cli --all-targets --features host -- -D warnings
 
       # teeny-api's domains are features (llm by default, audio, image): the workspace Test
       # step covers the default, and this the rest, with and without each.
@@ -185,6 +189,12 @@ jobs:
         run: |
           cargo test -p teeny-llm --no-default-features --features functiongemma3,x86
           cargo test -p teeny-llm --no-default-features --features inkling2,x86
+      # `host` opens the device only on a CPU it supports (AVX2 and FMA here); the test checks
+      # that against the runner's own CPU either way.
+      - name: Test the host backend
+        run: |
+          cargo test -p teeny-runtime --no-default-features --features host
+          cargo test -p teeny-cli --features host
 
       - name: Check formatting
         run: cargo fmt --all -- --check
