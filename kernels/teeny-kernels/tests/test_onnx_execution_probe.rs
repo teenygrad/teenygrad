@@ -57,7 +57,7 @@ fn test_probe_onnx_execution() {
         let target = Target::new(env.capability);
         (env.device, target)
     };
-    #[cfg(all(feature = "riscv", not(feature = "cuda")))]
+    #[cfg(all(riscv_backend, not(feature = "cuda")))]
     let (device, target) = {
         use teeny_riscv::compiler::target::Capability;
         (
@@ -65,7 +65,7 @@ fn test_probe_onnx_execution() {
             Target::new(Capability::SpacemitK3),
         )
     };
-    #[cfg(all(feature = "x86", not(any(feature = "cuda", feature = "riscv"))))]
+    #[cfg(all(x86_backend, not(any(feature = "cuda", riscv_backend))))]
     let (device, target) = {
         use teeny_x86::compiler::target::Capability;
         (

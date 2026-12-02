@@ -6,7 +6,7 @@
 //! rather than merely wrong. The export declares its output as `disp`, with the shape
 //! `[0, 1, 0, 0]`: the exporter left three dims unset, so there is no `value_info` for
 //! it and the importer gives the node its input's shape instead (teenygrad#129).
-#![cfg(feature = "riscv")]
+#![cfg(riscv_backend)]
 
 use teeny_core::model::{Lowering, LoweringMode};
 use teeny_kernels::graph::TritonLowering;

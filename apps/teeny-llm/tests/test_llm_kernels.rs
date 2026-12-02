@@ -22,7 +22,7 @@
 #![cfg(any(
     feature = "cuda",
     feature = "qemu",
-    all(feature = "x86", target_arch = "x86_64")
+    all(x86_backend, target_arch = "x86_64")
 ))]
 
 use std::cell::RefCell;

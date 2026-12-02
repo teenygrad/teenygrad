@@ -26,8 +26,8 @@
     any(
         feature = "cuda",
         feature = "qemu",
-        all(feature = "riscv", target_arch = "riscv64"),
-        all(feature = "x86", target_arch = "x86_64")
+        all(riscv_backend, target_arch = "riscv64"),
+        all(x86_backend, target_arch = "x86_64")
     )
 ))]
 use std::cell::RefCell;

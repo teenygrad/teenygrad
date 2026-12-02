@@ -13,7 +13,7 @@
 //   cargo test -p teeny-kernels --no-default-features --features qemu,hardware \
 //       --test test_constant_binding
 
-#![cfg(any(feature = "cuda", feature = "riscv", feature = "x86"))]
+#![cfg(any(feature = "cuda", riscv_backend, x86_backend))]
 
 use teeny_core::graph::{ConstantMap, ConstantTensor, DtypeRepr, Graph, Op};
 use teeny_core::model::LoweringMode;
@@ -42,7 +42,7 @@ fn device_and_target<'a>() -> (teeny_runtime::Device<'a>, Target) {
     (env.device, target)
 }
 
-#[cfg(all(feature = "riscv", feature = "hardware", not(feature = "cuda")))]
+#[cfg(all(riscv_backend, feature = "hardware", not(feature = "cuda")))]
 fn device_and_target<'a>() -> (teeny_runtime::Device<'a>, Target) {
     use teeny_riscv::compiler::target::Capability;
     (
@@ -52,9 +52,9 @@ fn device_and_target<'a>() -> (teeny_runtime::Device<'a>, Target) {
 }
 
 #[cfg(all(
-    feature = "x86",
+    x86_backend,
     feature = "hardware",
-    not(any(feature = "cuda", feature = "riscv"))
+    not(any(feature = "cuda", riscv_backend))
 ))]
 fn device_and_target<'a>() -> (teeny_runtime::Device<'a>, Target) {
     use teeny_x86::compiler::target::Capability;

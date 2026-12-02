@@ -106,7 +106,7 @@ fn test_a_grid_that_is_not_two_wide_is_refused() {
 
 #[cfg(all(
     feature = "hardware",
-    any(feature = "cuda", feature = "riscv", feature = "x86")
+    any(feature = "cuda", riscv_backend, x86_backend)
 ))]
 mod execution {
     use super::*;
@@ -120,7 +120,7 @@ mod execution {
         (env.device, target)
     }
 
-    #[cfg(all(feature = "riscv", not(feature = "cuda")))]
+    #[cfg(all(riscv_backend, not(feature = "cuda")))]
     fn device_and_target<'a>() -> (teeny_runtime::Device<'a>, Target) {
         use teeny_riscv::compiler::target::Capability;
         (
@@ -129,7 +129,7 @@ mod execution {
         )
     }
 
-    #[cfg(all(feature = "x86", not(any(feature = "cuda", feature = "riscv"))))]
+    #[cfg(all(x86_backend, not(any(feature = "cuda", riscv_backend))))]
     fn device_and_target<'a>() -> (teeny_runtime::Device<'a>, Target) {
         use teeny_x86::compiler::target::Capability;
         (

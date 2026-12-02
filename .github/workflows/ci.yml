@@ -148,6 +148,8 @@ jobs:
           cargo clippy -p teeny-runtime --all-targets --no-default-features --features host -- -D warnings
           cargo clippy -p teeny-llm --all-targets --no-default-features --features functiongemma3,host -- -D warnings
           cargo clippy -p teeny-cli --all-targets --features host -- -D warnings
+          cargo clippy -p teeny-kernels --all-targets --no-default-features --features host,hardware,training -- -D warnings
+          cargo clippy -p teeny-llm --all-targets --no-default-features --features inkling2,host -- -D warnings
 
       # teeny-api's domains are features (llm by default, audio, image): the workspace Test
       # step covers the default, and this the rest, with and without each.
@@ -195,6 +197,8 @@ jobs:
         run: |
           cargo test -p teeny-runtime --no-default-features --features host
           cargo test -p teeny-cli --features host
+          cargo test -p teeny-llm --no-default-features --features functiongemma3,host
+          cargo test -p teeny-llm --no-default-features --features inkling2,host
 
       - name: Check formatting
         run: cargo fmt --all -- --check

@@ -50,7 +50,7 @@ fn test_a_softmax_sums_to_one_along_its_axis() {
             let target = teeny_runtime::default_target(&device).expect("target");
             (device, target)
         }
-        #[cfg(all(feature = "riscv", not(feature = "cuda")))]
+        #[cfg(all(riscv_backend, not(feature = "cuda")))]
         {
             use teeny_riscv::compiler::target::Capability;
             (
@@ -58,7 +58,7 @@ fn test_a_softmax_sums_to_one_along_its_axis() {
                 teeny_runtime::Target::new(Capability::GenericRvv1_0),
             )
         }
-        #[cfg(all(feature = "x86", not(any(feature = "cuda", feature = "riscv"))))]
+        #[cfg(all(x86_backend, not(any(feature = "cuda", riscv_backend))))]
         {
             use teeny_x86::compiler::target::Capability;
             (
