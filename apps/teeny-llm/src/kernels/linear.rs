@@ -1451,6 +1451,17 @@ impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for LinearLanesI8RuntimeOp
         &["weight_i8"]
     }
 
+    // The weights are read as bytes, one to a weight, so `n * k` bytes are indexed.
+    fn check_shapes(
+        &self,
+        input_shapes: &[&[usize]],
+        param_shapes: &[Vec<usize>],
+        output_shape: &[usize],
+    ) -> Result<(), teeny_core::model::index_range::IndexRangeError> {
+        teeny_core::model::index_range::check_launch(input_shapes, param_shapes, output_shape, 1)?;
+        teeny_core::model::index_range::check_tensor("the weight bytes", &[self.n, self.k], 1)
+    }
+
     fn pack_args(
         &self,
         inputs: &[(RawPtr, &[usize])],
