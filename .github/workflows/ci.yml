@@ -178,9 +178,8 @@ jobs:
           npm run format:check
           npm test
 
-      # Inkling-2's kernel and model tests run under qemu (`--features inkling2,qemu`),
-      # which this runner doesn't install; their NVFP4 kernels also need a teenyc with
-      # teenygrad/teeny#62. Its lib, config and weights tests run here.
+      # The tests that launch RISC-V kernels run in the riscv-qemu job. Inkling-2's lib,
+      # config and weights tests run here.
       - name: Test teeny-llm (riscv)
         run: |
           cargo test -p teeny-llm --no-default-features --features functiongemma3,riscv
@@ -205,6 +204,65 @@ jobs:
 
       - name: Doc build
         run: cargo doc --workspace --no-deps --exclude teeny-torch
+
+  # Runs RISC-V kernels under QEMU's user-mode emulation. A job of its own, so that it runs
+  # beside the main one. No CUDA toolkit: none of these builds depend on teeny-cuda.
+  riscv-qemu:
+    name: RISC-V kernels under QEMU
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ubuntu-24.04
+
+      - name: Install QEMU and the RISC-V cross compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            qemu-user gcc-riscv64-linux-gnu libc6-dev-riscv64-cross
+
+      - name: Install teenyc toolchain
+        run: |
+          cargo install cargo-teeny
+          cargo teeny install-toolchain
+
+      # Each step uses scripts/test.sh, which clears the kernel cache, and one test thread,
+      # because tests that compile kernels race in that cache. TEENYC_CAPABILITY is left
+      # unset for the generic runs: teenyc rejects an empty one.
+      - name: Test teeny-riscv
+        run: ./scripts/test.sh -p teeny-riscv --features qemu -- --test-threads=1
+
+      - name: Test teeny-kernels
+        run: >
+          ./scripts/test.sh -p teeny-kernels --no-default-features
+          --features qemu,hardware,training --no-fail-fast -- --test-threads=1
+
+      - name: Test FunctionGemma
+        run: >
+          ./scripts/test.sh -p teeny-llm --no-default-features
+          --features functiongemma3,qemu --no-fail-fast -- --test-threads=1
+
+      - name: Test Inkling-2
+        run: >
+          ./scripts/test.sh -p teeny-llm --no-default-features
+          --features inkling2,qemu --no-fail-fast -- --test-threads=1
+
+      - name: Test Inkling-2 (spacemit-k3)
+        env:
+          TEENYC_CAPABILITY: spacemit-k3
+        run: >
+          ./scripts/test.sh -p teeny-llm --no-default-features
+          --features inkling2,qemu --no-fail-fast -- --test-threads=1
 
   # The books (books/*) keep their code samples in the crates they document and
   # pull them in with {{#include}}, so a rename or a moved anchor breaks a
