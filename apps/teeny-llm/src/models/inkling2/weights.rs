@@ -33,16 +33,15 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use memmap2::Mmap;
-use safetensors::{Dtype, SafeTensors};
+use teeny_data::safetensors::{Dtype, SafeTensors, widen_to_f32};
 
 /// A checkpoint on disk: the shard index, and each shard mapped on demand.
 pub struct Checkpoint {
     dir: PathBuf,
     /// Tensor name to the shard holding it.
     index: HashMap<String, String>,
-    /// Shards mapped so far, by file name.
-    shards: HashMap<String, Mmap>,
+    /// Shards mapped so far, by file name, each with its header parsed once.
+    shards: HashMap<String, SafeTensors>,
     /// Whether this checkpoint has already been converted ([`super::convert`]), so the
     /// tensors are the f32 the engine loads and need no packing, folding or
     /// expansion.
@@ -132,13 +131,12 @@ impl Checkpoint {
                 "no model.safetensors.index.json or model.safetensors in {}",
                 dir.display()
             );
-            let bytes = std::fs::read(&single)
-                .map_err(|e| anyhow::anyhow!("reading {}: {e}", single.display()))?;
-            let st = SafeTensors::deserialize(&bytes)
-                .map_err(|e| anyhow::anyhow!("parsing {}: {e}", single.display()))?;
-            st.names()
+            // Mapping reads only the header; the shard is mapped again, lazily, by
+            // `shard` like any other.
+            SafeTensors::from_pretrained(&single)?
+                .names()
                 .into_iter()
-                .map(|n| (n.to_string(), "model.safetensors".to_string()))
+                .map(|n| (n, "model.safetensors".to_string()))
                 .collect()
         };
         let converted = index.contains_key(CONVERTED_MARKER);
@@ -183,21 +181,7 @@ impl Checkpoint {
     /// shard is not mapped yet ([`Self::map_all`]), it is not f32, or its bytes are
     /// not 4-aligned in the file.
     pub fn f32_slice(&self, name: &str) -> Option<&[f32]> {
-        let map = self.shards.get(self.index.get(name)?)?;
-        let st = SafeTensors::deserialize(&map[..]).ok()?;
-        let view = st.tensor(name).ok()?;
-        if view.dtype() != Dtype::F32 || cfg!(target_endian = "big") {
-            return None;
-        }
-        // The view borrows `map`, which `self` owns; re-borrow its bytes from the
-        // mapping itself so the slice outlives the parsed header.
-        let raw = view.data();
-        let start = raw.as_ptr() as usize - map.as_ptr() as usize;
-        let bytes = &map[start..start + raw.len()];
-        // Safety: f32 has no invalid bit patterns, and `align_to` only hands back
-        // the aligned middle, which is all of it when the prefix is empty.
-        let (pre, mid, post) = unsafe { bytes.align_to::<f32>() };
-        (pre.is_empty() && post.is_empty()).then_some(mid)
+        self.shards.get(self.index.get(name)?)?.f32_slice(name)
     }
 
     /// Tensor names in the checkpoint.
@@ -220,21 +204,15 @@ impl Checkpoint {
         self.index.contains_key(name)
     }
 
-    fn shard(&mut self, name: &str) -> anyhow::Result<&Mmap> {
+    fn shard(&mut self, name: &str) -> anyhow::Result<&SafeTensors> {
         let file = self
             .index
             .get(name)
             .ok_or_else(|| anyhow::anyhow!("no tensor {name} in the checkpoint"))?
             .clone();
         if !self.shards.contains_key(&file) {
-            let path = self.dir.join(&file);
-            let f = std::fs::File::open(&path)
-                .map_err(|e| anyhow::anyhow!("opening {}: {e}", path.display()))?;
-            // Safety: the checkpoint is read-only for the life of the process. A file
-            // changed underneath would be a torn read, as for any mapped file.
-            let map = unsafe { Mmap::map(&f) }
-                .map_err(|e| anyhow::anyhow!("mapping {}: {e}", path.display()))?;
-            self.shards.insert(file.clone(), map);
+            let shard = SafeTensors::from_pretrained(&self.dir.join(&file))?;
+            self.shards.insert(file.clone(), shard);
         }
         Ok(&self.shards[&file])
     }
@@ -244,15 +222,15 @@ impl Checkpoint {
     /// Returns the values and the shape the checkpoint records, so a caller can check
     /// it against what the graph expects rather than trusting the name alone.
     pub fn tensor(&mut self, name: &str) -> anyhow::Result<(Vec<f32>, Vec<usize>, Encoding)> {
-        let map = self.shard(name)?;
-        let st = SafeTensors::deserialize(&map[..])
-            .map_err(|e| anyhow::anyhow!("parsing the shard holding {name}: {e}"))?;
-        let view = st
-            .tensor(name)
-            .map_err(|e| anyhow::anyhow!("reading tensor {name}: {e}"))?;
-        let shape = view.shape().to_vec();
-        let (values, enc) = decode(name, view.dtype(), view.data())?;
-        Ok((values, shape, enc))
+        let shard = self.shard(name)?;
+        let (info, raw) = shard.info(name).zip(shard.bytes(name)).ok_or_else(|| {
+            anyhow::anyhow!(
+                "the index puts tensor {name} in {}, which has no such tensor",
+                shard.path().display()
+            )
+        })?;
+        let (values, enc) = decode(name, info.dtype, raw)?;
+        Ok((values, info.shape.clone(), enc))
     }
 }
 
@@ -332,31 +310,11 @@ impl Checkpoint {
 /// (packed nibbles, E4M3 and MXFP8 scales) passed through one byte per value, for the
 /// kernel to decode.
 pub fn decode(name: &str, dtype: Dtype, raw: &[u8]) -> anyhow::Result<(Vec<f32>, Encoding)> {
+    // F32, BF16 and F16 are widened.
+    if let Some(values) = widen_to_f32(dtype, raw) {
+        return Ok((values, Encoding::Float));
+    }
     Ok(match dtype {
-        Dtype::F32 => (
-            raw.as_chunks::<4>()
-                .0
-                .iter()
-                .map(|c| f32::from_le_bytes(*c))
-                .collect(),
-            Encoding::Float,
-        ),
-        Dtype::BF16 => (
-            raw.as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| half::bf16::from_le_bytes(*c).to_f32())
-                .collect(),
-            Encoding::Float,
-        ),
-        Dtype::F16 => (
-            raw.as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| half::f16::from_le_bytes(*c).to_f32())
-                .collect(),
-            Encoding::Float,
-        ),
         // Quantised payloads: the packed nibbles and the E4M3 / MXFP8 scales. The kernel
         // decodes them, so each byte travels as its own value.
         Dtype::U8 | Dtype::F8_E4M3 | Dtype::F8_E5M2 => {
