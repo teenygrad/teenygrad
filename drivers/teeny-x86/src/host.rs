@@ -200,7 +200,7 @@ mod tests {
     use super::check_features;
 
     #[test]
-    fn host_needs_avx2_and_fma() {
+    fn test_host_needs_avx2_and_fma() {
         assert!(check_features(&["sse4.2", "avx", "fma", "avx2"]).is_ok());
         let err = check_features(&["sse4.1", "sse4.2", "avx"]).unwrap_err();
         assert!(err.contains("lacks avx2 and fma"), "{err}");
@@ -211,14 +211,14 @@ mod tests {
 
     #[test]
     #[cfg(target_arch = "x86_64")]
-    fn this_cpu_is_checked_against_std() {
+    fn test_this_cpu_is_checked_against_std() {
         let has = std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma");
         assert_eq!(super::check_host_cpu().is_ok(), has);
     }
 
     #[test]
     #[cfg(target_arch = "x86_64")]
-    fn detection_agrees_with_std() {
+    fn test_detection_agrees_with_std() {
         let features = super::vector_features();
         assert_eq!(
             features.contains(&"avx2"),
@@ -235,7 +235,7 @@ mod tests {
     }
 
     #[test]
-    fn requesting_amx_twice_is_harmless() {
+    fn test_requesting_amx_twice_is_harmless() {
         super::request_amx();
         super::request_amx();
     }

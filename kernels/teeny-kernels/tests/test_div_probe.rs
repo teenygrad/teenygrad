@@ -56,7 +56,7 @@ pub fn div_probe<T, D: Num, const BLOCK_SIZE: i32>(
 /// computed `p / d` once per group of 4 lanes and the quotient was wrong unless `d` was a
 /// multiple of 4. Fixed in teenygrad/teeny#39.
 #[test]
-fn integer_division_by_a_scalar_argument() -> Result<()> {
+fn test_integer_division_by_a_scalar_argument() -> Result<()> {
     dotenv::dotenv().ok();
     let env = testing::setup_cuda_env()?;
     let device = env.device;
@@ -137,7 +137,7 @@ pub fn masked_copy<T, D: Num, const BLOCK_SIZE: i32>(
 /// contiguous elements (1024 over 128 threads), or there are no groups to merge. The lengths
 /// cover every remainder mod 4, in the first block and in a partial second one.
 #[test]
-fn masked_store_stops_at_n_elements() -> Result<()> {
+fn test_masked_store_stops_at_n_elements() -> Result<()> {
     const BLOCK_SIZE: usize = 1024;
     const LEN: usize = 2 * BLOCK_SIZE;
     const GUARD: f32 = -1.0;
@@ -229,10 +229,10 @@ pub fn transpose_copy<T, D: Num, const BLOCK_SIZE: i32>(
 
 /// A strided copy whose innermost extent isn't a multiple of 4: before #133 was fixed,
 /// `p / cols` was computed once per group of 4 lanes, so the transpose scattered elements to the
-/// wrong place unless `cols` was a multiple of 4. As in `masked_store_stops_at_n_elements`, the
+/// wrong place unless `cols` was a multiple of 4. As in `test_masked_store_stops_at_n_elements`, the
 /// block gives each thread several contiguous elements.
 #[test]
-fn transpose_with_any_innermost_extent() -> Result<()> {
+fn test_transpose_with_any_innermost_extent() -> Result<()> {
     const BLOCK_SIZE: usize = 1024;
 
     dotenv::dotenv().ok();

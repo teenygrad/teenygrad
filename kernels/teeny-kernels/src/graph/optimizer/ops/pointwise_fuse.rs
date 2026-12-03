@@ -598,7 +598,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pointwise_fuse_dtype_accepts_only_float() {
+    fn test_pointwise_fuse_dtype_accepts_only_float() {
         assert!(is_pointwise_fuse_dtype(DtypeRepr::F32));
         assert!(is_pointwise_fuse_dtype(DtypeRepr::F64));
         assert!(!is_pointwise_fuse_dtype(DtypeRepr::I32));
@@ -606,7 +606,7 @@ mod tests {
     }
 
     #[test]
-    fn bool_terminal_only_flags_isnan_and_isinf() {
+    fn test_bool_terminal_only_flags_isnan_and_isinf() {
         assert!(is_bool_terminal_only(&Op::IsNaN));
         assert!(is_bool_terminal_only(&Op::IsInf {
             detect_negative: true,

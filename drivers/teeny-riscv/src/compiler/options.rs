@@ -28,27 +28,27 @@ mod tests {
     use teeny_compiler::compiler::backend::llvm::compiler::LogLevel;
 
     #[test]
-    fn parses_capability() {
+    fn test_parses_capability() {
         let opts = Options::parse("capability=spacemit-k3").unwrap();
         assert_eq!(opts.capability, Capability::SpacemitK3);
         assert_eq!(opts.log_level, None);
     }
 
     #[test]
-    fn parses_log_level_and_normalizes_keys() {
+    fn test_parses_log_level_and_normalizes_keys() {
         let opts = Options::parse(" Capability = generic-rvv1.0 , log_level=debug ").unwrap();
         assert_eq!(opts.capability, Capability::GenericRvv1_0);
         assert_eq!(opts.log_level, Some(LogLevel::Debug));
     }
 
     #[test]
-    fn requires_capability() {
+    fn test_requires_capability() {
         assert!(Options::parse("").is_err());
         assert!(Options::parse("log-level=debug").is_err());
     }
 
     #[test]
-    fn rejects_bad_input() {
+    fn test_rejects_bad_input() {
         assert!(Options::parse("capability=spacemit-k9").is_err());
         assert!(Options::parse("capability").is_err());
         assert!(Options::parse("capability=spacemit-k3,maxnreg=16").is_err());

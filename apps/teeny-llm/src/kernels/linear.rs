@@ -729,7 +729,7 @@ mod bf16_tests {
     use super::pack_bf16_halves;
 
     #[test]
-    fn packing_puts_the_two_halves_in_one_word_exactly() {
+    fn test_packing_puts_the_two_halves_in_one_word_exactly() {
         let a = f32::from_bits(0x3F80_0000); // 1.0
         let b = f32::from_bits(0xC040_0000); // -3.0
         let packed = pack_bf16_halves(&[a, 0.0, b, 0.0], 1, 4).unwrap();
@@ -739,7 +739,7 @@ mod bf16_tests {
     }
 
     #[test]
-    fn packing_refuses_a_value_that_is_not_a_bf16() {
+    fn test_packing_refuses_a_value_that_is_not_a_bf16() {
         assert!(pack_bf16_halves(&[1.0, 1.0 + f32::EPSILON], 1, 2).is_err());
     }
 }

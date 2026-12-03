@@ -118,7 +118,7 @@ mod tests {
     use teeny_core::device::context::Context;
 
     #[test]
-    fn buffer_round_trips_to_device_and_to_host() {
+    fn test_buffer_round_trips_to_device_and_to_host() {
         let device = X86Device::new(X86DeviceInfo::default());
         let mut buf = device.buffer::<f32>(4).unwrap();
 
@@ -132,14 +132,14 @@ mod tests {
     }
 
     #[test]
-    fn writing_past_the_end_is_refused() {
+    fn test_writing_past_the_end_is_refused() {
         let device = X86Device::new(X86DeviceInfo::default());
         let mut buf = device.buffer::<f32>(2).unwrap();
         assert!(buf.to_device(&[1.0, 2.0, 3.0]).is_err());
     }
 
     #[test]
-    fn context_lists_exactly_one_synthetic_device() {
+    fn test_context_lists_exactly_one_synthetic_device() {
         let ctx = X86::try_new().unwrap();
         let devices = ctx.list_devices().unwrap();
         assert_eq!(devices.len(), 1);

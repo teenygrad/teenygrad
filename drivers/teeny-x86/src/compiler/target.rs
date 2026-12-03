@@ -139,7 +139,7 @@ mod tests {
     use super::Capability;
 
     #[test]
-    fn accepts_levels_native_and_cpu_names() {
+    fn test_accepts_levels_native_and_cpu_names() {
         assert_eq!(
             "x86-64-v3".parse::<Capability>().unwrap(),
             Capability::X86_64V3
@@ -156,7 +156,7 @@ mod tests {
     }
 
     #[test]
-    fn host_is_native_on_a_supported_cpu_and_an_error_otherwise() {
+    fn test_host_is_native_on_a_supported_cpu_and_an_error_otherwise() {
         match crate::host::check_host_cpu() {
             Ok(()) => assert_eq!("host".parse::<Capability>().unwrap(), Capability::Native),
             Err(e) => assert_eq!("HOST".parse::<Capability>().unwrap_err(), e),
@@ -164,7 +164,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unknown_levels_and_bad_names() {
+    fn test_rejects_unknown_levels_and_bad_names() {
         assert!("x86-64-v9".parse::<Capability>().is_err());
         assert!("".parse::<Capability>().is_err());
         assert!("zen 4".parse::<Capability>().is_err());
@@ -172,7 +172,7 @@ mod tests {
     }
 
     #[test]
-    fn display_round_trips_through_from_str() {
+    fn test_display_round_trips_through_from_str() {
         for cap in [
             Capability::X86_64V2,
             Capability::X86_64V3,
@@ -185,7 +185,7 @@ mod tests {
     }
 
     #[test]
-    fn only_native_adds_features() {
+    fn test_only_native_adds_features() {
         assert!(Capability::X86_64V4.target_features().is_empty());
         assert_eq!(
             Capability::Native.target_features(),

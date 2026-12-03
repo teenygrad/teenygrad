@@ -103,7 +103,7 @@ fn lowering_error(g: &Graph) -> Option<String> {
 /// The kernels reduce one block of 1024 elements per output and drop the rest, so a
 /// longer row is refused rather than truncated.
 #[test]
-fn a_row_longer_than_the_kernel_block_is_refused() {
+fn test_row_longer_than_the_kernel_block_is_refused() {
     let known = |d: &[usize]| d.iter().map(|&x| Some(x)).collect::<Vec<_>>();
     assert_eq!(
         lowering_error(&reduce_sum_graph(&known(&[2, 1024]), &[-1])),
@@ -126,7 +126,7 @@ fn a_row_longer_than_the_kernel_block_is_refused() {
 /// A dynamic axis that stays is fine; a dynamic one that is reduced cannot be checked
 /// against the block, so it is refused.
 #[test]
-fn only_a_reduced_axis_needs_a_known_extent() {
+fn test_only_a_reduced_axis_needs_a_known_extent() {
     let g = reduce_sum_graph(&[None, Some(4), Some(10)], &[-1]);
     assert_eq!(lowering_error(&g), None);
     let g = reduce_sum_graph(&[Some(2), Some(4), None], &[-1]);
@@ -314,7 +314,7 @@ mod execution {
     /// PyTorch. `keepdims` changes only the recorded shape, so both are checked
     /// against the same values.
     #[test]
-    fn every_reduction_over_any_axes_matches_torch() {
+    fn test_every_reduction_over_any_axes_matches_torch() {
         dotenv::dotenv().ok();
         let (device, target) = device_and_target();
         let dir = env!("CARGO_MANIFEST_DIR");
@@ -355,7 +355,7 @@ mod execution {
     /// teenygrad#151's repro: an L2 norm over axis 2 of `[1, 2, 5, 3, 4]`, the layout
     /// of FoundationStereo's feature normalization.
     #[test]
-    fn l2norm5d_matches_torch() {
+    fn test_l2norm5d_matches_torch() {
         dotenv::dotenv().ok();
         let (device, target) = device_and_target();
         let dir = env!("CARGO_MANIFEST_DIR");

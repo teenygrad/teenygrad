@@ -28,7 +28,7 @@ use teeny_x86::compiler::aot::compile_graph;
 use teeny_x86::compiler::options::Options;
 
 #[test]
-fn aot_compiles_graph_into_cache_dir() -> anyhow::Result<()> {
+fn test_aot_compiles_graph_into_cache_dir() -> anyhow::Result<()> {
     dotenv().ok();
 
     let (input, graph) = SymTensor::input(DtypeRepr::F32, vec![None, Some(128)]);

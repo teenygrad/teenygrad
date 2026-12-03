@@ -145,7 +145,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_capability_and_log_level_with_normalized_keys() {
+    fn test_parses_capability_and_log_level_with_normalized_keys() {
         let opts = parse(" Capability = fast , log_level=debug ").unwrap();
         assert_eq!(opts.capability, Word("fast".into()));
         assert_eq!(opts.log_level, Some(LogLevel::Debug));
@@ -153,7 +153,7 @@ mod tests {
     }
 
     #[test]
-    fn requires_capability_and_suggests_one() {
+    fn test_requires_capability_and_suggests_one() {
         let err = parse("log-level=debug").unwrap_err().to_string();
         assert!(err.contains("invalid test options"), "{err}");
         assert!(err.contains("e.g. capability=generic"), "{err}");
@@ -161,7 +161,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_bad_input() {
+    fn test_rejects_bad_input() {
         assert!(parse("capability=Fast").is_err());
         assert!(parse("capability").is_err());
         assert!(parse("capability=fast,maxnreg=16").is_err());
