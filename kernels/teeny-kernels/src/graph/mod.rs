@@ -17,9 +17,9 @@
 use std::sync::Arc;
 use teeny_core::{
     graph::{
-        ConstantMap, ConstantTensor, DtypeRepr, EINSUM_MAX_RANK, EinsumPlan, Graph, GraphNode, Op,
-        ResizeCoords, ResizeMode, ResizeNearest, Shape, SlicePlan, einsum_plan, matmul_plan,
-        reduce_axes, reduce_transpose_perm, resize_axis_plan, slice_plan,
+        ConstantMap, ConstantTensor, DtypeRepr, EinsumPlan, Graph, GraphNode, Op, ResizeCoords,
+        ResizeMode, ResizeNearest, Shape, SlicePlan, einsum_plan, matmul_plan, reduce_axes,
+        reduce_transpose_perm, resize_axis_plan, slice_plan,
     },
     model::{ExecutableOp, Lowering, LoweringMode, RuntimeOp},
     utils::dag::Dag,
@@ -1823,13 +1823,8 @@ fn einsum_executable(
 ) -> Result<Box<dyn ExecutableOp>> {
     macro_rules! build {
         ($ty:ty) => {{
-            let rop = EinsumRuntimeOp::<$ty>::new(1024, plan).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "Op::Einsum {what}: '{equation}' has rank {} , beyond the \
-                     {EINSUM_MAX_RANK} this contraction indexes",
-                    plan.out_shape.len()
-                )
-            })?;
+            let rop = EinsumRuntimeOp::<$ty>::new(1024, plan)
+                .map_err(|e| anyhow::anyhow!("Op::Einsum {what}: '{equation}': {e}"))?;
             let kernel = EinsumForward::<$ty>::new(1024);
             let name = kernel.name.to_string();
             let source = kernel.source.clone();

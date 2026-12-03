@@ -130,6 +130,20 @@ fn lower(equation: &str, a_shape: &[usize], b_shape: &[usize]) -> anyhow::Result
         .map(|dag| dag.len())
 }
 
+/// An operand too large for the kernel's i32 offsets is refused when the graph is
+/// lowered, with the node's equation in the message. Nothing that large is allocated.
+#[test]
+fn test_lowering_refuses_an_operand_beyond_i32_offsets() {
+    let (graph, _) = einsum_graph("ij,jk->ik", &[1 << 16, 1 << 16], &[1 << 16, 1]);
+    let msg = match TritonLowering::new().lower(&graph, LoweringMode::Inference) {
+        Ok(_) => panic!("a 2^32-element operand cannot lower"),
+        Err(e) => e.to_string(),
+    };
+    for part in ["Op::Einsum", "'ij,jk->ik'", "operand 0", "4294967295"] {
+        assert!(msg.contains(part), "{part:?} missing from: {msg}");
+    }
+}
+
 #[test]
 fn test_a_contraction_lowers() {
     assert_eq!(lower("ij,jk->ik", &[2, 3], &[3, 4]).expect("matmul"), 3);
