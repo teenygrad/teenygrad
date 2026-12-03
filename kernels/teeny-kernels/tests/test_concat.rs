@@ -277,6 +277,14 @@ mod execution {
         run(&[vec![2, 3, 2, 3], vec![2, 1, 2, 3], vec![2, 4, 2, 3]], 1);
     }
 
+    /// An operand with no elements has nothing to launch, and the others still land in
+    /// the right place.
+    #[test]
+    fn test_concatenating_an_empty_operand() {
+        run(&[vec![0, 3], vec![2, 3]], 0);
+        run(&[vec![2, 3], vec![2, 0], vec![2, 4]], 1);
+    }
+
     /// More elements than one block of lanes, so the last tile of a chunk is partly
     /// masked off.
     #[test]

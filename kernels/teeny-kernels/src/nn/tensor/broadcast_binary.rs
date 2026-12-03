@@ -601,10 +601,6 @@ impl<K: Send + Sync + 'static, D: Num + Send + Sync + 'static> RuntimeOp
     }
 
     fn grid(&self, _output_shape: &[usize]) -> [u32; 3] {
-        [
-            (self.n_out.div_ceil(self.block_size as usize) as u32).max(1),
-            1,
-            1,
-        ]
+        [self.n_out.div_ceil(self.block_size as usize) as u32, 1, 1]
     }
 }

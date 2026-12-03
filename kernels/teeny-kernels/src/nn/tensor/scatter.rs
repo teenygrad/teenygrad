@@ -298,7 +298,7 @@ impl<D: Num + Send + Sync + 'static> ScatterElementsRuntimeOp<D> {
     }
 
     fn tiles(&self, n: usize) -> u32 {
-        (n.div_ceil(self.kernel.block_size as usize) as u32).max(1)
+        n.div_ceil(self.kernel.block_size as usize) as u32
     }
 }
 
@@ -524,10 +524,10 @@ impl<D: Num + Send + Sync + 'static> RuntimeOp for ScatterNdRuntimeOp<D> {
         } else {
             self.n_updates
         };
-        [self.tiles(n).max(1), 1, 1]
+        [self.tiles(n), 1, 1]
     }
 
     fn grid(&self, _output_shape: &[usize]) -> [u32; 3] {
-        [self.tiles(self.n_data).max(1), 1, 1]
+        [self.tiles(self.n_data), 1, 1]
     }
 }

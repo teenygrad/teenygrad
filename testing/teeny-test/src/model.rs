@@ -1277,7 +1277,7 @@ impl<'a> RuntimeModel<'a> {
             // can legitimately contain one: FoundationStereo's crop-then-pad chains
             // slice an axis to zero length, pad it back and add the result, so the
             // kernel has nothing to do and its zeroed output is the right answer.
-            if grid.contains(&0) {
+            if grid.contains(&0) || node.output_shape.contains(&0) {
                 if self.trace {
                     eprintln!(
                         "skipped node {idx} ({}): empty grid {grid:?} for shape {:?}",
