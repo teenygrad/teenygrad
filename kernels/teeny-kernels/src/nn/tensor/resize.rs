@@ -360,7 +360,7 @@ impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for ResizeRuntimeOp<D> {
 
     fn grid(&self, _output_shape: &[usize]) -> [u32; 3] {
         [
-            (self.n_out.div_ceil(self.kernel.block_size as usize) as u32).max(1),
+            self.n_out.div_ceil(self.kernel.block_size as usize) as u32,
             1,
             1,
         ]
