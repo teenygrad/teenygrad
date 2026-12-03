@@ -22,6 +22,9 @@
 //! Built for a `riscv64` host, [`device::RiscvDevice`] runs launched kernels natively, in-process.
 //! Built for any other host, it runs them under `qemu-riscv64` with the `qemu` feature, and
 //! launching a kernel panics without it.
+//!
+//! The code it shares with teeny-x86 -- compiling, the native launcher, buffers -- is in
+//! [`teeny_elf`], with [`compiler::target::RiscvArch`] as its architecture.
 
 #![warn(missing_docs)]
 
@@ -30,11 +33,10 @@ pub mod compiler;
 /// `teeny_core::device` trait implementations -- a "device" here is just the local machine or
 /// the `qemu-riscv64` environment kernels run under, not a discrete accelerator.
 pub mod device;
-mod elf;
 /// Error types.
 pub mod errors;
-#[cfg(any(target_arch = "riscv64", test))]
-mod native;
+/// Detecting this CPU for the `host` target.
+pub mod host;
 #[cfg(all(feature = "qemu", not(target_arch = "riscv64")))]
 mod qemu;
 /// Loading and calling a compiled kernel's shared library.

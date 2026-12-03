@@ -97,9 +97,9 @@ fn test_tensor_add() -> Result<()> {
     );
 
     let args = (
-        x_buf.as_device_ptr() as *mut f32,
-        y_buf.as_device_ptr() as *mut f32,
-        out_buf.as_device_ptr() as *mut f32,
+        x_buf.as_device_ptr(),
+        y_buf.as_device_ptr(),
+        out_buf.as_device_ptr(),
         N as i32,
     );
 

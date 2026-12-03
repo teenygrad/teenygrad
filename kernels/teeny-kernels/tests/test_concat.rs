@@ -137,7 +137,10 @@ fn test_operands_that_do_not_add_up_are_refused() {
 // Execution
 // ---------------------------------------------------------------------------
 
-#[cfg(all(feature = "hardware", any(feature = "cuda", feature = "riscv")))]
+#[cfg(all(
+    feature = "hardware",
+    any(feature = "cuda", riscv_backend, x86_backend)
+))]
 mod execution {
     use super::*;
     use teeny_runtime::Target;
@@ -150,12 +153,21 @@ mod execution {
         (env.device, target)
     }
 
-    #[cfg(all(feature = "riscv", not(feature = "cuda")))]
+    #[cfg(all(riscv_backend, not(feature = "cuda")))]
     fn device_and_target<'a>() -> (teeny_runtime::Device<'a>, Target) {
         use teeny_riscv::compiler::target::Capability;
         (
             teeny_runtime::Device::new(Default::default()),
             Target::new(Capability::SpacemitK3),
+        )
+    }
+
+    #[cfg(all(x86_backend, not(any(feature = "cuda", riscv_backend))))]
+    fn device_and_target<'a>() -> (teeny_runtime::Device<'a>, Target) {
+        use teeny_x86::compiler::target::Capability;
+        (
+            teeny_runtime::Device::new(Default::default()),
+            Target::new(Capability::Native),
         )
     }
 
@@ -168,7 +180,7 @@ mod execution {
         let out = out_shape(shapes, axis);
         let n: usize = out.iter().product();
         let mut want = vec![0.0f32; n];
-        for flat in 0..n {
+        for (flat, want) in want.iter_mut().enumerate() {
             // Unflatten the output position.
             let mut rest = flat;
             let mut coords = vec![0usize; out.len()];
@@ -188,7 +200,7 @@ mod execution {
                 let c = if d == axis { along } else { coords[d] };
                 src = src * shapes[which][d] + c;
             }
-            want[flat] = inputs[which][src];
+            *want = inputs[which][src];
         }
         want
     }
@@ -263,6 +275,14 @@ mod execution {
     #[test]
     fn test_concatenating_a_middle_axis() {
         run(&[vec![2, 3, 2, 3], vec![2, 1, 2, 3], vec![2, 4, 2, 3]], 1);
+    }
+
+    /// An operand with no elements has nothing to launch, and the others still land in
+    /// the right place.
+    #[test]
+    fn test_concatenating_an_empty_operand() {
+        run(&[vec![0, 3], vec![2, 3]], 0);
+        run(&[vec![2, 3], vec![2, 0], vec![2, 4]], 1);
     }
 
     /// More elements than one block of lanes, so the last tile of a chunk is partly

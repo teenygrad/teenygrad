@@ -125,7 +125,10 @@ fn run(
 
     let output = Command::new(&env.qemu)
         // The kernels use RVV instructions; `max` enables every extension QEMU emulates.
-        .args(["-cpu", "max"])
+        // 256-bit vectors, as on the Spacemit K1/K3: their capability compiles with
+        // `zvl256b`, which QEMU's 128-bit default runs only partly (outputs past the
+        // first vector come back zero). Width-agnostic kernels run at any width.
+        .args(["-cpu", "max,vlen=256"])
         .arg("-L")
         .arg(&env.sysroot)
         .arg(trampoline)
@@ -584,7 +587,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn trampoline_declares_the_kernel_arguments_then_the_program_context() {
+    fn test_trampoline_declares_the_kernel_arguments_then_the_program_context() {
         let source = trampoline_source(&[Arg::Ptr(0), Arg::I32(4), Arg::F32(0.5)]);
         assert!(source.contains(
             "typedef void (*kernel_fn)(void *, int32_t, float, int32_t, int32_t, int32_t, \

@@ -32,8 +32,10 @@ use teeny_test::model::RuntimeModel;
 fn read_f32(path: &str) -> Vec<f32> {
     let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("reading {path}: {e}"));
     bytes
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
         .collect()
 }
 
@@ -57,12 +59,20 @@ fn test_a_normalized_tensor_has_no_element_above_one() {
             let target = teeny_runtime::default_target(&device).expect("target");
             (device, target)
         }
-        #[cfg(not(feature = "cuda"))]
+        #[cfg(all(riscv_backend, not(feature = "cuda")))]
         {
             use teeny_riscv::compiler::target::Capability;
             (
                 teeny_runtime::Device::new(Default::default()),
                 teeny_runtime::Target::new(Capability::GenericRvv1_0),
+            )
+        }
+        #[cfg(all(x86_backend, not(any(feature = "cuda", riscv_backend))))]
+        {
+            use teeny_x86::compiler::target::Capability;
+            (
+                teeny_runtime::Device::new(Default::default()),
+                teeny_runtime::Target::new(Capability::Native),
             )
         }
     };

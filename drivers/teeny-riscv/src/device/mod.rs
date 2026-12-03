@@ -17,8 +17,8 @@
 use std::marker::PhantomData;
 use std::sync::Arc;
 
+use teeny_core::device::Device;
 use teeny_core::device::program::Kernel;
-use teeny_core::device::{Device, LaunchConfig};
 use teeny_core::dtype::Num;
 
 use crate::device::buffer::{BufferRegistry, RiscvBuffer};
@@ -38,27 +38,7 @@ pub mod program;
 ///
 /// [`RiscvDevice`]'s `launch` calls the kernel once for every program id in `grid`, the same
 /// program ids a Triton launcher would pass.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RiscvLaunchConfig {
-    /// The number of program ids along the x, y and z axes.
-    pub grid: [u32; 3],
-}
-
-impl RiscvLaunchConfig {
-    /// A launch over `grid` program ids.
-    pub fn new(grid: [u32; 3]) -> Self {
-        Self { grid }
-    }
-}
-
-impl Default for RiscvLaunchConfig {
-    /// A single program id.
-    fn default() -> Self {
-        Self::new([1, 1, 1])
-    }
-}
-
-impl LaunchConfig for RiscvLaunchConfig {}
+pub type RiscvLaunchConfig = teeny_elf::GridLaunchConfig;
 
 /// A RISC-V "device": there is no discrete accelerator to open, so this just represents the
 /// local `riscv64` machine or the `qemu-riscv64` user-mode emulation environment kernels run
@@ -70,7 +50,7 @@ pub struct RiscvDevice<'a> {
     buffers: Arc<BufferRegistry>,
     /// The kernel libraries native launches have loaded.
     #[cfg(target_arch = "riscv64")]
-    libraries: crate::native::Libraries,
+    libraries: teeny_elf::launcher::Libraries,
     _unused: PhantomData<&'a ()>,
 }
 
@@ -114,7 +94,7 @@ impl<'a> Device<'a> for RiscvDevice<'a> {
         cfg: &Self::LaunchConfig,
         args: K::Args<'a>,
     ) -> Result<()> {
-        crate::native::launch(
+        teeny_elf::launcher::launch::<crate::compiler::target::RiscvArch, _>(
             &self.libraries,
             program.path(),
             program.entry_point(),
@@ -192,7 +172,7 @@ mod tests {
     }
 
     #[test]
-    fn buffer_round_trips_to_device_and_to_host() {
+    fn test_buffer_round_trips_to_device_and_to_host() {
         let device = RiscvDevice::new(RiscvDeviceInfo::default());
         let mut buf = device.buffer::<f32>(4).unwrap();
 
@@ -206,7 +186,7 @@ mod tests {
     }
 
     #[test]
-    fn device_buffers_are_registered_until_dropped() {
+    fn test_device_buffers_are_registered_until_dropped() {
         let device = RiscvDevice::new(RiscvDeviceInfo::default());
         let buf = device.buffer::<f32>(4).unwrap();
         let addr = buf.as_device_ptr() as usize;
@@ -221,7 +201,7 @@ mod tests {
     }
 
     #[test]
-    fn context_lists_exactly_one_synthetic_device() {
+    fn test_context_lists_exactly_one_synthetic_device() {
         let ctx = Riscv::try_new().unwrap();
         let devices = ctx.list_devices().unwrap();
         assert_eq!(devices.len(), 1);
@@ -230,7 +210,7 @@ mod tests {
     #[test]
     #[cfg(not(any(feature = "qemu", target_arch = "riscv64")))]
     #[should_panic(expected = "no RISC-V hardware")]
-    fn launch_without_qemu_panics() {
+    fn test_launch_without_qemu_panics() {
         let program =
             RiscvProgram::<TestKernel>::from_parts("kernel.so", "test_kernel_entry_point");
         let device = RiscvDevice::new(RiscvDeviceInfo::default());

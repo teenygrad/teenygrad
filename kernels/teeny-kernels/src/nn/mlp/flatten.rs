@@ -115,6 +115,29 @@ impl<D: Num + Send + Sync + 'static> teeny_core::model::RuntimeOp for FlattenFor
         Vec::new()
     }
 
+    // Descriptor offsets are 64-bit, so only the extents and the grid are limited.
+    fn check_shapes(
+        &self,
+        _: &[&[usize]],
+        _: &[Vec<usize>],
+        output_shape: &[usize],
+    ) -> Result<(), teeny_core::model::index_range::IndexRangeError> {
+        for (value, what) in [
+            (output_shape[0] as u128, "flatten: B"),
+            (output_shape[1] as u128, "flatten: N"),
+            (
+                teeny_core::model::index_range::product(&[
+                    output_shape[0].div_ceil(self.block_b as usize),
+                    output_shape[1].div_ceil(self.block_n as usize),
+                ]),
+                "flatten: the grid",
+            ),
+        ] {
+            teeny_core::model::index_range::check_value(value, || what.into())?;
+        }
+        Ok(())
+    }
+
     fn pack_args(
         &self,
         inputs: &[(teeny_core::model::RawPtr, &[usize])],

@@ -120,6 +120,7 @@ pub struct LlvmCompiler {
     cache_dir: PathBuf,
     target_triple: String,
     target_cpu: Option<String>,
+    target_features: Vec<String>,
     ptx_version: Option<u32>,
     log_level: Option<LogLevel>,
 }
@@ -177,6 +178,7 @@ impl LlvmCompiler {
             cache_dir,
             target_triple: DEFAULT_TARGET_TRIPLE.to_string(),
             target_cpu: None,
+            target_features: Vec::new(),
             ptx_version,
             log_level,
         })
@@ -203,6 +205,21 @@ impl LlvmCompiler {
         self
     }
 
+    /// Sets LLVM target features passed to `teenyc` as `-Ctarget-feature=+a,+b`.
+    ///
+    /// Each entry is a bare feature name; the `+` is added here. This is how a chip's
+    /// vector width reaches the backend: RVV's ISA string does not carry `zvl###b`, so
+    /// without `zvl256b` LLVM must assume the 128-bit minimum and halves every vector
+    /// operation on a 256-bit part.
+    pub fn with_target_features<I, F>(mut self, features: I) -> Self
+    where
+        I: IntoIterator<Item = F>,
+        F: Into<String>,
+    {
+        self.target_features = features.into_iter().map(Into::into).collect();
+        self
+    }
+
     /// Override the PTX ISA version `teenyc` stamps into the generated PTX
     /// (encoded as `major*10 + minor`, e.g. `82` for `8.2`), via
     /// `TEENYC_PTX_VERSION`. Without this, `teenyc` picks a conservative
@@ -214,14 +231,14 @@ impl LlvmCompiler {
     }
 
     /// The extension of the binary `teenyc` emits for this target, named for what the file is.
-    /// `--emit=obj` gets the backend's final binary: on RISC-V that is an ELF shared object
-    /// linked by `teenyc` and loaded with `dlopen`, so it is `.so`, since a `.o` name invites
-    /// linking it again (#120). CUDA's PTX keeps `.o`.
+    /// `--emit=obj` gets the backend's final binary: on the CPU backends (RISC-V, x86_64) that
+    /// is an ELF shared object linked by `teenyc` and loaded with `dlopen`, so it is `.so`, since
+    /// a `.o` name invites linking it again (#120). CUDA's PTX keeps `.o`.
     fn binary_extension(&self) -> &'static str {
-        if self.target_triple.starts_with("riscv") {
-            "so"
-        } else {
+        if self.target_triple.starts_with("nvptx") {
             "o"
+        } else {
+            "so"
         }
     }
 
@@ -247,13 +264,18 @@ impl Compiler for LlvmCompiler {
 
         // Hash the kernel id together with target cpu and ptx version so that
         // different targets/overrides each get their own cache entry. target_cpu's
-        // vocabulary never overlaps between backends (sm_XX for CUDA vs. chip names for
-        // RISC-V), so it alone already disambiguates target_triple too.
+        // vocabulary never overlaps between backends (sm_XX for CUDA, chip names for
+        // RISC-V, LLVM x86 cpu names for x86_64), so it alone already disambiguates
+        // target_triple too. x86_64's `native` is told apart per machine by the
+        // host features it is compiled with, which are hashed here.
         let effective_id = {
             let mut h = Sha256::new();
             h.update(kernel.id().as_bytes());
             if let Some(cpu) = &self.target_cpu {
                 h.update(cpu.as_bytes());
+            }
+            for feature in &self.target_features {
+                h.update(feature.as_bytes());
             }
             if let Some(ptx_version) = self.ptx_version {
                 h.update(ptx_version.to_le_bytes());
@@ -337,6 +359,10 @@ impl Compiler for LlvmCompiler {
                     .arg("--crate-type=lib")
                     .arg("-C")
                     .arg("overflow-checks=off")
+                    // Kernels are `no_core` and never unwind. The CUDA and RISC-V target specs
+                    // abort on panic already; `x86_64-unknown-linux-gnu` unwinds by default,
+                    // which would need lang items a kernel crate doesn't have.
+                    .arg("-Cpanic=abort")
                     .arg("--frontend=triton")
                     .current_dir(&self.cache_dir)
                     // `-Zcodegen-backend` is an unstable flag; `teenyc` is distributed on the
@@ -349,6 +375,14 @@ impl Compiler for LlvmCompiler {
                     .env("RUSTC_BOOTSTRAP", "1");
                 if let Some(cpu) = &self.target_cpu {
                     cmd.arg(format!("-Ctarget-cpu={cpu}"));
+                }
+                if !self.target_features.is_empty() {
+                    let features: Vec<String> = self
+                        .target_features
+                        .iter()
+                        .map(|f| format!("+{f}"))
+                        .collect();
+                    cmd.arg(format!("-Ctarget-feature={}", features.join(",")));
                 }
                 if let Some(ptx_version) = self.ptx_version {
                     cmd.env("TEENYC_PTX_VERSION", ptx_version.to_string());

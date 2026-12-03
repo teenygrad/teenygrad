@@ -408,6 +408,47 @@ impl<D: Num + Send + Sync + 'static> teeny_core::model::RuntimeOp for MatMulRunt
         vec![]
     }
 
+    // Descriptor offsets are 64-bit, so only rows, extents and the grid are limited. The
+    // plan's shapes are the ones launched, whatever the executor resolved.
+    fn check_shapes(
+        &self,
+        _: &[&[usize]],
+        _: &[Vec<usize>],
+        _: &[usize],
+    ) -> Result<(), teeny_core::model::index_range::IndexRangeError> {
+        let plan = &self.plan;
+        let rows = |per_batch: usize, rows: usize| {
+            teeny_core::model::index_range::product(&[plan.batch.saturating_sub(1), per_batch])
+                + rows as u128
+        };
+        let tiles = |extent: usize, block: i32| extent.div_ceil(block as usize);
+        let grid = [
+            tiles(plan.m, self.fwd_kernel.block_m),
+            tiles(plan.n, self.fwd_kernel.block_n),
+        ];
+        for (value, what) in [
+            (plan.n as u128, "matmul: N"),
+            (plan.k as u128, "matmul: K"),
+            (
+                rows(plan.a_batch_rows, plan.m),
+                "matmul: the left operand's rows",
+            ),
+            (
+                rows(plan.b_batch_rows, plan.k),
+                "matmul: the right operand's rows",
+            ),
+            (rows(plan.m, plan.m), "matmul: the output's rows"),
+            (
+                teeny_core::model::index_range::product(&grid),
+                "matmul: the grid",
+            ),
+            (plan.batch as u128, "matmul: the batch"),
+        ] {
+            teeny_core::model::index_range::check_value(value, || what.into())?;
+        }
+        Ok(())
+    }
+
     fn pack_args(
         &self,
         inputs: &[(teeny_core::model::RawPtr, &[usize])],
@@ -472,6 +513,22 @@ impl<D: Num + Send + Sync + 'static> teeny_core::model::RuntimeOp for MatMulRunt
         visitor.visit_i32(m);
         visitor.visit_i32(n);
         visitor.visit_i32(k);
+    }
+
+    #[cfg(feature = "training")]
+    fn check_backward_shapes(
+        &self,
+        _: &[&[usize]],
+        _: &[usize],
+    ) -> Result<(), teeny_core::model::index_range::IndexRangeError> {
+        let grid = [
+            self.plan.m.div_ceil(self.bwd_da_kernel.block_m as usize),
+            self.plan.k.div_ceil(self.bwd_da_kernel.block_k as usize),
+        ];
+        teeny_core::model::index_range::check_value(
+            teeny_core::model::index_range::product(&grid),
+            || "matmul: the backward grid".into(),
+        )
     }
 
     #[cfg(feature = "training")]

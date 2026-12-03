@@ -83,7 +83,10 @@ impl AotArgs {
 /// types across backends. Callers that need the compiled model in-process
 /// (e.g. to immediately `.load()` it onto a live device) should call the
 /// backend's own compile entry point directly instead.
-#[cfg_attr(not(any(feature = "cuda", feature = "riscv")), allow(unused_variables))]
+#[cfg_attr(
+    not(any(feature = "cuda", feature = "riscv", feature = "x86", feature = "host")),
+    allow(unused_variables)
+)]
 pub fn aot_compile<'a, M, L>(
     model: &M,
     input_dtype: DtypeRepr,
@@ -96,6 +99,7 @@ where
     M: Layer<SymTensor>,
     L: Lowering<'a>,
 {
+    let options = args.options.as_deref().unwrap_or("");
     match args.device.as_str() {
         #[cfg(feature = "cuda")]
         "cuda" => {
@@ -107,9 +111,7 @@ where
             use teeny_kernels::graph::{Anduin, GraphOptimizer};
             let graph = Anduin.optimize(&graph.borrow())?;
 
-            let options = teeny_cuda::compiler::options::Options::parse(
-                args.options.as_deref().unwrap_or(""),
-            )?;
+            let options = teeny_cuda::compiler::options::Options::parse(options)?;
 
             let cache_dir = args.resolve_cache_dir();
             std::fs::create_dir_all(&cache_dir)?;
@@ -126,35 +128,150 @@ where
             Ok(())
         }
         #[cfg(feature = "riscv")]
-        "riscv" => {
-            let (input, graph) = SymTensor::input(input_dtype, input_shape);
-            let _ = model.call(input);
-            // Same graph optimization as the cuda arm, so both backends compile the same kernels.
-            use teeny_kernels::graph::{Anduin, GraphOptimizer};
-            let graph = Anduin.optimize(&graph.borrow())?;
-
-            let options = teeny_riscv::compiler::options::Options::parse(
-                args.options.as_deref().unwrap_or(""),
-            )?;
-
-            let cache_dir = args.resolve_cache_dir();
-            std::fs::create_dir_all(&cache_dir)?;
-
-            teeny_riscv::compiler::aot::compile_graph(
-                &graph,
-                lowering,
-                mode,
-                &options,
-                cache_dir.to_string_lossy().as_ref(),
-                args.force,
-            )?;
-
-            Ok(())
+        "riscv" => aot_riscv(
+            model,
+            input_dtype,
+            input_shape,
+            lowering,
+            mode,
+            args,
+            options,
+        ),
+        #[cfg(feature = "x86")]
+        "x86" => aot_x86(
+            model,
+            input_dtype,
+            input_shape,
+            lowering,
+            mode,
+            args,
+            options,
+        ),
+        // This machine's CPU, as the `host` capability detects it -- unless the options name
+        // a capability themselves.
+        #[cfg(feature = "host")]
+        "host" => {
+            let options = host_options(options);
+            match std::env::consts::ARCH {
+                "x86_64" => aot_x86(
+                    model,
+                    input_dtype,
+                    input_shape,
+                    lowering,
+                    mode,
+                    args,
+                    &options,
+                ),
+                "riscv64" => aot_riscv(
+                    model,
+                    input_dtype,
+                    input_shape,
+                    lowering,
+                    mode,
+                    args,
+                    &options,
+                ),
+                other => Err(anyhow!(
+                    "--device host compiles for this machine's CPU, which must be x86_64 or \
+                     riscv64; this one is {other} (pick --device cuda, riscv or x86 instead)"
+                )),
+            }
         }
         other => Err(anyhow!(
             "unsupported --device '{other}'; supported backends: {}",
             supported_backends()
         )),
+    }
+}
+
+/// [`aot_compile`] for the RISC-V backend, with `options` in place of `args.options`.
+#[cfg(any(feature = "riscv", feature = "host"))]
+fn aot_riscv<'a, M, L>(
+    model: &M,
+    input_dtype: DtypeRepr,
+    input_shape: Shape,
+    lowering: &L,
+    mode: LoweringMode,
+    args: &AotArgs,
+    options: &str,
+) -> Result<()>
+where
+    M: Layer<SymTensor>,
+    L: Lowering<'a>,
+{
+    let (input, graph) = SymTensor::input(input_dtype, input_shape);
+    let _ = model.call(input);
+    // Same graph optimization as the cuda arm, so both backends compile the same kernels.
+    use teeny_kernels::graph::{Anduin, GraphOptimizer};
+    let graph = Anduin.optimize(&graph.borrow())?;
+
+    let options = teeny_riscv::compiler::options::Options::parse(options)?;
+
+    let cache_dir = args.resolve_cache_dir();
+    std::fs::create_dir_all(&cache_dir)?;
+
+    teeny_riscv::compiler::aot::compile_graph(
+        &graph,
+        lowering,
+        mode,
+        &options,
+        cache_dir.to_string_lossy().as_ref(),
+        args.force,
+    )?;
+
+    Ok(())
+}
+
+/// [`aot_compile`] for the x86_64 backend, with `options` in place of `args.options`.
+#[cfg(any(feature = "x86", feature = "host"))]
+fn aot_x86<'a, M, L>(
+    model: &M,
+    input_dtype: DtypeRepr,
+    input_shape: Shape,
+    lowering: &L,
+    mode: LoweringMode,
+    args: &AotArgs,
+    options: &str,
+) -> Result<()>
+where
+    M: Layer<SymTensor>,
+    L: Lowering<'a>,
+{
+    let (input, graph) = SymTensor::input(input_dtype, input_shape);
+    let _ = model.call(input);
+    // Same graph optimization as the cuda arm, so every backend compiles the same kernels.
+    use teeny_kernels::graph::{Anduin, GraphOptimizer};
+    let graph = Anduin.optimize(&graph.borrow())?;
+
+    let options = teeny_x86::compiler::options::Options::parse(options)?;
+
+    let cache_dir = args.resolve_cache_dir();
+    std::fs::create_dir_all(&cache_dir)?;
+
+    teeny_x86::compiler::aot::compile_graph(
+        &graph,
+        lowering,
+        mode,
+        &options,
+        cache_dir.to_string_lossy().as_ref(),
+        args.force,
+    )?;
+
+    Ok(())
+}
+
+/// `options` for `--device host`: `capability=host` unless they name a capability already.
+#[cfg(any(feature = "host", test))]
+fn host_options(options: &str) -> String {
+    let named = options
+        .split(',')
+        .any(|kv| kv.trim().starts_with("capability="));
+    if named {
+        options.to_string()
+    } else if options.trim().is_empty() {
+        "capability=host".to_string()
+    } else {
+        format!("capability=host,{options}")
     }
 }
 
@@ -164,10 +281,33 @@ fn supported_backends() -> String {
         "cuda",
         #[cfg(feature = "riscv")]
         "riscv",
+        #[cfg(feature = "x86")]
+        "x86",
+        #[cfg(feature = "host")]
+        "host",
     ];
     if backends.is_empty() {
-        "(none enabled; rebuild teeny-cli with --features cuda or --features riscv)".to_string()
+        "(none enabled; rebuild teeny-cli with --features cuda, riscv, x86 or host)".to_string()
     } else {
         backends.join(", ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::host_options;
+
+    #[test]
+    fn test_host_device_asks_for_the_host_capability_unless_one_is_named() {
+        assert_eq!(host_options(""), "capability=host");
+        assert_eq!(
+            host_options("log-level=debug"),
+            "capability=host,log-level=debug"
+        );
+        assert_eq!(host_options("capability=x86-64-v3"), "capability=x86-64-v3");
+        assert_eq!(
+            host_options("log-level=debug, capability=znver4"),
+            "log-level=debug, capability=znver4"
+        );
     }
 }

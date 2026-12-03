@@ -148,6 +148,18 @@ fn dtype_bytes(dtype: DtypeRepr) -> usize {
     }
 }
 
+/// Fails if launching node `idx` over these shapes would overflow a kernel's `i32`s.
+fn check_node(
+    idx: usize,
+    op: &dyn teeny_core::model::RuntimeOp,
+    input_shapes: &[&[usize]],
+    output_shape: &[usize],
+) -> anyhow::Result<()> {
+    let params = op.param_shapes(input_shapes, output_shape);
+    op.check_shapes(input_shapes, &params, output_shape)
+        .map_err(|e| anyhow!("node {idx}: {e}"))
+}
+
 fn resolve_shape(shape: &Shape, batch_size: usize) -> Vec<usize> {
     shape.iter().map(|d| d.unwrap_or(batch_size)).collect()
 }
@@ -270,6 +282,8 @@ impl<'a> CudaModel<'a> {
 
             // Allocate and zero-init device buffers for each parameter slot.
             let p_shapes = rop.param_shapes(&parent_shape_refs, &output_shape);
+            rop.check_shapes(&parent_shape_refs, &p_shapes, &output_shape)
+                .map_err(|e| anyhow!("node {idx}: {e}"))?;
             let mut param_bufs: Vec<DevicePtr> = Vec::with_capacity(p_shapes.len());
             for (pi, ps) in p_shapes.iter().enumerate() {
                 let n_elems: usize = ps.iter().product();
@@ -565,6 +579,7 @@ impl LoadedModel {
             let output_shape = loaded
                 .runtime_op
                 .compute_concrete_output_shape(&act_input_shapes, &raw_output_shape);
+            check_node(idx, &*loaded.runtime_op, &act_input_shapes, &output_shape)?;
 
             // Allocate tight output buffer.
             let n_elems: usize = output_shape.iter().product();
@@ -572,6 +587,12 @@ impl LoadedModel {
             let byte_size = n_elems * elem_bytes;
             let out_ptr = mem::alloc(byte_size)?;
             intermediate_ptrs.push(out_ptr);
+
+            // Nothing to compute, and CUDA refuses a launch with no blocks.
+            if n_elems == 0 {
+                ctx[idx] = Some(TensorRef::new(out_ptr, output_shape));
+                continue;
+            }
 
             // Some ops (e.g. linear_forward) use TMA and require a row stride that
             // is a multiple of 16 bytes.  Allocate a padded output buffer when needed.
@@ -640,6 +661,11 @@ impl LoadedModel {
                         .runtime_op
                         .grid_for_launch(launch_idx, &input_shapes, &output_shape)
                 };
+                // One operand of several can be empty, as in a concat. A single launch is
+                // left to fail: its output has elements that nothing would write.
+                if n_launches > 1 && grid.contains(&0) {
+                    continue;
+                }
                 last_result = device.launch_with_packer(
                     &loaded.program,
                     &CudaLaunchConfig {
@@ -747,11 +773,18 @@ impl LoadedModel {
             let output_shape = loaded
                 .runtime_op
                 .compute_concrete_output_shape(&input_shapes, &raw_output_shape);
+            check_node(idx, &*loaded.runtime_op, &input_shapes, &output_shape)?;
 
             let n_elems: usize = output_shape.iter().product();
             let elem_bytes = dtype_bytes(loaded.output_dtype);
             let byte_size = n_elems * elem_bytes;
             let out_ptr = mem::alloc(byte_size)?;
+
+            // Nothing to compute, and CUDA refuses a launch with no blocks.
+            if n_elems == 0 {
+                ctx[idx] = Some(TensorRef::new(out_ptr, output_shape));
+                continue;
+            }
 
             // TMA alignment: allocate a padded output buffer when the op requires it.
             let natural_stride = loaded.runtime_op.forward_output_row_elems(&output_shape);
@@ -804,6 +837,11 @@ impl LoadedModel {
                         .runtime_op
                         .grid_for_launch(launch_idx, &input_shapes, &output_shape)
                 };
+                // One operand of several can be empty, as in a concat. A single launch is
+                // left to fail: its output has elements that nothing would write.
+                if n_launches > 1 && grid.contains(&0) {
+                    continue;
+                }
                 launch_result = device.launch_with_packer(
                     &loaded.program,
                     &CudaLaunchConfig {
@@ -1053,6 +1091,13 @@ impl LoadedModel {
                     .map(|&p| p as *mut core::ffi::c_void)
                     .collect();
 
+                let input_shapes: Vec<&[usize]> =
+                    parent_trs.iter().map(|tr| tr.shape.as_slice()).collect();
+                loaded
+                    .runtime_op
+                    .check_backward_shapes(&input_shapes, &output_shape)
+                    .map_err(|e| anyhow!("node {idx} backward: {e}"))?;
+
                 // Allocate zero-initialised gradient buffers for each activation parent.
                 let mut grad_input_ptrs: Vec<DevicePtr> = Vec::with_capacity(parent_trs.len());
                 for tr in &parent_trs {
@@ -1071,9 +1116,6 @@ impl LoadedModel {
                     .map(|&p| p as *mut core::ffi::c_void)
                     .collect();
 
-                let input_shapes: Vec<&[usize]> =
-                    parent_trs.iter().map(|tr| tr.shape.as_slice()).collect();
-
                 // Some kernels (e.g. linear_backward) use TMA, which requires
                 // 16-byte aligned row strides.  If the natural stride is too
                 // small, allocate a zero-padded copy and use the padded stride.
@@ -1084,7 +1126,7 @@ impl LoadedModel {
                 let elem_bytes = dtype_bytes(loaded.output_dtype);
                 let n_rows = output_shape.iter().product::<usize>() / natural_stride.max(1);
 
-                let (dy_ptr, padded_dy) = if required_stride > natural_stride {
+                let (dy_ptr, padded_dy) = if required_stride > natural_stride && n_rows > 0 {
                     let padded_bytes = n_rows * required_stride * elem_bytes;
                     let padded = mem::alloc(padded_bytes)?;
                     unsafe {
@@ -1106,11 +1148,16 @@ impl LoadedModel {
                 let bwd_block = [bwd_prog.metadata.threads_per_block(), 1, 1];
                 let bwd_cluster = [bwd_prog.metadata.num_ctas, 1, 1];
                 let n_bwd_launches = loaded.runtime_op.n_backward_launches();
+                // An output with no elements adds nothing to any gradient.
+                let empty_output = output_shape.contains(&0);
                 let node_out_raw = node_out_ptr as teeny_core::model::RawPtr;
                 let dy_raw = dy_ptr as teeny_core::model::RawPtr;
 
                 let mut bwd_result = Ok(());
                 for launch_idx in 0..n_bwd_launches {
+                    if empty_output {
+                        break;
+                    }
                     let mut packer = CudaArgPacker::new();
                     if n_bwd_launches == 1 {
                         loaded.runtime_op.pack_backward_args(
@@ -1149,6 +1196,10 @@ impl LoadedModel {
                             &output_shape,
                         )
                     };
+                    // An empty input has no gradient to write. The buffers start at zero.
+                    if grid.contains(&0) {
+                        continue;
+                    }
                     bwd_result = device.launch_with_packer(
                         bwd_prog,
                         &CudaLaunchConfig {
@@ -1206,6 +1257,9 @@ impl LoadedModel {
             .accum_program
             .as_ref()
             .expect("accum_program must be initialised before calling accum_grad_f32");
+        if n_elems == 0 {
+            return Ok(());
+        }
         let threads: u32 = prog.metadata.threads_per_block();
         let grid = [n_elems.div_ceil(threads as usize) as u32, 1, 1];
         let block = [threads, 1, 1];
@@ -1270,9 +1324,11 @@ impl LoadedModel {
                     .map(|&p| concrete_shapes[p].as_slice())
                     .collect();
                 let raw = resolve_shape(&loaded.output_shape, batch_size);
-                concrete_shapes[idx] = loaded
+                let shape = loaded
                     .runtime_op
                     .compute_concrete_output_shape(&parent_shapes, &raw);
+                check_node(idx, &*loaded.runtime_op, &parent_shapes, &shape)?;
+                concrete_shapes[idx] = shape;
             }
         }
 
@@ -1372,6 +1428,10 @@ impl LoadedModel {
                 continue;
             };
             let output_shape = &concrete_shapes[idx];
+            // Nothing to compute, and CUDA refuses a launch with no blocks.
+            if output_shape.contains(&0) {
+                continue;
+            }
 
             let act_inputs: Vec<(teeny_core::model::RawPtr, &[usize])> = self.parents[idx]
                 .iter()
@@ -1453,6 +1513,11 @@ impl LoadedModel {
                         .runtime_op
                         .grid_for_launch(launch_idx, &input_shapes_ref, output_shape)
                 };
+                // One operand of several can be empty, as in a concat. A single launch is
+                // left to fail: its output has elements that nothing would write.
+                if n_launches > 1 && grid.contains(&0) {
+                    continue;
+                }
                 let cfg = CudaLaunchConfig {
                     grid,
                     block,

@@ -84,7 +84,10 @@ fn test_operands_that_would_broadcast_are_refused() {
 // Execution
 // ---------------------------------------------------------------------------
 
-#[cfg(all(feature = "hardware", any(feature = "cuda", feature = "riscv")))]
+#[cfg(all(
+    feature = "hardware",
+    any(feature = "cuda", riscv_backend, x86_backend)
+))]
 mod execution {
     use super::*;
     use teeny_runtime::Target;
@@ -97,12 +100,21 @@ mod execution {
         (env.device, target)
     }
 
-    #[cfg(all(feature = "riscv", not(feature = "cuda")))]
+    #[cfg(all(riscv_backend, not(feature = "cuda")))]
     fn device_and_target<'a>() -> (teeny_runtime::Device<'a>, Target) {
         use teeny_riscv::compiler::target::Capability;
         (
             teeny_runtime::Device::new(Default::default()),
             Target::new(Capability::SpacemitK3),
+        )
+    }
+
+    #[cfg(all(x86_backend, not(any(feature = "cuda", riscv_backend))))]
+    fn device_and_target<'a>() -> (teeny_runtime::Device<'a>, Target) {
+        use teeny_x86::compiler::target::Capability;
+        (
+            teeny_runtime::Device::new(Default::default()),
+            Target::new(Capability::Native),
         )
     }
 
@@ -149,12 +161,11 @@ mod execution {
         // outputs and the buffer is read at its own width afterwards.
         let terminal = model.terminal_node_indices_sorted_by_size();
         model.run(&device, &feeds, &[]).expect("run failed");
-        let out = terminal
+        terminal
             .iter()
             .map(|&i| model.read_output_bytes(i).expect("read failed"))
             .find(|o| o.len() == n)
-            .unwrap_or_else(|| panic!("no output of length {n}"));
-        out
+            .unwrap_or_else(|| panic!("no output of length {n}"))
     }
 
     const A: [u8; 6] = [0, 0, 1, 1, 2, 0];

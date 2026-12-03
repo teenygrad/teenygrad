@@ -589,10 +589,6 @@ impl<D: teeny_core::dtype::Float + Send + Sync + 'static> teeny_core::model::Run
 
     fn grid(&self, output_shape: &[usize]) -> [u32; 3] {
         let n: usize = output_shape.iter().product();
-        [
-            (n.div_ceil(self.kernel.block_size as usize) as u32).max(1),
-            1,
-            1,
-        ]
+        [n.div_ceil(self.kernel.block_size as usize) as u32, 1, 1]
     }
 }

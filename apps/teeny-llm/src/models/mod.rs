@@ -20,17 +20,23 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::Arc;
+
+use teeny_data::convert::{self, Converter, Input, PrepareOptions};
+use teeny_data::hub::{self, LocateError, Repo};
 
 use crate::{Error, Result};
 
 #[cfg(feature = "functiongemma3")]
 pub mod functiongemma;
+#[cfg(feature = "inkling2")]
+pub mod inkling2;
 mod load;
 // Only model graph builders use it.
 #[cfg(feature = "functiongemma3")]
 mod scope;
 
-pub use load::{LoadOptions, LoadedModel, Progress};
+pub use load::{Download, LoadOptions, LoadedModel, Progress};
 
 /// A model this build of teeny-llm can run: one variant per model family (and
 /// version) whose feature is enabled, so a binary only offers what it was built with.
@@ -38,7 +44,8 @@ pub use load::{LoadOptions, LoadedModel, Progress};
 /// Command lines take it as `--model <tag>`, Ollama style: `family:size`
 /// (`functiongemma3:270m`), or the family alone for its default size (`functiongemma3`).
 /// [`Model::tags`] lists the choices, [`Model::spec`] describes a model without loading
-/// it, and [`Model::locate`] finds its weights. A family that comes in one size, like
+/// it, [`Model::locate`] finds its weights and [`Model::prepare`] downloads and converts
+/// them. A family that comes in one size, like
 /// FunctionGemma 3, is a plain variant; one that comes in several carries a size enum of
 /// its own (`Qwen3(Qwen3Size)`), so variant names stay short and only real sizes exist.
 ///
@@ -49,6 +56,9 @@ pub enum Model {
     /// FunctionGemma: Gemma 3 270M tuned for function calling (`models::functiongemma`).
     #[cfg(feature = "functiongemma3")]
     FunctionGemma3,
+    /// Inkling-2-Mini: a looped mixture-of-experts model (`models::inkling2`).
+    #[cfg(feature = "inkling2")]
+    Inkling2Mini,
 }
 
 /// What a [`Model`] is, known without loading it. The exact parameter count and the
@@ -81,6 +91,8 @@ impl Model {
     pub const ALL: &'static [Model] = &[
         #[cfg(feature = "functiongemma3")]
         Model::FunctionGemma3,
+        #[cfg(feature = "inkling2")]
+        Model::Inkling2Mini,
     ];
 
     /// What the model is.
@@ -98,6 +110,20 @@ impl Model {
                 hf_repo: "google/functiongemma-270m-it",
                 license: "Gemma",
             },
+            #[cfg(feature = "inkling2")]
+            Model::Inkling2Mini => ModelSpec {
+                tag: "inkling2:mini",
+                family: "inkling2",
+                size: "mini",
+                display_name: "Inkling-2-Mini",
+                architecture: "Inkling-2 (looped MoE)",
+                nominal_parameters: 22_000_000_000,
+                // The engine's attention covers the sliding window, within which every
+                // layer sees the whole conversation; the model itself was trained longer.
+                context_length: 1024,
+                hf_repo: "thinkingmachines/Inkling-2-Mini",
+                license: "see the model card",
+            },
         }
     }
 
@@ -106,6 +132,8 @@ impl Model {
         match self {
             #[cfg(feature = "functiongemma3")]
             Model::FunctionGemma3 => true,
+            #[cfg(feature = "inkling2")]
+            Model::Inkling2Mini => true,
         }
     }
 
@@ -131,7 +159,36 @@ impl Model {
                 "chat_template.jinja",
                 "special_tokens_map.json",
             ],
+            #[cfg(feature = "inkling2")]
+            Model::Inkling2Mini => &[
+                "config.json",
+                "model.safetensors.index.json",
+                "tokenizer.json",
+                "chat_template.jinja",
+            ],
         }
+    }
+
+    /// The files in the weights folder `dir` that loading reads: [`Model::required_files`]
+    /// and every safetensors shard, sorted. What to copy to a board, without the rest of a
+    /// Hugging Face snapshot (READMEs, other runtimes' formats).
+    pub fn weight_files(self, dir: &Path) -> Result<Vec<String>> {
+        let mut files: Vec<String> = self
+            .required_files()
+            .iter()
+            .map(|f| f.to_string())
+            .collect();
+        let listing = std::fs::read_dir(dir)
+            .map_err(|e| Error::Weights(format!("cannot list {} ({e})", dir.display())))?;
+        files.extend(
+            listing
+                .filter_map(|e| e.ok())
+                .filter_map(|e| e.file_name().to_str().map(str::to_owned))
+                .filter(|n| n.ends_with(".safetensors")),
+        );
+        files.sort();
+        files.dedup();
+        Ok(files)
     }
 
     /// Every tag `--model` accepts in this build: each model's `family:size`, and each
@@ -153,15 +210,39 @@ impl Model {
         parameter_count(dir)
     }
 
+    /// The model's repository on the Hugging Face hub, at `main`.
+    pub fn repo(self) -> Repo {
+        Repo::new(self.hf_repo())
+    }
+
+    /// The conversions the model's weights go through before loading, in order: none
+    /// for a model that loads its checkpoint as shipped. [`Model::prepare`] runs them
+    /// once and caches the result.
+    pub fn converters(self) -> Vec<Box<dyn Converter>> {
+        match self {
+            #[cfg(feature = "functiongemma3")]
+            Model::FunctionGemma3 => Vec::new(),
+            #[cfg(feature = "inkling2")]
+            Model::Inkling2Mini => vec![Box::new(inkling2::convert::Inkling2Converter::new())],
+        }
+    }
+
     /// The folder holding this model's weights: `dir` when given (a `--model-dir`),
     /// otherwise the snapshot of [`Model::hf_repo`] in the local Hugging Face cache
     /// (`$HF_HUB_CACHE`, else `$HF_HOME/hub`, else `~/.cache/huggingface/hub`). Nothing is
-    /// downloaded. Either way the folder must hold [`Model::required_files`].
+    /// downloaded or converted; see [`Model::prepare`] for that. Either way the folder
+    /// must hold [`Model::required_files`].
     pub fn locate(self, dir: Option<&Path>) -> Result<PathBuf> {
         let folder = match dir {
             Some(d) => d.to_path_buf(),
-            None => self.cached_snapshot()?,
+            None => hub::locate(&self.repo()).map_err(|e| self.locate_error(e))?,
         };
+        self.check_folder(&folder)?;
+        Ok(folder)
+    }
+
+    /// Checks `folder` holds [`Model::required_files`].
+    fn check_folder(self, folder: &Path) -> Result<()> {
         let missing: Vec<&str> = self
             .required_files()
             .iter()
@@ -176,63 +257,121 @@ impl Model {
                 missing.join(", ")
             )));
         }
-        Ok(folder)
+        Ok(())
     }
 
-    /// The cached snapshot of [`Model::hf_repo`]: the one `refs/main` names, or the only
-    /// one there is.
-    fn cached_snapshot(self) -> Result<PathBuf> {
-        let hub = hf_hub_cache().ok_or_else(|| {
-            Error::Weights(format!(
+    /// Why no cached snapshot was found, in terms of the command line.
+    fn locate_error(self, e: LocateError) -> Error {
+        Error::Weights(match e {
+            LocateError::NoCache => format!(
                 "no --model-dir given for {self} and no Hugging Face cache to look in \
                  (set HF_HUB_CACHE, HF_HOME or HOME)"
-            ))
-        })?;
-        let repo = hub.join(format!("models--{}", self.hf_repo().replace('/', "--")));
-        let not_cached = || {
-            Error::Weights(format!(
+            ),
+            LocateError::NotCached { hub, .. } => format!(
                 "no --model-dir given for {self}, and {} is not in the Hugging Face cache \
-                 at {}; download it (`hf download {}`) or pass --model-dir",
+                 at {}; download it (`hf download {}`{}) or pass --model-dir",
                 self.hf_repo(),
                 hub.display(),
-                self.hf_repo()
-            ))
-        };
-        let snapshots = repo.join("snapshots");
-        if let Ok(commit) = std::fs::read_to_string(repo.join("refs").join("main")) {
-            let pinned = snapshots.join(commit.trim());
-            if pinned.is_dir() {
-                return Ok(pinned);
-            }
-        }
-        let mut found: Vec<PathBuf> = std::fs::read_dir(&snapshots)
-            .map_err(|_| not_cached())?
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.is_dir())
-            .collect();
-        match found.len() {
-            0 => Err(not_cached()),
-            1 => Ok(found.remove(0)),
-            n => Err(Error::Weights(format!(
-                "{} has {n} cached snapshots under {} and no refs/main to choose between \
+                self.hf_repo(),
+                if cfg!(feature = "download") {
+                    ", or allow downloads"
+                } else {
+                    ", or build with the `download` feature"
+                }
+            ),
+            LocateError::Ambiguous {
+                count, snapshots, ..
+            } => format!(
+                "{} has {count} cached snapshots under {} and no refs/main to choose between \
                  them; pass --model-dir",
                 self.hf_repo(),
                 snapshots.display()
-            ))),
-        }
+            ),
+        })
     }
-}
 
-/// The Hugging Face hub cache folder, as the `huggingface_hub` library finds it.
-fn hf_hub_cache() -> Option<PathBuf> {
-    let var = |k: &str| {
-        std::env::var_os(k)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    };
-    var("HF_HUB_CACHE")
-        .or_else(|| var("HF_HOME").map(|h| h.join("hub")))
-        .or_else(|| var("HOME").map(|h| h.join(".cache").join("huggingface").join("hub")))
+    /// The folder to load this model from, ready: its weights found ([`Model::locate`]),
+    /// or downloaded when [`LoadOptions::download`] allows and the build has the
+    /// `download` feature, then converted by [`Model::converters`] and cached
+    /// (`$TEENY_CACHE`, else `~/.cache/teeny`). Later calls return the cached folder at
+    /// once, without the network.
+    ///
+    /// A model whose first converter works per tensor is streamed from the hub and
+    /// converted as it arrives, so only the converted form is written to disk.
+    pub fn prepare(self, options: &LoadOptions) -> Result<PathBuf> {
+        let converters = self.converters();
+        let mut prep = PrepareOptions::default();
+        if let Some(p) = &options.progress {
+            prep = prep.with_progress(Arc::clone(p));
+        }
+        let failed = |e: anyhow::Error| Error::Weights(format!("preparing {self}: {e:#}"));
+        let found = match options.model_dir.as_deref() {
+            Some(dir) => Some(self.locate(Some(dir))?),
+            None => match hub::locate(&self.repo()) {
+                Ok(dir) => {
+                    self.check_folder(&dir)?;
+                    Some(dir)
+                }
+                Err(e @ LocateError::NotCached { .. }) => {
+                    if let Some(dir) = convert::lookup(&self.repo(), &converters, &prep) {
+                        return Ok(dir);
+                    }
+                    if options.download == Download::Never || !cfg!(feature = "download") {
+                        return Err(self.locate_error(e));
+                    }
+                    None
+                }
+                Err(e) => return Err(self.locate_error(e)),
+            },
+        };
+        let dir = match found {
+            Some(dir) => convert::prepare(Input::Dir(&dir), &converters, &prep).map_err(failed)?,
+            None => self.download(&converters, &prep, options).map_err(failed)?,
+        };
+        self.check_folder(&dir)?;
+        Ok(dir)
+    }
+
+    /// Downloads the model from the hub and converts it: streamed straight into the
+    /// converted cache when its first converter works per tensor, otherwise fetched
+    /// into the Hugging Face cache first.
+    #[cfg(feature = "download")]
+    fn download(
+        self,
+        converters: &[Box<dyn Converter>],
+        prep: &PrepareOptions,
+        options: &LoadOptions,
+    ) -> anyhow::Result<PathBuf> {
+        let remote = hub::RemoteRepo::open(&self.repo(), &hub::FetchOptions::default())?;
+        options.report(&format!(
+            "downloading {self} from {} at {}",
+            self.hf_repo(),
+            remote.commit()
+        ));
+        if converters.first().is_some_and(|c| c.tensors().is_some()) {
+            return convert::prepare(Input::Remote(&remote), converters, prep);
+        }
+        let report = |s: &str| options.report(s);
+        let wanted = |n: &str| {
+            convert::tensor::default_wants_file(n)
+                || self.required_files().contains(&n)
+                || (!n.contains('/') && n.ends_with(".safetensors"))
+        };
+        let dir = hub::fetch(&remote, &wanted, &report)?;
+        convert::prepare(Input::Dir(&dir), converters, prep)
+    }
+
+    #[cfg(not(feature = "download"))]
+    fn download(
+        self,
+        _: &[Box<dyn Converter>],
+        _: &PrepareOptions,
+        _: &LoadOptions,
+    ) -> anyhow::Result<PathBuf> {
+        anyhow::bail!(
+            "{self} is not cached and this build cannot download; build with the `download` feature"
+        )
+    }
 }
 
 impl fmt::Display for Model {
@@ -359,7 +498,10 @@ mod tests {
             assert_eq!(m.tag().parse::<Model>().unwrap(), *m);
             assert_eq!(m.to_string(), m.tag());
         }
-        assert_eq!(Model::tags(), ["functiongemma3", "functiongemma3:270m"]);
+        let tags = Model::tags();
+        assert_eq!(tags[..2], ["functiongemma3", "functiongemma3:270m"]);
+        #[cfg(feature = "inkling2")]
+        assert_eq!(tags[2..], ["inkling2", "inkling2:mini"]);
     }
 
     #[cfg(feature = "functiongemma3")]
@@ -403,6 +545,30 @@ mod tests {
         assert!(
             err.contains("broken.safetensors") && err.contains("not JSON"),
             "{err}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(feature = "functiongemma3")]
+    #[test]
+    fn test_weight_files_are_the_required_files_and_the_shards() {
+        let dir = std::env::temp_dir().join(format!("teeny-llm-ship-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in [
+            "model.safetensors",
+            "extra-00002.safetensors",
+            "README.md",
+            "tokenizer.json",
+        ] {
+            std::fs::write(dir.join(f), b"").unwrap();
+        }
+        let files = Model::FunctionGemma3.weight_files(&dir).unwrap();
+        assert!(files.contains(&"extra-00002.safetensors".to_string()));
+        assert!(files.contains(&"chat_template.jinja".to_string()));
+        assert!(!files.contains(&"README.md".to_string()));
+        assert_eq!(
+            files.iter().filter(|f| *f == "model.safetensors").count(),
+            1
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }

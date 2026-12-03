@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+pub mod index_range;
+
 use alloc::{boxed::Box, string::String, sync::Arc, vec, vec::Vec};
 
 use crate::{
@@ -135,6 +137,21 @@ pub trait RuntimeOp: Send + Sync {
         resolved.to_vec()
     }
 
+    /// Fails if a launch over these shapes needs a count or an offset beyond `i32`,
+    /// which the kernel would wrap silently. Executors call this before launching.
+    ///
+    /// The default holds every tensor to `i32::MAX` elements, which is right for a kernel
+    /// that computes flat offsets. Override it for one that indexes through tensor
+    /// descriptors, whose offsets are 64-bit, or that counts in units below an element.
+    fn check_shapes(
+        &self,
+        input_shapes: &[&[usize]],
+        param_shapes: &[Vec<usize>],
+        output_shape: &[usize],
+    ) -> core::result::Result<(), index_range::IndexRangeError> {
+        index_range::check_launch(input_shapes, param_shapes, output_shape, 1)
+    }
+
     /// Pack all kernel arguments into `visitor` in the correct order.
     /// - `inputs`            — (ptr, concrete_shape) per activation input
     /// - `params`            — raw pointers to pre-allocated param buffers
@@ -212,6 +229,18 @@ pub trait RuntimeOp: Send + Sync {
     #[cfg(feature = "training")]
     fn has_backward(&self) -> bool {
         false
+    }
+
+    /// [`check_shapes`](Self::check_shapes) for what the backward launch needs beyond the
+    /// forward one, such as a larger grid.
+    #[cfg(feature = "training")]
+    fn check_backward_shapes(
+        &self,
+        input_shapes: &[&[usize]],
+        output_shape: &[usize],
+    ) -> core::result::Result<(), index_range::IndexRangeError> {
+        let _ = (input_shapes, output_shape);
+        Ok(())
     }
 
     /// Returns the required row stride (in elements) for the grad_output buffer

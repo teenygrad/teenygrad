@@ -52,27 +52,27 @@ macro_rules! compiles_at {
 }
 
 compiles_at!(
-    equal_compiles_at_every_int_width,
+    test_equal_compiles_at_every_int_width,
     ElemwiseEqualForward,
     [u8, i8, u16, i16, i32, f32]
 );
 compiles_at!(
-    greater_compiles_at_every_int_width,
+    test_greater_compiles_at_every_int_width,
     ElemwiseGreaterForward,
     [u8, i8, u16, i16, i32, f32]
 );
 compiles_at!(
-    greater_equal_compiles_at_every_int_width,
+    test_greater_equal_compiles_at_every_int_width,
     ElemwiseGreaterEqualForward,
     [u8, i8, u16, i16, i32, f32]
 );
 compiles_at!(
-    less_compiles_at_every_int_width,
+    test_less_compiles_at_every_int_width,
     ElemwiseLessForward,
     [u8, i8, u16, i16, i32, f32]
 );
 compiles_at!(
-    less_equal_compiles_at_every_int_width,
+    test_less_equal_compiles_at_every_int_width,
     ElemwiseLessEqualForward,
     [u8, i8, u16, i16, i32, f32]
 );

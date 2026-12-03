@@ -6,7 +6,7 @@
 //! which is exactly zero and passes every shape check.
 //!
 //! `FS_FOLD_NAMES` is a comma-separated list of node names to print.
-#![cfg(feature = "riscv")]
+#![cfg(riscv_backend)]
 
 use teeny_onnx::materialize::MaterializeConfig;
 use teeny_onnx::{Onnx, branches::materialize_and_resolve};

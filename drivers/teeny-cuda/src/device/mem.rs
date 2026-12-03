@@ -23,9 +23,12 @@ use crate::errors::{Error, Result};
 pub type DevicePtr = cuda::CUdeviceptr;
 
 /// Allocate `byte_size` bytes of device memory in the current CUDA context.
+///
+/// CUDA refuses an allocation of no bytes, so a tensor with no elements gets one byte: a
+/// valid pointer that nothing reads.
 pub fn alloc(byte_size: usize) -> Result<DevicePtr> {
     let mut ptr: DevicePtr = 0;
-    let status = unsafe { cuda::cuMemAlloc_v2(&mut ptr, byte_size) };
+    let status = unsafe { cuda::cuMemAlloc_v2(&mut ptr, byte_size.max(1)) };
     if status != cuda::cudaError_enum_CUDA_SUCCESS {
         return Err(Error::from_cuda_error(status).into());
     }
@@ -73,10 +76,11 @@ pub unsafe fn copy_d_to_h<T>(dst: *mut T, src: DevicePtr, count: usize) -> Resul
 ///
 /// Pinned memory enables direct DMA for `cuMemcpyHtoD`/`cuMemcpyDtoH`,
 /// bypassing the driver's internal staging buffer and achieving full PCIe
-/// bandwidth.
+/// bandwidth. As in [`alloc`], no elements still gets a valid pointer.
 pub fn alloc_host<T>(n_elems: usize) -> Result<*mut T> {
     let mut ptr: *mut std::ffi::c_void = std::ptr::null_mut();
-    let status = unsafe { cuda::cuMemAllocHost_v2(&mut ptr, n_elems * std::mem::size_of::<T>()) };
+    let byte_size = (n_elems * std::mem::size_of::<T>()).max(1);
+    let status = unsafe { cuda::cuMemAllocHost_v2(&mut ptr, byte_size) };
     if status != cuda::cudaError_enum_CUDA_SUCCESS {
         return Err(Error::from_cuda_error(status).into());
     }

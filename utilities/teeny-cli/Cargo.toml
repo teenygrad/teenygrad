@@ -20,6 +20,11 @@ cuda = ["dep:teeny-cuda", "dep:teeny-kernels", "teeny-kernels/cuda", "dep:teeny-
 # pulled in with its default (cuda) feature off. The smoke-test binary stays CUDA-only, since
 # teeny-vision depends on teeny-cuda unconditionally.
 riscv = ["dep:teeny-riscv", "dep:teeny-kernels", "teeny-kernels/riscv"]
+# Enables the "x86" --device backend (teeny-x86), compiling for an x86_64 CPU.
+x86 = ["dep:teeny-x86", "dep:teeny-kernels", "teeny-kernels/x86"]
+# Enables the "host" --device backend: this machine's CPU, x86_64 or riscv64, at the level
+# the `host` capability detects (failing on a CPU it does not support).
+host = ["dep:teeny-x86", "dep:teeny-riscv", "dep:teeny-kernels", "teeny-kernels/host"]
 
 [lib]
 
@@ -32,6 +37,7 @@ required-features = ["cuda"]
 teeny-core.workspace = true
 teeny-cuda = { workspace = true, optional = true }
 teeny-riscv = { workspace = true, optional = true }
+teeny-x86 = { workspace = true, optional = true }
 # A path dep rather than `workspace = true`: the workspace entry leaves `default-features` on, and
 # teeny-kernels defaults to `cuda`, which a `riscv`-only build must not pull in.
 teeny-kernels = { path = "../../kernels/teeny-kernels", version = "0.3.2", default-features = false, features = ["training"], optional = true }

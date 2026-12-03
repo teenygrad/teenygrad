@@ -18,7 +18,8 @@ path = "src/main.rs"
 [features]
 # The LLM APIs (chat, completions, embeddings, moderations) and no model, so the binary
 # builds anywhere (and its tests need no GPU driver). Add a model and its backend:
-# `--features functiongemma3,cuda` (or `riscv`, `qemu`).
+# `--features functiongemma3,cuda` (or `riscv`, `qemu`), or `inkling2,riscv`, which runs on
+# RISC-V only.
 default = ["llm"]
 # Chat, completions, embeddings and moderations, served by teeny-llm models.
 llm = ["dep:teeny-llm", "dep:futures"]
@@ -27,9 +28,14 @@ audio = ["dep:teeny-audio", "dep:futures"]
 # Image generations, edits and variations, served by teeny-image models.
 image = ["dep:teeny-image", "dep:futures"]
 functiongemma3 = ["llm", "teeny-llm/functiongemma3"]
+inkling2 = ["llm", "teeny-llm/inkling2"]
 cuda = ["teeny-llm?/cuda"]
 riscv = ["teeny-llm?/riscv"]
 qemu = ["teeny-llm?/qemu"]
+x86 = ["teeny-llm?/x86"]
+host = ["teeny-llm?/host"]
+# Download models that are not cached from the Hugging Face hub (not for boards).
+download = ["teeny-llm?/download"]
 
 [dependencies]
 teeny-llm = { workspace = true, optional = true }

@@ -31,7 +31,8 @@
 //! | `image` | [`teeny-image`] | `/v1/images/generations`, `/v1/images/edits`, `/v1/images/variations` |
 //!
 //! `/v1/models` and `/health` are always served. The models themselves are features too
-//! (`functiongemma3`), with the backend they run on (`cuda`, `riscv`, `qemu`).
+//! (`functiongemma3`, `inkling2`), with the backend they run on (`cuda`, `riscv`, `qemu`,
+//! `x86`).
 //!
 //! [`teeny-llm`]: https://docs.teenygrad.org/api/teenygrad/teeny_llm/
 //! [`teeny-audio`]: https://docs.teenygrad.org/api/teenygrad/teeny_audio/

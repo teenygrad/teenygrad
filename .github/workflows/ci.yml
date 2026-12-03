@@ -114,18 +114,42 @@ jobs:
 
       - name: Test teeny-kernels (riscv)
         run: cargo test -p teeny-kernels --no-default-features --features riscv,training
+      # The x86 backend runs kernels natively on this x86_64 runner, so unlike cuda and riscv
+      # its execution tests (`hardware`) run here too, alongside the x86 snapshots. Tests that
+      # need AVX-512 or AMX skip themselves on a runner without them.
+      - name: Test teeny-kernels (x86)
+        run: cargo test -p teeny-kernels --no-default-features --features x86,hardware,training
 
       # teeny-llm defaults to FunctionGemma on CUDA, so its test binaries link libcuda,
       # which this driverless runner lacks: it is excluded from the workspace Test step and
       # tested here with riscv instead. There the kernel tests (cuda or qemu only) compile out,
       # and the model tests need the gated weights and are ignored. Clippy covers both
       # backends with every target.
-      - name: Clippy teeny-llm models (cuda, riscv)
+      - name: Clippy teeny-llm models (cuda, riscv, x86)
         run: |
           cargo clippy -p teeny-llm --all-targets -- -D warnings
+          cargo clippy -p teeny-llm --all-targets --features download -- -D warnings
+          cargo clippy -p teeny-data --all-targets --no-default-features -- -D warnings
+          cargo clippy -p teeny-data --all-targets --features download -- -D warnings
           cargo clippy -p teeny-llm --all-targets --no-default-features --features functiongemma3,riscv -- -D warnings
+          # Inkling-2 targets RISC-V only. `qemu` compiles its kernel and model tests,
+          # which `riscv` alone compiles out on this x86 runner.
+          cargo clippy -p teeny-llm --all-targets --no-default-features --features inkling2,riscv -- -D warnings
+          cargo clippy -p teeny-llm --all-targets --no-default-features --features inkling2,qemu -- -D warnings
           cargo clippy -p teeny-api --all-targets --features functiongemma3,cuda,audio,image -- -D warnings
           cargo clippy -p teeny-api --all-targets --features functiongemma3,riscv -- -D warnings
+          cargo clippy -p teeny-api --all-targets --no-default-features --features inkling2,riscv -- -D warnings
+          cargo clippy -p teeny-llm --all-targets --no-default-features --features functiongemma3,x86 -- -D warnings
+          cargo clippy -p teeny-llm --all-targets --no-default-features --features inkling2,x86 -- -D warnings
+          cargo clippy -p teeny-api --all-targets --no-default-features --features inkling2,x86 -- -D warnings
+          cargo clippy -p teeny-runtime --all-targets --no-default-features --features x86 -- -D warnings
+          cargo clippy -p teeny-cli --all-targets --features x86 -- -D warnings
+          # `host`: the x86 backend on this x86_64 runner, chosen by the build's architecture.
+          cargo clippy -p teeny-runtime --all-targets --no-default-features --features host -- -D warnings
+          cargo clippy -p teeny-llm --all-targets --no-default-features --features functiongemma3,host -- -D warnings
+          cargo clippy -p teeny-cli --all-targets --features host -- -D warnings
+          cargo clippy -p teeny-kernels --all-targets --no-default-features --features host,hardware,training -- -D warnings
+          cargo clippy -p teeny-llm --all-targets --no-default-features --features inkling2,host -- -D warnings
 
       # teeny-api's domains are features (llm by default, audio, image): the workspace Test
       # step covers the default, and this the rest, with and without each.
@@ -140,7 +164,10 @@ jobs:
         run: |
           cargo clippy -p teeny-bench --all-targets -- -D warnings
           cargo clippy -p teeny-bench --all-targets --features functiongemma3,cuda -- -D warnings
+          cargo clippy -p teeny-bench --all-targets --no-default-features --features inkling2,riscv -- -D warnings
+          cargo clippy -p teeny-bench --all-targets --no-default-features --features inkling2,x86 -- -D warnings
           cargo test -p teeny-bench
+          cargo test -p teeny-bench --no-default-features --features inkling2,riscv
 
       - name: Check the teeny-webapp UI
         working-directory: apps/teeny-webapp/ui
@@ -151,14 +178,102 @@ jobs:
           npm run format:check
           npm test
 
+      # The tests that launch RISC-V kernels run in the riscv-qemu job. Inkling-2's lib,
+      # config and weights tests run here.
       - name: Test teeny-llm (riscv)
-        run: cargo test -p teeny-llm --no-default-features --features functiongemma3,riscv
+        run: |
+          cargo test -p teeny-llm --no-default-features --features functiongemma3,riscv
+          cargo test -p teeny-llm --no-default-features --features inkling2,riscv
+      # On x86 the LLM kernel tests, and Inkling-2's kernel and model tests, run natively;
+      # the model tests that need the gated weights stay ignored.
+      - name: Test teeny-llm (x86)
+        run: |
+          cargo test -p teeny-llm --no-default-features --features functiongemma3,x86
+          cargo test -p teeny-llm --no-default-features --features inkling2,x86
+      # `host` opens the device only on a CPU it supports (AVX2 and FMA here); the test checks
+      # that against the runner's own CPU either way.
+      - name: Test the host backend
+        run: |
+          cargo test -p teeny-runtime --no-default-features --features host
+          cargo test -p teeny-cli --features host
+          cargo test -p teeny-llm --no-default-features --features functiongemma3,host
+          cargo test -p teeny-llm --no-default-features --features inkling2,host
 
       - name: Check formatting
         run: cargo fmt --all -- --check
 
       - name: Doc build
         run: cargo doc --workspace --no-deps --exclude teeny-torch
+
+  # Runs RISC-V kernels under QEMU's user-mode emulation. A job of its own, so that it runs
+  # beside the main one.
+  riscv-qemu:
+    name: RISC-V kernels under QEMU
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ubuntu-24.04
+
+      # Only for teeny-riscv's tests, whose dev-dependency on teeny-kernels takes its default
+      # features and so builds teeny-cuda. Same recipe as the main job.
+      - name: Install CUDA toolkit
+        run: |
+          wget https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb -O /tmp/cuda-keyring.deb
+          sudo dpkg -i /tmp/cuda-keyring.deb
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cuda-nvcc-13-4 cuda-cudart-dev-13-4 cuda-nvrtc-dev-13-4 cuda-driver-dev-13-4 cuda-profiler-api-13-4
+          echo "/usr/local/cuda/bin" >> "$GITHUB_PATH"
+
+      - name: Install QEMU and the RISC-V cross compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            qemu-user gcc-riscv64-linux-gnu libc6-dev-riscv64-cross
+
+      - name: Install teenyc toolchain
+        run: |
+          cargo install cargo-teeny
+          cargo teeny install-toolchain
+
+      # Each step uses scripts/test.sh, which clears the kernel cache, and one test thread,
+      # because tests that compile kernels race in that cache. TEENYC_CAPABILITY is left
+      # unset for the generic runs: teenyc rejects an empty one.
+      - name: Test teeny-riscv
+        run: ./scripts/test.sh -p teeny-riscv --features qemu -- --test-threads=1
+
+      - name: Test teeny-kernels
+        run: >
+          ./scripts/test.sh -p teeny-kernels --no-default-features
+          --features qemu,hardware,training --no-fail-fast -- --test-threads=1
+
+      - name: Test FunctionGemma
+        run: >
+          ./scripts/test.sh -p teeny-llm --no-default-features
+          --features functiongemma3,qemu --no-fail-fast -- --test-threads=1
+
+      - name: Test Inkling-2
+        run: >
+          ./scripts/test.sh -p teeny-llm --no-default-features
+          --features inkling2,qemu --no-fail-fast -- --test-threads=1
+
+      - name: Test Inkling-2 (spacemit-k3)
+        env:
+          TEENYC_CAPABILITY: spacemit-k3
+        run: >
+          ./scripts/test.sh -p teeny-llm --no-default-features
+          --features inkling2,qemu --no-fail-fast -- --test-threads=1
 
   # The books (books/*) keep their code samples in the crates they document and
   # pull them in with {{#include}}, so a rename or a moved anchor breaks a
