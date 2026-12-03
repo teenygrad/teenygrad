@@ -17,7 +17,7 @@
 //! Runs Gemma step graphs: loads a Hugging Face checkpoint, compiles a step graph per
 //! token count, and drives prompt processing and greedy decoding over a [`KvCache`].
 
-use std::collections::HashMap;
+use std::borrow::Cow;
 use std::path::Path;
 
 use teeny_core::graph::Graph;
@@ -30,57 +30,37 @@ use super::model::{StepGraph, build_step};
 use super::{GemmaConfig, PastLen};
 use crate::kernels::rope::rope_tables;
 
-/// A checkpoint's tensors as f32, by `state_dict` key.
-pub struct Weights(HashMap<String, Vec<f32>>);
+/// A checkpoint, memory-mapped: tensors are read from the file as they are loaded into a
+/// step graph, so the host never holds the whole model as f32.
+pub struct Weights(teeny_data::safetensors::SafeTensors);
 
 impl Weights {
-    /// Reads every tensor of a `model.safetensors` (BF16, F16 or F32) as f32.
+    /// Maps a `model.safetensors` (BF16, F16 or F32) and parses its header. No tensor data
+    /// is read until [`Self::for_slot`].
     pub fn load(path: &Path) -> anyhow::Result<Self> {
-        use safetensors::{Dtype, SafeTensors};
-        let bytes = std::fs::read(path)
-            .map_err(|e| anyhow::anyhow!("reading weights {}: {e}", path.display()))?;
-        let st = SafeTensors::deserialize(&bytes)
-            .map_err(|e| anyhow::anyhow!("parsing safetensors {}: {e}", path.display()))?;
-        let mut map = HashMap::new();
-        for (name, view) in st.tensors() {
-            let data = view.data();
-            let v: Vec<f32> = match view.dtype() {
-                Dtype::BF16 => data
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|b| half::bf16::from_le_bytes(*b).to_f32())
-                    .collect(),
-                Dtype::F16 => data
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|b| half::f16::from_le_bytes(*b).to_f32())
-                    .collect(),
-                Dtype::F32 => data
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|b| f32::from_le_bytes(*b))
-                    .collect(),
-                other => anyhow::bail!("tensor {name}: unsupported dtype {other:?}"),
-            };
-            map.insert(name, v);
-        }
-        Ok(Self(map))
+        Ok(Self(teeny_data::safetensors::SafeTensors::from_pretrained(
+            path,
+        )?))
     }
 
-    /// The tensor for graph slot `slot`: its `state_dict` key, except the tied
-    /// `lm_head.weight`, which is `model.embed_tokens.weight`.
-    pub fn for_slot(&self, slot: &str) -> anyhow::Result<&[f32]> {
+    /// The tensor for graph slot `slot` as f32: its `state_dict` key, except the tied
+    /// `lm_head.weight`, which is `model.embed_tokens.weight`. An F32 tensor is borrowed
+    /// from the mapping; a BF16 or F16 one is widened into a fresh buffer.
+    pub fn for_slot(&self, slot: &str) -> anyhow::Result<Cow<'_, [f32]>> {
         let key = match slot {
-            "lm_head.weight" if !self.0.contains_key(slot) => "model.embed_tokens.weight",
+            "lm_head.weight" if !self.0.contains(slot) => "model.embed_tokens.weight",
             k => k,
         };
-        self.0
-            .get(key)
-            .map(Vec::as_slice)
-            .ok_or_else(|| anyhow::anyhow!("graph slot {slot} has no checkpoint tensor {key}"))
+        anyhow::ensure!(
+            self.0.contains(key),
+            "graph slot {slot} has no checkpoint tensor {key}"
+        );
+        self.0.to_f32(key)
+    }
+
+    /// The checkpoint's tensor names.
+    pub fn names(&self) -> Vec<String> {
+        self.0.names()
     }
 }
 
@@ -114,12 +94,12 @@ impl<'d> CompiledStep<'d> {
         let slots: Vec<(String, usize, usize)> = model.param_info_named().collect();
         let mut used = std::collections::HashSet::new();
         for (slot, node, idx) in &slots {
-            model.load_param_f32(*node, *idx, weights.for_slot(slot)?)?;
+            model.load_param_f32(*node, *idx, &weights.for_slot(slot)?)?;
             used.insert(slot.as_str());
         }
-        let unused: Vec<&String> = weights
-            .0
-            .keys()
+        let unused: Vec<String> = weights
+            .names()
+            .into_iter()
             .filter(|k| !used.contains(k.as_str()))
             .collect();
         anyhow::ensure!(

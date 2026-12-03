@@ -23,6 +23,7 @@ download = ["dep:reqwest", "reqwest/blocking"]
 anyhow = { workspace = true, features = ["std"] }
 thiserror = { workspace = true, features = ["std"] }
 safetensors.workspace = true
+half.workspace = true
 memmap2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
