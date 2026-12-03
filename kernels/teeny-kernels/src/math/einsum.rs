@@ -160,15 +160,91 @@ use teeny_core::device::program::ArgVisitor;
 use teeny_core::graph::EinsumPlan;
 use teeny_core::model::{RawPtr, RuntimeOp};
 
+/// Why a plan cannot become an [`EinsumRuntimeOp`]. The kernel counts and indexes in
+/// `i32`, so a value beyond [`i32::MAX`] would wrap and read the wrong elements.
+#[derive(thiserror::Error, Debug, Clone, PartialEq, Eq)]
+pub enum EinsumOpError {
+    /// The output's rank is beyond what the kernel indexes.
+    #[error("the output has rank {rank}, beyond the {MAX_RANK} this contraction indexes")]
+    RankTooHigh {
+        /// The output's rank.
+        rank: usize,
+    },
+    /// One of the plan's extents or strides does not fit an `i32`.
+    #[error(
+        "{what} is {value}, beyond the {} the kernel's i32 arguments hold",
+        i32::MAX
+    )]
+    ValueTooLarge {
+        /// Which value.
+        what: &'static str,
+        /// The value.
+        value: i128,
+    },
+    /// The output has more elements than an `i32` counts.
+    #[error(
+        "the output has {elements} elements, beyond the {} the kernel's i32 counts",
+        i32::MAX
+    )]
+    OutputTooLarge {
+        /// The output's element count.
+        elements: u128,
+    },
+    /// The furthest element read from an operand is beyond an `i32` offset.
+    #[error(
+        "operand {operand} is read up to element {offset}, beyond the {} the kernel's i32 \
+         offsets reach",
+        i32::MAX
+    )]
+    OffsetTooLarge {
+        /// Which operand, 0 or 1.
+        operand: usize,
+        /// The largest element offset read.
+        offset: u128,
+    },
+}
+
+fn to_i32(what: &'static str, value: i128) -> Result<i32, EinsumOpError> {
+    i32::try_from(value).map_err(|_| EinsumOpError::ValueTooLarge { what, value })
+}
+
 /// Left-pads `values` to [`MAX_RANK`] with `fill`, keeping the trailing (fastest)
-/// dimensions in place.
-fn pad_left(values: &[i64], fill: i64) -> [i32; MAX_RANK] {
-    let mut out = [fill as i32; MAX_RANK];
+/// dimensions in place. `what` names a value that does not fit an `i32`.
+fn pad_left(
+    what: &'static str,
+    values: &[i64],
+    fill: i32,
+) -> Result<[i32; MAX_RANK], EinsumOpError> {
+    let mut out = [fill; MAX_RANK];
     let start = MAX_RANK.saturating_sub(values.len());
     for (i, v) in values.iter().take(MAX_RANK).enumerate() {
-        out[start + i] = *v as i32;
+        out[start + i] = to_i32(what, i128::from(*v))?;
     }
-    out
+    Ok(out)
+}
+
+/// Checks that the furthest element the kernel reads from `operand` has an `i32` offset.
+fn check_offset(
+    operand: usize,
+    extents: &[i32; MAX_RANK],
+    strides: &[i32; MAX_RANK],
+    k: i32,
+    step: i32,
+) -> Result<(), EinsumOpError> {
+    let reach = |extent: i32, stride: i32| {
+        u128::from(extent.saturating_sub(1).max(0).unsigned_abs())
+            * u128::from(stride.unsigned_abs())
+    };
+    let offset = extents
+        .iter()
+        .zip(strides)
+        .map(|(&e, &s)| reach(e, s))
+        .sum::<u128>()
+        + reach(k, step);
+    if offset > i32::MAX as u128 {
+        return Err(EinsumOpError::OffsetTooLarge { operand, offset });
+    }
+    Ok(())
 }
 
 /// Runtime dispatch for [`einsum_forward`].
@@ -184,7 +260,7 @@ pub struct EinsumRuntimeOp<D: Num + Send + Sync + 'static> {
     /// The plan's output shape, unclamped: what the kernel actually writes.
     out_dims: Vec<usize>,
     /// Elements in `out_dims`, the count the launch covers.
-    n_elements: usize,
+    n_elements: i32,
     k: i32,
     a_step: i32,
     b_step: i32,
@@ -197,26 +273,53 @@ pub struct EinsumRuntimeOp<D: Num + Send + Sync + 'static> {
 impl<D: Num + Send + Sync + 'static> EinsumRuntimeOp<D> {
     /// Builds the op from a plan.
     ///
-    /// Returns `None` only if the plan's rank exceeds [`MAX_RANK`], which the planner
-    /// already rejects; the check is kept so the padding cannot silently truncate.
-    pub fn new(block_size: i32, plan: &EinsumPlan) -> Option<Self> {
-        if plan.out_shape.len() > MAX_RANK {
-            return None;
+    /// Fails if a value the kernel takes, or an offset it works out, does not fit an
+    /// `i32`. Also fails if the plan's rank exceeds [`MAX_RANK`], which the planner
+    /// already rejects; that check is kept so the padding cannot silently truncate.
+    pub fn new(block_size: i32, plan: &EinsumPlan) -> Result<Self, EinsumOpError> {
+        let rank = plan.out_shape.len();
+        if rank > MAX_RANK {
+            return Err(EinsumOpError::RankTooHigh { rank });
         }
-        let shape: Vec<i64> = plan.out_shape.iter().map(|&d| d as i64).collect();
-        Some(Self {
+        let k = to_i32("the contracted extent", plan.k as i128)?;
+        let a_step = to_i32(
+            "operand 0's contraction stride",
+            i128::from(plan.a_contract_stride),
+        )?;
+        let b_step = to_i32(
+            "operand 1's contraction stride",
+            i128::from(plan.b_contract_stride),
+        )?;
+        // Output extents are clamped to at least 1 so the index peel's divisions are
+        // defined even on lanes past the end, which compute an index that is then never
+        // dereferenced.
+        let mut out_shape = [1; MAX_RANK];
+        for (slot, &d) in out_shape[MAX_RANK - rank..].iter_mut().zip(&plan.out_shape) {
+            *slot = to_i32("an output extent", d as i128)?.max(1);
+        }
+        let a_strides = pad_left("an operand 0 stride", &plan.a_strides, 0)?;
+        let b_strides = pad_left("an operand 1 stride", &plan.b_strides, 0)?;
+
+        // Each extent fits an i32 by now and there are at most four, so u128 holds it.
+        let elements: u128 = plan.out_shape.iter().map(|&d| d as u128).product();
+        let n_elements =
+            i32::try_from(elements).map_err(|_| EinsumOpError::OutputTooLarge { elements })?;
+        // With no output or nothing to sum, the kernel reads neither operand.
+        if n_elements > 0 && k > 0 {
+            check_offset(0, &out_shape, &a_strides, k, a_step)?;
+            check_offset(1, &out_shape, &b_strides, k, b_step)?;
+        }
+
+        Ok(Self {
             block_size,
             out_dims: plan.out_shape.clone(),
-            n_elements: plan.out_shape.iter().product(),
-            k: plan.k as i32,
-            a_step: plan.a_contract_stride as i32,
-            b_step: plan.b_contract_stride as i32,
-            // Output extents are clamped to at least 1 so the index peel's divisions
-            // are defined even on lanes past the end, which compute an index that is
-            // then never dereferenced.
-            out_shape: pad_left(&shape.iter().map(|&d| d.max(1)).collect::<Vec<_>>(), 1),
-            a_strides: pad_left(&plan.a_strides, 0),
-            b_strides: pad_left(&plan.b_strides, 0),
+            n_elements,
+            k,
+            a_step,
+            b_step,
+            out_shape,
+            a_strides,
+            b_strides,
             _phantom: PhantomData,
         })
     }
@@ -267,14 +370,14 @@ impl<D: Num + Send + Sync + 'static> RuntimeOp for EinsumRuntimeOp<D> {
         visitor.visit_ptr(inputs[0].0);
         visitor.visit_ptr(inputs[1].0);
         visitor.visit_ptr(output);
-        for v in self.kernel_scalars(self.n_elements as i32) {
+        for v in self.kernel_scalars(self.n_elements) {
             visitor.visit_i32(v);
         }
     }
 
     fn grid(&self, _: &[usize]) -> [u32; 3] {
         [
-            self.n_elements.div_ceil(self.block_size as usize) as u32,
+            (self.n_elements as u32).div_ceil(self.block_size as u32),
             1,
             1,
         ]
@@ -283,9 +386,9 @@ impl<D: Num + Send + Sync + 'static> RuntimeOp for EinsumRuntimeOp<D> {
 
 #[cfg(test)]
 mod tests {
-    use super::{EinsumRuntimeOp, MAX_RANK};
+    use super::{EinsumOpError, EinsumRuntimeOp, MAX_RANK};
     use teeny_core::device::program::ArgVisitor;
-    use teeny_core::graph::einsum_plan;
+    use teeny_core::graph::{EinsumPlan, einsum_plan};
     use teeny_core::model::{RawPtr, RuntimeOp};
 
     /// Records the `i32` scalars `pack_args` emits, and counts the pointers.
@@ -336,7 +439,7 @@ mod tests {
 
     fn op(equation: &str, a: &[usize], b: &[usize]) -> EinsumRuntimeOp<f32> {
         let plan = einsum_plan(equation, a, b).expect("plans");
-        EinsumRuntimeOp::new(1024, &plan).expect("within MAX_RANK")
+        EinsumRuntimeOp::new(1024, &plan).expect("fits the kernel")
     }
 
     fn pack(op: &EinsumRuntimeOp<f32>, output_shape: &[usize]) -> Scalars {
@@ -385,6 +488,116 @@ mod tests {
             assert_eq!(v.i32s[0], plan_elems, "n_elements for {resolved:?}");
             assert_eq!(op.grid(&resolved), [1, 1, 1], "grid for {resolved:?}");
         }
+    }
+
+    /// The plan for `ij,jk->ik`, built directly so nothing that large is allocated.
+    fn matmul_plan(i: usize, j: usize, k: usize) -> EinsumPlan {
+        EinsumPlan {
+            out_shape: vec![i, k],
+            a_strides: vec![j as i64, 0],
+            b_strides: vec![0, 1],
+            k: j,
+            a_contract_stride: 1,
+            b_contract_stride: k as i64,
+        }
+    }
+
+    fn refused(plan: &EinsumPlan) -> EinsumOpError {
+        match EinsumRuntimeOp::<f32>::new(1024, plan) {
+            Ok(_) => panic!("{plan:?} should be refused"),
+            Err(e) => e,
+        }
+    }
+
+    const MAX: usize = i32::MAX as usize;
+
+    #[test]
+    fn test_values_at_the_i32_limit_are_accepted() {
+        // The contracted extent, then the output's extent and element count.
+        for plan in [matmul_plan(1, MAX, 1), matmul_plan(1, 1, MAX)] {
+            assert!(EinsumRuntimeOp::<f32>::new(1024, &plan).is_ok(), "{plan:?}");
+        }
+        // Both operands hold 2^31 elements, so the furthest offset is exactly i32::MAX.
+        let plan = matmul_plan(1 << 10, 1 << 21, 1 << 10);
+        let op = EinsumRuntimeOp::<f32>::new(1024, &plan).expect("fits the kernel");
+        assert_eq!(op.grid(&[]), [1024, 1, 1]);
+    }
+
+    #[test]
+    fn test_values_beyond_i32_are_refused_by_name() {
+        assert_eq!(
+            refused(&matmul_plan(1, MAX + 1, 1)),
+            EinsumOpError::ValueTooLarge {
+                what: "the contracted extent",
+                value: MAX as i128 + 1
+            }
+        );
+        let mut plan = matmul_plan(2, 2, 2);
+        plan.out_shape[0] = MAX + 1;
+        assert_eq!(
+            refused(&plan),
+            EinsumOpError::ValueTooLarge {
+                what: "an output extent",
+                value: MAX as i128 + 1
+            }
+        );
+        let mut plan = matmul_plan(2, 2, 2);
+        plan.a_strides[0] = MAX as i64 + 1;
+        assert_eq!(
+            refused(&plan),
+            EinsumOpError::ValueTooLarge {
+                what: "an operand 0 stride",
+                value: MAX as i128 + 1
+            }
+        );
+        let mut plan = matmul_plan(2, 2, 2);
+        plan.b_contract_stride = MAX as i64 + 1;
+        assert_eq!(
+            refused(&plan),
+            EinsumOpError::ValueTooLarge {
+                what: "operand 1's contraction stride",
+                value: MAX as i128 + 1
+            }
+        );
+    }
+
+    /// Every scalar fits here. Only a product of them does not.
+    #[test]
+    fn test_products_beyond_i32_are_refused() {
+        assert_eq!(
+            refused(&matmul_plan(1 << 16, 1, 1 << 15)),
+            EinsumOpError::OutputTooLarge { elements: 1 << 31 }
+        );
+        // Operand 0 is 2^16 by 2^16, then operand 1 is.
+        assert_eq!(
+            refused(&matmul_plan(1 << 16, 1 << 16, 1)),
+            EinsumOpError::OffsetTooLarge {
+                operand: 0,
+                offset: (1 << 32) - 1
+            }
+        );
+        let e = refused(&matmul_plan(1, 1 << 16, 1 << 16));
+        assert_eq!(
+            e,
+            EinsumOpError::OffsetTooLarge {
+                operand: 1,
+                offset: (1 << 32) - 1
+            }
+        );
+        assert_eq!(
+            e.to_string(),
+            "operand 1 is read up to element 4294967295, beyond the 2147483647 the kernel's \
+             i32 offsets reach"
+        );
+    }
+
+    /// The kernel reads no operand when the output is empty or nothing is summed.
+    #[test]
+    fn test_unread_operands_are_not_checked() {
+        assert!(EinsumRuntimeOp::<f32>::new(1024, &matmul_plan(0, 1 << 16, 1 << 16)).is_ok());
+        let mut plan = matmul_plan(1 << 10, 0, 1 << 10);
+        plan.a_strides[0] = 1 << 30;
+        assert!(EinsumRuntimeOp::<f32>::new(1024, &plan).is_ok());
     }
 
     /// The grid is the plan's element count in blocks, rounded up.
