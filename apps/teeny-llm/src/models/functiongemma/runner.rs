@@ -38,7 +38,9 @@ impl Weights {
     /// Maps a `model.safetensors` (BF16, F16 or F32) and parses its header. No tensor data
     /// is read until [`Self::for_slot`].
     pub fn load(path: &Path) -> anyhow::Result<Self> {
-        Ok(Self(teeny_data::safetensors::SafeTensors::from_pretrained(path)?))
+        Ok(Self(teeny_data::safetensors::SafeTensors::from_pretrained(
+            path,
+        )?))
     }
 
     /// The tensor for graph slot `slot` as f32: its `state_dict` key, except the tied

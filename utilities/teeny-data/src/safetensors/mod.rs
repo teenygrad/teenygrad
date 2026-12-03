@@ -122,7 +122,8 @@ impl SafeTensors {
     pub fn bytes(&self, name: &str) -> Option<&[u8]> {
         let (begin, end) = self.info(name)?.data_offsets;
         // `read_metadata` checked that every range lies inside the file.
-        self.mmap.get(self.data_start + begin..self.data_start + end)
+        self.mmap
+            .get(self.data_start + begin..self.data_start + end)
     }
 
     /// An `F32` tensor as `&[f32]`, borrowed from the mapping without a copy.
@@ -146,9 +147,9 @@ impl SafeTensors {
         if let Some(values) = self.f32_slice(name) {
             return Ok(Cow::Borrowed(values));
         }
-        let info = self.info(name).with_context(|| {
-            format!("{} has no tensor called {name}", self.path.display())
-        })?;
+        let info = self
+            .info(name)
+            .with_context(|| format!("{} has no tensor called {name}", self.path.display()))?;
         let bytes = self.bytes(name).unwrap_or_default();
         let values = widen_to_f32(info.dtype, bytes).with_context(|| {
             format!(
@@ -195,7 +196,10 @@ mod tests {
     /// `__metadata__` entry, and returns its path.
     fn fixture(dir: &Path) -> PathBuf {
         use safetensors::tensor::TensorView;
-        let f32s: Vec<u8> = [1.5f32, -2.0, 3.25].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let f32s: Vec<u8> = [1.5f32, -2.0, 3.25]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
         let bf16s: Vec<u8> = [1.5f32, -2.0]
             .iter()
             .flat_map(|v| half::bf16::from_f32(*v).to_le_bytes())
@@ -206,9 +210,18 @@ mod tests {
             .collect();
         let u8s = vec![7u8, 9];
         let tensors = [
-            ("a.f32", TensorView::new(Dtype::F32, vec![3], &f32s).unwrap()),
-            ("b.bf16", TensorView::new(Dtype::BF16, vec![2], &bf16s).unwrap()),
-            ("c.f16", TensorView::new(Dtype::F16, vec![2, 1], &f16s).unwrap()),
+            (
+                "a.f32",
+                TensorView::new(Dtype::F32, vec![3], &f32s).unwrap(),
+            ),
+            (
+                "b.bf16",
+                TensorView::new(Dtype::BF16, vec![2], &bf16s).unwrap(),
+            ),
+            (
+                "c.f16",
+                TensorView::new(Dtype::F16, vec![2, 1], &f16s).unwrap(),
+            ),
             ("d.u8", TensorView::new(Dtype::U8, vec![2], &u8s).unwrap()),
         ];
         let meta = HashMap::from([("format".to_string(), "pt".to_string())]);
