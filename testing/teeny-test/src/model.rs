@@ -589,6 +589,9 @@ impl<'a> RuntimeModel<'a> {
             Self::profile_add("\0compile:program", t_program.elapsed());
 
             let param_shapes = runtime_op.param_shapes(&parent_shapes, &output_shape);
+            runtime_op
+                .check_shapes(&parent_shapes, &param_shapes, &output_shape)
+                .with_context(|| format!("node {idx} ({})", op.name()))?;
             let mut params = Vec::with_capacity(param_shapes.len());
             for (pi, ps) in param_shapes.iter().enumerate() {
                 let mut buf = zeroed_buffer(device, ps.iter().product(), dtype)?;
@@ -744,6 +747,9 @@ impl<'a> RuntimeModel<'a> {
                         "node {idx}'s parameters change shape with the row count, so it \
                          cannot run at {rows} rows"
                     );
+                    op.runtime_op
+                        .check_shapes(&parent_shapes, &op.param_shapes, &shape)
+                        .with_context(|| format!("node {idx} at {rows} rows"))?;
                     ensure!(
                         op.padded.is_none(),
                         "node {idx} writes a padded output, which is sized for {} rows",

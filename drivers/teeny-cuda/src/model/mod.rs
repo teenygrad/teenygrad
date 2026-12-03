@@ -148,6 +148,18 @@ fn dtype_bytes(dtype: DtypeRepr) -> usize {
     }
 }
 
+/// Fails if launching node `idx` over these shapes would overflow a kernel's `i32`s.
+fn check_node(
+    idx: usize,
+    op: &dyn teeny_core::model::RuntimeOp,
+    input_shapes: &[&[usize]],
+    output_shape: &[usize],
+) -> anyhow::Result<()> {
+    let params = op.param_shapes(input_shapes, output_shape);
+    op.check_shapes(input_shapes, &params, output_shape)
+        .map_err(|e| anyhow!("node {idx}: {e}"))
+}
+
 fn resolve_shape(shape: &Shape, batch_size: usize) -> Vec<usize> {
     shape.iter().map(|d| d.unwrap_or(batch_size)).collect()
 }
@@ -270,6 +282,8 @@ impl<'a> CudaModel<'a> {
 
             // Allocate and zero-init device buffers for each parameter slot.
             let p_shapes = rop.param_shapes(&parent_shape_refs, &output_shape);
+            rop.check_shapes(&parent_shape_refs, &p_shapes, &output_shape)
+                .map_err(|e| anyhow!("node {idx}: {e}"))?;
             let mut param_bufs: Vec<DevicePtr> = Vec::with_capacity(p_shapes.len());
             for (pi, ps) in p_shapes.iter().enumerate() {
                 let n_elems: usize = ps.iter().product();
@@ -565,6 +579,7 @@ impl LoadedModel {
             let output_shape = loaded
                 .runtime_op
                 .compute_concrete_output_shape(&act_input_shapes, &raw_output_shape);
+            check_node(idx, &*loaded.runtime_op, &act_input_shapes, &output_shape)?;
 
             // Allocate tight output buffer.
             let n_elems: usize = output_shape.iter().product();
@@ -758,6 +773,7 @@ impl LoadedModel {
             let output_shape = loaded
                 .runtime_op
                 .compute_concrete_output_shape(&input_shapes, &raw_output_shape);
+            check_node(idx, &*loaded.runtime_op, &input_shapes, &output_shape)?;
 
             let n_elems: usize = output_shape.iter().product();
             let elem_bytes = dtype_bytes(loaded.output_dtype);
@@ -1075,6 +1091,13 @@ impl LoadedModel {
                     .map(|&p| p as *mut core::ffi::c_void)
                     .collect();
 
+                let input_shapes: Vec<&[usize]> =
+                    parent_trs.iter().map(|tr| tr.shape.as_slice()).collect();
+                loaded
+                    .runtime_op
+                    .check_backward_shapes(&input_shapes, &output_shape)
+                    .map_err(|e| anyhow!("node {idx} backward: {e}"))?;
+
                 // Allocate zero-initialised gradient buffers for each activation parent.
                 let mut grad_input_ptrs: Vec<DevicePtr> = Vec::with_capacity(parent_trs.len());
                 for tr in &parent_trs {
@@ -1092,9 +1115,6 @@ impl LoadedModel {
                     .iter()
                     .map(|&p| p as *mut core::ffi::c_void)
                     .collect();
-
-                let input_shapes: Vec<&[usize]> =
-                    parent_trs.iter().map(|tr| tr.shape.as_slice()).collect();
 
                 // Some kernels (e.g. linear_backward) use TMA, which requires
                 // 16-byte aligned row strides.  If the natural stride is too
@@ -1304,9 +1324,11 @@ impl LoadedModel {
                     .map(|&p| concrete_shapes[p].as_slice())
                     .collect();
                 let raw = resolve_shape(&loaded.output_shape, batch_size);
-                concrete_shapes[idx] = loaded
+                let shape = loaded
                     .runtime_op
                     .compute_concrete_output_shape(&parent_shapes, &raw);
+                check_node(idx, &*loaded.runtime_op, &parent_shapes, &shape)?;
+                concrete_shapes[idx] = shape;
             }
         }
 

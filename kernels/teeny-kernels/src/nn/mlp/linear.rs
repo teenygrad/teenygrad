@@ -265,6 +265,33 @@ impl<D: Num + Send + Sync + 'static> teeny_core::model::RuntimeOp for LinearForw
         }
     }
 
+    // Descriptor offsets are 64-bit, so only the extents and the grid are limited.
+    fn check_shapes(
+        &self,
+        input_shapes: &[&[usize]],
+        _: &[Vec<usize>],
+        output_shape: &[usize],
+    ) -> Result<(), teeny_core::model::index_range::IndexRangeError> {
+        for (value, what) in [
+            (output_shape[0] as u128, "linear: M"),
+            (
+                self.forward_output_row_stride(output_shape) as u128,
+                "linear: the output row stride",
+            ),
+            (input_shapes[0][1] as u128, "linear: K"),
+            (
+                teeny_core::model::index_range::product(&[
+                    output_shape[0].div_ceil(self.block_m as usize),
+                    output_shape[1].div_ceil(self.block_n as usize),
+                ]),
+                "linear: the grid",
+            ),
+        ] {
+            teeny_core::model::index_range::check_value(value, || what.into())?;
+        }
+        Ok(())
+    }
+
     // TMA requires 16-byte aligned row strides for the Y output descriptor.
     fn forward_output_row_stride(&self, output_shape: &[usize]) -> usize {
         let n = output_shape.last().copied().unwrap_or(1);
@@ -375,6 +402,23 @@ impl<D: Num + Send + Sync + 'static> teeny_core::model::RuntimeOp for LinearForw
         visitor.visit_i32(1); // stride_dwk = 1
         visitor.visit_i32(k); // stride_dwn = K
         visitor.visit_i32(1); // stride_dbn = 1
+    }
+
+    #[cfg(feature = "training")]
+    fn check_backward_shapes(
+        &self,
+        input_shapes: &[&[usize]],
+        output_shape: &[usize],
+    ) -> Result<(), teeny_core::model::index_range::IndexRangeError> {
+        let grid = [
+            output_shape[0].div_ceil(self.block_m as usize),
+            output_shape[1].div_ceil(self.block_n as usize),
+            input_shapes[0][1].div_ceil(self.block_k as usize),
+        ];
+        teeny_core::model::index_range::check_value(
+            teeny_core::model::index_range::product(&grid),
+            || "linear: the backward grid".into(),
+        )
     }
 
     // Grid: ceil(M/BM) * ceil(N/BN) * ceil(K/BK) CTAs

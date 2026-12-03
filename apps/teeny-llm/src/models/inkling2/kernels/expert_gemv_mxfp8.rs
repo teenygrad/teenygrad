@@ -278,6 +278,16 @@ impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for ExpertGemvMxfp8Runtime
         &["weight_rows", "scale_rows"]
     }
 
+    // The parameters are read as bytes, four to an element.
+    fn check_shapes(
+        &self,
+        input_shapes: &[&[usize]],
+        param_shapes: &[Vec<usize>],
+        output_shape: &[usize],
+    ) -> Result<(), teeny_core::model::index_range::IndexRangeError> {
+        teeny_core::model::index_range::check_launch(input_shapes, param_shapes, output_shape, 4)
+    }
+
     fn pack_args(
         &self,
         inputs: &[(RawPtr, &[usize])],
