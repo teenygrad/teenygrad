@@ -32,6 +32,7 @@ teeny-elf.workspace = true
 anyhow.workspace = true
 
 [dev-dependencies]
-teeny-kernels = { path = "../../kernels/teeny-kernels" }
+# Without the default `cuda`, which would need the CUDA toolkit to test RISC-V.
+teeny-kernels = { path = "../../kernels/teeny-kernels", default-features = false, features = ["training"] }
 teeny-test = { workspace = true, features = ["riscv", "qemu-harness"] }
 dotenv.workspace = true
