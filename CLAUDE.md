@@ -38,6 +38,9 @@ cargo test -p teeny-macros
 cargo test -p teeny-core test_name
 ```
 
+Name every test function `test_<what it checks>`, e.g. `test_u64_above_i64_max_is_out_of_range`.
+This includes names passed to macros that generate tests.
+
 Kernel-compiling tests share `$TEENYC_CACHE_DIR` (default `/tmp/teenyc_cache`) as a scratch
 directory, and can race each other there under `cargo test`'s default parallelism, producing
 spurious "could not copy ... No such file or directory" failures. Use `./scripts/test.sh` in

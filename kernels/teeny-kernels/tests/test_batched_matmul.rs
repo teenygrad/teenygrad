@@ -333,25 +333,25 @@ mod execution {
     }
 
     device_test!(
-        an_unbatched_product_still_works,
+        test_unbatched_product_still_works,
         [8, 8],
         [8, 5],
         "The 2-D case the plan folds everything else into."
     );
     device_test!(
-        a_shared_weight_multiplies_every_batch,
+        test_shared_weight_multiplies_every_batch,
         [3, 8, 8],
         [8, 5],
         "A weight multiply: the batch is folded into the rows, so this is one GEMM."
     );
     device_test!(
-        a_shared_weight_with_short_rows,
+        test_shared_weight_with_short_rows,
         [7, 3, 8],
         [8, 5],
         "Rows that do not fill a tile, folded across seven batches: 21 rows in all."
     );
     device_test!(
-        both_operands_batched,
+        test_both_operands_batched,
         [4, 7, 8],
         [4, 8, 9],
         "The attention form. Seven rows per batch against a 64-row tile, so every \
@@ -359,13 +359,13 @@ mod execution {
          descriptors' per-batch bound is what stops it."
     );
     device_test!(
-        two_batch_axes_on_both_operands,
+        test_two_batch_axes_on_both_operands,
         [2, 3, 7, 8],
         [2, 3, 8, 9],
         "Two batch axes, flattened into one batch of six."
     );
     device_test!(
-        a_shared_left_operand,
+        test_shared_left_operand,
         [1, 7, 8],
         [4, 8, 9],
         "A left operand shared across a batched right one: its row stride is 0, so \
@@ -389,7 +389,7 @@ mod execution {
         feature = "cuda",
         ignore = "CUDA matmul is wrong for ragged k or n, teenygrad#143"
     )]
-    fn every_contracted_extent_is_summed_whole() {
+    fn test_every_contracted_extent_is_summed_whole() {
         for k in [1usize, 2, 3, 4, 5, 6, 7, 8, 9, 12, 20, 28, 33] {
             println!("k = {k}");
             run(&[8, k], &[k, 8]);
@@ -429,7 +429,7 @@ mod execution {
         feature = "cuda",
         ignore = "CUDA matmul is wrong for ragged k or n, teenygrad#143"
     )]
-    fn a_k_tail_in_the_wider_tiles() {
+    fn test_k_tail_in_the_wider_tiles() {
         run(&[8, 44], &[44, 8]);
         run(&[8, 132], &[132, 8]);
         run(&[3, 8, 129], &[129, 8]);

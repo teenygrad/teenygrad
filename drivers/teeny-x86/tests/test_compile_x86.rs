@@ -36,7 +36,7 @@ fn compile_relu(capability: Capability) -> anyhow::Result<(String, String)> {
 }
 
 #[test]
-fn compiles_to_an_x86_64_elf_shared_library() -> anyhow::Result<()> {
+fn test_compiles_to_an_x86_64_elf_shared_library() -> anyhow::Result<()> {
     dotenv().ok();
 
     let (output_path, _) = compile_relu(Capability::X86_64V3)?;
@@ -73,7 +73,7 @@ fn compiles_to_an_x86_64_elf_shared_library() -> anyhow::Result<()> {
 /// The cpu decides the vector registers: 128-bit SSE at the baseline, 256-bit AVX2 at v3 and
 /// 512-bit AVX-512 at v4. A cpu whose vectors teenyc ignored would compile to `xmm` throughout.
 #[test]
-fn the_cpu_level_chooses_the_vector_width() -> anyhow::Result<()> {
+fn test_cpu_level_chooses_the_vector_width() -> anyhow::Result<()> {
     dotenv().ok();
 
     let (_, v2) = compile_relu(Capability::X86_64V2)?;
@@ -97,7 +97,7 @@ fn the_cpu_level_chooses_the_vector_width() -> anyhow::Result<()> {
 }
 
 #[test]
-fn an_unknown_cpu_is_refused() {
+fn test_unknown_cpu_is_refused() {
     dotenv().ok();
     assert!(compile_relu(Capability::Cpu("not-a-cpu".to_string())).is_err());
 }

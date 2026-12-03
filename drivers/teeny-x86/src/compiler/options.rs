@@ -27,27 +27,27 @@ mod tests {
     use teeny_compiler::compiler::backend::llvm::compiler::LogLevel;
 
     #[test]
-    fn parses_capability() {
+    fn test_parses_capability() {
         let opts = Options::parse("capability=x86-64-v4").unwrap();
         assert_eq!(opts.capability, Capability::X86_64V4);
         assert_eq!(opts.log_level, None);
     }
 
     #[test]
-    fn parses_log_level_and_normalizes_keys() {
+    fn test_parses_log_level_and_normalizes_keys() {
         let opts = Options::parse(" Capability = x86-64-v3 , log_level=debug ").unwrap();
         assert_eq!(opts.capability, Capability::X86_64V3);
         assert_eq!(opts.log_level, Some(LogLevel::Debug));
     }
 
     #[test]
-    fn requires_capability() {
+    fn test_requires_capability() {
         assert!(Options::parse("").is_err());
         assert!(Options::parse("log-level=debug").is_err());
     }
 
     #[test]
-    fn rejects_bad_input() {
+    fn test_rejects_bad_input() {
         assert!(Options::parse("capability=x86-64-v9").is_err());
         assert!(Options::parse("capability").is_err());
         assert!(Options::parse("capability=x86-64-v4,maxnreg=16").is_err());

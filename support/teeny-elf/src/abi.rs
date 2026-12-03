@@ -278,7 +278,7 @@ mod tests {
         }
 
         #[test]
-        fn integers_fill_a_registers_then_the_stack() {
+        fn test_integers_fill_a_registers_then_the_stack() {
             let args: Vec<Slot> = (10..14).map(Slot::Int).collect();
             let frame = layout(&args);
             // 4 arguments, then pid x/y/z and grid x/y/z.
@@ -287,7 +287,7 @@ mod tests {
         }
 
         #[test]
-        fn floats_use_fa_registers_independently_of_integers() {
+        fn test_floats_use_fa_registers_independently_of_integers() {
             let frame = layout(&[Slot::Int(7), Slot::F32(1.5), Slot::F64(2.5), Slot::Int(8)]);
             assert_eq!(&frame.int_regs[..2], &[7, 8]);
             assert_eq!(
@@ -299,7 +299,7 @@ mod tests {
         }
 
         #[test]
-        fn floats_past_fa7_go_to_a_registers_then_the_stack() {
+        fn test_floats_past_fa7_go_to_a_registers_then_the_stack() {
             let mut args: Vec<Slot> = (0..8).map(|i| Slot::F32(i as f32)).collect();
             args.push(Slot::F32(9.0));
             args.extend((0..7).map(Slot::Int));
@@ -313,7 +313,7 @@ mod tests {
         }
 
         #[test]
-        fn too_many_arguments_is_an_error() {
+        fn test_too_many_arguments_is_an_error() {
             let args: Vec<Slot> = (0..(8 + STACK_SLOTS) as u64).map(Slot::Int).collect();
             assert!(Frame::new(&Abi::LP64D, &args, [1, 1, 1]).is_none());
         }
@@ -327,7 +327,7 @@ mod tests {
         }
 
         #[test]
-        fn integers_fill_the_six_registers_then_the_stack() {
+        fn test_integers_fill_the_six_registers_then_the_stack() {
             let args: Vec<Slot> = (10..14).map(Slot::Int).collect();
             let frame = layout(&args);
             // 4 arguments, then pid x/y, and pid z and grid x/y/z on the stack.
@@ -336,7 +336,7 @@ mod tests {
         }
 
         #[test]
-        fn floats_use_xmm_registers_independently_of_integers() {
+        fn test_floats_use_xmm_registers_independently_of_integers() {
             let frame = layout(&[Slot::Int(7), Slot::F32(1.5), Slot::F64(2.5), Slot::Int(8)]);
             assert_eq!(&frame.int_regs[..2], &[7, 8]);
             assert_eq!(frame.float_regs[0], u64::from(1.5f32.to_bits()));
@@ -346,7 +346,7 @@ mod tests {
         }
 
         #[test]
-        fn floats_past_xmm7_go_to_the_stack_not_integer_registers() {
+        fn test_floats_past_xmm7_go_to_the_stack_not_integer_registers() {
             let mut args: Vec<Slot> = (0..8).map(|i| Slot::F32(i as f32)).collect();
             args.push(Slot::F32(9.0));
             args.push(Slot::Int(42));
@@ -364,7 +364,7 @@ mod tests {
         }
 
         #[test]
-        fn integers_and_floats_share_the_stack_in_argument_order() {
+        fn test_integers_and_floats_share_the_stack_in_argument_order() {
             let mut args: Vec<Slot> = (0..6u64).map(Slot::Int).collect();
             args.extend((0..8).map(|i| Slot::F64(i as f64)));
             args.push(Slot::Int(100));
@@ -376,14 +376,14 @@ mod tests {
         }
 
         #[test]
-        fn too_many_arguments_is_an_error() {
+        fn test_too_many_arguments_is_an_error() {
             let args: Vec<Slot> = (0..(6 + STACK_SLOTS) as u64).map(Slot::Int).collect();
             assert!(Frame::new(&Abi::SYSV_X86_64, &args, [1, 1, 1]).is_none());
         }
     }
 
     #[test]
-    fn narrow_integers_are_sign_extended_from_32_bits() {
+    fn test_narrow_integers_are_sign_extended_from_32_bits() {
         let mut collector = SlotCollector::default();
         collector.visit_i8(-1);
         collector.visit_u8(0xff);

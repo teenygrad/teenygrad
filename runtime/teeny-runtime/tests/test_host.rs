@@ -26,7 +26,7 @@ use teeny_core::compiler::Target as _;
 
 #[cfg(target_arch = "x86_64")]
 #[test]
-fn host_opens_on_a_supported_x86_cpu_and_targets_it() {
+fn test_host_opens_on_a_supported_x86_cpu_and_targets_it() {
     let supported = std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma");
     let device = teeny_runtime::open();
     println!(
@@ -48,7 +48,7 @@ fn host_opens_on_a_supported_x86_cpu_and_targets_it() {
 
 #[cfg(target_arch = "riscv64")]
 #[test]
-fn host_opens_on_a_supported_riscv_cpu_and_targets_it() {
+fn test_host_opens_on_a_supported_riscv_cpu_and_targets_it() {
     let detected = teeny_riscv::host::detect();
     println!("host: {detected:?}");
     let device = teeny_runtime::open();

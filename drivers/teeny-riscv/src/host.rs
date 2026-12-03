@@ -165,7 +165,7 @@ mod tests {
                       marchid\t\t: 0x8000000058000002\n";
 
     #[test]
-    fn spacemit_chips_are_recognised_by_their_cores() {
+    fn test_spacemit_chips_are_recognised_by_their_cores() {
         assert_eq!(capability_from_cpuinfo(K3), Capability::SpacemitK3);
         let a100 = K3.replace("X100", "A100");
         assert_eq!(capability_from_cpuinfo(&a100), Capability::SpacemitK3);
@@ -174,7 +174,7 @@ mod tests {
     }
 
     #[test]
-    fn other_cpus_are_generic() {
+    fn test_other_cpus_are_generic() {
         let other_vendor = K3.replace("0x710", "0x5b7");
         assert_eq!(
             capability_from_cpuinfo(&other_vendor),
@@ -189,7 +189,7 @@ mod tests {
     }
 
     #[test]
-    fn vectors_narrower_than_the_chip_assumes_are_refused() {
+    fn test_vectors_narrower_than_the_chip_assumes_are_refused() {
         assert!(check_vlen(Capability::SpacemitK3, 256).is_ok());
         assert!(check_vlen(Capability::SpacemitK3, 1024).is_ok());
         assert!(check_vlen(Capability::GenericRvv1_0, 128).is_ok());
@@ -202,7 +202,7 @@ mod tests {
 
     #[test]
     #[cfg(not(target_arch = "riscv64"))]
-    fn another_architecture_is_refused() {
+    fn test_another_architecture_is_refused() {
         let err = detect().unwrap_err();
         assert!(err.contains("needs a riscv64 CPU"), "{err}");
     }

@@ -247,7 +247,7 @@ mod tests {
     use std::sync::atomic::AtomicU64;
 
     #[test]
-    fn every_thread_runs_every_job() {
+    fn test_every_thread_runs_every_job() {
         let pool = SpinPool::new("test", 4, Duration::from_micros(50), |_| {});
         let count = AtomicU64::new(0);
         for _ in 0..1000 {
@@ -259,7 +259,7 @@ mod tests {
     }
 
     #[test]
-    fn a_panic_on_the_caller_waits_for_the_workers() {
+    fn test_panic_on_the_caller_waits_for_the_workers() {
         let pool = SpinPool::new("test", 4, Duration::from_micros(50), |_| {});
         let caller = std::thread::current().id();
         let finished = AtomicU64::new(0);
@@ -284,7 +284,7 @@ mod tests {
     }
 
     #[test]
-    fn a_panic_on_a_worker_is_reported_not_hung_on() {
+    fn test_panic_on_a_worker_is_reported_not_hung_on() {
         let pool = SpinPool::new("test", 4, Duration::from_micros(50), |_| {});
         let caller = std::thread::current().id();
         let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -303,7 +303,7 @@ mod tests {
     }
 
     #[test]
-    fn workers_wake_after_sleeping() {
+    fn test_workers_wake_after_sleeping() {
         // A spin budget far shorter than the pause, so the workers are asleep when
         // the second job arrives.
         let pool = SpinPool::new("test", 3, Duration::from_micros(1), |_| {});
@@ -319,7 +319,7 @@ mod tests {
     }
 
     #[test]
-    fn a_job_sees_writes_made_before_it_and_the_caller_sees_its_writes() {
+    fn test_job_sees_writes_made_before_it_and_the_caller_sees_its_writes() {
         let pool = SpinPool::new("test", 4, Duration::from_micros(50), |_| {});
         let slots: Vec<AtomicU64> = (0..4).map(|_| AtomicU64::new(0)).collect();
         let next = AtomicUsize::new(0);
@@ -334,7 +334,7 @@ mod tests {
     }
 
     #[test]
-    fn a_one_thread_pool_runs_on_the_caller() {
+    fn test_one_thread_pool_runs_on_the_caller() {
         let pool = SpinPool::new("test", 1, Duration::from_micros(50), |_| {});
         let count = AtomicU64::new(0);
         pool.run(&|| {

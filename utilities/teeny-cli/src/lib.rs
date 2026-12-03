@@ -298,7 +298,7 @@ mod tests {
     use super::host_options;
 
     #[test]
-    fn host_device_asks_for_the_host_capability_unless_one_is_named() {
+    fn test_host_device_asks_for_the_host_capability_unless_one_is_named() {
         assert_eq!(host_options(""), "capability=host");
         assert_eq!(
             host_options("log-level=debug"),

@@ -674,7 +674,7 @@ mod tests {
     use super::{interleave_row_bytes, interleave_rows};
 
     #[test]
-    fn interleave_bytes_puts_each_byte_column_of_a_row_block_together() {
+    fn test_interleave_bytes_puts_each_byte_column_of_a_row_block_together() {
         // One expert, four rows of eight bytes (two words), in blocks of two rows.
         let row = |r: u8| -> Vec<f32> {
             (0..2u8)
@@ -694,7 +694,7 @@ mod tests {
     }
 
     #[test]
-    fn interleave_puts_each_column_of_a_row_block_together() {
+    fn test_interleave_puts_each_column_of_a_row_block_together() {
         // Two experts, four rows of three columns, in blocks of two rows.
         let src: Vec<f32> = (0..24).map(|v| v as f32).collect();
         let out = interleave_rows(&src, 2, 4, 3, 2);

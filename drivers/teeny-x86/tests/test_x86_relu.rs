@@ -82,13 +82,13 @@ fn run_relu(capability: Capability) -> anyhow::Result<()> {
 }
 
 #[test]
-fn relu_runs_at_the_baseline() -> anyhow::Result<()> {
+fn test_relu_runs_at_the_baseline() -> anyhow::Result<()> {
     dotenv().ok();
     run_relu(Capability::X86_64V2)
 }
 
 #[test]
-fn relu_runs_with_avx2() -> anyhow::Result<()> {
+fn test_relu_runs_with_avx2() -> anyhow::Result<()> {
     dotenv().ok();
     if !std::is_x86_feature_detected!("avx2") || !std::is_x86_feature_detected!("fma") {
         eprintln!("skipped: this CPU has no AVX2");
@@ -98,7 +98,7 @@ fn relu_runs_with_avx2() -> anyhow::Result<()> {
 }
 
 #[test]
-fn relu_runs_with_avx512() -> anyhow::Result<()> {
+fn test_relu_runs_with_avx512() -> anyhow::Result<()> {
     dotenv().ok();
     let avx512 = ["avx512f", "avx512bw", "avx512dq", "avx512vl"]
         .iter()
@@ -111,7 +111,7 @@ fn relu_runs_with_avx512() -> anyhow::Result<()> {
 }
 
 #[test]
-fn relu_runs_on_the_native_cpu() -> anyhow::Result<()> {
+fn test_relu_runs_on_the_native_cpu() -> anyhow::Result<()> {
     dotenv().ok();
     run_relu(Capability::Native)
 }
