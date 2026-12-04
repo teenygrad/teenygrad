@@ -578,7 +578,7 @@ impl<'d> Worker<'d> {
         }
         let drafter = load_drafter(device, dir).map_err(|e| weights("loading the draft model", e))?;
         let fingerprint = format!(
-            "{} capacity {capacity} kv8 {} kv16 {} ring {} mtp {:?} vocab {:?} {:?}",
+            "{} capacity {capacity} kv8 {} kv16 {} ring {} mtp {:?} vocab {:?} {:?} paged {:?}",
             dir.display(),
             super::engine::kv8(capacity),
             super::engine::kv16(capacity),
@@ -586,6 +586,7 @@ impl<'d> Worker<'d> {
             std::env::var("INKLING2_MTP").unwrap_or_default(),
             std::env::var("INKLING2_MTP_VOCAB").unwrap_or_default(),
             std::env::var("INKLING2_MTP_VOCAB_SIZE").unwrap_or_default(),
+            super::engine::paged_hot(capacity),
         );
         let vision = match vision_dir(dir) {
             Some(vdir) => {
@@ -683,11 +684,7 @@ impl<'d> Worker<'d> {
     /// Writes the marked prompt to a file of its own in [`prefix_dir`], when it was
     /// marked where a user's message starts and is not saved already, and drops the
     /// least recently used beyond [`prefix_entries`].
-    fn save_prefix(&mut self) {
-        // A paged cache keeps most rows in host memory, which the files do not hold.
-        if self.engine.paged() {
-            return;
-        }
+    fn save_prefix(&mut self, device: &runtime::Device<'d>) {
         let (Some(dir), Some(tokens)) = (prefix_dir(), self.engine.marked()) else {
             return;
         };
@@ -706,7 +703,7 @@ impl<'d> Worker<'d> {
         }
         let path = dir.join(prefix_name(&tokens));
         let t = std::time::Instant::now();
-        let write = || -> anyhow::Result<()> {
+        let mut write = || -> anyhow::Result<()> {
             std::fs::create_dir_all(&dir)?;
             let tmp = path.with_extension("tmp");
             let mut w = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
@@ -719,7 +716,7 @@ impl<'d> Worker<'d> {
             for t in &tokens {
                 w.write_all(&t.to_le_bytes())?;
             }
-            self.engine.save_mark(self.capacity, &mut w)?;
+            self.engine.save_mark(device, self.capacity, &mut w)?;
             if let Some((d, _)) = &self.drafter {
                 d.save(n, &mut w)?;
             }
@@ -906,7 +903,7 @@ impl<'d> Worker<'d> {
             if point == Point::Head {
                 if head.is_some() {
                     match self.engine.mark() {
-                        Ok(()) => self.save_prefix(),
+                        Ok(()) => self.save_prefix(device),
                         Err(e) => eprintln!("could not mark the system prompt: {e:#}"),
                     }
                 }
@@ -918,7 +915,7 @@ impl<'d> Worker<'d> {
                         // Saved as soon as it is marked, not when the reply is done: a
                         // client may close the stream before then (OpenCode does, for
                         // the title of a session), and the saved prompt is this state.
-                        Ok(()) => self.save_prefix(),
+                        Ok(()) => self.save_prefix(device),
                         Err(e) => eprintln!("could not mark the prompt for the next request: {e:#}"),
                     }
                 }
@@ -1182,7 +1179,7 @@ impl<'d> Worker<'d> {
                     cached_prompt_tokens: count(cached),
                     ..ChatUsage::default()
                 })));
-                self.save_prefix();
+                self.save_prefix(device);
             }
             Err(e) => {
                 // The cache holds a partial reply nobody will extend.

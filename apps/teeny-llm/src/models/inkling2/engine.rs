@@ -1104,6 +1104,11 @@ impl<'d> Engine<'d> {
         self.pager.is_some()
     }
 
+    /// The pager's index of cache slot `slot`, if it is paged.
+    fn paged_index(&self, slot: usize) -> Option<usize> {
+        self.paged_slots.iter().position(|&s| s == slot)
+    }
+
     /// Sets what the paged layers see as the sequence's length from the real one.
     fn sync_vpast(&mut self) {
         let v = self.pager.as_ref().map_or(self.state.len, |p| p.vlen(self.state.len));
@@ -1205,8 +1210,13 @@ impl<'d> Engine<'d> {
                 }
             }
         }
-        self.pager.as_mut().expect("paged").layout = next;
-        self.layouts += 1;
+        // Only a layout that moves rows from where the sequence has them leaves a
+        // marked prefix's rows elsewhere; an unpaged one rewrites them in place.
+        let pager = self.pager.as_mut().expect("paged");
+        if next.is_some() || pager.layout.is_some() {
+            self.layouts += 1;
+        }
+        pager.layout = next;
         self.sync_vpast();
         Ok(())
     }
@@ -1238,6 +1248,7 @@ impl<'d> Engine<'d> {
             p.reset();
         }
         self.query_stale = false;
+        self.relayout_due = false;
         self.sync_vpast();
         self.tokens.clear();
         self.undo = None;
@@ -1326,14 +1337,27 @@ impl<'d> Engine<'d> {
     /// can take it up with [`Self::load_mark`] instead of reading its tokens again:
     /// each convolution window at the mark, each ring slot's copy, and the other slots'
     /// first rows. The tokens themselves are the caller's to keep. Fails without a mark.
-    pub fn save_mark(&self, capacity: usize, w: &mut impl std::io::Write) -> anyhow::Result<()> {
-        anyhow::ensure!(self.pager.is_none(), "saved prompts are off while the cache is paged");
-        let r = &self.resident;
-        let n = r
+    ///
+    /// A paged slot ([`paged_hot`]) writes its first rows from host memory, read back
+    /// from `device` (the caller's) and the second device first.
+    pub fn save_mark(
+        &mut self,
+        device: &runtime::Device<'d>,
+        capacity: usize,
+        w: &mut impl std::io::Write,
+    ) -> anyhow::Result<()> {
+        let n = self
+            .resident
             .mark_tokens
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("no mark set"))?
             .len();
+        if self.pager.is_some() {
+            anyhow::ensure!(n <= self.state.len, "the mark is past the sequence");
+            self.flush_pages(device)?;
+            runtime::make_current(device)?;
+        }
+        let r = &self.resident;
         for slot in 0..r.conv.len() {
             for which in 0..4 {
                 write_words(
@@ -1343,6 +1367,12 @@ impl<'d> Engine<'d> {
             }
         }
         for slot in 0..r.k.len() {
+            if let (Some(p), Some(i)) = (&self.pager, self.paged_index(slot)) {
+                let (k, v) = p.host_rows(i, Span { hot_row: 0, token: 0, rows: n });
+                write_words(w, k)?;
+                write_words(w, v)?;
+                continue;
+            }
             let all = self.state.k[slot].len();
             let (k, v, words) = match &r.mark_kv[slot] {
                 Some([mk, mv]) => (mk, mv, all),
@@ -1363,13 +1393,16 @@ impl<'d> Engine<'d> {
         rd: &mut impl std::io::Read,
     ) -> anyhow::Result<()> {
         use teeny_core::device::buffer::Buffer as _;
-        anyhow::ensure!(self.pager.is_none(), "saved prompts are off while the cache is paged");
         anyhow::ensure!(
             tokens.len() < capacity,
             "{} tokens do not fit",
             tokens.len()
         );
         let n = tokens.len();
+        if let Some(p) = &mut self.pager {
+            p.reset();
+        }
+        let paged: Vec<Option<usize>> = (0..self.resident.k.len()).map(|s| self.paged_index(s)).collect();
         let r = &mut self.resident;
         for slot in 0..r.conv.len() {
             for which in 0..4 {
@@ -1378,6 +1411,12 @@ impl<'d> Engine<'d> {
             }
         }
         for slot in 0..r.k.len() {
+            if let (Some(p), Some(i)) = (&mut self.pager, paged[slot]) {
+                let words = n * p.row_words();
+                let (k, v) = (read_words(rd, words)?, read_words(rd, words)?);
+                p.store(i, &k, &v);
+                continue;
+            }
             let all = self.state.k[slot].len();
             let ring = r.mark_kv[slot].is_some();
             let words = if ring {
@@ -1398,6 +1437,12 @@ impl<'d> Engine<'d> {
             }
         }
         r.mark_tokens = Some(tokens);
+        if let Some(p) = &mut self.pager {
+            // The rows are in host memory only: the next step lays them out.
+            p.stored(n);
+            self.mark_layouts = self.layouts;
+            self.relayout_due = true;
+        }
         self.rewind_to_mark()
     }
 
