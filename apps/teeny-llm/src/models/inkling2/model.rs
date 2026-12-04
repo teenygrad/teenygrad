@@ -698,10 +698,33 @@ pub fn build_attn_res<D: FloatBytes + Send + Sync + 'static>(
     };
     let normed = norm(states);
     let normed_partial = norm(partial);
-    // One op per query. They share the checkpoint's `[queries, hidden]` tensor, so
-    // it loads into each of their slots; at 3 x 2304 floats that is ~27 KB, which is
-    // cheaper than the alternatives (slicing the output needs a strided view the
-    // graph has no op for).
+    let hid = cfg.hidden_size;
+    // Where it can, one launch runs every query, each writing its own block of the
+    // output, and a view hands each on. The op takes the first query's scope, whose
+    // slot loads the whole `[queries, hidden]` tensor as each separate op's did.
+    if queries > 1 && super::kernels::block_attn::grouped_queries() {
+        let all = {
+            let _g = name_scope(format!("{name}_0"));
+            normed.record_named(
+                CustomData::new({
+                    let mut op = BlockAttnOp::<D>::new(n_states, hid, queries, 0);
+                    op.norm_inputs = fused;
+                    op.count = queries;
+                    op
+                }),
+                &[&normed_partial],
+                None,
+            )
+        };
+        return (0..queries)
+            .map(|q| {
+                let _g = name_scope(format!("{name}_{q}_view"));
+                all.record_named(CustomData::new(ColumnsViewOp::<D>::new(q * hid, hid)), &[], None)
+            })
+            .collect();
+    }
+    // Otherwise one op per query. They share the checkpoint's `[queries, hidden]`
+    // tensor, so it loads into each of their slots; at 3 x 2304 floats that is ~27 KB.
     (0..queries)
         .map(|q| {
             let _g = name_scope(format!("{name}_{q}"));

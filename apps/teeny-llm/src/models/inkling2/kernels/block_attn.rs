@@ -56,6 +56,7 @@ pub fn block_attn_forward<T: Triton, D: Float, const BLOCK: i32>(
     S: i32,
     H: i32,
     QI: i32,
+    M: i32,
     scale: f32,
 ) where
     T: Triton<I32Tensor = <T as Triton>::Tensor<i32>>,
@@ -68,7 +69,10 @@ pub fn block_attn_forward<T: Triton, D: Float, const BLOCK: i32>(
     // One program per token: QI picks which of the Q learned queries this op uses,
     // so a layer that needs several records the op several times.
     let token = T::program_id(Axis::X);
-    let qi = QI;
+    // Grid y runs consecutive queries from QI in one launch, each writing its own
+    // `[M, H]` block of the output (see [`BlockAttnOp::count`]).
+    let qy = T::program_id(Axis::Y);
+    let qi = QI + qy;
 
     let d = T::arange(0, BLOCK);
     let dm = d.lt(H);
@@ -122,7 +126,7 @@ pub fn block_attn_forward<T: Triton, D: Float, const BLOCK: i32>(
         m_run = m_new;
     }
     T::store(
-        y_ptr.add_offsets(d + token * H),
+        y_ptr.add_offsets(d + (qy * M + token) * H),
         acc / (l_run + zeros),
         Some(dm),
         &[],
@@ -145,6 +149,7 @@ pub fn block_attn_norm_forward<T: Triton, D: Float, const BLOCK: i32>(
     S: i32,
     H: i32,
     QI: i32,
+    M: i32,
     scale: f32,
 ) where
     T: Triton<I32Tensor = <T as Triton>::Tensor<i32>>,
@@ -157,7 +162,10 @@ pub fn block_attn_norm_forward<T: Triton, D: Float, const BLOCK: i32>(
     // One program per token: QI picks which of the Q learned queries this op uses,
     // so a layer that needs several records the op several times.
     let token = T::program_id(Axis::X);
-    let qi = QI;
+    // Grid y runs consecutive queries from QI in one launch, each writing its own
+    // `[M, H]` block of the output (see [`BlockAttnOp::count`]).
+    let qy = T::program_id(Axis::Y);
+    let qi = QI + qy;
 
     let d = T::arange(0, BLOCK);
     let dm = d.lt(H);
@@ -213,7 +221,7 @@ pub fn block_attn_norm_forward<T: Triton, D: Float, const BLOCK: i32>(
         m_run = m_new;
     }
     T::store(
-        y_ptr.add_offsets(d + token * H),
+        y_ptr.add_offsets(d + (qy * M + token) * H),
         acc / (l_run + zeros),
         Some(dm),
         &[],
@@ -248,8 +256,20 @@ pub struct BlockAttnOp<D: FloatBytes + Send + Sync + 'static> {
     pub query_index: usize,
     /// Whether the kernel normalises `states` and `partial` itself (see [`fused_norm`]).
     pub norm_inputs: bool,
+    /// How many consecutive queries from `query_index` one launch runs. The output
+    /// is then `count` planar `[T, hidden]` blocks, declared `[T, count * hidden]`,
+    /// for views to hand on (see [`grouped_queries`]).
+    pub count: usize,
     block: i32,
     _phantom: PhantomData<D>,
+}
+
+/// Whether a layer's block attentions over the same inputs run as one
+/// [`BlockAttnOp`] with [`BlockAttnOp::count`] queries: not with teeny-xpu's SYCL
+/// kernel, which takes one, nor with `INKLING2_GROUP_QUERIES=0`.
+pub fn grouped_queries() -> bool {
+    !cfg!(all(feature = "xpu", not(feature = "x86")))
+        && std::env::var("INKLING2_GROUP_QUERIES").map_or(true, |v| v != "0")
 }
 
 /// Whether [`BlockAttnOp`]s normalise their own inputs, so the graph records no
@@ -280,6 +300,7 @@ impl<D: FloatBytes + Send + Sync + 'static> BlockAttnOp<D> {
             queries,
             query_index,
             norm_inputs: false,
+            count: 1,
             block: hidden.next_power_of_two() as i32,
             _phantom: PhantomData,
         }
@@ -300,7 +321,7 @@ impl<D: FloatBytes + Send + Sync + 'static> CustomOp for BlockAttnOp<D> {
             None if self.states > 0 => input_shapes[0][0].map(|r| r / self.states),
             None => None,
         };
-        vec![rows, Some(self.hidden)]
+        vec![rows, Some(self.hidden * self.count)]
     }
     fn as_any(&self) -> &dyn Any {
         self
@@ -321,6 +342,7 @@ impl<D: FloatBytes + Send + Sync + 'static> CustomOp for BlockAttnOp<D> {
                 queries: self.queries,
                 query_index: self.query_index,
                 norm_inputs: self.norm_inputs,
+                count: self.count,
                 _phantom: PhantomData,
             }),
         ))
@@ -334,6 +356,7 @@ pub struct BlockAttnRuntimeOp<D: FloatBytes + Send + Sync + 'static> {
     queries: usize,
     query_index: usize,
     norm_inputs: bool,
+    count: usize,
     _phantom: PhantomData<D>,
 }
 
@@ -352,7 +375,7 @@ impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for BlockAttnRuntimeOp<D> 
         inputs: &[(RawPtr, &[usize])],
         params: &[RawPtr],
         output: RawPtr,
-        _output_shape: &[usize],
+        output_shape: &[usize],
         _output_row_stride: i32,
         visitor: &mut dyn ArgVisitor,
     ) {
@@ -364,12 +387,13 @@ impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for BlockAttnRuntimeOp<D> 
         visitor.visit_i32(self.states as i32);
         visitor.visit_i32(self.hidden as i32);
         visitor.visit_i32(self.query_index as i32);
+        visitor.visit_i32(output_shape[0] as i32);
         // The reference scales by hidden ** -0.5, the full model width, not by a
         // per-head dimension: this attention has one head as wide as the model.
         visitor.visit_f32((self.hidden as f32).powf(-0.5));
     }
     fn grid(&self, output_shape: &[usize]) -> [u32; 3] {
-        [output_shape[0] as u32, 1, 1]
+        [output_shape[0] as u32, self.count as u32, 1]
     }
 
     /// With [`BlockAttnOp::norm_inputs`], teeny-xpu's SYCL `block_attn_norm`, which
