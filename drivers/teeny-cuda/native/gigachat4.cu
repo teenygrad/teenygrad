@@ -11,6 +11,8 @@
 // Shapes are GigaChat4's and fixed here: the host checks them against the GGUF.
 
 #include <cstdint>
+#include <cuda_fp16.h>
+#include <mma.h>
 
 namespace {
 constexpr int SV = 128;       // GDN key/value head dimension
@@ -111,6 +113,88 @@ extern "C" __global__ void __launch_bounds__(128) gigachat4_gemv_q8(
                 if (lane == 0) y[size_t(t0 + t) * N + n] = v;
             }
         }
+    }
+}
+
+// gigachat4_gemv_q8 for a chunk of prompt, on tensor cores: a block of 128 threads
+// takes 32 rows and up to 64 tokens. Each 32-wide step of K dequantises the rows to
+// f16 (an int8 times its scale: f16's rounding is far below Q8_0's) and splits the
+// activations into f16 high and low halves, so the two products sum to the f32
+// activation's within about 2^-22. Warp w takes rows 16 (w & 1) and tokens 32 (w >> 1).
+// Grid: (ceil(N / 32), ceil(T / 64)), blockIdx.y the block of 64 tokens.
+namespace wm = nvcuda::wmma;
+constexpr int TC_ROWS = 32, TC_TOK = 64, TC_K = 32, TC_PAD = TC_K + 8;
+extern "C" __global__ void __launch_bounds__(128) gigachat4_gemm_q8(
+    const int8_t* __restrict__ q, const float* __restrict__ s, const float* __restrict__ x,
+    float* __restrict__ y, int N, int K, int T) {
+    __shared__ __align__(32) half sw[TC_ROWS][TC_PAD];
+    __shared__ __align__(32) half sxh[TC_TOK][TC_PAD];
+    __shared__ __align__(32) half sxl[TC_TOK][TC_PAD];
+    __shared__ __align__(32) float out[4][16][32];
+    const int tid = threadIdx.x, warp = tid >> 5;
+    const int n0 = blockIdx.x * TC_ROWS;
+    x += size_t(blockIdx.y) * TC_TOK * K;
+    y += size_t(blockIdx.y) * TC_TOK * N;
+    T = min(T - int(blockIdx.y) * TC_TOK, TC_TOK);
+    wm::fragment<wm::accumulator, 16, 16, 16, float> acc[2];
+    wm::fill_fragment(acc[0], 0.f);
+    wm::fill_fragment(acc[1], 0.f);
+    for (int k0 = 0; k0 < K; k0 += TC_K) {
+        // Rows: 32 x 32 quants, eight per thread.
+        {
+            const int r = tid >> 2, c = (tid & 3) * 8;
+            const int n = n0 + r;
+            if (n < N) {
+                const float d = s[size_t(n) * (K / 32) + k0 / 32];
+                const int2 w = *reinterpret_cast<const int2*>(q + size_t(n) * K + k0 + c);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    sw[r][c + i] = __float2half(d * float(int8_t(w.x >> (8 * i))));
+                    sw[r][c + 4 + i] = __float2half(d * float(int8_t(w.y >> (8 * i))));
+                }
+            } else {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) sw[r][c + i] = __float2half(0.f);
+            }
+        }
+        // Activations: 64 x 32, sixteen per thread.
+        {
+            const int t = tid >> 1, c = (tid & 1) * 16;
+#pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                const float v = t < T ? x[size_t(t) * K + k0 + c + i] : 0.f;
+                const half hi = __float2half(v);
+                sxh[t][c + i] = hi;
+                sxl[t][c + i] = __float2half(v - __half2float(hi));
+            }
+        }
+        __syncthreads();
+        const int rw = (warp & 1) * 16, tw = (warp >> 1) * 32;
+#pragma unroll
+        for (int kk = 0; kk < TC_K; kk += 16) {
+            wm::fragment<wm::matrix_a, 16, 16, 16, half, wm::row_major> a;
+            wm::load_matrix_sync(a, &sw[rw][kk], TC_PAD);
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                wm::fragment<wm::matrix_b, 16, 16, 16, half, wm::col_major> b;
+                wm::load_matrix_sync(b, &sxh[tw + 16 * j][kk], TC_PAD);
+                wm::mma_sync(acc[j], a, b, acc[j]);
+                wm::load_matrix_sync(b, &sxl[tw + 16 * j][kk], TC_PAD);
+                wm::mma_sync(acc[j], a, b, acc[j]);
+            }
+        }
+        __syncthreads();
+    }
+    // Rows x tokens to y [T][N], skipping padding.
+    const int rw = (warp & 1) * 16, tw = (warp >> 1) * 32;
+#pragma unroll
+    for (int j = 0; j < 2; ++j) wm::store_matrix_sync(&out[warp][0][16 * j], acc[j], 32, wm::mem_row_major);
+    __syncwarp();
+    const int lane = tid & 31;
+    for (int i = lane; i < 16 * 32; i += 32) {
+        const int r = i >> 5, t = i & 31;
+        const int n = n0 + rw + r, tok = tw + t;
+        if (n < N && tok < T) y[size_t(tok) * N + n] = out[warp][r][t];
     }
 }
 
@@ -259,6 +343,20 @@ extern "C" __global__ void gigachat4_moe_combine(float* __restrict__ out, const 
     float s = out[i];
     for (int k = 0; k < slots; ++k) s += wts[k] * down[size_t(k) * n + i];
     out[i] = s;
+}
+
+// Each expert's routed slots, for the grouped expert projections: lists [experts][1 +
+// list], a count then the slot numbers in order. ids [slots] as floats. A thread per
+// expert, so the lists come out in slot order.
+extern "C" __global__ void gigachat4_expert_lists(const float* __restrict__ ids, int slots, int experts,
+                                                  int list, int* __restrict__ lists) {
+    const int e = blockIdx.x * blockDim.x + threadIdx.x;
+    if (e >= experts) return;
+    int* mine = lists + size_t(e) * (list + 1);
+    int c = 0;
+    for (int s = 0; s < slots; ++s)
+        if (int(ids[s]) == e && c < list) mine[1 + c++] = s;
+    mine[0] = c;
 }
 
 // x = cap tanh(x / cap), the final logits' softcap.

@@ -18,6 +18,7 @@
 
 #pragma once
 #include <cuda_fp16.h>
+#include <mma.h>
 #include <cstdint>
 
 #include "iq_tables.cuh"
@@ -121,9 +122,153 @@ __device__ __forceinline__ void expert_gemv(const float* __restrict__ x, const u
         if (lane == 0) y[size_t(slot) * N + n] = acc;
     }
 }
+
+// Slots a grouped program keeps sums for per pass over its weights.
+constexpr int SLOT_TILE = 8;
+
+// The projection of a chunk of prompt, each expert's weights decoded once for all the
+// slots routed to it. lists: per expert, a count then up to `list` slot numbers
+// (gigachat4_expert_lists). Slot s reads x row s / TOP_K and writes y row s.
+// Grid: x = N / ROWS, y = experts.
+template <class Q>
+__device__ __forceinline__ void expert_gemm(const float* __restrict__ x, const uint8_t* __restrict__ w,
+                                            const int* __restrict__ lists, float* __restrict__ y, int N, int K,
+                                            int TOP_K, int list) {
+    const int expert = blockIdx.y;
+    const int* mine = lists + size_t(expert) * (list + 1);
+    const int count = mine[0];
+    if (count == 0) return;
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int blocks = K / QK;
+    const size_t row_bytes = size_t(blocks) * Q::BYTES;
+#pragma unroll 1
+    for (int r = 0; r < ROWS / 4; ++r) {
+        const int n = blockIdx.x * ROWS + warp * (ROWS / 4) + r;
+        const uint8_t* row = w + (size_t(expert) * N + n) * row_bytes;
+        for (int s0 = 0; s0 < count; s0 += SLOT_TILE) {
+            const int sn = min(SLOT_TILE, count - s0);
+            int slot[SLOT_TILE];
+            float acc[SLOT_TILE];
+#pragma unroll
+            for (int j = 0; j < SLOT_TILE; ++j) {
+                slot[j] = j < sn ? mine[1 + s0 + j] : 0;
+                acc[j] = 0.f;
+            }
+            for (int b = 0; b < blocks; ++b) {
+                float v[8];
+                Q::decode(row + size_t(b) * Q::BYTES, lane, v);
+#pragma unroll
+                for (int j = 0; j < SLOT_TILE; ++j) {
+                    if (j < sn) {
+                        const float* xr = x + size_t(slot[j] / TOP_K) * K + b * QK + 8 * lane;
+                        const float4 x0 = *reinterpret_cast<const float4*>(xr);
+                        const float4 x1 = *reinterpret_cast<const float4*>(xr + 4);
+                        acc[j] += v[0] * x0.x + v[1] * x0.y + v[2] * x0.z + v[3] * x0.w + v[4] * x1.x +
+                                  v[5] * x1.y + v[6] * x1.z + v[7] * x1.w;
+                    }
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < SLOT_TILE; ++j) {
+                if (j < sn) {
+                    float a = acc[j];
+#pragma unroll
+                    for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xFFFFFFFFu, a, o);
+                    if (lane == 0) y[size_t(slot[j]) * N + n] = a;
+                }
+            }
+        }
+    }
+}
+
+// expert_gemm on tensor cores: a block of 128 threads takes 32 rows of one expert and
+// 32 of its slots (grid: N / 32, experts, list / 32). Each step of 128 columns decodes
+// the rows' half super-blocks to f16 in shared memory and gathers the slots'
+// activations as f16 high and low halves, whose two products sum to the f32
+// activation's within about 2^-22. Warp w takes rows 16 (w & 1) and slots 16 (w >> 1).
+// K is a multiple of 256, N of 32.
+namespace wm = nvcuda::wmma;
+constexpr int TCR = 32, TCS = 32, TCK = 128, TCP = TCK + 8;
+template <class Q>
+__device__ __forceinline__ void expert_gemm_tc(const float* __restrict__ x, const uint8_t* __restrict__ w,
+                                               const int* __restrict__ lists, float* __restrict__ y, int N,
+                                               int K, int TOP_K, int list) {
+    __shared__ __align__(32) half sw[TCR][TCP];
+    __shared__ __align__(32) half sxh[TCS][TCP];
+    __shared__ __align__(32) half sxl[TCS][TCP];
+    __shared__ __align__(32) float out[4][16][16];
+    __shared__ int slot[TCS];
+    const int expert = blockIdx.y;
+    const int* mine = lists + size_t(expert) * (list + 1);
+    const int count = mine[0];
+    const int s0 = blockIdx.z * TCS;
+    if (s0 >= count) return;
+    const int sn = min(TCS, count - s0);
+    const int tid = threadIdx.x, warp = tid >> 5;
+    if (tid < TCS) slot[tid] = tid < sn ? mine[1 + s0 + tid] : -1;
+    const int n0 = blockIdx.x * TCR;
+    const size_t row_bytes = size_t(K / QK) * Q::BYTES;
+    const uint8_t* rows = w + (size_t(expert) * N + n0) * row_bytes;
+    wm::fragment<wm::accumulator, 16, 16, 16, float> acc;
+    wm::fill_fragment(acc, 0.f);
+    const int rw = (warp & 1) * 16, sw16 = (warp >> 1) * 16;
+    __syncthreads();
+    for (int kb = 0; kb < K / TCK; ++kb) {
+        const int b = kb >> 1, half_ = kb & 1;
+        // 32 rows x 16 eight-element pieces of this half block, four per thread.
+#pragma unroll
+        for (int i = tid; i < TCR * 16; i += 128) {
+            const int r = i >> 4, piece = i & 15;
+            float v[8];
+            Q::decode(rows + size_t(r) * row_bytes + size_t(b) * Q::BYTES, half_ * 16 + piece, v);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) sw[r][piece * 8 + j] = __float2half(v[j]);
+        }
+        // 32 slots x 128 activations, 32 per thread.
+        {
+            const int si = tid >> 2, c = (tid & 3) * 32;
+            const int sl = slot[si];
+            const float* xr = x + size_t(sl < 0 ? 0 : sl / TOP_K) * K + kb * TCK + c;
+#pragma unroll
+            for (int j = 0; j < 32; j += 4) {
+                const float4 v = sl < 0 ? make_float4(0.f, 0.f, 0.f, 0.f) : *reinterpret_cast<const float4*>(xr + j);
+                const float vs[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const half hi = __float2half(vs[e]);
+                    sxh[si][c + j + e] = hi;
+                    sxl[si][c + j + e] = __float2half(vs[e] - __half2float(hi));
+                }
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < TCK; kk += 16) {
+            wm::fragment<wm::matrix_a, 16, 16, 16, half, wm::row_major> a;
+            wm::fragment<wm::matrix_b, 16, 16, 16, half, wm::col_major> bf;
+            wm::load_matrix_sync(a, &sw[rw][kk], TCP);
+            wm::load_matrix_sync(bf, &sxh[sw16][kk], TCP);
+            wm::mma_sync(acc, a, bf, acc);
+            wm::load_matrix_sync(bf, &sxl[sw16][kk], TCP);
+            wm::mma_sync(acc, a, bf, acc);
+        }
+        __syncthreads();
+    }
+    wm::store_matrix_sync(&out[warp][0][0], acc, 16, wm::mem_row_major);
+    __syncwarp();
+    const int lane = tid & 31;
+    for (int i = lane; i < 256; i += 32) {
+        const int r = i >> 4, c = i & 15;
+        const int sl = slot[sw16 + c];
+        if (sl >= 0) y[size_t(sl) * N + n0 + rw + r] = out[warp][r][c];
+    }
+}
 }  // namespace iq
 
-// One entry point per format, the build's `<file stem>_native`.
+// Per format, the build's `<file stem>_native` for a decoded token and
+// `<file stem>_native_grouped` and `<file stem>_native_tc` (tensor cores) for a chunk
+// of prompt.
 #define IQ_EXPERT_GEMV(NAME, FORMAT)                                                                         \
     extern "C" __global__ void __launch_bounds__(iq::THREADS)                                                \
         NAME(const float* __restrict__ x, const uint8_t* __restrict__ w, const float* __restrict__ ids,       \
@@ -132,4 +277,15 @@ __device__ __forceinline__ void expert_gemv(const float* __restrict__ x, const u
         (void)global_scratch;                                                                                \
         (void)profile_scratch;                                                                               \
         iq::expert_gemv<FORMAT>(x, w, ids, y, N, K, TOP_K, IDS_STRIDE, IDS_OFFSET);                          \
+    }                                                                                                        \
+    extern "C" __global__ void __launch_bounds__(iq::THREADS)                                                \
+        NAME##_grouped(const float* __restrict__ x, const uint8_t* __restrict__ w,                            \
+                       const int* __restrict__ lists, float* __restrict__ y, int N, int K, int TOP_K,         \
+                       int list) {                                                                           \
+        iq::expert_gemm<FORMAT>(x, w, lists, y, N, K, TOP_K, list);                                          \
+    }                                                                                                        \
+    extern "C" __global__ void __launch_bounds__(iq::THREADS)                                                \
+        NAME##_tc(const float* __restrict__ x, const uint8_t* __restrict__ w, const int* __restrict__ lists,  \
+                  float* __restrict__ y, int N, int K, int TOP_K, int list) {                                \
+        iq::expert_gemm_tc<FORMAT>(x, w, lists, y, N, K, TOP_K, list);                                       \
     }

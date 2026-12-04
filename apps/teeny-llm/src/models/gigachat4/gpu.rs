@@ -27,8 +27,8 @@
 //! - **Layers** are split across the GPUs in order, most free memory first; the
 //!   residual row crosses between them through the host.
 //!
-//! A prompt is fed in chunks of up to [`CHUNK`] tokens, so each dense weight is read
-//! once a chunk; the experts are still read once per routed token. Past the DSA indexer's top-k (2048) each
+//! A prompt is fed in chunks of up to [`CHUNK`] tokens: each dense weight is read once
+//! per 64 tokens of a chunk, and each expert's weights once per chunk. Past the DSA indexer's top-k (2048) each
 //! attention layer reads only the positions its indexer picks; the context is capped
 //! by the caches allocated at load.
 
@@ -89,6 +89,7 @@ fn zeros(floats: usize) -> anyhow::Result<Ptr> {
 struct Kernels {
     _modules: Vec<Module>,
     gemv_q8: Function,
+    gemm_q8: Function,
     gemv_f32: Function,
     gated_norm: Function,
     route: Function,
@@ -105,22 +106,30 @@ struct Kernels {
     iq3xxs: Function,
     iq3s: Function,
     iq4xs: Function,
+    /// The same on tensor cores, each expert's weights decoded once for all its slots
+    /// in a chunk.
+    iq3xxs_grouped: Function,
+    iq3s_grouped: Function,
+    iq4xs_grouped: Function,
+    expert_lists: Function,
 }
 
 impl Kernels {
     fn load() -> anyhow::Result<Self> {
         let g4 = Module::load("gigachat4")?;
         let f = |n: &str| g4.function(&format!("gigachat4_{n}"));
-        let exp = |n: &str| -> anyhow::Result<(Module, Function)> {
+        let exp = |n: &str| -> anyhow::Result<(Module, Function, Function)> {
             let m = Module::load(&format!("expert_gemv_{n}"))?;
             let f = m.function(&format!("expert_gemv_{n}_native"))?;
-            Ok((m, f))
+            let grouped = m.function(&format!("expert_gemv_{n}_native_tc"))?;
+            Ok((m, f, grouped))
         };
-        let (m1, iq3xxs) = exp("iq3xxs")?;
-        let (m2, iq3s) = exp("iq3s")?;
-        let (m3, iq4xs) = exp("iq4xs")?;
+        let (m1, iq3xxs, iq3xxs_grouped) = exp("iq3xxs")?;
+        let (m2, iq3s, iq3s_grouped) = exp("iq3s")?;
+        let (m3, iq4xs, iq4xs_grouped) = exp("iq4xs")?;
         Ok(Self {
             gemv_q8: f("gemv_q8")?,
+            gemm_q8: f("gemm_q8")?,
             gemv_f32: f("gemv_f32")?,
             gated_norm: f("gated_norm")?,
             route: f("route")?,
@@ -137,6 +146,10 @@ impl Kernels {
             iq3xxs,
             iq3s,
             iq4xs,
+            iq3xxs_grouped,
+            iq3s_grouped,
+            iq4xs_grouped,
+            expert_lists: f("expert_lists")?,
             _modules: vec![g4, m1, m2, m3],
         })
     }
@@ -160,13 +173,15 @@ struct Scratch {
     iw: Ptr,
     score: Ptr,
     sel: Ptr,
+    /// Each expert's slots in the chunk: a count, then up to CHUNK slot numbers.
+    lists: Ptr,
 }
 
 /// Floats in each of the general scratch rows: the widest projection, GDN's qkv.
 const ROW: usize = 8192;
 
 /// Tokens of a prompt run together.
-pub const CHUNK: usize = 64;
+pub const CHUNK: usize = 256;
 
 impl Scratch {
     fn new(c: &Config, ctx: usize) -> anyhow::Result<Self> {
@@ -188,6 +203,7 @@ impl Scratch {
             iw: zeros(t * c.idx_heads)?,
             score: zeros(t * ctx)?,
             sel: zeros(t * c.idx_top_k)?,
+            lists: zeros(c.experts * (t + 1))?,
         })
     }
 }
@@ -597,6 +613,23 @@ impl<'g> Engine<'g> {
     }
 
     fn gemv(k: &Kernels, w: &Dense, x: Ptr, y: Ptr, t: usize) -> anyhow::Result<()> {
+        // Tensor cores for a chunk's wide projections; measured slower below these.
+        if t >= 16 && w.n >= 256 {
+            return run(
+                k.gemm_q8,
+                [w.n.div_ceil(32) as u32, t.div_ceil(64) as u32, 1],
+                128,
+                &[
+                    A::P(w.q),
+                    A::P(w.s),
+                    A::P(x),
+                    A::P(y),
+                    A::I(w.n as i32),
+                    A::I(w.k as i32),
+                    A::I(t as i32),
+                ],
+            );
+        }
         run(
             k.gemv_q8,
             [w.n.div_ceil(4) as u32, 1, 1],
@@ -672,7 +705,9 @@ impl<'g> Engine<'g> {
         )
     }
 
-    /// Slot `s`'s projection by expert `ids[s]`: `x` row `s / top_k`.
+    /// Slot `s`'s projection by expert `ids[s]`: `x` row `s / top_k`. With `lists`
+    /// (a prompt chunk's), each expert's weights are decoded once for all its slots.
+    #[allow(clippy::too_many_arguments)]
     fn expert(
         k: &Kernels,
         e: &Experts,
@@ -681,13 +716,31 @@ impl<'g> Engine<'g> {
         y: Ptr,
         slots: usize,
         top_k: usize,
+        lists: Option<(Ptr, usize)>,
     ) -> anyhow::Result<()> {
-        let f = match e.kind {
-            Kind::IQ3XXS => k.iq3xxs,
-            Kind::IQ3S => k.iq3s,
-            Kind::IQ4XS => k.iq4xs,
+        let (f, grouped) = match e.kind {
+            Kind::IQ3XXS => (k.iq3xxs, k.iq3xxs_grouped),
+            Kind::IQ3S => (k.iq3s, k.iq3s_grouped),
+            Kind::IQ4XS => (k.iq4xs, k.iq4xs_grouped),
             other => anyhow::bail!("no expert kernel for {other:?}"),
         };
+        if let Some((lists, experts)) = lists {
+            return run(
+                grouped,
+                [(e.n / 32) as u32, experts as u32, CHUNK.div_ceil(32) as u32],
+                128,
+                &[
+                    A::P(x),
+                    A::P(e.w),
+                    A::P(lists),
+                    A::P(y),
+                    A::I(e.n as i32),
+                    A::I(e.k as i32),
+                    A::I(top_k as i32),
+                    A::I(CHUNK as i32),
+                ],
+            );
+        }
         run(
             f,
             [(e.n / 8) as u32, slots as u32, 1],
@@ -1002,11 +1055,29 @@ impl<'g> Engine<'g> {
                     Self::gemv(k, sh_up, s.h, s.b, t)?;
                     Self::swiglu(k, s.a, s.b, s.d, t * sh_gate.n, layer.clamp_sh)?;
                     Self::gemv(k, sh_down, s.d, s.e, t)?;
-                    Self::expert(k, gate, s.h, s.ids, s.a, slots, top)?;
-                    Self::expert(k, up, s.h, s.ids, s.b, slots, top)?;
+                    // A chunk groups its slots by expert; a token runs them as they come.
+                    let lists = if t > 1 {
+                        run(
+                            k.expert_lists,
+                            [c.experts.div_ceil(256) as u32, 1, 1],
+                            256,
+                            &[
+                                A::P(s.ids),
+                                A::I(slots as i32),
+                                A::I(c.experts as i32),
+                                A::I(CHUNK as i32),
+                                A::P(s.lists),
+                            ],
+                        )?;
+                        Some((s.lists, c.experts))
+                    } else {
+                        None
+                    };
+                    Self::expert(k, gate, s.h, s.ids, s.a, slots, top, lists)?;
+                    Self::expert(k, up, s.h, s.ids, s.b, slots, top, lists)?;
                     Self::swiglu(k, s.a, s.b, s.d, slots * gate.n, layer.clamp_exp)?;
                     // Each slot's activations are their own row: one slot per "token".
-                    Self::expert(k, down, s.d, s.ids, s.c, slots, 1)?;
+                    Self::expert(k, down, s.d, s.ids, s.c, slots, 1, lists)?;
                     run(
                         k.moe_combine,
                         [embd.div_ceil(256) as u32, t as u32, 1],
