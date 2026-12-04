@@ -25,9 +25,11 @@ constexpr int NOPE = 128;     // MLA no-rope query part
 constexpr int HEAD_K = NOPE + ROPE;
 constexpr int HEAD_V = 128;
 constexpr int CACHE_ROW = LAT + ROPE;
-// Scores a block keeps for one head: positions the attention can see until the DSA
-// indexer, which caps them at its top-k (2048), is in.
-constexpr int MAX_SEEN = 4096;
+// Scores a block keeps for one head: the most positions an attention layer reads,
+// the DSA indexer's top-k.
+constexpr int MAX_SEEN = 2048;
+constexpr int IDX_HEADS = 64;  // DSA indexer heads
+constexpr int IDX_DIM = 128;   // and their dimension
 
 __device__ __forceinline__ float sigmoid(float x) { return 1.f / (1.f + expf(-x)); }
 __device__ __forceinline__ float silu(float x) { return x * sigmoid(x); }
@@ -263,6 +265,118 @@ extern "C" __global__ void __launch_bounds__(SV) gigachat4_gdn_step(
     y[h * SV + j] = out * r * norm_w[j] * 2.f * sigmoid(z[h * SV + j]);
 }
 
+// The YaRN angle of rotated pair `i` at `pos` (Config::rope_theta).
+__device__ __forceinline__ float yarn_theta(int i, int pos, float base, float scale, float corr0, float corr1) {
+    const float extrap = float(pos) * powf(base, -2.f * float(i) / float(ROPE));
+    const float interp = scale * extrap;
+    const float t = (float(i) - corr0) / fmaxf(corr1 - corr0, 0.001f);
+    const float ramp = 1.f - fminf(fmaxf(t, 0.f), 1.f);
+    return interp * (1.f - ramp) + extrap * ramp;
+}
+
+// The indexer's rotation (LLAMA_ROPE_TYPE_NEOX over the first ROPE of each row):
+// element i pairs with i + ROPE / 2. Rows of `stride`; grid rows, ROPE / 2 threads.
+extern "C" __global__ void gigachat4_rope_neox(float* __restrict__ v, int stride, int pos, float base,
+                                               float scale, float corr0, float corr1) {
+    const int i = threadIdx.x;
+    float* row = v + size_t(blockIdx.x) * stride;
+    float s, c;
+    sincosf(yarn_theta(i, pos, base, scale, corr0, corr1), &s, &c);
+    const float x0 = row[i], x1 = row[i + ROPE / 2];
+    row[i] = x0 * c - x1 * s;
+    row[i + ROPE / 2] = x0 * s + x1 * c;
+}
+
+// The indexer key of one token: rms(k) w with eps 1e-6, NEOX-rotated, into `out`.
+// One block of IDX_DIM threads.
+extern "C" __global__ void __launch_bounds__(IDX_DIM) gigachat4_idx_key(
+    const float* __restrict__ k, const float* __restrict__ w, float* __restrict__ out, int pos, float base,
+    float scale, float corr0, float corr1) {
+    __shared__ float red[4];
+    __shared__ float row[IDX_DIM];
+    const int i = threadIdx.x;
+    const float v = k[i];
+    row[i] = v * rsqrtf(block_sum(v * v, red) / float(IDX_DIM) + 1e-6f) * w[i];
+    __syncthreads();
+    if (i < ROPE / 2) {
+        float s, c;
+        sincosf(yarn_theta(i, pos, base, scale, corr0, corr1), &s, &c);
+        const float x0 = row[i], x1 = row[i + ROPE / 2];
+        out[i] = x0 * c - x1 * s;
+        out[i + ROPE / 2] = x0 * s + x1 * c;
+    } else if (i >= ROPE) {
+        out[i] = row[i];
+    }
+}
+
+// The lightning indexer's score of each position p < seen for one token:
+// sum_h relu(q_h . k_p) w_h * wscale. q: [IDX_HEADS][IDX_DIM]; keys: [seen][IDX_DIM].
+// A warp per position, 128 threads a block.
+extern "C" __global__ void __launch_bounds__(128) gigachat4_idx_score(
+    const float* __restrict__ q, const float* __restrict__ keys, const float* __restrict__ w,
+    float* __restrict__ score, int seen, float wscale) {
+    __shared__ float sq[IDX_HEADS * IDX_DIM];
+    __shared__ float sw[IDX_HEADS];
+    for (int i = threadIdx.x; i < IDX_HEADS * IDX_DIM; i += 128) sq[i] = q[i];
+    if (threadIdx.x < IDX_HEADS) sw[threadIdx.x] = w[threadIdx.x] * wscale;
+    __syncthreads();
+    const int lane = threadIdx.x & 31;
+    for (int p = blockIdx.x * 4 + (threadIdx.x >> 5); p < seen; p += gridDim.x * 4) {
+        const float4 k = *reinterpret_cast<const float4*>(keys + size_t(p) * IDX_DIM + 4 * lane);
+        float total = 0.f;
+        for (int h = 0; h < IDX_HEADS; ++h) {
+            const float* qh = sq + h * IDX_DIM + 4 * lane;
+            const float d = warp_sum(qh[0] * k.x + qh[1] * k.y + qh[2] * k.z + qh[3] * k.w);
+            total += fmaxf(d, 0.f) * sw[h];
+        }
+        if (lane == 0) score[p] = total;
+    }
+}
+
+// The positions of the `k` highest of `n` scores, in no order, into `sel`: a radix
+// select of the k-th largest key, then everything above it and enough of its ties.
+// One block of 1024 threads.
+__device__ __forceinline__ uint32_t order_key(float f) {
+    const uint32_t u = __float_as_uint(f);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+extern "C" __global__ void __launch_bounds__(1024) gigachat4_topk(const float* __restrict__ score, int n, int k,
+                                                                  int* __restrict__ sel) {
+    __shared__ int count;
+    __shared__ int taken;
+    uint32_t prefix = 0, mask = 0;
+    int need = k;
+    for (int b = 31; b >= 0; --b) {
+        const uint32_t cand = prefix | (1u << b), m = mask | (1u << b);
+        if (threadIdx.x == 0) count = 0;
+        __syncthreads();
+        int local = 0;
+        for (int i = threadIdx.x; i < n; i += 1024) local += (order_key(score[i]) & m) == cand;
+        local = __reduce_add_sync(0xFFFFFFFFu, local);
+        if ((threadIdx.x & 31) == 0 && local) atomicAdd(&count, local);
+        __syncthreads();
+        const int c = count;
+        if (c >= need) prefix = cand;
+        else need -= c;
+        mask = m;
+        __syncthreads();
+    }
+    // `prefix` is the k-th largest key; `need` of its ties complete the k.
+    if (threadIdx.x == 0) { count = 0; taken = 0; }
+    __syncthreads();
+    for (int i = threadIdx.x; i < n; i += 1024) {
+        const uint32_t key = order_key(score[i]);
+        if (key > prefix) {
+            sel[atomicAdd(&count, 1)] = i;
+        } else if (key == prefix) {
+            const int t = atomicAdd(&taken, 1);
+            // Ties fill the slots after the k - need strictly greater ones.
+            if (t < need) sel[k - need + t] = i;
+        }
+    }
+}
+
 // YaRN rotation of consecutive pairs (LLAMA_ROPE_TYPE_NORM) at `pos`, in place, for
 // `rows` rows of `stride` floats each starting `offset` in: grid rows, ROPE / 2
 // threads. Config::rope_theta's formula.
@@ -270,13 +384,8 @@ extern "C" __global__ void gigachat4_rope(float* __restrict__ v, int stride, int
                                           float scale, float corr0, float corr1) {
     const int i = threadIdx.x;
     float* pair = v + size_t(blockIdx.x) * stride + offset + 2 * i;
-    const float extrap = float(pos) * powf(base, -2.f * float(i) / float(ROPE));
-    const float interp = scale * extrap;
-    const float t = (float(i) - corr0) / fmaxf(corr1 - corr0, 0.001f);
-    const float ramp = 1.f - fminf(fmaxf(t, 0.f), 1.f);
-    const float th = interp * (1.f - ramp) + extrap * ramp;
     float s, c;
-    sincosf(th, &s, &c);
+    sincosf(yarn_theta(i, pos, base, scale, corr0, corr1), &s, &c);
     const float x0 = pair[0], x1 = pair[1];
     pair[0] = x0 * c - x1 * s;
     pair[1] = x0 * s + x1 * c;
@@ -284,14 +393,14 @@ extern "C" __global__ void gigachat4_rope(float* __restrict__ v, int stride, int
 
 // One decoded token's absorbed MLA for one head per block of 128 threads; grid heads.
 //
-// q: [heads][HEAD_K], its RoPE part already rotated; cache: [seen][CACHE_ROW], the
-// normalised latents and rotated keys of positions 0 .. seen - 1 (this token's
-// included); wk_b: [heads][LAT][NOPE]; wv_b: [heads][HEAD_V][LAT]; gate: heads *
+// q: [heads][HEAD_K], its RoPE part already rotated; cache: [positions][CACHE_ROW],
+// the normalised latents and rotated keys (this token's included). The attention reads
+// positions sel[0 .. seen - 1], or 0 .. seen - 1 when `sel` is null (seen <= MAX_SEEN); wk_b: [heads][LAT][NOPE]; wv_b: [heads][HEAD_V][LAT]; gate: heads *
 // HEAD_V logits; out: heads * HEAD_V, gated, ready for attn_output.
 extern "C" __global__ void __launch_bounds__(128) gigachat4_mla_decode(
     const float* __restrict__ q, const float* __restrict__ cache, const float* __restrict__ wk_b,
     const float* __restrict__ wv_b, const float* __restrict__ gate, float* __restrict__ out, int seen,
-    float kq_scale) {
+    float kq_scale, const int* __restrict__ sel) {
     __shared__ float qa[CACHE_ROW];  // the absorbed query, then the RoPE query
     __shared__ float sc[MAX_SEEN];
     __shared__ float ol[LAT];
@@ -316,7 +425,7 @@ extern "C" __global__ void __launch_bounds__(128) gigachat4_mla_decode(
     // A warp per position.
     float mx = -INFINITY;
     for (int p = warp; p < seen; p += 4) {
-        const float* kr = cache + size_t(p) * CACHE_ROW;
+        const float* kr = cache + size_t(sel ? sel[p] : p) * CACHE_ROW;
         float s = 0.f;
         for (int e = lane; e < CACHE_ROW; e += 32) s += qa[e] * kr[e];
         s = warp_sum(s) * kq_scale;
@@ -338,7 +447,7 @@ extern "C" __global__ void __launch_bounds__(128) gigachat4_mla_decode(
     // The weighted latent, each thread four channels so the cache rows read in order.
     for (int ci = tid; ci < LAT; ci += 128) {
         float s = 0.f;
-        for (int p = 0; p < seen; ++p) s += sc[p] * cache[size_t(p) * CACHE_ROW + ci];
+        for (int p = 0; p < seen; ++p) s += sc[p] * cache[size_t(sel ? sel[p] : p) * CACHE_ROW + ci];
         ol[ci] = s * inv;
     }
     __syncthreads();

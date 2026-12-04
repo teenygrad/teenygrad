@@ -43,6 +43,12 @@ struct Args {
     /// Compares the prompt's logits with the CPU reference's.
     #[arg(long)]
     check: bool,
+    /// Context length the caches hold.
+    #[arg(long, default_value_t = 32768)]
+    ctx: usize,
+    /// Reads the prompt from this file instead.
+    #[arg(long)]
+    prompt_file: Option<PathBuf>,
 }
 
 fn argmax(v: &[f32]) -> u32 {
@@ -56,7 +62,10 @@ fn argmax(v: &[f32]) -> u32 {
 }
 
 fn main() -> anyhow::Result<()> {
-    let args = Args::parse();
+    let mut args = Args::parse();
+    if let Some(f) = &args.prompt_file {
+        args.prompt = std::fs::read_to_string(f)?;
+    }
     let g = Gguf::open(&Gguf::find(&args.gguf)?)?;
     let tok = tokenizer::load(&g)?;
     let bos = g.usize("tokenizer.ggml.bos_token_id")? as u32;
@@ -69,7 +78,7 @@ fn main() -> anyhow::Result<()> {
     eprintln!("prompt tokens: {ids:?}");
 
     let start = Instant::now();
-    let mut model = Engine::load(&g)?;
+    let mut model = Engine::load(&g, args.ctx)?;
     eprintln!("loaded in {:.1} s", start.elapsed().as_secs_f32());
     let start = Instant::now();
     let mut logits = model.forward(&ids)?;

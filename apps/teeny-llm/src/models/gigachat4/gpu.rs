@@ -27,8 +27,9 @@
 //! - **Layers** are split across the GPUs in order, most free memory first; the
 //!   residual row crosses between them through the host.
 //!
-//! A prompt is fed one token at a time, and the context stops at the DSA indexer's
-//! top-k (2048), as the reference's does.
+//! A prompt is fed one token at a time. Past the DSA indexer's top-k (2048) each
+//! attention layer reads only the positions its indexer picks; the context is capped
+//! by the caches allocated at load.
 
 use std::ffi::c_void;
 
@@ -95,6 +96,10 @@ struct Kernels {
     softcap: Function,
     gdn_step: Function,
     rope: Function,
+    rope_neox: Function,
+    idx_key: Function,
+    idx_score: Function,
+    topk: Function,
     mla_decode: Function,
     iq3xxs: Function,
     iq3s: Function,
@@ -123,6 +128,10 @@ impl Kernels {
             softcap: f("softcap")?,
             gdn_step: f("gdn_step")?,
             rope: f("rope")?,
+            rope_neox: f("rope_neox")?,
+            idx_key: f("idx_key")?,
+            idx_score: f("idx_score")?,
+            topk: f("topk")?,
             mla_decode: f("mla_decode")?,
             iq3xxs,
             iq3s,
@@ -144,13 +153,19 @@ struct Scratch {
     logits: Ptr,
     ids: Ptr,
     wts: Ptr,
+    /// The indexer's query, key and head weights, its scores and its picks.
+    iq: Ptr,
+    ik: Ptr,
+    iw: Ptr,
+    score: Ptr,
+    sel: Ptr,
 }
 
 /// Floats in each of the general scratch rows: the widest projection, GDN's qkv.
 const ROW: usize = 8192;
 
 impl Scratch {
-    fn new(c: &Config) -> anyhow::Result<Self> {
+    fn new(c: &Config, ctx: usize) -> anyhow::Result<Self> {
         let slots = c.experts_used;
         Ok(Self {
             x: zeros(c.embd)?,
@@ -163,6 +178,11 @@ impl Scratch {
             logits: zeros(c.vocab.max(c.experts))?,
             ids: zeros(slots)?,
             wts: zeros(slots)?,
+            iq: zeros(c.idx_heads * c.idx_dim)?,
+            ik: zeros(c.idx_dim)?,
+            iw: zeros(c.idx_heads)?,
+            score: zeros(ctx)?,
+            sel: zeros(c.idx_top_k)?,
         })
     }
 }
@@ -222,6 +242,12 @@ enum Mixer {
         wv_b: Ptr,
         out: Dense,
         cache: Ptr,
+        idx_q_b: Dense,
+        idx_k: Dense,
+        idx_k_norm: Ptr,
+        idx_proj: Dense,
+        /// The indexer keys, one row of `idx_dim` per position.
+        idx_cache: Ptr,
     },
 }
 
@@ -264,6 +290,8 @@ pub struct Engine<'g> {
     out_norm: Norm,
     out: Dense,
     pos: usize,
+    /// Positions the caches hold.
+    ctx: usize,
     _cuda: Cuda<'static>,
 }
 
@@ -289,9 +317,14 @@ fn quantize_q8(v: &[f32], k: usize) -> (Vec<i8>, Vec<f32>) {
 }
 
 impl<'g> Engine<'g> {
-    /// Opens every CUDA GPU and loads the model across them.
-    pub fn load(g: &'g Gguf) -> anyhow::Result<Self> {
+    /// Opens every CUDA GPU and loads the model across them, with caches for `ctx`
+    /// positions.
+    pub fn load(g: &'g Gguf, ctx: usize) -> anyhow::Result<Self> {
         let cfg = Config::from_gguf(g)?;
+        anyhow::ensure!(
+            cfg.idx_heads == 64 && cfg.idx_dim == 128 && cfg.idx_top_k == 2048,
+            "the indexer kernels are built for 64 heads of 128 and a top-k of 2048"
+        );
         anyhow::ensure!(
             cfg.ssm_state == 128 && cfg.ssm_k_heads == 16 && cfg.ssm_v_heads == 32,
             "the GDN kernel is built for 16 key and 32 value heads of 128"
@@ -313,7 +346,7 @@ impl<'g> Engine<'g> {
             let dev = CudaDevice::try_new(id)?;
             dev.make_current()?;
             let k = Kernels::load()?;
-            let s = Scratch::new(&cfg)?;
+            let s = Scratch::new(&cfg, ctx)?;
             free.push(mem::mem_info()?.0.saturating_sub(RESERVE));
             gpus.push(Gpu { dev, k, s });
         }
@@ -326,7 +359,8 @@ impl<'g> Engine<'g> {
         let mut used = 0usize;
         let out_bytes = Self::dense_bytes(g, "output.weight")?;
         for l in 0..cfg.layers {
-            let need = Self::layer_bytes(g, l)? + if l + 1 == cfg.layers { out_bytes } else { 0 };
+            let need = Self::layer_bytes(g, &cfg, l, ctx)?
+                + if l + 1 == cfg.layers { out_bytes } else { 0 };
             while used + need > free[order[at]] {
                 at += 1;
                 used = 0;
@@ -338,7 +372,7 @@ impl<'g> Engine<'g> {
             used += need;
             let gpu = order[at];
             gpus[gpu].dev.make_current()?;
-            layers.push(Self::load_layer(g, &cfg, l, gpu)?);
+            layers.push(Self::load_layer(g, &cfg, l, gpu, ctx)?);
             eprint!("\rloaded layer {}/{} on GPU {gpu}", l + 1, cfg.layers);
         }
         eprintln!();
@@ -355,6 +389,7 @@ impl<'g> Engine<'g> {
             out_norm,
             out,
             pos: 0,
+            ctx,
             _cuda: cuda,
         };
         me.reset()?;
@@ -365,11 +400,15 @@ impl<'g> Engine<'g> {
         Ok(g.info(name)?.elements() * 9 / 8)
     }
 
-    fn layer_bytes(g: &Gguf, l: usize) -> anyhow::Result<usize> {
+    fn layer_bytes(g: &Gguf, c: &Config, l: usize, ctx: usize) -> anyhow::Result<usize> {
         let p = format!("blk.{l}.");
-        let mut n = 0;
+        let mut n = if c.is_recurrent(l) {
+            0
+        } else {
+            ctx * (c.kv_lora + c.rope_dims + c.idx_dim) * 4
+        };
         for (name, info) in &g.tensors {
-            if !name.starts_with(&p) || name.contains("indexer") {
+            if !name.starts_with(&p) {
                 continue;
             }
             n += if name.contains("exps") {
@@ -434,7 +473,7 @@ impl<'g> Engine<'g> {
         })
     }
 
-    fn load_layer(g: &Gguf, c: &Config, l: usize, gpu: usize) -> anyhow::Result<Layer> {
+    fn load_layer(g: &Gguf, c: &Config, l: usize, gpu: usize, ctx: usize) -> anyhow::Result<Layer> {
         let p = |s: &str| format!("blk.{l}.{s}");
         let mixer = if c.is_recurrent(l) {
             let conv_dim = 2 * c.ssm_k_heads * c.ssm_state + c.ssm_v_heads * c.ssm_state;
@@ -462,7 +501,12 @@ impl<'g> Engine<'g> {
                 wk_b: Self::f32s(g, &p("attn_k_b.weight"))?,
                 wv_b: Self::f32s(g, &p("attn_v_b.weight"))?,
                 out: Self::dense(g, &p("attn_output.weight"))?,
-                cache: zeros(c.idx_top_k * (c.kv_lora + c.rope_dims))?,
+                cache: zeros(ctx * (c.kv_lora + c.rope_dims))?,
+                idx_q_b: Self::dense(g, &p("indexer.attn_q_b.weight"))?,
+                idx_k: Self::dense(g, &p("indexer.attn_k.weight"))?,
+                idx_k_norm: Self::f32s(g, &p("indexer.k_norm.weight"))?,
+                idx_proj: Self::dense(g, &p("indexer.proj.weight"))?,
+                idx_cache: zeros(ctx * c.idx_dim)?,
             }
         };
         let ffn = if l < c.dense_lead {
@@ -527,9 +571,11 @@ impl<'g> Engine<'g> {
     pub fn forward(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<f32>> {
         anyhow::ensure!(!tokens.is_empty(), "no tokens");
         anyhow::ensure!(
-            self.pos + tokens.len() <= self.cfg.idx_top_k,
-            "the context stops at {} tokens until the DSA indexer is in",
-            self.cfg.idx_top_k
+            self.pos + tokens.len() <= self.ctx,
+            "{} tokens past position {} overflow the {}-token context",
+            tokens.len(),
+            self.pos,
+            self.ctx
         );
         for (i, &t) in tokens.iter().enumerate() {
             self.step(t, i + 1 == tokens.len())?;
@@ -701,6 +747,11 @@ impl<'g> Engine<'g> {
                     wv_b,
                     out,
                     cache,
+                    idx_q_b,
+                    idx_k,
+                    idx_k_norm,
+                    idx_proj,
+                    idx_cache,
                 } => {
                     let row_len = c.kv_lora + c.rope_dims;
                     let [corr0, corr1] = c.yarn_corr_dims();
@@ -727,6 +778,59 @@ impl<'g> Engine<'g> {
                     Self::norm_into(k, q_a_norm, s.d, s.e, 0, eps, alpha_q)?;
                     Self::gemv(k, q_b, s.e, s.a)?;
                     rope(s.a, c.heads, c.head_k, c.head_k - c.rope_dims)?;
+                    // The DSA indexer: this token's key into its cache, and past the
+                    // top-k, the positions the attention reads.
+                    let yarn = [
+                        A::I(pos as i32),
+                        A::F(c.rope_base),
+                        A::F(c.rope_scale),
+                        A::F(corr0),
+                        A::F(corr1),
+                    ];
+                    Self::gemv(k, idx_k, s.h, s.ik)?;
+                    let key = *idx_cache + (pos * c.idx_dim * 4) as Ptr;
+                    run(
+                        k.idx_key,
+                        [1, 1, 1],
+                        c.idx_dim as u32,
+                        &[[A::P(s.ik), A::P(*idx_k_norm), A::P(key)].as_slice(), &yarn].concat(),
+                    )?;
+                    let seen = pos + 1;
+                    let sparse = seen > c.idx_top_k;
+                    if sparse {
+                        Self::gemv(k, idx_q_b, s.e, s.iq)?;
+                        run(
+                            k.rope_neox,
+                            [c.idx_heads as u32, 1, 1],
+                            (c.rope_dims / 2) as u32,
+                            &[[A::P(s.iq), A::I(c.idx_dim as i32)].as_slice(), &yarn].concat(),
+                        )?;
+                        Self::gemv(k, idx_proj, s.h, s.iw)?;
+                        run(
+                            k.idx_score,
+                            [seen.div_ceil(4).min(1024) as u32, 1, 1],
+                            128,
+                            &[
+                                A::P(s.iq),
+                                A::P(*idx_cache),
+                                A::P(s.iw),
+                                A::P(s.score),
+                                A::I(seen as i32),
+                                A::F(1.0 / ((c.idx_dim * c.idx_heads) as f32).sqrt()),
+                            ],
+                        )?;
+                        run(
+                            k.topk,
+                            [1, 1, 1],
+                            1024,
+                            &[
+                                A::P(s.score),
+                                A::I(seen as i32),
+                                A::I(c.idx_top_k as i32),
+                                A::P(s.sel),
+                            ],
+                        )?;
+                    }
                     Self::gemv(k, kv_a, s.h, s.d)?;
                     let slot = *cache + (pos * row_len * 4) as Ptr;
                     let alpha_kv = (c.embd as f32 / c.kv_lora as f32).sqrt();
@@ -751,8 +855,9 @@ impl<'g> Engine<'g> {
                             A::P(*wv_b),
                             A::P(s.b),
                             A::P(s.c),
-                            A::I(pos as i32 + 1),
+                            A::I(seen.min(c.idx_top_k) as i32),
                             A::F(c.kq_scale()),
+                            A::P(if sparse { s.sel } else { 0 }),
                         ],
                     )?;
                     Self::gemv(k, out, s.c, s.a)?;

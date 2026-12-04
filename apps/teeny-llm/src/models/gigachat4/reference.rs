@@ -21,8 +21,7 @@
 //! weights decoded on the fly, so the GPU path has a trustworthy model to match.
 //! It is slow (seconds per token) and keeps everything in host memory.
 //!
-//! Not covered: the DSA indexer, which only changes anything once the context passes
-//! its top-k (2048 keys), and the MTP block.
+//! Not covered: the MTP block.
 
 use rayon::prelude::*;
 
@@ -38,8 +37,12 @@ enum LayerState {
         conv: Vec<Vec<f32>>,
         state: Vec<Vec<f32>>,
     },
-    /// MLA: per position, the normalised latent (`kv_lora`) then the rotated key (`rope_dims`).
-    Attention { cache: Vec<Vec<f32>> },
+    /// MLA: per position, the normalised latent (`kv_lora`) then the rotated key
+    /// (`rope_dims`), and the DSA indexer's key.
+    Attention {
+        cache: Vec<Vec<f32>>,
+        index: Vec<Vec<f32>>,
+    },
 }
 
 pub struct Reference<'g> {
@@ -112,7 +115,10 @@ impl<'g> Reference<'g> {
                         state: vec![vec![0.0; c.ssm_state * c.ssm_state]; c.ssm_v_heads],
                     }
                 } else {
-                    LayerState::Attention { cache: Vec::new() }
+                    LayerState::Attention {
+                        cache: Vec::new(),
+                        index: Vec::new(),
+                    }
                 }
             })
             .collect();
@@ -199,11 +205,6 @@ impl<'g> Reference<'g> {
         let c = self.cfg.clone();
         let t = tokens.len();
         anyhow::ensure!(t > 0, "no tokens");
-        anyhow::ensure!(
-            self.pos + t <= c.idx_top_k,
-            "the reference has no DSA indexer, so it stops at {} tokens",
-            c.idx_top_k
-        );
         let mut x = Vec::with_capacity(t * c.embd);
         for &tok in tokens {
             self.g.rows("token_embd.weight", tok as usize, 1, &mut x)?;
@@ -413,6 +414,87 @@ impl<'g> Reference<'g> {
         }
     }
 
+    /// Rotates the first `rope_dims` of `v` as NEOX halves (`LLAMA_ROPE_TYPE_NEOX`):
+    /// element `i` pairs with `i + rope_dims / 2`. The indexer's rotation.
+    fn rope_neox(&self, v: &mut [f32], pos: usize) {
+        let corr = self.cfg.yarn_corr_dims();
+        let half = self.cfg.rope_dims / 2;
+        for i in 0..half {
+            let th = self.cfg.rope_theta(pos, i, corr);
+            let (s, co) = th.sin_cos();
+            let (a, b) = (v[i], v[i + half]);
+            v[i] = a * co - b * s;
+            v[i + half] = a * s + b * co;
+        }
+    }
+
+    /// The DSA lightning indexer (`build_indexer_mask`): stores this chunk's indexer
+    /// keys and returns, per token, the positions its attention may read: all of them
+    /// up to `idx_top_k`, else the `idx_top_k` with the highest
+    /// `sum_h relu(q_h . k) w_h`.
+    fn indexer(
+        &mut self,
+        l: usize,
+        x: &[f32],
+        qr: &[f32],
+        t: usize,
+    ) -> anyhow::Result<Vec<Option<Vec<usize>>>> {
+        let c = self.cfg.clone();
+        let p = format!("blk.{l}");
+        let (heads, dim) = (c.idx_heads, c.idx_dim);
+        let mut iq = self.matmul(&format!("{p}.indexer.attn_q_b.weight"), qr, t)?;
+        let mut ik = self.matmul(&format!("{p}.indexer.attn_k.weight"), x, t)?;
+        // Its own eps, and a plain RMS norm.
+        rms_norm(
+            &mut ik,
+            dim,
+            &self.vec(&format!("{p}.indexer.k_norm.weight"))?,
+            1e-6,
+        );
+        let mut iw = self.matmul(&format!("{p}.indexer.proj.weight"), x, t)?;
+        let scale = 1.0 / ((dim * heads) as f32).sqrt();
+        iw.iter_mut().for_each(|v| *v *= scale);
+        let base = self.pos;
+        for ti in 0..t {
+            self.rope_neox(&mut ik[ti * dim..(ti + 1) * dim], base + ti);
+            for h in 0..heads {
+                let at = (ti * heads + h) * dim;
+                self.rope_neox(&mut iq[at..at + dim], base + ti);
+            }
+        }
+        let LayerState::Attention { index, .. } = &mut self.layers[l] else {
+            anyhow::bail!("layer {l} is not an attention layer");
+        };
+        index.extend(ik.chunks_exact(dim).map(<[f32]>::to_vec));
+        let index: &Vec<Vec<f32>> = index;
+        Ok((0..t)
+            .into_par_iter()
+            .map(|ti| {
+                let seen = base + ti + 1;
+                if seen <= c.idx_top_k {
+                    return None;
+                }
+                let qt = &iq[ti * heads * dim..(ti + 1) * heads * dim];
+                let wt = &iw[ti * heads..(ti + 1) * heads];
+                let score: Vec<f32> = index[..seen]
+                    .iter()
+                    .map(|k| {
+                        qt.chunks_exact(dim)
+                            .zip(wt)
+                            .map(|(q, w)| dot(q, k).max(0.0) * w)
+                            .sum()
+                    })
+                    .collect();
+                let mut order: Vec<usize> = (0..seen).collect();
+                order.select_nth_unstable_by(c.idx_top_k - 1, |&a, &b| {
+                    score[b].total_cmp(&score[a])
+                });
+                order.truncate(c.idx_top_k);
+                Some(order)
+            })
+            .collect())
+    }
+
     /// A multi-head latent attention layer (`build_layer_attn_mla`), in the absorbed
     /// form llama.cpp runs: queries move into the latent space, so the cache keeps
     /// one latent plus one rotated key per position.
@@ -428,6 +510,7 @@ impl<'g> Reference<'g> {
         let alpha_q = (c.embd as f32 / c.q_lora as f32).sqrt();
         qr.iter_mut().for_each(|v| *v *= alpha_q);
         let mut q = self.matmul(&format!("{p}.attn_q_b.weight"), &qr, t)?;
+        let selected = self.indexer(l, x, &qr, t)?;
 
         let kv = self.matmul(&format!("{p}.attn_kv_a_mqa.weight"), x, t)?;
         let (mut cmpr, mut kpe) = (
@@ -455,7 +538,7 @@ impl<'g> Reference<'g> {
                 self.rope(&mut q[at..at + c.rope_dims], base + ti);
             }
         }
-        let LayerState::Attention { cache } = &mut self.layers[l] else {
+        let LayerState::Attention { cache, .. } = &mut self.layers[l] else {
             anyhow::bail!("layer {l} is not an attention layer");
         };
         for ti in 0..t {
@@ -477,9 +560,20 @@ impl<'g> Reference<'g> {
                     *v = dot(&wk_b[(h * lat + ci) * nope..][..nope], &qh[..nope]);
                 }
                 let seen = base + ti + 1;
-                let mut s: Vec<f32> = cache[..seen]
+                let all: Vec<usize>;
+                let keys = match &selected[ti] {
+                    Some(sel) => sel,
+                    None => {
+                        all = (0..seen).collect();
+                        &all
+                    }
+                };
+                let mut s: Vec<f32> = keys
                     .iter()
-                    .map(|k| (dot(&qa, &k[..lat]) + dot(&qh[nope..], &k[lat..])) * scale)
+                    .map(|&p| {
+                        let k = &cache[p];
+                        (dot(&qa, &k[..lat]) + dot(&qh[nope..], &k[lat..])) * scale
+                    })
                     .collect();
                 let mx = s.iter().copied().fold(f32::NEG_INFINITY, f32::max);
                 let mut sum = 0.0;
@@ -488,7 +582,8 @@ impl<'g> Reference<'g> {
                     sum += *v;
                 });
                 let mut ol = vec![0.0f32; lat];
-                for (w, k) in s.iter().zip(cache) {
+                for (w, &p) in s.iter().zip(keys) {
+                    let k = &cache[p];
                     let w = w / sum;
                     ol.iter_mut().zip(&k[..lat]).for_each(|(o, k)| *o += w * k);
                 }
