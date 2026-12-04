@@ -607,6 +607,11 @@ impl<'g> Engine<'g> {
         Ok(())
     }
 
+    /// The most tokens the cache holds.
+    pub fn context(&self) -> usize {
+        self.ctx
+    }
+
     pub fn position(&self) -> usize {
         self.pos
     }

@@ -25,6 +25,8 @@ pub mod config;
 pub mod gguf;
 #[cfg(feature = "gigachat4-cuda")]
 pub mod gpu;
+#[cfg(feature = "gigachat4-cuda")]
+pub(crate) mod serve;
 mod iq_tables;
 pub mod quants;
 pub mod reference;

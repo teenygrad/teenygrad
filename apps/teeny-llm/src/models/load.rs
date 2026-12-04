@@ -285,6 +285,12 @@ impl Model {
             Model::Inkling2Mini => Err(Error::Inference(
                 "inkling2 needs a backend: build with cuda, riscv or qemu".into(),
             )),
+            #[cfg(feature = "gigachat4-cuda")]
+            Model::GigaChat4 => super::gigachat4::serve::load(self, options),
+            #[cfg(all(feature = "gigachat4", not(feature = "gigachat4-cuda")))]
+            Model::GigaChat4 => Err(Error::Inference(
+                "gigachat4 serves on CUDA only: build with gigachat4-cuda".into(),
+            )),
         }
     }
 }

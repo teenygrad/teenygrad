@@ -28,6 +28,8 @@ audio = ["dep:teeny-audio"]
 image = ["dep:teeny-image"]
 functiongemma3 = ["llm", "teeny-llm/functiongemma3"]
 inkling2 = ["llm", "teeny-llm/inkling2"]
+# GigaChat4 from a GGUF, on CUDA GPUs.
+gigachat4 = ["llm", "teeny-llm/gigachat4-cuda"]
 cuda = ["teeny-llm?/cuda"]
 riscv = ["teeny-llm?/riscv"]
 qemu = ["teeny-llm?/qemu"]

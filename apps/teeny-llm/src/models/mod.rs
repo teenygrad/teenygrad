@@ -56,6 +56,10 @@ pub enum Model {
     /// Inkling-2-Mini: a looped mixture-of-experts model (`models::inkling2`).
     #[cfg(feature = "inkling2")]
     Inkling2Mini,
+    /// GigaChat4 37B-A4B: a hybrid GDN/MLA mixture-of-experts model, from a GGUF
+    /// (`models::gigachat4`).
+    #[cfg(feature = "gigachat4")]
+    GigaChat4,
 }
 
 /// What a [`Model`] is, known without loading it. The exact parameter count and the
@@ -90,6 +94,8 @@ impl Model {
         Model::FunctionGemma3,
         #[cfg(feature = "inkling2")]
         Model::Inkling2Mini,
+        #[cfg(feature = "gigachat4")]
+        Model::GigaChat4,
     ];
 
     /// What the model is.
@@ -122,6 +128,18 @@ impl Model {
                 hf_repo: "thinkingmachines/Inkling-2-Mini",
                 license: "see the model card",
             },
+            #[cfg(feature = "gigachat4")]
+            Model::GigaChat4 => ModelSpec {
+                tag: "gigachat4:37b",
+                family: "gigachat4",
+                size: "37b",
+                display_name: "GigaChat4 37B-A4B",
+                architecture: "GigaChat4 (GDN + MLA MoE)",
+                nominal_parameters: 37_000_000_000,
+                context_length: 1_048_576,
+                hf_repo: "ai-sage/GigaChat4-37B-A4B",
+                license: "Noncommercial License for individuals 1.0",
+            },
         }
     }
 
@@ -132,6 +150,8 @@ impl Model {
             Model::FunctionGemma3 => true,
             #[cfg(feature = "inkling2")]
             Model::Inkling2Mini => true,
+            #[cfg(feature = "gigachat4")]
+            Model::GigaChat4 => true,
         }
     }
 
@@ -164,6 +184,9 @@ impl Model {
                 "tokenizer.json",
                 "chat_template.jinja",
             ],
+            // A single GGUF holds everything; its loader finds it in the folder.
+            #[cfg(feature = "gigachat4")]
+            Model::GigaChat4 => &[],
         }
     }
 
