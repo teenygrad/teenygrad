@@ -63,7 +63,9 @@ use crate::nn::{
         conv2d::{Conv2dBackward, Conv2dBiasForward, Conv2dForward},
         conv3d::Conv3dForward,
     },
-    mlp::linear::{LinearBackward, LinearForward},
+    mlp::linear::{
+        LINEAR_ROWS_BLOCK, LinearBackward, LinearForward, LinearRowsBackward, LinearRowsForward,
+    },
     norm::{
         batchnorm::{BatchNorm2dNchwInferenceRuntimeOp, BatchNormForwardInference},
         groupnorm::GroupNormForwardInference,
@@ -2224,6 +2226,16 @@ pub fn elidable_constants(graph: &Graph) -> Vec<bool> {
 /// batch doesn't end up under-occupied at a tile size chosen for a batch that never
 /// materializes. This under-estimates for large dynamic batches rather than
 /// over-tiling for a batch size that never appears.
+/// The size of one element of `dtype`, in bytes.
+fn dtype_bytes(dtype: DtypeRepr) -> usize {
+    match dtype {
+        DtypeRepr::Bool | DtypeRepr::I8 | DtypeRepr::U8 => 1,
+        DtypeRepr::I16 | DtypeRepr::U16 | DtypeRepr::F16 | DtypeRepr::BF16 => 2,
+        DtypeRepr::I32 | DtypeRepr::U32 | DtypeRepr::F32 => 4,
+        DtypeRepr::I64 | DtypeRepr::U64 | DtypeRepr::F64 => 8,
+    }
+}
+
 fn pick_gemm_tile_sizes(m: Option<usize>, n: usize, k: usize) -> (i32, i32, i32) {
     let m = m.unwrap_or(64);
     let block_k = if k >= 128 {
@@ -2933,6 +2945,24 @@ impl TritonLowering {
                 }),
 
                 // --- Linear / MLP ---
+                // The tiled kernels' tensor descriptors need 16-byte row strides, so an
+                // `in_features` that is not a multiple of 4 is wrong on CUDA
+                // (teenygrad#264); the row kernels are exact for any shape.
+                Op::Linear {
+                    has_bias,
+                    in_features,
+                    ..
+                } if !crate::nn::mlp::linear::descriptor_strides_fit(
+                    *in_features,
+                    dtype_bytes(node.dtype),
+                ) =>
+                {
+                    make_num_kernel!(
+                        LinearRowsForward(*has_bias, LINEAR_ROWS_BLOCK),
+                        LinearRowsBackward(*has_bias, LINEAR_ROWS_BLOCK),
+                        node
+                    )
+                }
                 Op::Linear { has_bias, .. } => {
                     make_num_kernel!(
                         LinearForward(*has_bias, 32, 64, 32, 8),
