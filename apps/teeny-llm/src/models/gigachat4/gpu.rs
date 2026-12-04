@@ -103,6 +103,9 @@ struct Kernels {
     idx_score: Function,
     topk: Function,
     mla: Function,
+    mla_absorb: Function,
+    mla_attn_tc: Function,
+    mla_out: Function,
     iq3xxs: Function,
     iq3s: Function,
     iq4xs: Function,
@@ -143,6 +146,9 @@ impl Kernels {
             idx_score: f("idx_score")?,
             topk: f("topk")?,
             mla: f("mla")?,
+            mla_absorb: f("mla_absorb")?,
+            mla_attn_tc: f("mla_attn_tc")?,
+            mla_out: f("mla_out")?,
             iq3xxs,
             iq3s,
             iq4xs,
@@ -175,6 +181,9 @@ struct Scratch {
     sel: Ptr,
     /// Each expert's slots in the chunk: a count, then up to CHUNK slot numbers.
     lists: Ptr,
+    /// A chunk's absorbed queries and weighted latents, per token and head.
+    qa: Ptr,
+    ol: Ptr,
 }
 
 /// Floats in each of the general scratch rows: the widest projection, GDN's qkv.
@@ -204,6 +213,8 @@ impl Scratch {
             score: zeros(t * ctx)?,
             sel: zeros(t * c.idx_top_k)?,
             lists: zeros(c.experts * (t + 1))?,
+            qa: zeros(t * c.heads * (c.kv_lora + c.rope_dims))?,
+            ol: zeros(t * c.heads * c.kv_lora)?,
         })
     }
 }
@@ -356,8 +367,12 @@ impl<'g> Engine<'g> {
             "the GDN kernel is built for 16 key and 32 value heads of 128"
         );
         anyhow::ensure!(
-            cfg.kv_lora == 512 && cfg.rope_dims == 64 && cfg.head_k == 192 && cfg.head_v == 128,
-            "the MLA kernel is built for a 512 latent, 64 RoPE, 192/128 heads"
+            cfg.kv_lora == 512
+                && cfg.rope_dims == 64
+                && cfg.head_k == 192
+                && cfg.head_v == 128
+                && cfg.heads == 32,
+            "the MLA kernels are built for 32 heads, a 512 latent, 64 RoPE, 192/128 heads"
         );
         anyhow::ensure!(
             cfg.conv_kernel == 4 && cfg.norm_gate_rank == 16,
@@ -982,22 +997,52 @@ impl<'g> Engine<'g> {
                             ],
                         )?;
                     }
-                    run(
-                        k.mla,
-                        [c.heads as u32, t as u32, 1],
-                        128,
-                        &[
-                            A::P(s.a),
-                            A::P(*cache),
-                            A::P(*wk_b),
-                            A::P(*wv_b),
-                            A::P(s.b),
-                            A::P(s.c),
-                            A::I(pos as i32),
-                            A::F(c.kq_scale()),
-                            A::P(s.sel),
-                        ],
-                    )?;
+                    if t >= 16 {
+                        // A chunk: the heads share each key row on tensor cores.
+                        let grid = [c.heads as u32, t as u32, 1];
+                        run(
+                            k.mla_absorb,
+                            grid,
+                            128,
+                            &[A::P(s.a), A::P(*wk_b), A::P(s.qa)],
+                        )?;
+                        run(
+                            k.mla_attn_tc,
+                            [t as u32, 1, 1],
+                            128,
+                            &[
+                                A::P(s.qa),
+                                A::P(*cache),
+                                A::P(s.ol),
+                                A::I(pos as i32),
+                                A::F(c.kq_scale()),
+                                A::P(s.sel),
+                            ],
+                        )?;
+                        run(
+                            k.mla_out,
+                            grid,
+                            128,
+                            &[A::P(s.ol), A::P(*wv_b), A::P(s.b), A::P(s.c)],
+                        )?;
+                    } else {
+                        run(
+                            k.mla,
+                            [c.heads as u32, t as u32, 1],
+                            128,
+                            &[
+                                A::P(s.a),
+                                A::P(*cache),
+                                A::P(*wk_b),
+                                A::P(*wv_b),
+                                A::P(s.b),
+                                A::P(s.c),
+                                A::I(pos as i32),
+                                A::F(c.kq_scale()),
+                                A::P(s.sel),
+                            ],
+                        )?;
+                    }
                     Self::gemv(k, out, s.c, s.a, t)?;
                 }
             }

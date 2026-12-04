@@ -658,3 +658,218 @@ extern "C" __global__ void __launch_bounds__(128) gigachat4_mla(
         if (lane == 0) out[o + e] = s * sigmoid(gate[o + e]);
     }
 }
+
+// ---- A prompt chunk's MLA on tensor cores: gigachat4_mla split in three. ----
+
+// The absorbed queries of token t = blockIdx.y, head blockIdx.x: qa [T][heads][CACHE_ROW]
+// = wk_b^T q_nope, then the rotated q_rope. 128 threads.
+extern "C" __global__ void __launch_bounds__(128) gigachat4_mla_absorb(const float* __restrict__ q,
+                                                                       const float* __restrict__ wk_b,
+                                                                       float* __restrict__ qa) {
+    const int h = blockIdx.x, heads = gridDim.x;
+    const size_t t = blockIdx.y;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const float* qh = q + (t * heads + h) * HEAD_K;
+    float* out = qa + (t * heads + h) * CACHE_ROW;
+    for (int ci = warp; ci < LAT; ci += 4) {
+        const float* w = wk_b + (size_t(h) * LAT + ci) * NOPE;
+        float s = 0.f;
+        for (int e = lane; e < NOPE; e += 32) s += w[e] * qh[e];
+        s = warp_sum(s);
+        if (lane == 0) out[ci] = s;
+    }
+    if (tid < ROPE) out[LAT + tid] = qh[NOPE + tid];
+}
+
+// One token's 32 heads against its keys (positions 0 .. pos0 + t, or its MAX_SEEN
+// selected ones), 128 threads a block, grid T: the heads share the keys, so one block
+// reads each key row once for all of them.
+//
+// Two passes over the keys in tiles of 64: the first finds each head's softmax max and
+// sum, the second weights the latents by the exact probabilities, so the accumulators
+// need no rescaling. Queries and probabilities go in as f16 high and low halves, the
+// keys too, the latents as f16. ol [T][heads][LAT] gets the weighted latents.
+constexpr int AH = 32;  // heads, the query rows
+constexpr int AK = 64;  // keys a tile
+constexpr int AD = 64;  // query and key columns a step
+constexpr int AV = 128; // latent columns a step
+extern "C" __global__ void __launch_bounds__(128) gigachat4_mla_attn_tc(
+    const float* __restrict__ qa, const float* __restrict__ cache, float* __restrict__ ol, int pos0,
+    float kq_scale, const int* __restrict__ sel) {
+    __shared__ __align__(32) half sqh[AH][AD + 8];
+    __shared__ __align__(32) half sql[AH][AD + 8];
+    __shared__ __align__(32) half skv[AK][AV + 8];
+    __shared__ __align__(32) half skl[AK][AD + 8];
+    __shared__ __align__(32) float ss[AH][AK + 4];
+    // The probabilities reuse the query tiles: a tile's scores are done before they
+    // are written, and the next tile's scores start after they are read.
+    half (*sph)[AK + 8] = sqh;
+    half (*spl)[AK + 8] = sql;
+    __shared__ int rows[AK];
+    __shared__ float rmax[AH], rsum[AH];
+    const size_t t = blockIdx.x;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int all = pos0 + int(t) + 1;
+    const bool sparse = all > MAX_SEEN;
+    const int seen = sparse ? MAX_SEEN : all;
+    const int* tsel = sel + t * MAX_SEEN;
+    const float* qt = qa + t * AH * CACHE_ROW;
+    const int wr = 16 * (warp & 1);  // the warp's query rows
+    if (tid < AH) { rmax[tid] = -INFINITY; rsum[tid] = 0.f; }
+
+    // S = Q K^T * scale for keys k0 .. k0 + 63 into ss; the warp computes rows wr and
+    // keys 32 (warp >> 1) .. + 31.
+    auto scores = [&](int k0) {
+        if (tid < AK) rows[tid] = k0 + tid < seen ? (sparse ? tsel[k0 + tid] : k0 + tid) : -1;
+        wm::fragment<wm::accumulator, 16, 16, 16, float> acc[2];
+        wm::fill_fragment(acc[0], 0.f);
+        wm::fill_fragment(acc[1], 0.f);
+        const int wk = 32 * (warp >> 1);
+        for (int d0 = 0; d0 < CACHE_ROW; d0 += AD) {
+            __syncthreads();
+            // Four floats a load: 16 per row.
+#pragma unroll
+            for (int i = tid; i < AH * AD / 4; i += 128) {
+                const int r = i >> 4, c = (i & 15) * 4;
+                const float4 v = *reinterpret_cast<const float4*>(qt + r * CACHE_ROW + d0 + c);
+                const half2 h01 = __floats2half2_rn(v.x, v.y), h23 = __floats2half2_rn(v.z, v.w);
+                *reinterpret_cast<half2*>(&sqh[r][c]) = h01;
+                *reinterpret_cast<half2*>(&sqh[r][c + 2]) = h23;
+                const float2 f01 = __half22float2(h01), f23 = __half22float2(h23);
+                *reinterpret_cast<half2*>(&sql[r][c]) = __floats2half2_rn(v.x - f01.x, v.y - f01.y);
+                *reinterpret_cast<half2*>(&sql[r][c + 2]) = __floats2half2_rn(v.z - f23.x, v.w - f23.y);
+            }
+#pragma unroll
+            for (int i = tid; i < AK * AD / 4; i += 128) {
+                const int r = i >> 4, c = (i & 15) * 4;
+                const int p = rows[r];
+                const float4 v = p < 0 ? make_float4(0.f, 0.f, 0.f, 0.f)
+                                       : *reinterpret_cast<const float4*>(cache + size_t(p) * CACHE_ROW + d0 + c);
+                const half2 h01 = __floats2half2_rn(v.x, v.y), h23 = __floats2half2_rn(v.z, v.w);
+                *reinterpret_cast<half2*>(&skv[r][c]) = h01;
+                *reinterpret_cast<half2*>(&skv[r][c + 2]) = h23;
+                const float2 f01 = __half22float2(h01), f23 = __half22float2(h23);
+                *reinterpret_cast<half2*>(&skl[r][c]) = __floats2half2_rn(v.x - f01.x, v.y - f01.y);
+                *reinterpret_cast<half2*>(&skl[r][c + 2]) = __floats2half2_rn(v.z - f23.x, v.w - f23.y);
+            }
+            __syncthreads();
+#pragma unroll
+            for (int kk = 0; kk < AD; kk += 16) {
+                wm::fragment<wm::matrix_a, 16, 16, 16, half, wm::row_major> ah, al;
+                wm::load_matrix_sync(ah, &sqh[wr][kk], AD + 8);
+                wm::load_matrix_sync(al, &sql[wr][kk], AD + 8);
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    wm::fragment<wm::matrix_b, 16, 16, 16, half, wm::col_major> b;
+                    wm::load_matrix_sync(b, &skv[wk + 16 * j][kk], AV + 8);
+                    wm::mma_sync(acc[j], ah, b, acc[j]);
+                    wm::mma_sync(acc[j], al, b, acc[j]);
+                    wm::load_matrix_sync(b, &skl[wk + 16 * j][kk], AD + 8);
+                    wm::mma_sync(acc[j], ah, b, acc[j]);
+                }
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < 2; ++j) wm::store_matrix_sync(&ss[wr][wk + 16 * j], acc[j], AK + 4, wm::mem_row_major);
+        __syncthreads();
+        // Scale and mask in place: a warp per row pair, lanes over keys.
+        for (int i = tid; i < AH * AK; i += 128) {
+            const int r = i / AK, c = i % AK;
+            ss[r][c] = rows[c] < 0 ? -INFINITY : ss[r][c] * kq_scale;
+        }
+        __syncthreads();
+    };
+
+    // Pass 1: each row's max and sum of exponentials.
+    for (int k0 = 0; k0 < seen; k0 += AK) {
+        scores(k0);
+        // Warp w takes rows 8w .. 8w + 7, lanes over keys.
+        for (int r = warp * 8; r < warp * 8 + 8; ++r) {
+            float m = fmaxf(ss[r][lane], ss[r][lane + 32]);
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xFFFFFFFFu, m, o));
+            const float mn = fmaxf(rmax[r], m);
+            float e = expf(ss[r][lane] - mn) + expf(ss[r][lane + 32] - mn);
+            e = warp_sum(e);
+            if (lane == 0) {
+                rsum[r] = rsum[r] * expf(rmax[r] - mn) + e;
+                rmax[r] = mn;
+            }
+            __syncwarp();
+        }
+        __syncthreads();
+    }
+
+    // Pass 2: O = P V with the final probabilities. The warp owns rows wr and latent
+    // columns 64 (warp >> 1) .. + 63 of each 128-column step: 4 steps x 4 fragments.
+    wm::fragment<wm::accumulator, 16, 16, 16, float> o[LAT / AV][4];
+#pragma unroll
+    for (int s = 0; s < LAT / AV; ++s)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) wm::fill_fragment(o[s][j], 0.f);
+    const int wc = 64 * (warp >> 1);
+    for (int k0 = 0; k0 < seen; k0 += AK) {
+        scores(k0);
+        for (int i = tid; i < AH * AK; i += 128) {
+            const int r = i / AK, c = i % AK;
+            const float p = expf(ss[r][c] - rmax[r]) / rsum[r];
+            const half hi = __float2half(p);
+            sph[r][c] = hi;
+            spl[r][c] = __float2half(p - __half2float(hi));
+        }
+#pragma unroll
+        for (int s = 0; s < LAT / AV; ++s) {
+            __syncthreads();
+#pragma unroll
+            for (int i = tid; i < AK * AV / 4; i += 128) {
+                const int r = i >> 5, c = (i & 31) * 4;
+                const int p = rows[r];
+                const float4 v = p < 0 ? make_float4(0.f, 0.f, 0.f, 0.f)
+                                       : *reinterpret_cast<const float4*>(cache + size_t(p) * CACHE_ROW + s * AV + c);
+                *reinterpret_cast<half2*>(&skv[r][c]) = __floats2half2_rn(v.x, v.y);
+                *reinterpret_cast<half2*>(&skv[r][c + 2]) = __floats2half2_rn(v.z, v.w);
+            }
+            __syncthreads();
+#pragma unroll
+            for (int kk = 0; kk < AK; kk += 16) {
+                wm::fragment<wm::matrix_a, 16, 16, 16, half, wm::row_major> ph, pl;
+                wm::load_matrix_sync(ph, &sph[wr][kk], AK + 8);
+                wm::load_matrix_sync(pl, &spl[wr][kk], AK + 8);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    wm::fragment<wm::matrix_b, 16, 16, 16, half, wm::row_major> b;
+                    wm::load_matrix_sync(b, &skv[kk][wc + 16 * j], AV + 8);
+                    wm::mma_sync(o[s][j], ph, b, o[s][j]);
+                    wm::mma_sync(o[s][j], pl, b, o[s][j]);
+                }
+            }
+        }
+    }
+    float* ot = ol + t * AH * LAT;
+#pragma unroll
+    for (int s = 0; s < LAT / AV; ++s)
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+            wm::store_matrix_sync(ot + wr * LAT + s * AV + wc + 16 * j, o[s][j], LAT, wm::mem_row_major);
+}
+
+// out [T][heads * HEAD_V] = wv_b ol, gated: token blockIdx.y, head blockIdx.x.
+extern "C" __global__ void __launch_bounds__(128) gigachat4_mla_out(const float* __restrict__ ol,
+                                                                    const float* __restrict__ wv_b,
+                                                                    const float* __restrict__ gate,
+                                                                    float* __restrict__ out) {
+    __shared__ float sl[LAT];
+    const int h = blockIdx.x, heads = gridDim.x;
+    const size_t t = blockIdx.y;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    for (int i = tid; i < LAT; i += 128) sl[i] = ol[(t * heads + h) * LAT + i];
+    __syncthreads();
+    const size_t o = t * heads * HEAD_V + h * HEAD_V;
+    for (int e = warp; e < HEAD_V; e += 4) {
+        const float* w = wv_b + (size_t(h) * HEAD_V + e) * LAT;
+        float s = 0.f;
+        for (int ci = lane; ci < LAT; ci += 32) s += w[ci] * sl[ci];
+        s = warp_sum(s);
+        if (lane == 0) out[o + e] = s * sigmoid(gate[o + e]);
+    }
+}
