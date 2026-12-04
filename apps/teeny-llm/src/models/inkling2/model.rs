@@ -837,8 +837,66 @@ pub fn build_message_block<D: FloatBytes + Send + Sync + 'static>(
     n_states: usize,
 ) -> Vec<[SymTensor; 4]> {
     let l = &cfg.loop_config;
-    (0..l.core_end - l.core_start)
+    let layers = l.core_end - l.core_start;
+    if super::kernels::block_attn::grouped_queries() {
+        return grouped_messages::<D>(cfg, states, partial, n_states, layers);
+    }
+    (0..layers)
         .map(|i| build_messages::<D>(cfg, states, partial, n_states, i))
+        .collect()
+}
+
+/// [`build_messages`] for every loop layer at once: each of the two checkpoint
+/// tensors' `2 * layers` rows in one launch ([`BlockAttnOp::count`]) rather than one
+/// launch a message, and a view a message. Row `2l` of `queries` is layer `l`'s query
+/// message and `2l + 1` its mlp; `kv_queries` the same for key and value.
+fn grouped_messages<D: FloatBytes + Send + Sync + 'static>(
+    cfg: &Inkling2TextConfig,
+    states: &SymTensor,
+    partial: &SymTensor,
+    n_states: usize,
+    layers: usize,
+) -> Vec<[SymTensor; 4]> {
+    let _a = name_scope("cross_pass");
+    let hid = cfg.hidden_size;
+    let rows = 2 * layers;
+    let fused = super::kernels::block_attn::fused_norm();
+    let norm = |x: &SymTensor| {
+        if fused {
+            return x.clone();
+        }
+        x.record_named(CustomData::new(UnweightedRmsNormOp::<D>::new(hid)), &[], None)
+    };
+    let normed = norm(states);
+    let normed_partial = norm(partial);
+    // The scopes are the first layer's slots of each tensor, which load it whole.
+    let all = |tensor: &str, slot: usize| {
+        let _g = name_scope(format!("{tensor}_0_{slot}"));
+        normed.record_named(
+            CustomData::new({
+                let mut op = BlockAttnOp::<D>::new(n_states, hid, rows, 0);
+                op.norm_inputs = fused;
+                op.count = rows;
+                op
+            }),
+            &[&normed_partial],
+            None,
+        )
+    };
+    let (queries, kv) = (all("queries", 0), all("kv_queries", 1));
+    let view = |of: &SymTensor, row: usize| {
+        let _g = name_scope(format!("message_{row}_view"));
+        of.record_named(CustomData::new(ColumnsViewOp::<D>::new(row * hid, hid)), &[], None)
+    };
+    (0..layers)
+        .map(|l| {
+            [
+                view(&queries, 2 * l),
+                view(&kv, 2 * l),
+                view(&kv, 2 * l + 1),
+                view(&queries, 2 * l + 1),
+            ]
+        })
         .collect()
 }
 
