@@ -35,7 +35,10 @@
 //! host memory when they do not fit beside the weights, and only the rows the indexer
 //! picks are brought to the GPU (see [`Pager`]); the indexer's own keys (f16, 2 KB a
 //! position) stay on the GPUs, since every token scores every position. A million
-//! positions take 19 GB of host memory.
+//! positions take 19 GB of host memory. A long prompt's tokens between them pick
+//! nearly every position, so a prompt is then read in batches of thousands of tokens
+//! a layer at a time (see [`Batch`]), and each paged layer streams its whole cache
+//! once a batch rather than its picks once a chunk.
 
 use std::ffi::c_void;
 
@@ -52,6 +55,23 @@ type Ptr = u64;
 
 /// Space left free on each GPU for scratch, caches and the driver.
 const RESERVE: usize = 1 << 30;
+
+/// How much of a layer [`Engine::layer`] runs.
+#[derive(Clone, Copy)]
+enum Part {
+    Whole,
+    /// A paged attention layer up to its attention: the chunk's absorbed queries and
+    /// gates are saved to `qa` and `gate`, its picks left in the scratch.
+    Pre {
+        qa: Ptr,
+        gate: Ptr,
+    },
+    /// The rest, from the attention's output `ol` and the saved `gate`.
+    Post {
+        ol: Ptr,
+        gate: Ptr,
+    },
+}
 
 /// One kernel argument.
 #[derive(Clone, Copy)]
@@ -377,6 +397,7 @@ pub struct Engine<'g> {
     ctx: usize,
     /// Whether the MLA caches live in host memory; see [`Pager`].
     paged: Option<Pager>,
+    batch: Option<Batch>,
     /// Which half of each GDN ring the next chunk reads.
     parity: usize,
     /// The row of the residual buffer holding the last token fed.
@@ -509,6 +530,7 @@ impl<'g> Engine<'g> {
         } else {
             None
         };
+        let batch = Self::batch_buffers(&gpus, &layers, &cfg)?;
         let mut me = Self {
             g,
             cfg,
@@ -520,6 +542,7 @@ impl<'g> Engine<'g> {
             pos: 0,
             ctx,
             paged: pager,
+            batch,
             parity: 0,
             last: 0,
             _cuda: cuda,
@@ -564,6 +587,72 @@ impl<'g> Engine<'g> {
             .count();
         eprintln!("{left} attention layer caches paged to host memory");
         Ok(())
+    }
+
+    /// The batch buffers, as many tokens as fit (up to 8192, or TEENY_GIGACHAT4_BATCH),
+    /// when some attention cache is paged.
+    fn batch_buffers(gpus: &[Gpu], layers: &[Layer], c: &Config) -> anyhow::Result<Option<Batch>> {
+        let paged_on = |gi: usize| {
+            layers
+                .iter()
+                .any(|l| l.gpu == gi && matches!(l.mixer, Mixer::Mla { cache: 0, .. }))
+        };
+        if !(0..gpus.len()).any(paged_on) {
+            return Ok(None);
+        }
+        let env = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+        };
+        let row = c.kv_lora + c.rope_dims;
+        let per_x = c.embd * 4;
+        let per_attn = (c.heads * (row + c.kv_lora + 2 + c.head_v) + c.idx_top_k + 2) * 4;
+        let cap = env("TEENY_GIGACHAT4_BATCH").unwrap_or(16384);
+        let mut tokens = vec![0; gpus.len()];
+        for (gi, gpu) in gpus.iter().enumerate() {
+            if !layers.iter().any(|l| l.gpu == gi) {
+                continue;
+            }
+            gpu.dev.make_current()?;
+            let free = mem::mem_info()?.0.saturating_sub(BATCH_RESERVE);
+            let per = per_x + if paged_on(gi) { per_attn } else { 0 };
+            tokens[gi] = cap.min(free / per) / CHUNK * CHUNK;
+            if tokens[gi] < 2 * CHUNK {
+                eprintln!("no room to read prompts in batches");
+                return Ok(None);
+            }
+        }
+        let mut bufs = vec![BatchBufs::default(); gpus.len()];
+        for (gi, gpu) in gpus.iter().enumerate() {
+            if tokens[gi] == 0 {
+                continue;
+            }
+            gpu.dev.make_current()?;
+            let b = &mut bufs[gi];
+            let n = tokens[gi];
+            b.x = zeros(n * c.embd)?;
+            if paged_on(gi) {
+                b.qa = zeros(n * c.heads * row)?;
+                b.gate = zeros(n * c.heads * c.head_v)?;
+                b.ol = zeros(n * c.heads * c.kv_lora)?;
+                b.ml = zeros(n * c.heads * 2)?;
+                b.sel = zeros(n * c.idx_top_k)?;
+                b.rng = zeros(n * 2)?;
+            }
+        }
+        let size = tokens.iter().copied().max().unwrap_or(0);
+        let block = env("TEENY_GIGACHAT4_BLOCK")
+            .unwrap_or(STAGE)
+            .clamp(1, STAGE);
+        eprintln!("reading prompts in batches of {size} tokens, per GPU {tokens:?}");
+        Ok(Some(Batch {
+            size,
+            tokens,
+            block,
+            bufs,
+            sel: vec![0; size * c.idx_top_k],
+        }))
     }
 
     fn dense_bytes(g: &Gguf, name: &str) -> anyhow::Result<usize> {
@@ -776,8 +865,17 @@ impl<'g> Engine<'g> {
             self.pos,
             self.ctx
         );
-        for chunk in tokens.chunks(CHUNK) {
-            self.chunk(chunk)?;
+        match self.batch.as_ref().map(|b| b.size) {
+            Some(b) if tokens.len() > CHUNK => {
+                for part in tokens.chunks(b) {
+                    self.feed_batch(part)?;
+                }
+            }
+            _ => {
+                for chunk in tokens.chunks(CHUNK) {
+                    self.chunk(chunk)?;
+                }
+            }
         }
         self.read_logits()
     }
@@ -946,19 +1044,277 @@ impl<'g> Engine<'g> {
 
     /// Up to [`CHUNK`] tokens through every layer, from `self.pos`.
     fn chunk(&mut self, tokens: &[u32]) -> anyhow::Result<()> {
-        let c = &self.cfg;
         let t = tokens.len();
         debug_assert!(t <= CHUNK);
-        let mut rows = Vec::with_capacity(t * c.embd);
+        let mut cur = self.layers[0].gpu;
+        let rows = self.embed(tokens)?;
+        self.gpus[cur].dev.make_current()?;
+        // Safety: `x` holds CHUNK rows of embd.
+        unsafe { mem::copy_h_to_d(self.gpus[cur].s.x, rows.as_ptr(), rows.len())? };
+        for li in 0..self.layers.len() {
+            let gpu = self.layers[li].gpu;
+            if gpu != cur {
+                self.cross(cur, gpu, t)?;
+                cur = gpu;
+            }
+            let x = self.gpus[cur].s.x;
+            self.layer(li, x, t, self.pos, self.parity, Part::Whole)?;
+        }
+        if cur != self.out_gpu {
+            self.cross(cur, self.out_gpu, t)?;
+        }
+        self.pos += t;
+        self.parity ^= 1;
+        self.last = t - 1;
+        Ok(())
+    }
+
+    /// Up to a batch of tokens through every layer, from `self.pos`: each layer takes
+    /// a GPU's part of the batch chunk by chunk, and a paged attention layer splits
+    /// around its attention, which streams the layer's cache once for the whole part.
+    fn feed_batch(&mut self, tokens: &[u32]) -> anyhow::Result<()> {
+        let mut b = self
+            .batch
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("no batch buffers"))?;
+        let mut sel = std::mem::take(&mut b.sel);
+        let fed = self.feed_batch_with(&b, &mut sel, tokens);
+        b.sel = sel;
+        self.batch = Some(b);
+        fed
+    }
+
+    fn feed_batch_with(
+        &mut self,
+        b: &Batch,
+        sel: &mut [i32],
+        tokens: &[u32],
+    ) -> anyhow::Result<()> {
+        let n = tokens.len();
+        let embd = self.cfg.embd;
+        let mut rows = self.embed(tokens)?;
+        // Each GPU's run of layers, in order.
+        let mut segments: Vec<(usize, std::ops::Range<usize>)> = Vec::new();
+        for (li, l) in self.layers.iter().enumerate() {
+            match segments.last_mut() {
+                Some((g, r)) if *g == l.gpu => r.end = li + 1,
+                _ => segments.push((l.gpu, li..li + 1)),
+            }
+        }
+        // A GPU takes the batch in parts of the size its buffers hold; the residual
+        // rows wait in host memory between GPUs.
+        for (gpu, layers) in segments {
+            let size = b.tokens[gpu];
+            self.gpus[gpu].dev.make_current()?;
+            for sub in (0..n).step_by(size) {
+                let m = size.min(n - sub);
+                let part = &mut rows[sub * embd..(sub + m) * embd];
+                // Safety: the GPU's batch residual holds `size` rows of embd.
+                unsafe { mem::copy_h_to_d(b.bufs[gpu].x, part.as_ptr(), part.len())? };
+                let parity = self.parity ^ ((sub / CHUNK) & 1);
+                self.sub_batch(b, sel, gpu, layers.clone(), self.pos + sub, parity, m)?;
+                synchronize()?;
+                unsafe { mem::copy_d_to_h(part.as_mut_ptr(), b.bufs[gpu].x, part.len())? };
+            }
+        }
+        // The last token's row where read_logits looks.
+        let out = &self.gpus[self.out_gpu];
+        out.dev.make_current()?;
+        // Safety: a row of embd.
+        unsafe { mem::copy_h_to_d(out.s.x, rows[(n - 1) * embd..].as_ptr(), embd)? };
+        self.last = 0;
+        self.pos += n;
+        self.parity ^= n.div_ceil(CHUNK) & 1;
+        Ok(())
+    }
+
+    /// GPU `gpu`'s `layers` for `n` tokens of a batch at positions `pos ..`, their
+    /// residual rows in its batch buffer, the first chunk reading GDN ring half
+    /// `parity`.
+    #[allow(clippy::too_many_arguments)]
+    fn sub_batch(
+        &mut self,
+        b: &Batch,
+        sel: &mut [i32],
+        gpu: usize,
+        layers: std::ops::Range<usize>,
+        pos: usize,
+        parity: usize,
+        n: usize,
+    ) -> anyhow::Result<()> {
+        let (embd, heads, top) = (self.cfg.embd, self.cfg.heads, self.cfg.idx_top_k);
+        let row = self.cfg.kv_lora + self.cfg.rope_dims;
+        let (kv_lora, head_v) = (self.cfg.kv_lora, self.cfg.head_v);
+        let chunks = n.div_ceil(CHUNK);
+        let span = |i: usize| (i * CHUNK, (n - i * CHUNK).min(CHUNK));
+        let bufs = b.bufs[gpu];
+        let x = |a: usize| bufs.x + (a * embd * 4) as Ptr;
+        let parity = |i: usize| parity ^ (i & 1);
+        let sel = &mut sel[..n * top];
+        for li in layers {
+            let host = match self.layers[li].mixer {
+                Mixer::Mla { cache: 0, host, .. } => Some(host),
+                _ => None,
+            };
+            let Some(host) = host else {
+                for i in 0..chunks {
+                    let (a, t) = span(i);
+                    self.layer(li, x(a), t, pos + a, parity(i), Part::Whole)?;
+                }
+                continue;
+            };
+            for i in 0..chunks {
+                let (a, t) = span(i);
+                let part = Part::Pre {
+                    qa: bufs.qa + (a * heads * row * 4) as Ptr,
+                    gate: bufs.gate + (a * heads * head_v * 4) as Ptr,
+                };
+                self.layer(li, x(a), t, pos + a, parity(i), part)?;
+                if pos + a + t > top {
+                    synchronize()?;
+                    // Safety: the scratch holds t rows of picks, `sel` n.
+                    unsafe {
+                        mem::copy_d_to_h(
+                            sel[a * top..].as_mut_ptr(),
+                            self.gpus[gpu].s.sel,
+                            t * top,
+                        )?
+                    };
+                }
+            }
+            self.stream(b, sel, gpu, host, pos, n)?;
+            for i in 0..chunks {
+                let (a, t) = span(i);
+                let part = Part::Post {
+                    ol: bufs.ol + (a * heads * kv_lora * 4) as Ptr,
+                    gate: bufs.gate + (a * heads * head_v * 4) as Ptr,
+                };
+                self.layer(li, x(a), t, pos + a, parity(i), part)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A paged attention layer's attention for the batch's `n` tokens, whose absorbed
+    /// queries are in the batch buffers and picks in `sel`: the layer's host cache
+    /// goes to the GPU in blocks of contiguous positions, each token attending to its
+    /// picks in the block and merging with the blocks before.
+    fn stream(
+        &self,
+        b: &Batch,
+        sel: &mut [i32],
+        gpu: usize,
+        host: usize,
+        pos: usize,
+        n: usize,
+    ) -> anyhow::Result<()> {
+        let c = &self.cfg;
+        let (top, row) = (c.idx_top_k, c.kv_lora + c.rope_dims);
+        let end = pos + n;
+        let Gpu { k, s, .. } = &self.gpus[gpu];
+        let bufs = b.bufs[gpu];
+        let store = &self
+            .paged
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("a paged layer without a pager"))?
+            .host[host];
+        // Tokens that see no more than the top-k read every position they see; the
+        // rest their picks. Sorted, a block's picks are a contiguous run of each row.
+        sel.par_chunks_mut(top).enumerate().for_each(|(i, p)| {
+            let seen = pos + i + 1;
+            if seen <= top {
+                for (j, v) in p.iter_mut().enumerate() {
+                    *v = if j < seen { j as i32 } else { i32::MAX };
+                }
+            } else {
+                p.sort_unstable();
+            }
+        });
+        // Safety: n rows of picks, two words a token's stats per head, and n rows of
+        // outputs, within the batch buffers.
+        unsafe {
+            mem::copy_h_to_d(bufs.sel, sel.as_ptr(), n * top)?;
+            mem::zero_words(bufs.ol, n * c.heads * c.kv_lora)?;
+            mem::zero_words(bufs.ml, n * c.heads * 2)?;
+        }
+        let mut rng = vec![0i32; n * 2];
+        // Safety: the pinned buffer holds STAGE rows, and a block is at most that.
+        let pinned = unsafe { std::slice::from_raw_parts_mut(s.pinned, b.block * row) };
+        for lo in (0..end).step_by(b.block) {
+            let hi = (lo + b.block).min(end);
+            rng.par_chunks_mut(2)
+                .zip(sel.par_chunks(top))
+                .for_each(|(r, p)| {
+                    let first = p.partition_point(|&v| (v as usize) < lo);
+                    let last = p.partition_point(|&v| (v as usize) < hi);
+                    r[0] = first as i32;
+                    r[1] = (last - first) as i32;
+                });
+            let rows = &store[lo * row..hi * row];
+            pinned[..rows.len()]
+                .par_chunks_mut(row * 256)
+                .zip(rows.par_chunks(row * 256))
+                .for_each(|(d, r)| d.copy_from_slice(r));
+            // Blocking copies on the stream the previous block's attention runs on,
+            // so they overwrite its ranges and rows only after it.
+            unsafe {
+                mem::copy_h_to_d(bufs.rng, rng.as_ptr(), rng.len())?;
+                mem::copy_h_to_d(s.stage, s.pinned.cast_const(), rows.len())?;
+            }
+            run(
+                k.mla_attn_tc,
+                [n as u32, 1, 1],
+                128,
+                &[
+                    A::P(bufs.qa),
+                    A::P(s.stage),
+                    A::P(bufs.ol),
+                    A::I(pos as i32),
+                    A::F(c.kq_scale()),
+                    A::P(bufs.sel),
+                    A::I(lo as i32),
+                    A::P(bufs.rng),
+                    A::P(bufs.ml),
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The tokens' embedding rows.
+    fn embed(&self, tokens: &[u32]) -> anyhow::Result<Vec<f32>> {
+        let mut rows = Vec::with_capacity(tokens.len() * self.cfg.embd);
         for &tok in tokens {
             self.g
                 .rows("token_embd.weight", tok as usize, 1, &mut rows)?;
         }
-        let mut cur = self.layers[0].gpu;
-        self.gpus[cur].dev.make_current()?;
-        // Safety: `x` holds CHUNK rows of embd.
-        unsafe { mem::copy_h_to_d(self.gpus[cur].s.x, rows.as_ptr(), t * c.embd)? };
-        let pos = self.pos;
+        Ok(rows)
+    }
+
+    /// Layer `li` for the `t` residual rows at `x` on its GPU, at positions `pos ..`,
+    /// reading GDN ring half `parity`. `part` is the whole layer or, for a batch, the
+    /// halves before and after a paged attention.
+    #[allow(clippy::too_many_arguments)]
+    fn layer(
+        &mut self,
+        li: usize,
+        x: Ptr,
+        t: usize,
+        pos: usize,
+        parity: usize,
+        part: Part,
+    ) -> anyhow::Result<()> {
+        let Self {
+            cfg,
+            gpus,
+            layers,
+            paged: pager,
+            ctx,
+            ..
+        } = self;
+        let c = &*cfg;
+        let layer = &layers[li];
+        let Gpu { k, s, .. } = &gpus[layer.gpu];
         let eps = c.eps;
         let embd = c.embd;
         let conv_half = ((c.conv_kernel - 1)
@@ -972,78 +1328,87 @@ impl<'g> Engine<'g> {
             A::F(corr0),
             A::F(corr1),
         ];
-        for layer in &self.layers {
-            if layer.gpu != cur {
-                self.cross(cur, layer.gpu, t)?;
-                cur = layer.gpu;
+        Self::norm_rows(k, &layer.attn_norm, x, s.h, 0, eps, 1.0, t)?;
+        match &layer.mixer {
+            Mixer::Gdn {
+                qkv,
+                z,
+                beta,
+                alpha,
+                dt,
+                a,
+                conv_w,
+                norm_w,
+                out,
+                ring,
+                state,
+            } => {
+                Self::gemv(k, qkv, s.h, s.a, t)?;
+                Self::gemv(k, z, s.h, s.b, t)?;
+                Self::gemv(k, beta, s.h, s.d, t)?;
+                Self::gemv(k, alpha, s.h, s.e, t)?;
+                let (ring_in, ring_out) = if parity == 0 {
+                    (*ring, *ring + conv_half)
+                } else {
+                    (*ring + conv_half, *ring)
+                };
+                run(
+                    k.gdn_chunk,
+                    [c.ssm_v_heads as u32, 1, 1],
+                    c.ssm_state as u32,
+                    &[
+                        A::P(s.a),
+                        A::P(s.b),
+                        A::P(s.d),
+                        A::P(s.e),
+                        A::P(*dt),
+                        A::P(*a),
+                        A::P(*conv_w),
+                        A::P(*norm_w),
+                        A::P(ring_in),
+                        A::P(ring_out),
+                        A::P(*state),
+                        A::P(s.c),
+                        A::I(t as i32),
+                        A::F(eps),
+                    ],
+                )?;
+                Self::gemv(k, out, s.c, s.a, t)?;
             }
-            let Gpu { k, s, .. } = &self.gpus[cur];
-            Self::norm_rows(k, &layer.attn_norm, s.x, s.h, 0, eps, 1.0, t)?;
-            match &layer.mixer {
-                Mixer::Gdn {
-                    qkv,
-                    z,
-                    beta,
-                    alpha,
-                    dt,
-                    a,
-                    conv_w,
-                    norm_w,
-                    out,
-                    ring,
-                    state,
-                } => {
-                    Self::gemv(k, qkv, s.h, s.a, t)?;
-                    Self::gemv(k, z, s.h, s.b, t)?;
-                    Self::gemv(k, beta, s.h, s.d, t)?;
-                    Self::gemv(k, alpha, s.h, s.e, t)?;
-                    let (ring_in, ring_out) = if self.parity == 0 {
-                        (*ring, *ring + conv_half)
-                    } else {
-                        (*ring + conv_half, *ring)
-                    };
+            Mixer::Mla {
+                gate,
+                q_a,
+                q_a_norm,
+                q_b,
+                kv_a,
+                kv_a_norm,
+                wk_b,
+                wv_b,
+                out,
+                cache,
+                host,
+                idx_q_b,
+                idx_k,
+                idx_k_norm,
+                idx_proj,
+                idx_cache,
+            } => {
+                let row_len = c.kv_lora + c.rope_dims;
+                if let Part::Post { ol, gate: gates } = part {
+                    // Safety: t rows of each, the sizes of the batch's and the
+                    // scratch buffers.
+                    unsafe {
+                        mem::copy_d_to_d::<f32>(s.ol, ol, t * c.heads * c.kv_lora)?;
+                        mem::copy_d_to_d::<f32>(s.b, gates, t * c.heads * c.head_v)?;
+                    }
                     run(
-                        k.gdn_chunk,
-                        [c.ssm_v_heads as u32, 1, 1],
-                        c.ssm_state as u32,
-                        &[
-                            A::P(s.a),
-                            A::P(s.b),
-                            A::P(s.d),
-                            A::P(s.e),
-                            A::P(*dt),
-                            A::P(*a),
-                            A::P(*conv_w),
-                            A::P(*norm_w),
-                            A::P(ring_in),
-                            A::P(ring_out),
-                            A::P(*state),
-                            A::P(s.c),
-                            A::I(t as i32),
-                            A::F(eps),
-                        ],
+                        k.mla_out,
+                        [c.heads as u32, t as u32, 1],
+                        128,
+                        &[A::P(s.ol), A::P(*wv_b), A::P(s.b), A::P(s.c)],
                     )?;
                     Self::gemv(k, out, s.c, s.a, t)?;
-                }
-                Mixer::Mla {
-                    gate,
-                    q_a,
-                    q_a_norm,
-                    q_b,
-                    kv_a,
-                    kv_a_norm,
-                    wk_b,
-                    wv_b,
-                    out,
-                    cache,
-                    host,
-                    idx_q_b,
-                    idx_k,
-                    idx_k_norm,
-                    idx_proj,
-                    idx_cache,
-                } => {
-                    let row_len = c.kv_lora + c.rope_dims;
+                } else {
                     let qrow = c.heads * c.head_k;
                     Self::gemv(k, gate, s.h, s.b, t)?;
                     Self::gemv(k, q_a, s.h, s.d, t)?;
@@ -1105,7 +1470,7 @@ impl<'g> Engine<'g> {
                             t,
                         )?
                     };
-                    if let Some(pager) = self.paged.as_mut().filter(|_| paged) {
+                    if let Some(pager) = pager.as_mut().filter(|_| paged) {
                         let rows = &mut pager.host[*host][pos * row_len..(pos + t) * row_len];
                         synchronize()?;
                         // Safety: `rows` holds the t new rows.
@@ -1152,7 +1517,7 @@ impl<'g> Engine<'g> {
                                     A::P(s.iw + (a * c.idx_heads * 4) as Ptr),
                                     A::P(s.score),
                                     A::I((pos + a) as i32),
-                                    A::I(self.ctx as i32),
+                                    A::I(*ctx as i32),
                                     A::I(c.idx_top_k as i32),
                                     A::F(1.0 / ((c.idx_dim * c.idx_heads) as f32).sqrt()),
                                     A::I(n as i32),
@@ -1165,14 +1530,15 @@ impl<'g> Engine<'g> {
                                 &[
                                     A::P(s.score),
                                     A::I((pos + a) as i32),
-                                    A::I(self.ctx as i32),
+                                    A::I(*ctx as i32),
                                     A::I(c.idx_top_k as i32),
                                     A::P(s.sel + (a * c.idx_top_k * 4) as Ptr),
                                 ],
                             )?;
                         }
                     }
-                    let tc = t >= 16;
+                    // A batch's halves take the absorbed path whatever the chunk's size.
+                    let tc = t >= 16 || matches!(part, Part::Pre { .. });
                     if tc {
                         // A chunk: the heads share each key row on tensor cores.
                         run(
@@ -1182,10 +1548,18 @@ impl<'g> Engine<'g> {
                             &[A::P(s.a), A::P(*wk_b), A::P(s.qa)],
                         )?;
                     }
+                    if let Part::Pre { qa, gate: gates } = part {
+                        // Safety: t rows of each, as above.
+                        unsafe {
+                            mem::copy_d_to_d::<f32>(qa, s.qa, t * c.heads * row_len)?;
+                            mem::copy_d_to_d::<f32>(gates, s.b, t * c.heads * c.head_v)?;
+                        }
+                        return Ok(());
+                    }
                     let attend = |rows: Ptr, sel: Ptr, a: usize, n: usize| {
                         Self::attend(k, s, c, tc, *wk_b, *wv_b, rows, sel, pos, a, n)
                     };
-                    match self.paged.as_mut().filter(|_| paged) {
+                    match pager.as_mut().filter(|_| paged) {
                         None => attend(*cache, s.sel, 0, t)?,
                         Some(pager) => {
                             for g in pager.groups(s, pos, t, c.idx_top_k)? {
@@ -1208,105 +1582,99 @@ impl<'g> Engine<'g> {
                     Self::gemv(k, out, s.c, s.a, t)?;
                 }
             }
-            Self::norm_rows(k, &layer.post_attn_norm, s.a, 0, s.x, eps, 1.0, t)?;
-            Self::norm_rows(k, &layer.ffn_norm, s.x, s.h, 0, eps, 1.0, t)?;
-            match &layer.ffn {
-                Ffn::Dense { gate, up, down } => {
-                    Self::gemv(k, gate, s.h, s.a, t)?;
-                    Self::gemv(k, up, s.h, s.b, t)?;
-                    Self::swiglu(k, s.a, s.b, s.d, t * gate.n, layer.clamp_sh)?;
-                    Self::gemv(k, down, s.d, s.e, t)?;
-                }
-                Ffn::Moe {
-                    router,
-                    bias,
-                    gate,
-                    up,
-                    down,
-                    sh_gate,
-                    sh_up,
-                    sh_down,
-                } => {
-                    let top = c.experts_used;
-                    let slots = t * top;
-                    run(
-                        k.gemv_f32,
-                        [c.experts.div_ceil(4) as u32, 1, 1],
-                        128,
-                        &[
-                            A::P(*router),
-                            A::P(s.h),
-                            A::P(s.logits),
-                            A::I(c.experts as i32),
-                            A::I(embd as i32),
-                            A::I(t as i32),
-                        ],
-                    )?;
-                    run(
-                        k.route,
-                        [t as u32, 1, 1],
-                        256,
-                        &[
-                            A::P(s.logits),
-                            A::P(*bias),
-                            A::P(s.ids),
-                            A::P(s.wts),
-                            A::I(c.experts as i32),
-                            A::I(top as i32),
-                            A::F(c.expert_scale),
-                            A::I(i32::from(c.expert_norm)),
-                        ],
-                    )?;
-                    // The shared expert into `e`, the routed ones added to it.
-                    Self::gemv(k, sh_gate, s.h, s.a, t)?;
-                    Self::gemv(k, sh_up, s.h, s.b, t)?;
-                    Self::swiglu(k, s.a, s.b, s.d, t * sh_gate.n, layer.clamp_sh)?;
-                    Self::gemv(k, sh_down, s.d, s.e, t)?;
-                    // A chunk groups its slots by expert; a token runs them as they come.
-                    let lists = if t > 1 {
-                        run(
-                            k.expert_lists,
-                            [c.experts.div_ceil(256) as u32, 1, 1],
-                            256,
-                            &[
-                                A::P(s.ids),
-                                A::I(slots as i32),
-                                A::I(c.experts as i32),
-                                A::I(CHUNK as i32),
-                                A::P(s.lists),
-                            ],
-                        )?;
-                        Some((s.lists, c.experts))
-                    } else {
-                        None
-                    };
-                    Self::expert(k, gate, s.h, s.ids, s.a, slots, top, lists)?;
-                    Self::expert(k, up, s.h, s.ids, s.b, slots, top, lists)?;
-                    Self::swiglu(k, s.a, s.b, s.d, slots * gate.n, layer.clamp_exp)?;
-                    // Each slot's activations are their own row: one slot per "token".
-                    Self::expert(k, down, s.d, s.ids, s.c, slots, 1, lists)?;
-                    run(
-                        k.moe_combine,
-                        [embd.div_ceil(256) as u32, t as u32, 1],
-                        256,
-                        &[
-                            A::P(s.e),
-                            A::P(s.c),
-                            A::P(s.wts),
-                            A::I(embd as i32),
-                            A::I(top as i32),
-                        ],
-                    )?;
-                }
+        }
+        Self::norm_rows(k, &layer.post_attn_norm, s.a, 0, x, eps, 1.0, t)?;
+        Self::norm_rows(k, &layer.ffn_norm, x, s.h, 0, eps, 1.0, t)?;
+        match &layer.ffn {
+            Ffn::Dense { gate, up, down } => {
+                Self::gemv(k, gate, s.h, s.a, t)?;
+                Self::gemv(k, up, s.h, s.b, t)?;
+                Self::swiglu(k, s.a, s.b, s.d, t * gate.n, layer.clamp_sh)?;
+                Self::gemv(k, down, s.d, s.e, t)?;
             }
-            Self::norm_rows(k, &layer.post_ffw_norm, s.e, 0, s.x, eps, 1.0, t)?;
+            Ffn::Moe {
+                router,
+                bias,
+                gate,
+                up,
+                down,
+                sh_gate,
+                sh_up,
+                sh_down,
+            } => {
+                let top = c.experts_used;
+                let slots = t * top;
+                run(
+                    k.gemv_f32,
+                    [c.experts.div_ceil(4) as u32, 1, 1],
+                    128,
+                    &[
+                        A::P(*router),
+                        A::P(s.h),
+                        A::P(s.logits),
+                        A::I(c.experts as i32),
+                        A::I(embd as i32),
+                        A::I(t as i32),
+                    ],
+                )?;
+                run(
+                    k.route,
+                    [t as u32, 1, 1],
+                    256,
+                    &[
+                        A::P(s.logits),
+                        A::P(*bias),
+                        A::P(s.ids),
+                        A::P(s.wts),
+                        A::I(c.experts as i32),
+                        A::I(top as i32),
+                        A::F(c.expert_scale),
+                        A::I(i32::from(c.expert_norm)),
+                    ],
+                )?;
+                // The shared expert into `e`, the routed ones added to it.
+                Self::gemv(k, sh_gate, s.h, s.a, t)?;
+                Self::gemv(k, sh_up, s.h, s.b, t)?;
+                Self::swiglu(k, s.a, s.b, s.d, t * sh_gate.n, layer.clamp_sh)?;
+                Self::gemv(k, sh_down, s.d, s.e, t)?;
+                // A chunk groups its slots by expert; a token runs them as they come.
+                let lists = if t > 1 {
+                    run(
+                        k.expert_lists,
+                        [c.experts.div_ceil(256) as u32, 1, 1],
+                        256,
+                        &[
+                            A::P(s.ids),
+                            A::I(slots as i32),
+                            A::I(c.experts as i32),
+                            A::I(CHUNK as i32),
+                            A::P(s.lists),
+                        ],
+                    )?;
+                    Some((s.lists, c.experts))
+                } else {
+                    None
+                };
+                Self::expert(k, gate, s.h, s.ids, s.a, slots, top, lists)?;
+                Self::expert(k, up, s.h, s.ids, s.b, slots, top, lists)?;
+                Self::swiglu(k, s.a, s.b, s.d, slots * gate.n, layer.clamp_exp)?;
+                // Each slot's activations are their own row: one slot per "token".
+                Self::expert(k, down, s.d, s.ids, s.c, slots, 1, lists)?;
+                run(
+                    k.moe_combine,
+                    [embd.div_ceil(256) as u32, t as u32, 1],
+                    256,
+                    &[
+                        A::P(s.e),
+                        A::P(s.c),
+                        A::P(s.wts),
+                        A::I(embd as i32),
+                        A::I(top as i32),
+                    ],
+                )?;
+            }
         }
-        if cur != self.out_gpu {
-            self.cross(cur, self.out_gpu, t)?;
-        }
-        self.pos += t;
-        self.parity ^= 1;
-        self.last = t - 1;
+        Self::norm_rows(k, &layer.post_ffw_norm, s.e, 0, x, eps, 1.0, t)?;
         Ok(())
     }
 
@@ -1340,6 +1708,9 @@ impl<'g> Engine<'g> {
                     A::I((pos + a) as i32),
                     A::F(c.kq_scale()),
                     A::P(sel),
+                    A::I(0),
+                    A::P(0),
+                    A::P(0),
                 ],
             )
         } else {
@@ -1407,6 +1778,39 @@ struct Pager {
     slot: Vec<i32>,
     group: u32,
 }
+
+/// A paged prompt's batch: [`Engine::feed_batch`] takes this many tokens through one
+/// layer at a time, so each paged attention layer streams its host cache to the GPU
+/// once a batch, in contiguous blocks, instead of once a chunk. (A chunk's tokens
+/// between them pick nearly every position.)
+struct Batch {
+    /// Tokens a batch: the most any GPU takes at once.
+    size: usize,
+    /// Tokens each GPU takes at once.
+    tokens: Vec<usize>,
+    /// Cache rows a block of the stream, at most [`STAGE`].
+    block: usize,
+    bufs: Vec<BatchBufs>,
+    /// The batch's picks on the host, each token's sorted.
+    sel: Vec<i32>,
+}
+
+/// A GPU's batch buffers: the residual rows (on every GPU with layers) and, on a
+/// GPU with paged attention layers, the absorbed queries, gates, attention outputs,
+/// softmax maxima and sums, picks and ranges. Null where absent.
+#[derive(Clone, Copy, Default)]
+struct BatchBufs {
+    x: Ptr,
+    qa: Ptr,
+    gate: Ptr,
+    ol: Ptr,
+    ml: Ptr,
+    sel: Ptr,
+    rng: Ptr,
+}
+
+/// Free memory each GPU keeps beside the batch buffers.
+const BATCH_RESERVE: usize = 256 << 20;
 
 /// Chunk tokens whose rows are staged together.
 struct Group {

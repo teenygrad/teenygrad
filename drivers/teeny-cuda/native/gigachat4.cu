@@ -690,13 +690,19 @@ extern "C" __global__ void __launch_bounds__(128) gigachat4_mla_absorb(const flo
 // sum, the second weights the latents by the exact probabilities, so the accumulators
 // need no rescaling. Queries and probabilities go in as f16 high and low halves, the
 // keys too, the latents as f16. ol [T][heads][LAT] gets the weighted latents.
+//
+// With `rng`, one block of a paged cache: `cache` holds positions lo .. and token t's
+// picks are rng[2t + 1] entries of its row of sel from rng[2t], sorted. The block's
+// attention merges into ol with the softmax max and sum so far in ml [T][heads][2]
+// (sum 0: nothing yet), so ol is exact after the last block.
 constexpr int AH = 32;  // heads, the query rows
 constexpr int AK = 64;  // keys a tile
 constexpr int AD = 64;  // query and key columns a step
 constexpr int AV = 128; // latent columns a step
 extern "C" __global__ void __launch_bounds__(128) gigachat4_mla_attn_tc(
     const float* __restrict__ qa, const float* __restrict__ cache, float* __restrict__ ol, int pos0,
-    float kq_scale, const int* __restrict__ sel) {
+    float kq_scale, const int* __restrict__ sel, int lo, const int* __restrict__ rng,
+    float* __restrict__ ml) {
     __shared__ __align__(32) half sqh[AH][AD + 8];
     __shared__ __align__(32) half sql[AH][AD + 8];
     __shared__ __align__(32) half skv[AK][AV + 8];
@@ -711,9 +717,15 @@ extern "C" __global__ void __launch_bounds__(128) gigachat4_mla_attn_tc(
     const size_t t = blockIdx.x;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int all = pos0 + int(t) + 1;
-    const bool sparse = all > MAX_SEEN;
-    const int seen = sparse ? MAX_SEEN : all;
+    bool sparse = all > MAX_SEEN;
+    int seen = sparse ? MAX_SEEN : all;
     const int* tsel = sel + t * MAX_SEEN;
+    if (rng) {
+        tsel += rng[2 * t];
+        seen = rng[2 * t + 1];
+        sparse = true;
+        if (seen == 0) return;
+    }
     const float* qt = qa + t * AH * CACHE_ROW;
     const int wr = 16 * (warp & 1);  // the warp's query rows
     if (tid < AH) { rmax[tid] = -INFINITY; rsum[tid] = 0.f; }
@@ -721,7 +733,7 @@ extern "C" __global__ void __launch_bounds__(128) gigachat4_mla_attn_tc(
     // S = Q K^T * scale for keys k0 .. k0 + 63 into ss; the warp computes rows wr and
     // keys 32 (warp >> 1) .. + 31.
     auto scores = [&](int k0) {
-        if (tid < AK) rows[tid] = k0 + tid < seen ? (sparse ? tsel[k0 + tid] : k0 + tid) : -1;
+        if (tid < AK) rows[tid] = k0 + tid < seen ? (sparse ? tsel[k0 + tid] - lo : k0 + tid) : -1;
         wm::fragment<wm::accumulator, 16, 16, 16, float> acc[2];
         wm::fill_fragment(acc[0], 0.f);
         wm::fill_fragment(acc[1], 0.f);
@@ -847,11 +859,43 @@ extern "C" __global__ void __launch_bounds__(128) gigachat4_mla_attn_tc(
         }
     }
     float* ot = ol + t * AH * LAT;
+    if (!rng) {
+#pragma unroll
+        for (int s = 0; s < LAT / AV; ++s)
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+                wm::store_matrix_sync(ot + wr * LAT + s * AV + wc + 16 * j, o[s][j], LAT, wm::mem_row_major);
+        return;
+    }
+    // Merge: each head's weights for what ol holds and for this block.
+    __shared__ float wa[AH], wb[AH];
+    __syncthreads();
+    if (tid < AH) {
+        float* m = ml + (t * AH + tid) * 2;
+        const float mo = m[0], so = m[1], mb = rmax[tid], sb = rsum[tid];
+        const float mn = so > 0.f ? fmaxf(mo, mb) : mb;
+        const float a = so > 0.f ? so * expf(mo - mn) : 0.f, b = sb * expf(mb - mn);
+        wa[tid] = a / (a + b);
+        wb[tid] = b / (a + b);
+        m[0] = mn;
+        m[1] = a + b;
+    }
+    __syncthreads();
+    // Each fragment through a warp's own 16x16 tile of ss, whose scores are done.
+    float* tile = &ss[0][0] + warp * 256;
 #pragma unroll
     for (int s = 0; s < LAT / AV; ++s)
 #pragma unroll
-        for (int j = 0; j < 4; ++j)
-            wm::store_matrix_sync(ot + wr * LAT + s * AV + wc + 16 * j, o[s][j], LAT, wm::mem_row_major);
+        for (int j = 0; j < 4; ++j) {
+            wm::store_matrix_sync(tile, o[s][j], 16, wm::mem_row_major);
+            __syncwarp();
+            for (int e = lane; e < 256; e += 32) {
+                const int r = wr + e / 16;
+                float* d = ot + r * LAT + s * AV + wc + 16 * j + e % 16;
+                *d = *d * wa[r] + tile[e] * wb[r];
+            }
+            __syncwarp();
+        }
 }
 
 // out [T][heads * HEAD_V] = wv_b ol, gated: token blockIdx.y, head blockIdx.x.
