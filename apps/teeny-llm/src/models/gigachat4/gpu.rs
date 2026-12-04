@@ -42,6 +42,8 @@
 
 use std::ffi::c_void;
 
+use std::sync::{Mutex, MutexGuard};
+
 use rayon::prelude::*;
 use teeny_core::device::context::Context;
 use teeny_cuda::device::{CudaDevice, context::Cuda, mem, synchronize};
@@ -71,6 +73,12 @@ enum Part {
         ol: Ptr,
         gate: Ptr,
     },
+}
+
+/// Locks a paged cache's store or bookkeeping.
+fn lock<T>(m: &Mutex<T>) -> anyhow::Result<MutexGuard<'_, T>> {
+    m.lock()
+        .map_err(|_| anyhow::anyhow!("a paged cache's lock is poisoned"))
 }
 
 /// One kernel argument.
@@ -126,6 +134,9 @@ struct Kernels {
     rope_neox: Function,
     idx_key: Function,
     idx_score: Function,
+    /// The FP8 indexer (gigachat4_fp8.cu), on GPUs with FP8 tensor cores: the keys'
+    /// quantisation and the scores.
+    fp8: Option<(Function, Function)>,
     topk: Function,
     mla: Function,
     mla_absorb: Function,
@@ -143,8 +154,18 @@ struct Kernels {
 }
 
 impl Kernels {
-    fn load() -> anyhow::Result<Self> {
+    fn load(fp8: bool) -> anyhow::Result<Self> {
         let g4 = Module::load("gigachat4")?;
+        let f8 = if fp8 {
+            let m = Module::load("gigachat4_fp8")?;
+            let pair = (
+                m.function("gigachat4_fp8_idx_quant")?,
+                m.function("gigachat4_fp8_idx_score")?,
+            );
+            Some((m, pair))
+        } else {
+            None
+        };
         let f = |n: &str| g4.function(&format!("gigachat4_{n}"));
         let exp = |n: &str| -> anyhow::Result<(Module, Function, Function)> {
             let m = Module::load(&format!("expert_gemv_{n}"))?;
@@ -169,6 +190,7 @@ impl Kernels {
             rope_neox: f("rope_neox")?,
             idx_key: f("idx_key")?,
             idx_score: f("idx_score_mma")?,
+            fp8: f8.as_ref().map(|(_, pair)| *pair),
             topk: f("topk")?,
             mla: f("mla")?,
             mla_absorb: f("mla_absorb")?,
@@ -181,7 +203,10 @@ impl Kernels {
             iq3s_grouped,
             iq4xs_grouped,
             expert_lists: f("expert_lists")?,
-            _modules: vec![g4, m1, m2, m3],
+            _modules: [g4, m1, m2, m3]
+                .into_iter()
+                .chain(f8.map(|(m, _)| m))
+                .collect(),
         })
     }
 }
@@ -348,8 +373,9 @@ enum Mixer {
         idx_k: Dense,
         idx_k_norm: Ptr,
         idx_proj: Dense,
-        /// The indexer keys, one f16 row of `idx_dim` per position. They stay on the
-        /// GPU even when the cache is paged: every token scores every position.
+        /// The indexer keys, one f16 row of `idx_dim` per position, or with the FP8
+        /// indexer an e4m3 row per position and then a scale per position. They stay
+        /// on the GPU even when the cache is paged: every token scores every position.
         idx_cache: Ptr,
     },
 }
@@ -452,14 +478,19 @@ impl<'g> Engine<'g> {
             "conv kernel / gate rank"
         );
         let cuda = Cuda::try_new()?;
-        let count = i32::try_from(cuda.list_devices()?.len())?;
+        let devices = cuda.list_devices()?;
+        let count = i32::try_from(devices.len())?;
         anyhow::ensure!(count > 0, "no CUDA GPU");
+        // The FP8 indexer where every GPU has FP8 tensor cores (8.9 and up), unless
+        // TEENY_GIGACHAT4_FP8=0.
+        let fp8 = devices.iter().all(|d| (d.major, d.minor) >= (8, 9))
+            && std::env::var("TEENY_GIGACHAT4_FP8").as_deref() != Ok("0");
         let mut gpus = Vec::new();
         let mut free = Vec::new();
         for id in 0..count {
             let dev = CudaDevice::try_new(id)?;
             dev.make_current()?;
-            let k = Kernels::load()?;
+            let k = Kernels::load(fp8)?;
             let s = Scratch::new(&cfg, ctx)?;
             free.push(mem::mem_info()?.0.saturating_sub(RESERVE));
             gpus.push(Gpu { dev, k, s });
@@ -467,7 +498,7 @@ impl<'g> Engine<'g> {
         // Page the MLA caches out to host memory when they do not fit beside the
         // weights (or when TEENY_GIGACHAT4_PAGED says so, 1 for every layer or 0).
         let resident: usize = (0..cfg.layers)
-            .map(|l| Self::layer_bytes(g, &cfg, l, ctx, false))
+            .map(|l| Self::layer_bytes(g, &cfg, l, ctx, false, fp8))
             .sum::<anyhow::Result<usize>>()?
             + Self::dense_bytes(g, "output.weight")?;
         let forced = std::env::var("TEENY_GIGACHAT4_PAGED").ok();
@@ -500,7 +531,7 @@ impl<'g> Engine<'g> {
         let mut used = 0usize;
         let out_bytes = Self::dense_bytes(g, "output.weight")?;
         for l in 0..cfg.layers {
-            let need = Self::layer_bytes(g, &cfg, l, ctx, paged)?
+            let need = Self::layer_bytes(g, &cfg, l, ctx, paged, fp8)?
                 + if l + 1 == cfg.layers { out_bytes } else { 0 };
             while used + need > free[order[at]] {
                 at += 1;
@@ -513,7 +544,7 @@ impl<'g> Engine<'g> {
             used += need;
             let gpu = order[at];
             gpus[gpu].dev.make_current()?;
-            layers.push(Self::load_layer(g, &cfg, l, gpu, ctx, paged)?);
+            layers.push(Self::load_layer(g, &cfg, l, gpu, ctx, paged, fp8)?);
             eprint!("\rloaded layer {}/{} on GPU {gpu}", l + 1, cfg.layers);
         }
         eprintln!();
@@ -651,7 +682,6 @@ impl<'g> Engine<'g> {
             tokens,
             block,
             bufs,
-            sel: vec![0; size * c.idx_top_k],
         }))
     }
 
@@ -665,6 +695,7 @@ impl<'g> Engine<'g> {
         l: usize,
         ctx: usize,
         paged: bool,
+        fp8: bool,
     ) -> anyhow::Result<usize> {
         let p = format!("blk.{l}.");
         let mut n = if c.is_recurrent(l) {
@@ -675,7 +706,7 @@ impl<'g> Engine<'g> {
             } else {
                 (c.kv_lora + c.rope_dims) * 4
             };
-            ctx * (latent + c.idx_dim * 2)
+            ctx * (latent + Self::idx_row_bytes(c, fp8))
         };
         for (name, info) in &g.tensors {
             if !name.starts_with(&p) {
@@ -743,6 +774,12 @@ impl<'g> Engine<'g> {
         })
     }
 
+    /// An indexer key's bytes: f16, or e4m3 and an f32 scale.
+    fn idx_row_bytes(c: &Config, fp8: bool) -> usize {
+        if fp8 { c.idx_dim + 4 } else { c.idx_dim * 2 }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn load_layer(
         g: &Gguf,
         c: &Config,
@@ -750,6 +787,7 @@ impl<'g> Engine<'g> {
         gpu: usize,
         ctx: usize,
         paged: bool,
+        fp8: bool,
     ) -> anyhow::Result<Layer> {
         let p = |s: &str| format!("blk.{l}.{s}");
         let mixer = if c.is_recurrent(l) {
@@ -788,7 +826,7 @@ impl<'g> Engine<'g> {
                 idx_k: Self::dense(g, &p("indexer.attn_k.weight"))?,
                 idx_k_norm: Self::f32s(g, &p("indexer.k_norm.weight"))?,
                 idx_proj: Self::dense(g, &p("indexer.proj.weight"))?,
-                idx_cache: zeros(ctx * c.idx_dim / 2)?,
+                idx_cache: zeros(ctx * Self::idx_row_bytes(c, fp8) / 4)?,
             }
         };
         let ffn = if l < c.dense_lead {
@@ -866,11 +904,7 @@ impl<'g> Engine<'g> {
             self.ctx
         );
         match self.batch.as_ref().map(|b| b.size) {
-            Some(b) if tokens.len() > CHUNK => {
-                for part in tokens.chunks(b) {
-                    self.feed_batch(part)?;
-                }
-            }
+            Some(_) if tokens.len() > CHUNK => self.feed_batches(tokens)?,
             _ => {
                 for chunk in tokens.chunks(CHUNK) {
                     self.chunk(chunk)?;
@@ -1069,62 +1103,57 @@ impl<'g> Engine<'g> {
         Ok(())
     }
 
-    /// Up to a batch of tokens through every layer, from `self.pos`: each layer takes
-    /// a GPU's part of the batch chunk by chunk, and a paged attention layer splits
-    /// around its attention, which streams the layer's cache once for the whole part.
-    fn feed_batch(&mut self, tokens: &[u32]) -> anyhow::Result<()> {
-        let mut b = self
+    /// A long prompt through every layer, from `self.pos`, in batches. Each GPU's run
+    /// of layers has its own thread, which takes a batch in parts its buffers hold and
+    /// passes the batch's residual rows on to the next GPU's thread, so the GPUs work
+    /// on successive batches at once.
+    fn feed_batches(&mut self, tokens: &[u32]) -> anyhow::Result<()> {
+        let b = self
             .batch
             .take()
             .ok_or_else(|| anyhow::anyhow!("no batch buffers"))?;
-        let mut sel = std::mem::take(&mut b.sel);
-        let fed = self.feed_batch_with(&b, &mut sel, tokens);
-        b.sel = sel;
+        let fed = Shared(&*self).feed(&b, tokens);
         self.batch = Some(b);
-        fed
-    }
-
-    fn feed_batch_with(
-        &mut self,
-        b: &Batch,
-        sel: &mut [i32],
-        tokens: &[u32],
-    ) -> anyhow::Result<()> {
-        let n = tokens.len();
+        let last = fed?;
         let embd = self.cfg.embd;
-        let mut rows = self.embed(tokens)?;
-        // Each GPU's run of layers, in order.
-        let mut segments: Vec<(usize, std::ops::Range<usize>)> = Vec::new();
-        for (li, l) in self.layers.iter().enumerate() {
-            match segments.last_mut() {
-                Some((g, r)) if *g == l.gpu => r.end = li + 1,
-                _ => segments.push((l.gpu, li..li + 1)),
-            }
-        }
-        // A GPU takes the batch in parts of the size its buffers hold; the residual
-        // rows wait in host memory between GPUs.
-        for (gpu, layers) in segments {
-            let size = b.tokens[gpu];
-            self.gpus[gpu].dev.make_current()?;
-            for sub in (0..n).step_by(size) {
-                let m = size.min(n - sub);
-                let part = &mut rows[sub * embd..(sub + m) * embd];
-                // Safety: the GPU's batch residual holds `size` rows of embd.
-                unsafe { mem::copy_h_to_d(b.bufs[gpu].x, part.as_ptr(), part.len())? };
-                let parity = self.parity ^ ((sub / CHUNK) & 1);
-                self.sub_batch(b, sel, gpu, layers.clone(), self.pos + sub, parity, m)?;
-                synchronize()?;
-                unsafe { mem::copy_d_to_h(part.as_mut_ptr(), b.bufs[gpu].x, part.len())? };
-            }
-        }
         // The last token's row where read_logits looks.
         let out = &self.gpus[self.out_gpu];
         out.dev.make_current()?;
         // Safety: a row of embd.
-        unsafe { mem::copy_h_to_d(out.s.x, rows[(n - 1) * embd..].as_ptr(), embd)? };
+        unsafe { mem::copy_h_to_d(out.s.x, last[last.len() - embd..].as_ptr(), embd)? };
         self.last = 0;
-        self.pos += n;
-        self.parity ^= n.div_ceil(CHUNK) & 1;
+        self.pos += tokens.len();
+        self.parity ^= tokens.len().div_ceil(CHUNK) & 1;
+        Ok(())
+    }
+
+    /// GPU `gpu`'s `layers` for a batch's `rows`, at positions `pos ..`, its first
+    /// chunk reading GDN ring half `parity`: in parts of the size the GPU's buffers
+    /// hold.
+    #[allow(clippy::too_many_arguments)]
+    fn segment(
+        &self,
+        b: &Batch,
+        sel: &mut [i32],
+        gpu: usize,
+        layers: std::ops::Range<usize>,
+        rows: &mut [f32],
+        pos: usize,
+        parity: usize,
+    ) -> anyhow::Result<()> {
+        let embd = self.cfg.embd;
+        let n = rows.len() / embd;
+        let size = b.tokens[gpu];
+        for sub in (0..n).step_by(size) {
+            let m = size.min(n - sub);
+            let part = &mut rows[sub * embd..(sub + m) * embd];
+            // Safety: the GPU's batch residual holds `size` rows of embd.
+            unsafe { mem::copy_h_to_d(b.bufs[gpu].x, part.as_ptr(), part.len())? };
+            let parity = parity ^ ((sub / CHUNK) & 1);
+            self.sub_batch(b, sel, gpu, layers.clone(), pos + sub, parity, m)?;
+            synchronize()?;
+            unsafe { mem::copy_d_to_h(part.as_mut_ptr(), b.bufs[gpu].x, part.len())? };
+        }
         Ok(())
     }
 
@@ -1133,7 +1162,7 @@ impl<'g> Engine<'g> {
     /// `parity`.
     #[allow(clippy::too_many_arguments)]
     fn sub_batch(
-        &mut self,
+        &self,
         b: &Batch,
         sel: &mut [i32],
         gpu: usize,
@@ -1213,11 +1242,13 @@ impl<'g> Engine<'g> {
         let end = pos + n;
         let Gpu { k, s, .. } = &self.gpus[gpu];
         let bufs = b.bufs[gpu];
-        let store = &self
-            .paged
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("a paged layer without a pager"))?
-            .host[host];
+        let store = lock(
+            &self
+                .paged
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("a paged layer without a pager"))?
+                .host[host],
+        )?;
         // Tokens that see no more than the top-k read every position they see; the
         // rest their picks. Sorted, a block's picks are a contiguous run of each row.
         sel.par_chunks_mut(top).enumerate().for_each(|(i, p)| {
@@ -1296,7 +1327,7 @@ impl<'g> Engine<'g> {
     /// halves before and after a paged attention.
     #[allow(clippy::too_many_arguments)]
     fn layer(
-        &mut self,
+        &self,
         li: usize,
         x: Ptr,
         t: usize,
@@ -1312,7 +1343,8 @@ impl<'g> Engine<'g> {
             ctx,
             ..
         } = self;
-        let c = &*cfg;
+        let ctx = *ctx;
+        let c = cfg;
         let layer = &layers[li];
         let Gpu { k, s, .. } = &gpus[layer.gpu];
         let eps = c.eps;
@@ -1470,8 +1502,9 @@ impl<'g> Engine<'g> {
                             t,
                         )?
                     };
-                    if let Some(pager) = pager.as_mut().filter(|_| paged) {
-                        let rows = &mut pager.host[*host][pos * row_len..(pos + t) * row_len];
+                    if let Some(pager) = pager.as_ref().filter(|_| paged) {
+                        let mut store = lock(&pager.host[*host])?;
+                        let rows = &mut store[pos * row_len..(pos + t) * row_len];
                         synchronize()?;
                         // Safety: `rows` holds the t new rows.
                         unsafe { mem::copy_d_to_h(rows.as_mut_ptr(), s.fresh, t * row_len)? };
@@ -1479,13 +1512,27 @@ impl<'g> Engine<'g> {
                     // The DSA indexer: the chunk's keys into its cache, and for the
                     // tokens that see more than the top-k, the positions they read.
                     Self::gemv(k, idx_k, s.h, s.ik, t)?;
-                    let key = *idx_cache + (pos * c.idx_dim * 2) as Ptr;
+                    // FP8 keys go through the query rows' scratch, free until the
+                    // queries below, as f16.
+                    let kscale = *idx_cache + (ctx * c.idx_dim) as Ptr;
+                    let key = match k.fp8 {
+                        Some(_) => s.iq,
+                        None => *idx_cache + (pos * c.idx_dim * 2) as Ptr,
+                    };
                     run(
                         k.idx_key,
                         [t as u32, 1, 1],
                         c.idx_dim as u32,
                         &[[A::P(s.ik), A::P(*idx_k_norm), A::P(key)].as_slice(), &yarn].concat(),
                     )?;
+                    if let Some((quant, _)) = k.fp8 {
+                        run(
+                            quant,
+                            [t as u32, 1, 1],
+                            c.idx_dim as u32,
+                            &[A::P(s.iq), A::P(*idx_cache), A::P(kscale), A::I(pos as i32)],
+                        )?;
+                    }
                     let last_seen = pos + t;
                     if last_seen > c.idx_top_k {
                         let irow = c.idx_heads * c.idx_dim;
@@ -1507,21 +1554,29 @@ impl<'g> Engine<'g> {
                             if seen <= c.idx_top_k {
                                 continue;
                             }
+                            let (f, keys): (Function, &[A]) = match k.fp8 {
+                                Some((_, score)) => (score, &[A::P(*idx_cache), A::P(kscale)]),
+                                None => (k.idx_score, &[A::P(*idx_cache)]),
+                            };
                             run(
-                                k.idx_score,
+                                f,
                                 [seen.div_ceil(2048) as u32, n.div_ceil(4) as u32, 1],
                                 512,
                                 &[
-                                    A::P(s.iq + (a * irow * 4) as Ptr),
-                                    A::P(*idx_cache),
-                                    A::P(s.iw + (a * c.idx_heads * 4) as Ptr),
-                                    A::P(s.score),
-                                    A::I((pos + a) as i32),
-                                    A::I(*ctx as i32),
-                                    A::I(c.idx_top_k as i32),
-                                    A::F(1.0 / ((c.idx_dim * c.idx_heads) as f32).sqrt()),
-                                    A::I(n as i32),
-                                ],
+                                    [A::P(s.iq + (a * irow * 4) as Ptr)].as_slice(),
+                                    keys,
+                                    &[
+                                        A::P(s.iw + (a * c.idx_heads * 4) as Ptr),
+                                        A::P(s.score),
+                                        A::I((pos + a) as i32),
+                                        A::I(ctx as i32),
+                                        A::I(c.idx_top_k as i32),
+                                        A::F(1.0 / ((c.idx_dim * c.idx_heads) as f32).sqrt()),
+                                        A::I(n as i32),
+                                    ]
+                                    .as_slice(),
+                                ]
+                                .concat(),
                             )?;
                             run(
                                 k.topk,
@@ -1530,7 +1585,7 @@ impl<'g> Engine<'g> {
                                 &[
                                     A::P(s.score),
                                     A::I((pos + a) as i32),
-                                    A::I(*ctx as i32),
+                                    A::I(ctx as i32),
                                     A::I(c.idx_top_k as i32),
                                     A::P(s.sel + (a * c.idx_top_k * 4) as Ptr),
                                 ],
@@ -1559,10 +1614,11 @@ impl<'g> Engine<'g> {
                     let attend = |rows: Ptr, sel: Ptr, a: usize, n: usize| {
                         Self::attend(k, s, c, tc, *wk_b, *wv_b, rows, sel, pos, a, n)
                     };
-                    match pager.as_mut().filter(|_| paged) {
+                    match pager.as_ref().filter(|_| paged) {
                         None => attend(*cache, s.sel, 0, t)?,
                         Some(pager) => {
-                            for g in pager.groups(s, pos, t, c.idx_top_k)? {
+                            let groups = lock(&pager.picks)?.groups(s, pos, t, c.idx_top_k)?;
+                            for g in groups {
                                 pager.stage(s, *host, &g, row_len)?;
                                 // No wait: the CPU gathers the next group while this one
                                 // runs. Its upload is a blocking copy on the same stream,
@@ -1769,8 +1825,15 @@ impl<'g> Engine<'g> {
 /// The store is ordinary memory, not pinned: pinning a million positions (19 GB)
 /// would exceed the usual locked-memory limit.
 struct Pager {
-    /// One store per attention layer, `ctx` rows each.
-    host: Vec<Vec<f32>>,
+    /// One store per attention layer, `ctx` rows each, locked so that the GPUs'
+    /// threads reading a batch each use their own layers'.
+    host: Vec<Mutex<Vec<f32>>>,
+    /// The chunk-by-chunk path's bookkeeping.
+    picks: Mutex<Picks>,
+}
+
+/// Which stage row each position went to, for [`Pager::stage`].
+struct Picks {
     /// The chunk's picks, read back from the GPU.
     sel: Vec<i32>,
     /// For each position, the group that last staged it and its stage row.
@@ -1791,8 +1854,93 @@ struct Batch {
     /// Cache rows a block of the stream, at most [`STAGE`].
     block: usize,
     bufs: Vec<BatchBufs>,
-    /// The batch's picks on the host, each token's sorted.
-    sel: Vec<i32>,
+}
+
+/// The engine as the threads reading a batch share it.
+struct Shared<'e, 'g>(&'e Engine<'g>);
+
+// Safety: each thread uses only its own GPU: that GPU's context (made current on the
+// thread), scratch, batch buffers and layers, whose paged stores are behind locks. The
+// CUDA driver API may be called from any thread.
+unsafe impl Sync for Shared<'_, '_> {}
+
+impl Shared<'_, '_> {
+    /// The prompt's tokens through every layer, from the engine's position; returns
+    /// the last batch's residual rows.
+    fn feed(&self, b: &Batch, tokens: &[u32]) -> anyhow::Result<Vec<f32>> {
+        let e = self.0;
+        let (embd, top) = (e.cfg.embd, e.cfg.idx_top_k);
+        let (pos, parity) = (e.pos, e.parity);
+        // Each GPU's run of layers, in order.
+        let mut segments: Vec<(usize, std::ops::Range<usize>)> = Vec::new();
+        for (li, l) in e.layers.iter().enumerate() {
+            match segments.last_mut() {
+                Some((g, r)) if *g == l.gpu => r.end = li + 1,
+                _ => segments.push((l.gpu, li..li + 1)),
+            }
+        }
+        anyhow::ensure!(
+            segments
+                .iter()
+                .enumerate()
+                .all(|(i, (g, _))| segments[..i].iter().all(|(h, _)| h != g)),
+            "a GPU holds layers apart"
+        );
+        type Rows = (usize, Vec<f32>);
+        std::thread::scope(|scope| {
+            let (feed, mut rx) = std::sync::mpsc::sync_channel::<Rows>(1);
+            let mut threads = Vec::new();
+            for (gpu, layers) in segments {
+                let (tx, next) = std::sync::mpsc::sync_channel::<Rows>(1);
+                let input = std::mem::replace(&mut rx, next);
+                // The thread takes the engine as Shared, which may cross threads.
+                let this = self;
+                threads.push(scope.spawn(move || -> anyhow::Result<()> {
+                    let e = this.0;
+                    e.gpus[gpu].dev.make_current()?;
+                    let mut sel = vec![0i32; b.tokens[gpu] * top];
+                    for (start, mut rows) in input {
+                        let par = parity ^ ((start / CHUNK) & 1);
+                        e.segment(
+                            b,
+                            &mut sel,
+                            gpu,
+                            layers.clone(),
+                            &mut rows,
+                            pos + start,
+                            par,
+                        )?;
+                        if tx.send((start, rows)).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(())
+                }));
+            }
+            // The last GPU's batches drain as they come, or its thread would wait on
+            // a full channel while this one waits to feed the first GPU.
+            let drain = scope.spawn(move || rx.into_iter().last());
+            let mut start = 0;
+            for batch in tokens.chunks(b.size) {
+                let rows = e.embed(batch)?;
+                if feed.send((start, rows)).is_err() {
+                    break;
+                }
+                start += batch.len();
+            }
+            drop(feed);
+            let last = drain
+                .join()
+                .map_err(|_| anyhow::anyhow!("the batch drain panicked"))?;
+            for t in threads {
+                t.join()
+                    .map_err(|_| anyhow::anyhow!("a GPU's thread panicked"))??;
+            }
+            let (_, rows) = last.ok_or_else(|| anyhow::anyhow!("no batch came through"))?;
+            debug_assert_eq!(rows.len() % embd, 0);
+            Ok(rows)
+        })
+    }
 }
 
 /// A GPU's batch buffers: the residual rows (on every GPU with layers) and, on a
@@ -1829,21 +1977,25 @@ impl Pager {
         Ok(Self {
             // Zeroed allocations are mapped lazily, so only the positions used cost
             // memory.
-            host: (0..layers).map(|_| vec![0f32; ctx * row]).collect(),
-            sel: Vec::new(),
-            stamp: vec![0; ctx],
-            slot: vec![0; ctx],
-            group: 0,
+            host: (0..layers)
+                .map(|_| Mutex::new(vec![0f32; ctx * row]))
+                .collect(),
+            picks: Mutex::new(Picks {
+                sel: Vec::new(),
+                stamp: vec![0; ctx],
+                slot: vec![0; ctx],
+                group: 0,
+            }),
         })
     }
 
     /// Puts group `g`'s rows of attention layer `layer` and its renumbered picks on
     /// the GPU.
-    fn stage(&mut self, s: &Scratch, layer: usize, g: &Group, row: usize) -> anyhow::Result<()> {
+    fn stage(&self, s: &Scratch, layer: usize, g: &Group, row: usize) -> anyhow::Result<()> {
         let n = g.list.len();
         // Safety: the pinned buffer holds STAGE rows, and a group stages at most that.
         let pinned = unsafe { std::slice::from_raw_parts_mut(s.pinned, n * row) };
-        let store = &self.host[layer];
+        let store = lock(&self.host[layer])?;
         pinned
             .par_chunks_mut(row * 64)
             .zip(g.list.par_chunks(64))
@@ -1859,7 +2011,9 @@ impl Pager {
         }
         Ok(())
     }
+}
 
+impl Picks {
     /// Splits the chunk's `t` tokens at `pos` into groups whose rows fit the stage.
     fn groups(
         &mut self,

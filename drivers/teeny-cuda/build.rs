@@ -21,10 +21,18 @@ fn build_native_kernels(out: &std::path::Path) {
         println!("cargo:rerun-if-changed={}", src.display());
         let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_string();
         let raw = out.join(format!("{stem}.raw.ptx"));
-        // compute_80 PTX, which the driver compiles for the GPU at load; no fast math,
-        // so the arithmetic is what the source says.
+        // compute_80 PTX, which the driver compiles for the GPU at load, unless the
+        // file's first line asks for a newer target (`// teeny:arch=compute_89` for FP8
+        // tensor cores); no fast math, so the arithmetic is what the source says.
+        let arch = std::fs::read_to_string(&src)
+            .ok()
+            .and_then(|text| {
+                let first = text.lines().next()?.trim().strip_prefix("// teeny:arch=")?.to_string();
+                Some(first)
+            })
+            .unwrap_or_else(|| "compute_80".to_string());
         let status = std::process::Command::new(&nvcc)
-            .args(["-ptx", "-arch=compute_80", "-O3", "-o"])
+            .args(["-ptx", &format!("-arch={arch}"), "-O3", "-o"])
             .arg(&raw)
             .arg(&src)
             .status();
