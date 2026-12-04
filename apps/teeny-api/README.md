@@ -95,7 +95,7 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 ```
 
 `--model <tag>` (repeatable) picks the models; the weights come from the local Hugging Face
-cache, or `--model-dir` for a single model, and `--context` sets the KV-cache size. `--allow-origin <origin>` (repeatable)
+cache, or `--model-dir` for a single model, `--served-name <id>` serves that one model under another id (requests may still use its tag), and `--context` sets the KV-cache size. `--allow-origin <origin>` (repeatable)
 limits which browser origins may call the API; without it, any may. `--echo`
 serves the echo models of the domains built in (`teeny-echo` for chat, `teeny-echo-complete`
 for completions, `teeny-echo-embed` for embeddings, `teeny-echo-moderate` for moderations;

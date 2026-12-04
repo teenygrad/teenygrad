@@ -47,6 +47,9 @@ pub struct LoadOptions {
     pub context_length: Option<u32>,
     /// Told what loading is doing.
     pub progress: Option<Progress>,
+    /// The id the model reports instead of its tag, for weights that are not the
+    /// tag's own (a fine-tune in `model_dir`).
+    pub served_name: Option<String>,
 }
 
 impl fmt::Debug for LoadOptions {
@@ -54,6 +57,7 @@ impl fmt::Debug for LoadOptions {
         f.debug_struct("LoadOptions")
             .field("model_dir", &self.model_dir)
             .field("context_length", &self.context_length)
+            .field("served_name", &self.served_name)
             .field("progress", &self.progress.as_ref().map(|_| "..."))
             .finish()
     }
@@ -70,6 +74,17 @@ impl LoadOptions {
     pub fn with_context_length(mut self, tokens: u32) -> Self {
         self.context_length = Some(tokens);
         self
+    }
+
+    /// Reports the model as `id` rather than its tag.
+    pub fn with_served_name(mut self, id: impl Into<String>) -> Self {
+        self.served_name = Some(id.into());
+        self
+    }
+
+    /// The id `model` reports: [`Self::served_name`], or else its tag.
+    pub fn id_for(&self, model: super::Model) -> String {
+        self.served_name.clone().unwrap_or_else(|| model.tag().to_owned())
     }
 
     /// Reports loading progress to `progress`.

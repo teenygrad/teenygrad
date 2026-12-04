@@ -62,6 +62,13 @@ struct Args {
     #[arg(long)]
     model_dir: Option<std::path::PathBuf>,
 
+    /// The id to serve the model under, when serving one: what `/v1/models` lists and
+    /// responses report, for weights that are not the tag's own (a fine-tune loaded with
+    /// `--model-dir`). Requests may still name it by its tag.
+    #[cfg(feature = "llm")]
+    #[arg(long, value_name = "ID")]
+    served_name: Option<String>,
+
     /// The longest conversation, in tokens, each model keeps (its KV cache). Defaults to
     /// each model's own.
     #[cfg(feature = "llm")]
@@ -117,6 +124,9 @@ async fn load_models(args: &Args, engine: &ModelEngine, events: &Events) -> anyh
         }
         if let Some(n) = args.context {
             options = options.with_context_length(n);
+        }
+        if let Some(name) = &args.served_name {
+            options = options.with_served_name(name.clone());
         }
         tracing::info!(%model, "loading");
         events.publish(ServerEvent::ModelLoading {
@@ -199,6 +209,14 @@ fn check_args(args: &Args) -> anyhow::Result<()> {
         anyhow::ensure!(
             args.model_dir.is_none() || args.models.len() == 1,
             "--model-dir names one model's weights; give exactly one --model with it"
+        );
+        anyhow::ensure!(
+            args.served_name.is_none() || args.models.len() == 1,
+            "--served-name names one model; give exactly one --model with it"
+        );
+        anyhow::ensure!(
+            args.served_name.as_deref().is_none_or(|n| !n.trim().is_empty()),
+            "--served-name must not be empty"
         );
         if !args.models.is_empty() {
             return Ok(());

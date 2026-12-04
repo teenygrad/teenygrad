@@ -109,7 +109,7 @@ pub(crate) fn load(model: Model, options: &LoadOptions) -> Result<LoadedModel> {
 
     let chat = Arc::new(Inkling2Chat {
         info: ModelInfo {
-            id: model.tag().to_owned(),
+            id: options.id_for(model),
             created: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs()),
