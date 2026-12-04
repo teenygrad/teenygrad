@@ -39,12 +39,6 @@ __device__ __forceinline__ float warp_sum(float v) {
     return v;
 }
 
-__device__ __forceinline__ float warp_max(float v) {
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, o));
-    return v;
-}
-
 // The sum over a block of 128 threads, returned to every thread.
 __device__ __forceinline__ float block_sum(float v, float* red) {
     v = warp_sum(v);
@@ -56,6 +50,156 @@ __device__ __forceinline__ float block_sum(float v, float* red) {
 }  // namespace
 
 extern "C" __global__ void gigachat4_native() {}
+
+// y = W x for a dense weight stored as int8 rows and one f32 scale per 32 (Q8_0's
+// values, re-laid at load so the quants are aligned): q [N][K], s [N][K / 32].
+// A warp per row, four rows per block of 128; grid N / 4. K is a multiple of 128.
+extern "C" __global__ void __launch_bounds__(128) gigachat4_gemv_q8(
+    const int8_t* __restrict__ q, const float* __restrict__ s, const float* __restrict__ x,
+    float* __restrict__ y, int N, int K) {
+    const int lane = threadIdx.x & 31;
+    const int n = blockIdx.x * 4 + (threadIdx.x >> 5);
+    if (n >= N) return;
+    const int* qr = reinterpret_cast<const int*>(q + size_t(n) * K);
+    const float* sr = s + size_t(n) * (K / 32);
+    float acc = 0.f;
+    // Lane l takes four quants at 4l of each 128: one 32-block per eight lanes.
+    for (int k0 = 0; k0 < K; k0 += 128) {
+        const int k = k0 + 4 * lane;
+        const int w = __ldg(qr + k / 4);
+        const float4 xv = *reinterpret_cast<const float4*>(x + k);
+        const float d = __ldg(sr + k / 32);
+        acc += d * (float(int8_t(w)) * xv.x + float(int8_t(w >> 8)) * xv.y + float(int8_t(w >> 16)) * xv.z +
+                    float(int8_t(w >> 24)) * xv.w);
+    }
+    acc = warp_sum(acc);
+    if (lane == 0) y[n] = acc;
+}
+
+// y = W x for an f32 weight [N][K]; as gigachat4_gemv_q8. K is a multiple of 128.
+extern "C" __global__ void __launch_bounds__(128) gigachat4_gemv_f32(
+    const float* __restrict__ w, const float* __restrict__ x, float* __restrict__ y, int N, int K) {
+    const int lane = threadIdx.x & 31;
+    const int n = blockIdx.x * 4 + (threadIdx.x >> 5);
+    if (n >= N) return;
+    const float* wr = w + size_t(n) * K;
+    float acc = 0.f;
+    for (int k = 4 * lane; k < K; k += 128) {
+        const float4 a = *reinterpret_cast<const float4*>(wr + k);
+        const float4 b = *reinterpret_cast<const float4*>(x + k);
+        acc += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+    }
+    acc = warp_sum(acc);
+    if (lane == 0) y[n] = acc;
+}
+
+// GigaChat4's gated RMS norm of one row (build_gated_norm), times `mult`:
+// r = rms(x) w * 2 sigmoid(down(silu(up(rms(x) w)))). up: [GATE_RANK][dim], down:
+// [dim][GATE_RANK]. With `residual` set, residual += r and `out` is unused; else
+// out = r. One block of 256 threads; dim <= 4096.
+constexpr int GATE_RANK = 16;
+extern "C" __global__ void __launch_bounds__(256) gigachat4_gated_norm(
+    const float* __restrict__ x, const float* __restrict__ w, const float* __restrict__ up,
+    const float* __restrict__ down, float* __restrict__ out, float* __restrict__ residual, int dim,
+    float eps, float mult) {
+    __shared__ float nx[4096];
+    __shared__ float act[GATE_RANK];
+    __shared__ float red[8];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    float ss = 0.f;
+    for (int i = tid; i < dim; i += 256) ss += x[i] * x[i];
+    ss = warp_sum(ss);
+    if (lane == 0) red[warp] = ss;
+    __syncthreads();
+    float tot = 0.f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) tot += red[i];
+    const float r = rsqrtf(tot / float(dim) + eps);
+    for (int i = tid; i < dim; i += 256) nx[i] = x[i] * r * w[i];
+    __syncthreads();
+    for (int g = warp; g < GATE_RANK; g += 8) {
+        const float* ur = up + size_t(g) * dim;
+        float d = 0.f;
+        for (int i = lane; i < dim; i += 32) d += ur[i] * nx[i];
+        d = warp_sum(d);
+        if (lane == 0) act[g] = silu(d);
+    }
+    __syncthreads();
+    for (int i = tid; i < dim; i += 256) {
+        float g = 0.f;
+#pragma unroll
+        for (int j = 0; j < GATE_RANK; ++j) g += down[i * GATE_RANK + j] * act[j];
+        const float v = nx[i] * 2.f * sigmoid(g) * mult;
+        if (residual) residual[i] += v;
+        else out[i] = v;
+    }
+}
+
+// Sigmoid routing (build_moe_ffn): the `top` experts by sigmoid(logit) + bias, then
+// their unbiased probabilities, normalised when `norm`, times `scale`. One block of
+// 256 threads, experts <= 256. ids as floats, the expert projections' format.
+extern "C" __global__ void __launch_bounds__(256) gigachat4_route(
+    const float* __restrict__ logits, const float* __restrict__ bias, float* __restrict__ ids,
+    float* __restrict__ wts, int experts, int top, float scale, int norm) {
+    __shared__ float key[256];
+    __shared__ float prob[256];
+    __shared__ int pick[32];
+    const int t = threadIdx.x;
+    if (t < experts) {
+        prob[t] = sigmoid(logits[t]);
+        key[t] = prob[t] + bias[t];
+    }
+    __syncthreads();
+    if (t < 32) {
+        // One warp: `top` rounds of argmax, lowest index first on ties.
+        for (int r = 0; r < top; ++r) {
+            float best = -INFINITY;
+            int bi = 0x7FFFFFFF;
+            for (int e = t; e < experts; e += 32) {
+                if (key[e] > best) { best = key[e]; bi = e; }
+            }
+            for (int o = 16; o > 0; o >>= 1) {
+                const float ob = __shfl_xor_sync(0xFFFFFFFFu, best, o);
+                const int oi = __shfl_xor_sync(0xFFFFFFFFu, bi, o);
+                if (ob > best || (ob == best && oi < bi)) { best = ob; bi = oi; }
+            }
+            if (t == 0) { pick[r] = bi; key[bi] = -INFINITY; }
+            __syncwarp();
+        }
+        if (t == 0) {
+            float sum = 0.f;
+            for (int r = 0; r < top; ++r) sum += prob[pick[r]];
+            sum = norm ? fmaxf(sum, 6.1035156e-5f) : 1.f;
+            for (int r = 0; r < top; ++r) {
+                ids[r] = float(pick[r]);
+                wts[r] = prob[pick[r]] / sum * scale;
+            }
+        }
+    }
+}
+
+// out = silu(min(g, limit)) * clamp(u, -limit, limit) (ggml_swiglu_clamp).
+extern "C" __global__ void gigachat4_swiglu(const float* __restrict__ g, const float* __restrict__ u,
+                                            float* __restrict__ out, int n, float limit) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = silu(fminf(g[i], limit)) * fminf(fmaxf(u[i], -limit), limit);
+}
+
+// out[i] += sum_s wts[s] * down[s][i]: the routed experts into the shared expert's.
+extern "C" __global__ void gigachat4_moe_combine(float* __restrict__ out, const float* __restrict__ down,
+                                                 const float* __restrict__ wts, int n, int slots) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float s = out[i];
+    for (int k = 0; k < slots; ++k) s += wts[k] * down[size_t(k) * n + i];
+    out[i] = s;
+}
+
+// x = cap tanh(x / cap), the final logits' softcap.
+extern "C" __global__ void gigachat4_softcap(float* __restrict__ x, int n, float cap) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) x[i] = cap * tanhf(x[i] / cap);
+}
 
 // One GDN token for one value head per block of 128 (SV) threads; grid V_HEADS.
 //

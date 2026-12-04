@@ -32,3 +32,78 @@ pub fn kernel(name: &str) -> anyhow::Result<PathBuf> {
     );
     Ok(path)
 }
+
+/// A native PTX module loaded into the current context, for a host that launches its
+/// kernels itself rather than through an op ([`Module::function`], [`launch`]).
+pub struct Module(crate::cuda::CUmodule);
+
+/// A kernel of a loaded [`Module`]: valid while the module is.
+#[derive(Clone, Copy)]
+pub struct Function(crate::cuda::CUfunction);
+
+// Safety: driver handles, usable from any thread that makes their context current.
+unsafe impl Send for Module {}
+unsafe impl Sync for Module {}
+unsafe impl Send for Function {}
+unsafe impl Sync for Function {}
+
+fn check(status: crate::cuda::CUresult) -> anyhow::Result<()> {
+    if status != crate::cuda::cudaError_enum_CUDA_SUCCESS {
+        return Err(crate::errors::Error::from_cuda_error(status).into());
+    }
+    Ok(())
+}
+
+impl Module {
+    /// Loads native kernel file `name` (see [`kernel`]) into the current context.
+    pub fn load(name: &str) -> anyhow::Result<Self> {
+        let mut ptx = std::fs::read(kernel(name)?)?;
+        ptx.push(0);
+        let mut module = crate::cuda::CUmodule::default();
+        check(unsafe { crate::cuda::cuModuleLoadData(&mut module, ptx.as_ptr().cast()) })?;
+        Ok(Self(module))
+    }
+
+    /// The kernel `name` (its `extern "C"` name).
+    pub fn function(&self, name: &str) -> anyhow::Result<Function> {
+        let c = std::ffi::CString::new(name)?;
+        let mut f = crate::cuda::CUfunction::default();
+        check(unsafe { crate::cuda::cuModuleGetFunction(&mut f, self.0, c.as_ptr()) })
+            .map_err(|e| e.context(format!("kernel {name}")))?;
+        Ok(Function(f))
+    }
+}
+
+impl Drop for Module {
+    fn drop(&mut self) {
+        unsafe { crate::cuda::cuModuleUnload(self.0) };
+    }
+}
+
+/// Queues `f` on the current context's default stream.
+///
+/// # Safety
+/// `args` must point at one value per kernel parameter, of the parameter's type, and
+/// every device pointer among them must be valid for what the kernel does with it.
+pub unsafe fn launch(
+    f: Function,
+    grid: [u32; 3],
+    block: u32,
+    args: &mut [*mut std::ffi::c_void],
+) -> anyhow::Result<()> {
+    check(unsafe {
+        crate::cuda::cuLaunchKernel(
+            f.0,
+            grid[0],
+            grid[1],
+            grid[2],
+            block,
+            1,
+            1,
+            0,
+            std::ptr::null_mut(),
+            args.as_mut_ptr(),
+            std::ptr::null_mut(),
+        )
+    })
+}
