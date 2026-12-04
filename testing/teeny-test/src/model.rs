@@ -33,7 +33,7 @@ use teeny_core::device::Device as _;
 use teeny_core::device::buffer::Buffer as _;
 use teeny_core::device::program::{ArgVisitor, Kernel, KernelArgs};
 use teeny_core::graph::{DtypeRepr, Graph, Shape};
-use teeny_core::model::{Lowering, LoweringMode, RawPtr, RuntimeOp};
+use teeny_core::model::{Lowering, LoweringMode, ParamBinding, RawPtr, RuntimeOp};
 use teeny_runtime::{Buffer, Device, Program, Target};
 
 use crate::ExecKernel;
@@ -227,6 +227,77 @@ fn concrete_dag_shapes(
 /// since kernels only ever see the raw pointer.
 fn buffer_words(n_elems: usize, dtype: DtypeRepr) -> usize {
     (n_elems * dtype_bytes(dtype)).div_ceil(4).max(1)
+}
+
+/// Operand input to the slots it fills, and every slot that holds an operand's value,
+/// from the lowering's [`ParamBinding`]s.
+///
+/// Each binding is checked: its slot must exist and be the operand's size, so a
+/// binding that disagrees with the kernel is an error here instead of a wrong answer.
+/// An `Input` operand counts as one only when every node that reads it reads it from a
+/// slot; one that is also read as an activation stays a feed.
+#[allow(clippy::type_complexity)]
+fn bind_operands(
+    bindings: &[ParamBinding],
+    graph_to_dag: &[usize],
+    parents: &[Vec<usize>],
+    nodes: &[Node<'_>],
+    names: &HashMap<usize, String>,
+) -> Result<(
+    BTreeMap<usize, Vec<(usize, usize)>>,
+    BTreeSet<(usize, usize)>,
+)> {
+    let name = |idx: usize| {
+        names
+            .get(&idx)
+            .cloned()
+            .unwrap_or_else(|| format!("#{idx}"))
+    };
+    let mut slots: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
+    let mut unloaded = BTreeSet::new();
+    for b in bindings {
+        let operand = *graph_to_dag
+            .get(b.operand)
+            .ok_or_else(|| anyhow!("binding names graph node {}, past the graph", b.operand))?;
+        let op = nodes
+            .get(b.node)
+            .and_then(|n| n.op.as_ref())
+            .ok_or_else(|| anyhow!("binding names DAG node {}, which runs no kernel", b.node))?;
+        let shape = op.param_shapes.get(b.param).ok_or_else(|| {
+            anyhow!(
+                "node {} ({}) has no parameter slot {} for operand {} ({})",
+                b.node,
+                name(b.node),
+                b.param,
+                operand,
+                name(operand)
+            )
+        })?;
+        let slot_elems: usize = shape.iter().product();
+        let operand_elems: usize = nodes[operand].output_shape.iter().product();
+        ensure!(
+            slot_elems == operand_elems,
+            "node {} ({}) reads operand {} ({}, shape {:?}) from parameter slot {}, \
+             which has shape {shape:?}",
+            b.node,
+            name(b.node),
+            operand,
+            name(operand),
+            nodes[operand].output_shape,
+            b.param
+        );
+        unloaded.insert((b.node, b.param));
+        if nodes[operand].op.is_none() {
+            slots.entry(operand).or_default().push((b.node, b.param));
+        }
+    }
+    // Keep only the operands no node reads as an activation.
+    slots.retain(|&operand, filled| {
+        parents.iter().enumerate().all(|(child, ps)| {
+            !ps.contains(&operand) || filled.iter().any(|&(node, _)| node == child)
+        })
+    });
+    Ok((slots, unloaded))
 }
 
 /// Allocates a zero-filled buffer of `n_elems` elements of `dtype`. Storage is always `f32`
@@ -472,6 +543,15 @@ pub struct RuntimeModel<'a> {
     /// count ([`concrete_dag_shapes`]).
     graph: Graph,
     graph_to_dag: Vec<usize>,
+    /// The `Input` nodes a run takes a feed for, in the order `run` takes them.
+    feeds: Vec<usize>,
+    /// `Input` nodes whose value ops read from a parameter slot (an imported model's
+    /// weights), each with the `(node, slot)` pairs it fills. These take no feed;
+    /// [`Self::load_operand_f32`] fills their slots.
+    operands: BTreeMap<usize, Vec<(usize, usize)>>,
+    /// Slots that hold an operand's value and have not been loaded yet. A run refuses
+    /// to start while any remain, since the kernel would read zeros.
+    unloaded: BTreeSet<(usize, usize)>,
 }
 
 thread_local! {
@@ -660,6 +740,46 @@ impl<'a> RuntimeModel<'a> {
             }
         }
 
+        let bindings = lowering.param_bindings(graph, &graph_to_dag, mode);
+        let (operands, mut unloaded) =
+            bind_operands(&bindings, &graph_to_dag, &parents, &nodes, &names)?;
+        // An operand whose value the lowering knows (a constant) is loaded here.
+        for b in &bindings {
+            let Some(value) = &b.value else { continue };
+            let slot_dtype = nodes[b.node].dtype;
+            ensure!(
+                value.dtype == slot_dtype,
+                "node {} reads a {:?} constant (graph node {}) into a {slot_dtype:?} \
+                 parameter slot",
+                b.node,
+                value.dtype,
+                b.operand
+            );
+            let Some(op) = nodes[b.node].op.as_mut() else {
+                continue;
+            };
+            let words: Vec<f32> = value
+                .bytes
+                .chunks(4)
+                .map(|c| {
+                    let mut w = [0u8; 4];
+                    w[..c.len()].copy_from_slice(c);
+                    f32::from_le_bytes(w)
+                })
+                .collect();
+            op.params[b.param].to_device(&words)?;
+            unloaded.remove(&(b.node, b.param));
+        }
+        // An operand's buffer is never read: its consumers read their slots.
+        for &idx in operands.keys() {
+            nodes[idx].output = None;
+        }
+        let feeds: Vec<usize> = topo
+            .iter()
+            .copied()
+            .filter(|&idx| nodes[idx].op.is_none() && !operands.contains_key(&idx))
+            .collect();
+
         Ok(Self {
             nodes,
             parents,
@@ -678,7 +798,64 @@ impl<'a> RuntimeModel<'a> {
                 graph.clone()
             },
             graph_to_dag,
+            feeds,
+            operands,
+            unloaded,
         })
+    }
+
+    /// The `Input` nodes `run` takes a feed for, in the order it takes them.
+    ///
+    /// An imported model's weights are not among them: they are
+    /// [`Self::operand_inputs`], loaded once with [`Self::load_operand_f32`].
+    pub fn feed_nodes(&self) -> &[usize] {
+        &self.feeds
+    }
+
+    /// [`Self::feed_nodes`]' names, or `#index` for an unnamed one.
+    pub fn feed_names(&self) -> Vec<String> {
+        self.feeds
+            .iter()
+            .map(|&idx| self.display_name(idx))
+            .collect()
+    }
+
+    /// The `Input` nodes whose values ops read from parameter slots, such as an ONNX
+    /// model's initializers. They take no feed; load each with
+    /// [`Self::load_operand_f32`] before the first run.
+    pub fn operand_inputs(&self) -> impl Iterator<Item = usize> + '_ {
+        self.operands.keys().copied()
+    }
+
+    /// Loads `data` as the value of operand input `input_idx`, into every parameter
+    /// slot that reads it.
+    pub fn load_operand_f32(&mut self, input_idx: usize, data: &[f32]) -> Result<()> {
+        let slots = self.operands.get(&input_idx).cloned().ok_or_else(|| {
+            let name = self.display_name(input_idx);
+            if self.feeds.contains(&input_idx) {
+                anyhow!(
+                    "node {input_idx} ({name}) is read as an activation, so it is fed to \
+                     `run`, not loaded as an operand"
+                )
+            } else {
+                anyhow!("node {input_idx} ({name}) is not an operand input")
+            }
+        })?;
+        for (node, param) in slots {
+            self.load_param_f32(node, param, data).with_context(|| {
+                format!(
+                    "loading operand {input_idx} ({})",
+                    self.display_name(input_idx)
+                )
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Node `idx`'s name, or `#idx` when it has none.
+    fn display_name(&self, idx: usize) -> String {
+        self.node_name(idx)
+            .map_or_else(|| format!("#{idx}"), str::to_string)
     }
 
     /// Every node's name (or index) and current concrete shape, in run order, for
@@ -844,15 +1021,16 @@ impl<'a> RuntimeModel<'a> {
     }
 
     /// Every named parameter slot as `(safetensors key, node_idx, param_idx)` -- same naming as
-    /// `teeny_cuda::model::LoadedModel::param_info_named`.
+    /// `teeny_cuda::model::LoadedModel::param_info_named`. A node with no name (ONNX node
+    /// names are optional) is keyed by its index, as `#7.weight`.
     pub fn param_info_named(&self) -> impl Iterator<Item = (String, usize, usize)> + '_ {
         self.nodes
             .iter()
             .enumerate()
             .flat_map(move |(node_idx, node)| {
                 let entries: Vec<(String, usize, usize)> =
-                    match (&node.op, self.names.get(&node_idx)) {
-                        (Some(op), Some(node_name)) => {
+                    match (&node.op, self.display_name(node_idx)) {
+                        (Some(op), node_name) => {
                             let slots = op.runtime_op.param_names();
                             (0..op.param_shapes.len())
                                 .filter_map(|pi| {
@@ -927,6 +1105,7 @@ impl<'a> RuntimeModel<'a> {
             data.len()
         );
         op.params[param_idx].to_device(data)?;
+        self.unloaded.remove(&(node_idx, param_idx));
         Ok(())
     }
 
@@ -947,7 +1126,12 @@ impl<'a> RuntimeModel<'a> {
             .params
             .get_mut(param_idx)
             .ok_or_else(|| anyhow!("node {node_idx} has no param at index {param_idx}"))?;
-        Ok(teeny_runtime::host_slice(buf))
+        let slice = teeny_runtime::host_slice(buf);
+        // The caller fills the slot through the slice.
+        if slice.is_some() {
+            self.unloaded.remove(&(node_idx, param_idx));
+        }
+        Ok(slice)
     }
 
     /// The recorded dotted name of node `idx`, if any.
@@ -1058,6 +1242,36 @@ impl<'a> RuntimeModel<'a> {
         e.1 += elapsed;
     }
 
+    /// [`Self::run`] with each feed given by its node's name, in any order.
+    ///
+    /// Every feed in [`Self::feed_names`] must be given exactly once; an unknown or
+    /// missing name is an error that lists the expected ones.
+    pub fn run_named(
+        &mut self,
+        device: &Device<'a>,
+        inputs: &[(&str, &[f32])],
+        outputs: &[usize],
+    ) -> Result<Vec<Vec<f32>>> {
+        let names = self.feed_names();
+        let mut ordered: Vec<Option<&[f32]>> = vec![None; names.len()];
+        for &(name, data) in inputs {
+            let i = names
+                .iter()
+                .position(|n| n == name)
+                .ok_or_else(|| anyhow!("no feed is named '{name}'; the feeds are {names:?}"))?;
+            ensure!(ordered[i].is_none(), "feed '{name}' was given twice");
+            ordered[i] = Some(data);
+        }
+        let missing: Vec<&String> = names
+            .iter()
+            .zip(&ordered)
+            .filter_map(|(n, d)| d.is_none().then_some(n))
+            .collect();
+        ensure!(missing.is_empty(), "no value given for feed(s) {missing:?}");
+        let feeds: Vec<Feed<'_>> = ordered.into_iter().flatten().map(Feed::Copy).collect();
+        self.run_feeds(device, &feeds, outputs)
+    }
+
     /// [`Self::run_feeds`] with every input copied.
     pub fn run(
         &mut self,
@@ -1069,8 +1283,12 @@ impl<'a> RuntimeModel<'a> {
         self.run_feeds(device, &feeds, outputs)
     }
 
-    /// Runs one forward pass. `inputs` are matched to `Input` nodes in topological order;
-    /// returns the outputs of the nodes in `outputs`, in that order.
+    /// Runs one forward pass. `inputs` are matched to [`Self::feed_nodes`], in that
+    /// order ([`Self::run_named`] takes them by name); returns the outputs of the nodes
+    /// in `outputs`, in that order.
+    ///
+    /// Fails before launching anything if the feeds are the wrong number or size, or
+    /// if a slot that holds an operand's value was never loaded.
     ///
     /// A [`Feed::Borrow`] input is read by the kernels where it is, for this run only,
     /// when the backend's kernels can read host memory ([`teeny_runtime::HOST_MEMORY`]);
@@ -1082,32 +1300,58 @@ impl<'a> RuntimeModel<'a> {
         outputs: &[usize],
     ) -> Result<Vec<Vec<f32>>> {
         let run_started = Instant::now();
-        let mut input_cursor = 0usize;
+        if let Some(&(node, param)) = self.unloaded.iter().next() {
+            let input = self
+                .operands
+                .iter()
+                .find(|(_, slots)| slots.contains(&(node, param)))
+                .map_or_else(|| "an operand".to_string(), |(&i, _)| self.display_name(i));
+            return Err(anyhow!(
+                "node {node} ({}) reads parameter slot {param} from {input}, which was \
+                 never loaded, so the kernel would read zeros. Load it with \
+                 `load_operand_f32` (or `load_param_f32`); {} slot(s) still unloaded",
+                self.display_name(node),
+                self.unloaded.len()
+            ));
+        }
+        ensure!(
+            inputs.len() == self.feeds.len(),
+            "run takes {} feed(s), in this order: {:?}; got {}",
+            self.feeds.len(),
+            self.feed_names(),
+            inputs.len()
+        );
         self.borrowed.clear();
-        for &idx in &self.topo {
-            if self.nodes[idx].op.is_none() {
-                let feed = inputs
-                    .get(input_cursor)
-                    .ok_or_else(|| anyhow!("too few inputs: needed >{input_cursor}"))?;
-                match *feed {
-                    Feed::Borrow(data) if teeny_runtime::HOST_MEMORY => {
-                        let words: usize = self.nodes[idx].output_shape.iter().product();
-                        ensure!(
-                            data.len() == words,
-                            "input node {idx}: borrowed {} values, expected {words}",
-                            data.len()
-                        );
-                        self.borrowed.insert(idx, data.as_ptr() as RawPtr);
-                    }
-                    Feed::Copy(data) | Feed::Borrow(data) => {
-                        let buffer = self.nodes[idx]
-                            .output
-                            .as_mut()
-                            .ok_or_else(|| anyhow!("input node {idx} holds no buffer"))?;
-                        buffer.to_device(data)?;
-                    }
+        for (input_cursor, (&idx, feed)) in self.feeds.iter().zip(inputs).enumerate() {
+            // A feed of the wrong size is refused rather than copied in part: a short
+            // one would leave the rest of the buffer holding the last run's values.
+            let (Feed::Copy(data) | Feed::Borrow(data)) = *feed;
+            // In words, as the feed is: an i64 element is two, four u8s are one.
+            let node = &self.nodes[idx];
+            let elems: usize = node.output_shape.iter().product();
+            let words = (elems * dtype_bytes(node.dtype)).div_ceil(4);
+            if data.len() != words {
+                return Err(anyhow!(
+                    "feed {input_cursor} ({}): {} words, but its node holds {words} \
+                     ({elems} {:?} elements, shape {:?}). Feeds go in this order: {:?}",
+                    self.display_name(idx),
+                    data.len(),
+                    node.dtype,
+                    node.output_shape,
+                    self.feed_names()
+                ));
+            }
+            match *feed {
+                Feed::Borrow(data) if teeny_runtime::HOST_MEMORY => {
+                    self.borrowed.insert(idx, data.as_ptr() as RawPtr);
                 }
-                input_cursor += 1;
+                Feed::Copy(data) | Feed::Borrow(data) => {
+                    self.nodes[idx]
+                        .output
+                        .as_mut()
+                        .ok_or_else(|| anyhow!("input node {idx} holds no buffer"))?
+                        .to_device(data)?;
+                }
             }
         }
 
