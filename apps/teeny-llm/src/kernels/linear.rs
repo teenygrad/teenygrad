@@ -2477,3 +2477,321 @@ impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for LinearLanesI8RuntimeOp
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Grouped int8 linears
+// ---------------------------------------------------------------------------
+
+/// Whether [`LinearI8GroupOp`] can stand in for three [`LinearLanesI8Op`]s of `ns`
+/// outputs over `k`: on CUDA with teeny-cuda's grouped decode kernel and its prompt
+/// GEMM, for whole GEMM tiles, unless `INKLING2_GROUP_LINEARS=0`.
+pub fn group_i8_linears(k: usize, ns: &[usize; 3]) -> bool {
+    if !cuda_tiled_linears()
+        || std::env::var("INKLING2_GROUP_LINEARS").is_ok_and(|v| v == "0")
+        || !ns.iter().all(|&n| native_linear_gemm(n, k))
+    {
+        return false;
+    }
+    #[cfg(feature = "cuda")]
+    {
+        teeny_cuda::native::kernel("linear_lanes_i8_group").is_ok()
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        false
+    }
+}
+
+/// Three bias-free int8 linears over the same `K`, each of its own input, as one op:
+/// decode launches them as one kernel (`native/linear_lanes_i8_group.cu`) rather than
+/// three, each paying a few microseconds of fixed cost. A prompt chunk still runs the
+/// GEMM, once a projection.
+///
+/// The output is planar, not `[M, N0 + N1 + N2]` rows: projection `p`'s `[M, Np]`
+/// starts at element `M * (N0 + .. + Np-1)`, so a [`ColumnsViewOp`] can hand each one
+/// on as an ordinary contiguous tensor. Weight slots are `names`, each
+/// [`quantize_lanes_i8`]'s buffer as [`LinearLanesI8Op`]'s `weight_i8` is; recorded in
+/// the scope the three linears would have shared, `"wq_du.weight_i8"` names the same
+/// checkpoint slot `wq_du`'s own linear did.
+pub struct LinearI8GroupOp<D: FloatBytes + Send + Sync + 'static> {
+    /// Input features `K`.
+    pub k: usize,
+    /// Output features of each projection.
+    pub ns: [usize; 3],
+    /// The weight slots, in projection order.
+    pub names: &'static [&'static str],
+    _phantom: PhantomData<D>,
+}
+
+impl<D: FloatBytes + Send + Sync + 'static> LinearI8GroupOp<D> {
+    /// Creates the op.
+    pub fn new(k: usize, ns: [usize; 3], names: &'static [&'static str]) -> Self {
+        assert_eq!(names.len(), 3, "int8 group: three weight slots");
+        assert!(ns.iter().all(|n| n.is_multiple_of(I8_LANES)), "int8 group: {ns:?} outputs");
+        Self {
+            k,
+            ns,
+            names,
+            _phantom: PhantomData,
+        }
+    }
+}
+
+impl<D: FloatBytes + Send + Sync + 'static> CustomOp for LinearI8GroupOp<D> {
+    fn name(&self) -> &str {
+        "linear_i8_group"
+    }
+
+    fn infer_output_shape(&self, input_shapes: &[&Shape]) -> Shape {
+        vec![input_shapes[0][0], Some(self.ns.iter().sum())]
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn lower(&self) -> Option<(String, String, String, Arc<dyn RuntimeOp>)> {
+        // The native kernels replace it; the source only has to be one.
+        let kb = i8_tile_rows(self.k);
+        Some((
+            "linear_lanes_i8_tiled_forward".to_string(),
+            LinearLanesI8TiledForward::<D>::new(I8_LANES as i32, kb as i32).source,
+            "entry_point".to_string(),
+            Arc::new(LinearI8GroupRuntimeOp {
+                k: self.k,
+                ns: self.ns,
+                names: self.names,
+            }),
+        ))
+    }
+}
+
+/// Runtime dispatch for [`LinearI8GroupOp`].
+pub struct LinearI8GroupRuntimeOp {
+    k: usize,
+    ns: [usize; 3],
+    names: &'static [&'static str],
+}
+
+impl LinearI8GroupRuntimeOp {
+    /// Projection `p`'s split of `K` for `rows` rows: [`LinearLanesI8RuntimeOp::splits`]'s.
+    fn splits(&self, p: usize, rows: usize) -> usize {
+        let as_rows = if rows <= SAME_SPLIT_ROWS { 1 } else { rows };
+        i8_k_splits(as_rows, self.ns[p], self.k / i8_tile_rows(self.k))
+    }
+
+    /// Where projection `p`'s output starts, in elements, for `rows` rows.
+    fn start(&self, p: usize, rows: usize) -> usize {
+        rows * self.ns[..p].iter().sum::<usize>()
+    }
+}
+
+impl RuntimeOp for LinearI8GroupRuntimeOp {
+    fn n_activation_inputs(&self) -> usize {
+        3
+    }
+
+    fn param_shapes(&self, _input_shapes: &[&[usize]], _output_shape: &[usize]) -> Vec<Vec<usize>> {
+        self.ns.iter().map(|&n| vec![n, self.k / 4 + 1]).collect()
+    }
+
+    fn param_names(&self) -> &'static [&'static str] {
+        self.names
+    }
+
+    fn n_launches(&self) -> usize {
+        3
+    }
+
+    fn pack_args(
+        &self,
+        inputs: &[(RawPtr, &[usize])],
+        params: &[RawPtr],
+        output: RawPtr,
+        output_shape: &[usize],
+        output_row_stride: i32,
+        visitor: &mut dyn ArgVisitor,
+    ) {
+        self.pack_args_for_launch(0, inputs, params, output, output_shape, output_row_stride, visitor);
+    }
+
+    fn pack_args_for_launch(
+        &self,
+        launch_idx: usize,
+        inputs: &[(RawPtr, &[usize])],
+        params: &[RawPtr],
+        output: RawPtr,
+        output_shape: &[usize],
+        _output_row_stride: i32,
+        visitor: &mut dyn ArgVisitor,
+    ) {
+        for (x, _) in inputs.iter().take(3) {
+            debug_assert!(!x.is_null());
+        }
+        for (_, shape) in inputs {
+            assert_eq!(shape[1], self.k, "int8 group: input features");
+        }
+        let rows = output_shape[0];
+        if self.prefer_alternate(output_shape) {
+            // The GEMM, one projection a launch: linear_lanes_i8's arguments.
+            let p = launch_idx;
+            visitor.visit_ptr(inputs[p].0);
+            visitor.visit_ptr(params[p]);
+            visitor.visit_ptr(params[p]);
+            // Safety: the output holds every projection's rows (`infer_output_shape`).
+            visitor.visit_ptr(unsafe { (output as *mut f32).add(self.start(p, rows)) } as RawPtr);
+            visitor.visit_i32(rows as i32);
+            visitor.visit_i32(self.ns[p] as i32);
+            visitor.visit_i32(self.k as i32);
+            visitor.visit_i32(linear_gemm_splits(rows, self.ns[p], self.k) as i32);
+            return;
+        }
+        // One launch does all three; the other two have empty grids and are skipped.
+        for (x, _) in inputs.iter().take(3) {
+            visitor.visit_ptr(*x);
+        }
+        for w in params.iter().take(3) {
+            visitor.visit_ptr(*w);
+        }
+        visitor.visit_ptr(output);
+        visitor.visit_i32(rows as i32);
+        visitor.visit_i32(self.k as i32);
+        for n in self.ns {
+            visitor.visit_i32(n as i32);
+        }
+        for p in 0..3 {
+            visitor.visit_i32(self.splits(p, rows) as i32);
+        }
+    }
+
+    fn grid(&self, output_shape: &[usize]) -> [u32; 3] {
+        self.grid_for_launch(0, &[], output_shape)
+    }
+
+    fn grid_for_launch(&self, launch_idx: usize, _input_shapes: &[&[usize]], output_shape: &[usize]) -> [u32; 3] {
+        let rows = output_shape[0];
+        if self.prefer_alternate(output_shape) {
+            let n = self.ns[launch_idx];
+            let splits = linear_gemm_splits(rows, n, self.k);
+            return [(n / LINEAR_GEMM_N) as u32, rows.div_ceil(LINEAR_GEMM_M) as u32, splits as u32];
+        }
+        if launch_idx > 0 {
+            return [0, 0, 0];
+        }
+        let blocks: usize = self.ns.iter().map(|n| n / I8_LANES).sum();
+        let splits = (0..3).map(|p| self.splits(p, rows)).max().unwrap_or(1);
+        debug_assert!(blocks * rows <= 4096 && splits <= 8);
+        [blocks as u32, rows as u32, splits as u32]
+    }
+
+    #[cfg(feature = "cuda")]
+    fn native_library(&self) -> Option<std::path::PathBuf> {
+        teeny_cuda::native::kernel("linear_lanes_i8_group").ok()
+    }
+
+    fn writes_whole_output(&self) -> bool {
+        true
+    }
+
+    fn prefer_alternate(&self, output_shape: &[usize]) -> bool {
+        output_shape[0] > LINEAR_GEMM_MIN_ROWS
+    }
+
+    #[cfg(feature = "cuda")]
+    fn alternate_native_library(&self) -> Option<std::path::PathBuf> {
+        teeny_cuda::native::kernel("linear_gemm_i8").ok()
+    }
+}
+
+/// Columns `offset .. offset + width` of a [`LinearI8GroupOp`]'s planar output, as a
+/// `[M, width]` tensor: a view, so the executor launches nothing and copies nothing
+/// ([`RuntimeOp::view_offset`]).
+pub struct ColumnsViewOp<D: FloatBytes + Send + Sync + 'static> {
+    /// Where the columns start: the widths of the projections before them.
+    pub offset: usize,
+    /// How many there are.
+    pub width: usize,
+    _phantom: PhantomData<D>,
+}
+
+impl<D: FloatBytes + Send + Sync + 'static> ColumnsViewOp<D> {
+    /// Creates the op.
+    pub fn new(offset: usize, width: usize) -> Self {
+        Self {
+            offset,
+            width,
+            _phantom: PhantomData,
+        }
+    }
+}
+
+impl<D: FloatBytes + Send + Sync + 'static> CustomOp for ColumnsViewOp<D> {
+    fn name(&self) -> &str {
+        "columns_view"
+    }
+
+    fn infer_output_shape(&self, input_shapes: &[&Shape]) -> Shape {
+        vec![input_shapes[0][0], Some(self.width)]
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn lower(&self) -> Option<(String, String, String, Arc<dyn RuntimeOp>)> {
+        Some((
+            "linear_lanes_i8_tiled_forward".to_string(),
+            LinearLanesI8TiledForward::<D>::new(I8_LANES as i32, 64).source,
+            "entry_point".to_string(),
+            Arc::new(ColumnsViewRuntimeOp {
+                offset: self.offset,
+            }),
+        ))
+    }
+}
+
+/// Runtime side of [`ColumnsViewOp`]: never launched.
+pub struct ColumnsViewRuntimeOp {
+    offset: usize,
+}
+
+impl RuntimeOp for ColumnsViewRuntimeOp {
+    fn n_activation_inputs(&self) -> usize {
+        1
+    }
+
+    fn param_shapes(&self, _input_shapes: &[&[usize]], _output_shape: &[usize]) -> Vec<Vec<usize>> {
+        Vec::new()
+    }
+
+    fn view_offset(&self, input_shapes: &[&[usize]]) -> Option<usize> {
+        Some(input_shapes[0][0] * self.offset)
+    }
+
+    fn pack_args(
+        &self,
+        _inputs: &[(RawPtr, &[usize])],
+        _params: &[RawPtr],
+        _output: RawPtr,
+        _output_shape: &[usize],
+        _output_row_stride: i32,
+        _visitor: &mut dyn ArgVisitor,
+    ) {
+        unreachable!("columns view: a view is never launched");
+    }
+
+    fn grid(&self, _output_shape: &[usize]) -> [u32; 3] {
+        [0, 0, 0]
+    }
+
+    /// A loaded library stands in for a program the view never launches, so nothing
+    /// is compiled for it.
+    #[cfg(feature = "cuda")]
+    fn native_library(&self) -> Option<std::path::PathBuf> {
+        teeny_cuda::native::kernel("linear_lanes_i8_group").ok()
+    }
+
+    fn writes_whole_output(&self) -> bool {
+        true
+    }
+}

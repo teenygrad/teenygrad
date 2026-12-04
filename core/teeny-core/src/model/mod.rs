@@ -185,6 +185,15 @@ pub trait RuntimeOp: Send + Sync {
         false
     }
 
+    /// For an op that only names part of its first input: the element offset where its
+    /// output starts in that input's buffer. The executor then launches nothing and
+    /// gives the node no buffer of its own, handing its readers the input's buffer at
+    /// that offset, and keeps the input alive as long as the view is. `None` (the
+    /// default) is an ordinary op. Executors that do not support views run the op.
+    fn view_offset(&self, _input_shapes: &[&[usize]]) -> Option<usize> {
+        None
+    }
+
     /// Whether the kernel writes every element of its output, so the executor need not
     /// zero the buffer first. `false` (the default) zeroes it, which kernels that
     /// accumulate into their output or leave padding untouched rely on.

@@ -422,6 +422,9 @@ struct Node<'a> {
     last_reader: Option<usize>,
     /// What the buffer's bytes mean, for reading it back at the right width.
     dtype: DtypeRepr,
+    /// Whether the node is a view into its first input ([`RuntimeOp::view_offset`]):
+    /// no buffer, no launch.
+    view: bool,
 }
 
 struct NodeOp<'a> {
@@ -571,6 +574,7 @@ impl<'a> RuntimeModel<'a> {
                     capacity: words,
                     last_reader: None,
                     dtype,
+                    view: false,
                 });
                 continue;
             };
@@ -655,6 +659,7 @@ impl<'a> RuntimeModel<'a> {
                 None
             };
 
+            let view = runtime_op.view_offset(&parent_shapes).is_some();
             shapes[idx] = output_shape.clone();
             nodes[idx] = Some(Node {
                 op: Some(NodeOp {
@@ -676,6 +681,7 @@ impl<'a> RuntimeModel<'a> {
                 capacity: 0,
                 last_reader: None,
                 dtype,
+                view,
             });
         }
 
@@ -690,6 +696,19 @@ impl<'a> RuntimeModel<'a> {
             for &parent in &parents[idx] {
                 nodes[parent].last_reader = Some(step);
             }
+        }
+        // A view's readers read its input's buffer, so the input lives as long as the
+        // view does, and for good when nothing reads the view (a terminal output).
+        // Backwards, so a view of a view passes it all the way down.
+        for &idx in topo.iter().rev() {
+            if !nodes[idx].view {
+                continue;
+            }
+            let base = parents[idx][0];
+            nodes[base].last_reader = match (nodes[base].last_reader, nodes[idx].last_reader) {
+                (Some(b), Some(v)) => Some(b.max(v)),
+                _ => None,
+            };
         }
 
         Ok(Self {
@@ -851,7 +870,7 @@ impl<'a> RuntimeModel<'a> {
     /// trying: the peak depends on the pool matching sizes exactly, not just on the
     /// graph's liveness.
     pub fn planned_buffer_stats(&self, outputs: &[usize]) -> BufferStats {
-        let pinned: BTreeSet<usize> = outputs.iter().copied().collect();
+        let pinned = self.pinned(outputs);
         // Free capacities and how many of each, mirroring the pool's best fit.
         let mut free: BTreeMap<usize, usize> = BTreeMap::new();
         let mut held: Vec<Option<usize>> = vec![None; self.nodes.len()];
@@ -859,7 +878,7 @@ impl<'a> RuntimeModel<'a> {
         let mut live_words = 0usize;
 
         for (step, &idx) in self.topo.iter().enumerate() {
-            if self.nodes[idx].op.is_some() {
+            if self.nodes[idx].op.is_some() && !self.nodes[idx].view {
                 let words = self.nodes[idx].words.max(1);
                 stats.acquired += 1;
                 let fit = free
@@ -1043,6 +1062,43 @@ impl<'a> RuntimeModel<'a> {
     /// intermediate is readable only while something still needs it. Anything asked for
     /// through `run`'s `outputs` is kept, which is what makes a terminal readable
     /// afterwards.
+    /// The nodes whose buffers a run keeps for its caller: `outputs`, and for a view
+    /// among them the input it lies in.
+    fn pinned(&self, outputs: &[usize]) -> BTreeSet<usize> {
+        let mut pinned = BTreeSet::new();
+        for &idx in outputs {
+            let mut at = idx;
+            pinned.insert(at);
+            while self.nodes[at].view {
+                at = self.parents[at][0];
+                pinned.insert(at);
+            }
+        }
+        pinned
+    }
+
+    /// Where node `idx`'s output lies: its own buffer, a borrowed feed, or for a view
+    /// its input's at the view's offset.
+    fn node_ptr(&self, idx: usize) -> Result<RawPtr> {
+        if let Some(borrowed) = self.borrowed.get(&idx) {
+            return Ok(*borrowed);
+        }
+        let node = &self.nodes[idx];
+        if node.view {
+            let base = self.parents[idx][0];
+            let shapes = [self.nodes[base].output_shape.as_slice()];
+            let offset = node
+                .op
+                .as_ref()
+                .and_then(|op| op.runtime_op.view_offset(&shapes))
+                .ok_or_else(|| anyhow!("view node {idx} has no offset"))?;
+            let at = self.node_ptr(base)?;
+            // Safety: the view lies within its input's buffer (`view_offset`'s contract).
+            return Ok(unsafe { (at as *mut f32).add(offset) } as RawPtr);
+        }
+        Ok(ptr(self.buffer(idx)?))
+    }
+
     fn buffer(&self, idx: usize) -> Result<&Buffer<'a, f32>> {
         self.nodes[idx].output.as_ref().ok_or_else(|| {
             anyhow!(
@@ -1175,7 +1231,7 @@ fn profile_add(name: &str, elapsed: std::time::Duration) {
             .map(|&idx| {
                 let node = &self.nodes[idx];
                 let n: usize = node.output_shape.iter().product();
-                Ok((ptr(self.buffer(idx)?) as *const f32, n))
+                Ok((self.node_ptr(idx)? as *const f32, n))
             })
             .collect()
     }
@@ -1237,7 +1293,7 @@ fn profile_add(name: &str, elapsed: std::time::Duration) {
         }
         // Anything the caller asks for is kept, whatever reads it; everything else goes
         // back in the pool once the last node that reads it has run.
-        let pinned: BTreeSet<usize> = outputs.iter().copied().collect();
+        let pinned = self.pinned(outputs);
         let shared = Rc::clone(&self.pool);
         let mut pool = shared.borrow_mut();
         pool.begin_run();
@@ -1257,7 +1313,7 @@ fn profile_add(name: &str, elapsed: std::time::Duration) {
         for step in 0..total {
             let idx = self.topo[step];
             let started = Instant::now();
-            if self.nodes[idx].op.is_some() {
+            if self.nodes[idx].op.is_some() && !self.nodes[idx].view {
                 let words = self.nodes[idx].words;
                 let zero = self.nodes[idx].op.as_ref().is_none_or(|op| op.zero_output);
                 let (buffer, capacity) = pool.acquire(device, words, zero)?;
@@ -1328,18 +1384,16 @@ fn profile_add(name: &str, elapsed: std::time::Duration) {
         let Some(op) = node.op.as_ref() else {
             return Ok(None);
         };
+        // A view runs nothing: its readers find its input's buffer.
+        if node.view {
+            return Ok(Some(None));
+        }
 
         let act_inputs: Vec<(RawPtr, &[usize])> = self.parents[idx]
             .iter()
             .map(|&p| {
                 (
-                    match self.borrowed.get(&p) {
-                        Some(borrowed) => *borrowed,
-                        None => self.nodes[p]
-                            .output
-                            .as_ref()
-                            .map_or(core::ptr::null_mut(), ptr),
-                    },
+                    self.node_ptr(p).unwrap_or(core::ptr::null_mut()),
                     self.nodes[p].output_shape.as_slice(),
                 )
             })
