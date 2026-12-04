@@ -131,6 +131,97 @@ pub fn block_attn_forward<T: Triton, D: Float, const BLOCK: i32>(
     );
 }
 
+/// [`block_attn_forward`] over inputs it normalises itself, each state row by
+/// `rsqrt(mean(x^2) + 1e-6)` as [`super::norm::UnweightedRmsNormOp`] would: every row
+/// is already whole in registers, so the norm costs one reduction and saves the two
+/// norm launches per op that decode otherwise spends.
+#[allow(clippy::multiple_bound_locations)]
+#[kernel]
+pub fn block_attn_norm_forward<T: Triton, D: Float, const BLOCK: i32>(
+    s_ptr: InPtr<T::Pointer<D>>,
+    p_ptr: InPtr<T::Pointer<D>>,
+    q_ptr: InPtr<T::Pointer<D>>,
+    y_ptr: OutPtr<T::Pointer<D>>,
+    S: i32,
+    H: i32,
+    QI: i32,
+    scale: f32,
+) where
+    T: Triton<I32Tensor = <T as Triton>::Tensor<i32>>,
+    T::I32Tensor: Tensor<i32, 1>,
+    T::I32Tensor: core::ops::Add<i32, Output = T::I32Tensor>,
+    T::I32Tensor: core::ops::Mul<i32, Output = T::I32Tensor>,
+    T::I32Tensor: Comparison<i32, BoolTensor = T::BoolTensor>,
+    T::Pointer<D>: AddOffsets<i32, 1, T::I32Tensor, Output = T::Tensor<T::Pointer<D>>>,
+{
+    // One program per token: QI picks which of the Q learned queries this op uses,
+    // so a layer that needs several records the op several times.
+    let token = T::program_id(Axis::X);
+    let qi = QI;
+
+    let d = T::arange(0, BLOCK);
+    let dm = d.lt(H);
+    let zeros = T::zeros::<D>(&[BLOCK]);
+    let q = T::load(
+        q_ptr.add_offsets(d + qi * H),
+        Some(dm),
+        Some(zeros),
+        &[],
+        None,
+        None,
+        None,
+        false,
+    ) * T::full(&[BLOCK], D::from_f64(scale as f64));
+
+    // Online softmax over the S states, as the attention kernel does over keys.
+    let mut m_run = T::full(&[1], D::from_f64(-1.0e30));
+    let mut l_run = T::zeros::<D>(&[1]);
+    let mut acc = T::zeros::<D>(&[BLOCK]);
+    // S committed states, then the partial: S + 1 in all.
+    for s in 0..(S + 1) {
+        let st = if s < S {
+            T::load(
+                s_ptr.add_offsets(d + (token * S + s) * H),
+                Some(dm),
+                Some(zeros),
+                &[],
+                None,
+                None,
+                None,
+                false,
+            )
+        } else {
+            T::load(
+                p_ptr.add_offsets(d + token * H),
+                Some(dm),
+                Some(zeros),
+                &[],
+                None,
+                None,
+                None,
+                false,
+            )
+        };
+        let hn = T::cast::<i32, D>(T::zeros::<i32>(&[BLOCK]) + H, None, false);
+        let st = st * T::rsqrt(T::sum(st * st, Some(0), true) / hn + T::full(&[BLOCK], D::from_f64(1e-6)));
+        let logit = T::sum(q * st, Some(0), true);
+        let m_new = T::maximum(m_run, logit);
+        let p = T::exp(logit - m_new);
+        let alpha = T::exp(m_run - m_new);
+        l_run = l_run * alpha + p;
+        acc = acc * (alpha + zeros) + (p + zeros) * st;
+        m_run = m_new;
+    }
+    T::store(
+        y_ptr.add_offsets(d + token * H),
+        acc / (l_run + zeros),
+        Some(dm),
+        &[],
+        None,
+        None,
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Graph-level op
 // ---------------------------------------------------------------------------
@@ -163,9 +254,15 @@ pub struct BlockAttnOp<D: FloatBytes + Send + Sync + 'static> {
 
 /// Whether [`BlockAttnOp`]s normalise their own inputs, so the graph records no
 /// [`super::norm::UnweightedRmsNormOp`] before them: on an Intel GPU with the SYCL
-/// kernels on (teeny-xpu's `block_attn_norm`), one launch instead of three.
+/// kernels on (teeny-xpu's `block_attn_norm`), one launch instead of three, and on
+/// other devices through [`block_attn_norm_forward`].
 pub fn fused_norm() -> bool {
-    cfg!(all(feature = "xpu", not(feature = "x86"))) && crate::kernels::linear::xpu_sycl_linears()
+    if cfg!(all(feature = "xpu", not(feature = "x86"))) {
+        return crate::kernels::linear::xpu_sycl_linears();
+    }
+    // Elsewhere the Triton `block_attn_norm_forward` does it; `INKLING2_UNFUSED_NORM`
+    // keeps the separate norms, for comparing the two.
+    std::env::var_os("INKLING2_UNFUSED_NORM").is_none()
 }
 
 impl<D: FloatBytes + Send + Sync + 'static> BlockAttnOp<D> {
@@ -209,10 +306,14 @@ impl<D: FloatBytes + Send + Sync + 'static> CustomOp for BlockAttnOp<D> {
         self
     }
     fn lower(&self) -> Option<(String, String, String, Arc<dyn RuntimeOp>)> {
-        let kernel = BlockAttnForward::<D>::new(self.block);
+        let (name, source) = if self.norm_inputs {
+            ("block_attn_norm_forward", BlockAttnNormForward::<D>::new(self.block).source)
+        } else {
+            ("block_attn_forward", BlockAttnForward::<D>::new(self.block).source)
+        };
         Some((
-            "block_attn_forward".to_string(),
-            kernel.source,
+            name.to_string(),
+            source,
             "entry_point".to_string(),
             Arc::new(BlockAttnRuntimeOp::<D> {
                 states: self.states,

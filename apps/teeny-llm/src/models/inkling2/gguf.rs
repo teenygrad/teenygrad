@@ -260,7 +260,12 @@ impl Gguf {
                 .iter()
                 .map(|c| half::bf16::from_le_bytes(*c).to_f32())
                 .collect(),
-            GGML_Q8_0 => dequant_q8_0(raw),
+            // The original was bf16, and code downstream (the embedding's bf16
+            // packing) relies on that; bf16 rounding is finer than Q8_0's step.
+            GGML_Q8_0 => dequant_q8_0(raw)
+                .into_iter()
+                .map(|v| half::bf16::from_f32(v).to_f32())
+                .collect(),
             other => anyhow::bail!("{name}: GGML type {other} is not a float type"),
         };
         Ok((v, info.shape.clone()))
