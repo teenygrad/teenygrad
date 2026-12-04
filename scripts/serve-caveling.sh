@@ -10,7 +10,8 @@ set -euo pipefail
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 models="${CAVELING_DIR:-$HOME/models-caveling}"
 weights="${CAVELING_WEIGHTS:-$models/conv}"
-context="${CAVELING_CONTEXT:-32768}"
+context="${CAVELING_CONTEXT:-98304}"
+# 96K is the most this workstation holds (16 + 8 GB, vision on); 128K runs out of memory.
 name="${CAVELING_NAME:-caveling-2-mini}"
 # The released teenyc toolchain is stale; use the stage1 build unless told otherwise.
 export TEENYC_PATH="${TEENYC_PATH:-$HOME/teeny-rustc/build/host/stage1/bin/teenyc}"
