@@ -31,6 +31,9 @@ use teeny_triton::triton::{
 macro_rules! impl_float_unary_runtime_op {
     ($Fwd:ident) => {
         impl<D: Float + Send + Sync + 'static> teeny_core::model::RuntimeOp for $Fwd<D> {
+            fn overwrites_output(&self) -> bool {
+                true
+            }
             fn n_activation_inputs(&self) -> usize {
                 1
             }
@@ -90,6 +93,9 @@ macro_rules! impl_float_unary_runtime_op {
 macro_rules! impl_float_unary_runtime_op_no_bwd {
     ($Fwd:ident) => {
         impl<D: Float + Send + Sync + 'static> teeny_core::model::RuntimeOp for $Fwd<D> {
+            fn overwrites_output(&self) -> bool {
+                true
+            }
             fn n_activation_inputs(&self) -> usize {
                 1
             }
@@ -121,6 +127,9 @@ macro_rules! impl_float_unary_runtime_op_no_bwd {
 macro_rules! impl_num_unary_runtime_op {
     ($Fwd:ident) => {
         impl<D: Num + Send + Sync + 'static> teeny_core::model::RuntimeOp for $Fwd<D> {
+            fn overwrites_output(&self) -> bool {
+                true
+            }
             fn n_activation_inputs(&self) -> usize {
                 1
             }
@@ -152,6 +161,9 @@ macro_rules! impl_num_unary_runtime_op {
 macro_rules! impl_num_unary_runtime_op_with_bwd {
     ($Fwd:ident) => {
         impl<D: Num + Send + Sync + 'static> teeny_core::model::RuntimeOp for $Fwd<D> {
+            fn overwrites_output(&self) -> bool {
+                true
+            }
             fn n_activation_inputs(&self) -> usize {
                 1
             }

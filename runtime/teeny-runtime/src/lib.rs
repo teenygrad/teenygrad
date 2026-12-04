@@ -36,6 +36,9 @@
 //!
 //! [`model::RuntimeModel`] runs a whole lowered graph on that backend, and [`ExecKernel`] adapts
 //! one lowered op to [`teeny_core::device::program::Kernel`] for [`compile_kernel`].
+//! [`model::GraphModel`] is how to run a model whatever the backend, including capturing a
+//! forward pass once and replaying it: a CUDA graph on CUDA, through the [`capture`] hook, and
+//! an ordinary run with its buffers fixed on RISC-V and x86.
 //!
 //! `teeny-riscv`'s `Device::launch` runs kernels natively when built for a `riscv64` host;
 //! elsewhere it runs them under `qemu-riscv64` with this crate's `qemu` feature, and panics
@@ -419,6 +422,7 @@ mod backend {
     }
 }
 
+pub mod capture;
 mod exec_kernel;
 pub mod model;
 

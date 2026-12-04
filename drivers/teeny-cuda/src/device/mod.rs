@@ -40,6 +40,8 @@ pub mod context;
 pub mod mem;
 /// Compiled kernel programs.
 pub mod program;
+/// Streams, and recording their work as CUDA graphs.
+pub mod stream;
 
 /// The alignment, in bytes, every kernel pointer argument must have. teenyc declares each one
 /// `tt.divisibility = 16`, and Triton then issues 16-byte vector loads and stores through it; a
@@ -421,6 +423,16 @@ impl<'a> CudaDevice<'a> {
     /// to `packer` before calling this.
     pub(crate) fn launch_on_stream<K: Kernel>(
         &self,
+        program: &CudaProgram<'_, K>,
+        cfg: &CudaLaunchConfig,
+        packer: &mut CudaArgPacker,
+        stream: cuda::CUstream,
+    ) -> Result<()> {
+        Self::launch_on_stream_raw(program, cfg, packer, stream)
+    }
+
+    /// [`Self::launch_on_stream`], for callers without a device at hand.
+    pub(crate) fn launch_on_stream_raw<K: Kernel>(
         program: &CudaProgram<'_, K>,
         cfg: &CudaLaunchConfig,
         packer: &mut CudaArgPacker,

@@ -28,6 +28,9 @@ use teeny_triton::triton::{
 macro_rules! impl_binary_num_runtime_op_with_bwd {
     ($Fwd:ident) => {
         impl<D: Num + Send + Sync + 'static> teeny_core::model::RuntimeOp for $Fwd<D> {
+            fn overwrites_output(&self) -> bool {
+                true
+            }
             fn n_activation_inputs(&self) -> usize {
                 2
             }
@@ -90,6 +93,9 @@ macro_rules! impl_binary_num_runtime_op_with_bwd {
 macro_rules! impl_binary_float_runtime_op_with_bwd {
     ($Fwd:ident) => {
         impl<D: Float + Send + Sync + 'static> teeny_core::model::RuntimeOp for $Fwd<D> {
+            fn overwrites_output(&self) -> bool {
+                true
+            }
             fn n_activation_inputs(&self) -> usize {
                 2
             }
@@ -153,6 +159,9 @@ macro_rules! impl_binary_float_runtime_op_with_bwd {
 macro_rules! impl_binary_num_runtime_op_no_bwd {
     ($Fwd:ident) => {
         impl<D: Num + Send + Sync + 'static> teeny_core::model::RuntimeOp for $Fwd<D> {
+            fn overwrites_output(&self) -> bool {
+                true
+            }
             fn n_activation_inputs(&self) -> usize {
                 2
             }
