@@ -47,6 +47,9 @@ pub struct Checkpoint {
     /// tensors are the f32 the engine loads and need no packing, folding or
     /// expansion.
     converted: bool,
+    /// The GGUF this checkpoint is read from, when the folder holds one rather than
+    /// safetensors ([`super::gguf`]).
+    gguf: Option<super::gguf::Gguf>,
 }
 
 /// Packs bytes four to an f32 element, which is how the quantised kernels read them.
@@ -102,8 +105,24 @@ impl Checkpoint {
     /// Opens a checkpoint directory, reading `model.safetensors.index.json`.
     ///
     /// A single-file checkpoint is also accepted: every tensor then maps to that file.
+    /// So is an `inkling2_loop` GGUF, read as the original it was made from.
     pub fn open(dir: &Path) -> anyhow::Result<Self> {
         let idx_path = dir.join("model.safetensors.index.json");
+        if !idx_path.exists()
+            && !dir.join("model.safetensors").exists()
+            && let Some(path) = super::gguf::Gguf::find(dir)
+        {
+            let g = super::gguf::Gguf::open(&path)?;
+            let shard = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let index = g.names().into_iter().map(|n| (n, shard.clone())).collect();
+            return Ok(Self {
+                dir: dir.to_path_buf(),
+                index,
+                shards: HashMap::new(),
+                converted: false,
+                gguf: Some(g),
+            });
+        }
         let index = if idx_path.exists() {
             let text = std::fs::read_to_string(&idx_path)
                 .map_err(|e| anyhow::anyhow!("reading {}: {e}", idx_path.display()))?;
@@ -143,6 +162,7 @@ impl Checkpoint {
             index,
             shards: HashMap::new(),
             converted,
+            gguf: None,
         };
         if converted {
             let (v, _, _) = ck.tensor(CONVERTED_MARKER)?;
@@ -168,6 +188,9 @@ impl Checkpoint {
     /// Maps every shard, so [`Self::f32_slice`] can lend any tensor through a shared
     /// borrow. Mapping is lazy on the kernel's side; it reads nothing.
     pub fn map_all(&mut self) -> anyhow::Result<()> {
+        if self.gguf.is_some() {
+            return Ok(());
+        }
         let names: Vec<String> = self.index.keys().cloned().collect();
         for name in names {
             self.shard(&name)?;
@@ -240,6 +263,10 @@ impl Checkpoint {
     /// Returns the values and the shape the checkpoint records, so a caller can check
     /// it against what the graph expects rather than trusting the name alone.
     pub fn tensor(&mut self, name: &str) -> anyhow::Result<(Vec<f32>, Vec<usize>, Encoding)> {
+        if let Some(g) = &self.gguf {
+            anyhow::ensure!(self.index.contains_key(name), "no tensor {name} in the checkpoint");
+            return g.tensor(name);
+        }
         let map = self.shard(name)?;
         let st = SafeTensors::deserialize(&map[..])
             .map_err(|e| anyhow::anyhow!("parsing the shard holding {name}: {e}"))?;

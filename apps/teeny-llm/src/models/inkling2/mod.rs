@@ -150,6 +150,7 @@ pub mod chat;
 pub mod config;
 #[cfg(any(feature = "cuda", feature = "qemu", feature = "riscv", feature = "x86", feature = "xpu"))]
 pub mod engine;
+pub mod gguf;
 pub mod kernels;
 pub mod load;
 pub mod model;
