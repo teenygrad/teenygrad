@@ -138,7 +138,7 @@ fn test_groups_are_refused_by_name() {
 mod execution {
     use super::*;
     use teeny_runtime::Target;
-    use teeny_test::model::RuntimeModel;
+    use teeny_runtime::model::RuntimeModel;
 
     #[cfg(feature = "cuda")]
     fn device_and_target<'a>() -> (teeny_runtime::Device<'a>, Target) {

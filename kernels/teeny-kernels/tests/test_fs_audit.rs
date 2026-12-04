@@ -17,7 +17,7 @@ use teeny_kernels::graph::TritonLowering;
 use teeny_onnx::materialize::MaterializeConfig;
 use teeny_onnx::{Onnx, branches::materialize_and_resolve};
 use teeny_runtime::Target;
-use teeny_test::model::RuntimeModel;
+use teeny_runtime::model::RuntimeModel;
 
 fn read_f32(path: &str) -> Vec<f32> {
     let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("reading {path}: {e}"));

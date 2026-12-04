@@ -24,7 +24,8 @@ use teeny_core::graph::Graph;
 use teeny_core::model::LoweringMode;
 use teeny_kernels::graph::TritonLowering;
 use teeny_kvcache::{HostKvCache, KvCache, KvLayout, PrefixCache};
-use teeny_test::model::{RuntimeModel, runtime};
+use teeny_runtime as runtime;
+use teeny_runtime::model::RuntimeModel;
 
 use super::model::{StepGraph, build_step};
 use super::{GemmaConfig, PastLen};

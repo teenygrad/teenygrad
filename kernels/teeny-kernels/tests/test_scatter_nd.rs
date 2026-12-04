@@ -146,7 +146,7 @@ fn test_scatter_elements_refuses_an_off_axis_mismatch() {
 mod execution {
     use super::*;
     use teeny_runtime::Target;
-    use teeny_test::model::RuntimeModel;
+    use teeny_runtime::model::RuntimeModel;
 
     #[cfg(feature = "cuda")]
     fn device_and_target<'a>() -> (teeny_runtime::Device<'a>, Target) {

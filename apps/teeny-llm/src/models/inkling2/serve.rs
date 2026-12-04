@@ -30,7 +30,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use futures::channel::{mpsc as async_mpsc, oneshot};
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
-use teeny_test::model::runtime;
+use teeny_runtime as runtime;
 
 use super::Inkling2Config;
 use super::chat::Chat;

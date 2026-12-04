@@ -222,7 +222,7 @@ fn test_an_unshaped_operand_is_refused() {
 mod execution {
     use super::*;
     use teeny_runtime::Target;
-    use teeny_test::model::RuntimeModel;
+    use teeny_runtime::model::RuntimeModel;
 
     #[cfg(feature = "cuda")]
     fn device_and_target<'a>() -> (teeny_runtime::Device<'a>, Target) {

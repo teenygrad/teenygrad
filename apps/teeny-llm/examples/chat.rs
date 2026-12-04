@@ -270,7 +270,7 @@ fn precompile(args: &Args, model: Model, device: &str) -> anyhow::Result<u32> {
             use teeny_llm::models::functiongemma::GemmaConfig;
             use teeny_llm::models::functiongemma::runner::CompiledStep;
             use teeny_llm::models::functiongemma::serve::{CHUNK, DEFAULT_CONTEXT};
-            use teeny_test::model::runtime;
+            use teeny_runtime as runtime;
 
             anyhow::ensure!(
                 device == runtime::BACKEND_NAME,

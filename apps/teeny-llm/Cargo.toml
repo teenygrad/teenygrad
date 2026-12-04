@@ -25,7 +25,7 @@ functiongemma3 = [
   "dep:safetensors",
   "dep:serde",
   "dep:teeny-kernels",
-  "dep:teeny-test",
+  "dep:teeny-runtime",
   "hf-tokenizer",
 ]
 # Hugging Face tokenizers (`tokenizer::HfTokenizer`), for models that ship a tokenizer.json.
@@ -39,20 +39,20 @@ inkling2 = [
   "dep:safetensors",
   "dep:serde",
   "dep:teeny-kernels",
-  "dep:teeny-test",
+  "dep:teeny-runtime",
   "hf-tokenizer",
 ]
 # The kernels shared between models (`teeny_llm::kernels`). Enabled by every model
 # feature; on its own it builds the kernels without any model.
 kernels = ["dep:teeny-core", "dep:teeny-kvcache", "dep:teeny-macros", "dep:teeny-triton"]
 # The backend models compile and run on. Pick one, with a model feature.
-cuda = ["teeny-test?/cuda", "teeny-kernels?/cuda"]
-riscv = ["teeny-test?/riscv", "teeny-kernels?/riscv"]
-qemu = ["riscv", "teeny-test?/qemu", "teeny-kernels?/qemu"]
-x86 = ["teeny-test?/x86", "teeny-kernels?/x86"]
+cuda = ["teeny-runtime?/cuda", "teeny-kernels?/cuda"]
+riscv = ["teeny-runtime?/riscv", "teeny-kernels?/riscv"]
+qemu = ["riscv", "teeny-runtime?/qemu", "teeny-kernels?/qemu"]
+x86 = ["teeny-runtime?/x86", "teeny-kernels?/x86"]
 # The CPU this binary runs on: x86 in an x86_64 build, riscv in a riscv64 one; opening the
 # device fails on a CPU without AVX2 and FMA, or without RISC-V's V extension.
-host = ["teeny-test?/host", "teeny-kernels?/host"]
+host = ["teeny-runtime?/host", "teeny-kernels?/host"]
 # Download weights the caches lack from the Hugging Face hub (`Model::prepare`). Its TLS
 # stack builds C code, so leave it off for boards: prepare on the host and ship the folder.
 download = ["teeny-data/download"]
@@ -80,10 +80,11 @@ teeny-triton = { workspace = true, optional = true }
 # `training` only because teeny-kernels does not build warning-free without it (its graph
 # module's training-gated imports; see the riscv step in .github/workflows/ci.yml).
 teeny-kernels = { workspace = true, default-features = false, features = ["training"], optional = true }
-# The runner compiles and runs step graphs with teeny-test's `RuntimeModel`. Unlike the
-# rest of the workspace this is a normal dependency, so it needs a version requirement:
-# teeny-test is published, and must be released before this crate.
-teeny-test = { path = "../../testing/teeny-test", version = "0.3.2", optional = true }
+# The runner compiles and runs step graphs with teeny-runtime's `RuntimeModel`. Not
+# `workspace = true`: its default `cuda` must stay off for a RISC-V or x86 build, and a member
+# cannot turn off default features on a workspace-inherited dependency. A normal dependency,
+# so it needs a version requirement and must be released before this crate.
+teeny-runtime = { path = "../../runtime/teeny-runtime", version = "0.3.2", optional = true, default-features = false }
 # Pure-Rust regex backend, so the crate cross-compiles for riscv64 without a C toolchain.
 tokenizers = { version = "0.22.2", default-features = false, features = ["fancy-regex"], optional = true }
 

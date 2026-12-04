@@ -22,8 +22,8 @@ use teeny_kernels::graph::TritonLowering;
 use teeny_onnx::materialize::MaterializeConfig;
 use teeny_onnx::{Onnx, branches::materialize_and_resolve};
 use teeny_riscv::compiler::target::Capability;
+use teeny_runtime::ExecKernel;
 use teeny_runtime::Target;
-use teeny_test::ExecKernel;
 
 /// What a forward pass of the export would cost in activation buffers.
 ///
@@ -33,7 +33,7 @@ use teeny_test::ExecKernel;
 #[test]
 #[ignore = "needs FS_ONNX and a few minutes to compile"]
 fn test_what_a_pass_would_hold() {
-    use teeny_test::model::RuntimeModel;
+    use teeny_runtime::model::RuntimeModel;
 
     let path = std::env::var("FS_ONNX").expect("set FS_ONNX to an .onnx path");
     let mut import = Onnx::import_from_path(&path).expect("import");

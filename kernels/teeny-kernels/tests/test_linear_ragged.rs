@@ -95,7 +95,7 @@ mod execution {
     use teeny_core::device::buffer::Buffer;
     use teeny_kernels::nn::mlp::linear::{LINEAR_ROWS_BLOCK, LinearRowsBackward};
     use teeny_runtime::Target;
-    use teeny_test::model::RuntimeModel;
+    use teeny_runtime::model::RuntimeModel;
 
     #[cfg(feature = "cuda")]
     fn device_and_target<'a>() -> (teeny_runtime::Device<'a>, Target) {

@@ -25,7 +25,7 @@ use std::path::PathBuf;
 
 use teeny_llm::models::functiongemma::GemmaConfig;
 use teeny_llm::models::functiongemma::runner::{CompiledStep, Session, Weights, argmax};
-use teeny_test::model::runtime;
+use teeny_runtime as runtime;
 
 fn ids(path: &PathBuf) -> Vec<u32> {
     std::fs::read_to_string(path)

@@ -21,7 +21,7 @@ use teeny_kernels::graph::TritonLowering;
 #[cfg(feature = "hardware")]
 use teeny_runtime::Target;
 #[cfg(feature = "hardware")]
-use teeny_test::model::RuntimeModel;
+use teeny_runtime::model::RuntimeModel;
 
 fn f32_tensor(shape: &[usize], vals: &[f32]) -> ConstantTensor {
     let mut bytes = Vec::new();

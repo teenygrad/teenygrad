@@ -141,12 +141,6 @@
 //! direction, so treat spill counts as a proxy and nothing more until a board run
 //! replaces the figures in the first paragraph.
 
-// The kernel tests lower through teeny-kernels and run through teeny-test, and the
-// runner will use both once it exists; without this the crate lints as not using the
-// dependencies its feature pulls in.
-use teeny_kernels as _;
-use teeny_test as _;
-
 pub mod chat;
 pub mod config;
 pub mod convert;

@@ -40,7 +40,8 @@ use teeny_llm::kernels::{
 use teeny_llm::models::functiongemma::kernels::{
     embed::GemmaEmbedOp, gelu_mul::GemmaGeluMulOp, rmsnorm::GemmaRmsNormOp,
 };
-use teeny_test::model::{RuntimeModel, runtime};
+use teeny_runtime as runtime;
+use teeny_runtime::model::RuntimeModel;
 
 /// Deterministic values in `[-1, 1)`.
 fn values(n: usize, seed: u64) -> Vec<f32> {

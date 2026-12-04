@@ -16,7 +16,7 @@ use teeny_core::graph::{DtypeRepr, Graph, Op};
 use teeny_core::model::LoweringMode;
 use teeny_kernels::graph::TritonLowering;
 use teeny_runtime::Target;
-use teeny_test::model::RuntimeModel;
+use teeny_runtime::model::RuntimeModel;
 
 #[cfg(feature = "cuda")]
 fn device_and_target<'a>() -> (teeny_runtime::Device<'a>, Target) {

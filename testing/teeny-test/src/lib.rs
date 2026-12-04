@@ -18,30 +18,26 @@
 //! so the same fixture-loading / kernel-compiling helpers work across every driver backend
 //! instead of each crate's tests hardcoding one (historically `teeny-cuda`) directly.
 //!
-//! - [`ExecKernel`], [`load_fixture`], [`load_fixture_i32`], [`teenyc_cache_dir`],
+//! - [`load_fixture`], [`load_fixture_i32`], [`teenyc_cache_dir`],
 //!   [`read_compiled_asm`] are driver-agnostic and always available.
 //! - [`cuda`] (feature `cuda`) wraps `teeny-cuda`'s device/program types for test setup.
 //! - [`riscv`] (feature `riscv`) wraps `teeny-riscv`'s host-tool discovery; its [`riscv::qemu`]
 //!   submodule (feature `qemu-harness`, which `qemu` implies) can actually execute a compiled
 //!   kernel under `qemu-riscv64`.
-//! - [`model`] (feature `cuda` or `riscv`) runs a whole lowered graph on whichever backend
-//!   `teeny-runtime` was built for, for cross-backend correctness checks.
+//!
+//! Running a whole model is not here: `teeny_runtime::model::RuntimeModel` does that, for the
+//! applications and the tests alike.
 
 mod asm;
 mod cache;
-mod exec_kernel;
 mod fixtures;
 
 pub use asm::read_compiled_asm;
 pub use cache::teenyc_cache_dir;
-pub use exec_kernel::ExecKernel;
 pub use fixtures::{load_fixture, load_fixture_i32};
 
 #[cfg(feature = "cuda")]
 pub mod cuda;
-
-#[cfg(any(feature = "cuda", feature = "riscv", feature = "x86", feature = "host"))]
-pub mod model;
 
 #[cfg(feature = "riscv")]
 pub mod riscv;

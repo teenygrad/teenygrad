@@ -63,7 +63,8 @@ use teeny_llm::models::inkling2::kernels::{
     swiglu::SwigluOp,
 };
 use teeny_llm::models::inkling2::naming::{RecordNamed, name_scope};
-use teeny_test::model::{RuntimeModel, runtime};
+use teeny_runtime as runtime;
+use teeny_runtime::model::RuntimeModel;
 
 // ---------------------------------------------------------------------------
 // The fixture

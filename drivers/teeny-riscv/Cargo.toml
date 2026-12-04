@@ -22,7 +22,7 @@ categories = ["hardware-support", "science", "external-ffi-bindings"]
 # This crate's tests always get `teeny-test`'s QEMU helpers (its `qemu-harness` feature, enabled on
 # the dev-dependency below), which only need QEMU when called. They aren't enabled from here:
 # release-plz treats a dev-dependency a feature names as one to release first, and teeny-test
-# depends on teeny-riscv. Not teeny-test's `qemu`, which would turn this crate's `qemu` back on.
+# depends on teeny-riscv.
 qemu = []
 
 [dependencies]
