@@ -27,7 +27,8 @@
 //! - **Layers** are split across the GPUs in order, most free memory first; the
 //!   residual row crosses between them through the host.
 //!
-//! A prompt is fed one token at a time. Past the DSA indexer's top-k (2048) each
+//! A prompt is fed in chunks of up to [`CHUNK`] tokens, so each dense weight is read
+//! once a chunk; the experts are still read once per routed token. Past the DSA indexer's top-k (2048) each
 //! attention layer reads only the positions its indexer picks; the context is capped
 //! by the caches allocated at load.
 
@@ -94,13 +95,13 @@ struct Kernels {
     swiglu: Function,
     moe_combine: Function,
     softcap: Function,
-    gdn_step: Function,
+    gdn_chunk: Function,
     rope: Function,
     rope_neox: Function,
     idx_key: Function,
     idx_score: Function,
     topk: Function,
-    mla_decode: Function,
+    mla: Function,
     iq3xxs: Function,
     iq3s: Function,
     iq4xs: Function,
@@ -126,13 +127,13 @@ impl Kernels {
             swiglu: f("swiglu")?,
             moe_combine: f("moe_combine")?,
             softcap: f("softcap")?,
-            gdn_step: f("gdn_step")?,
+            gdn_chunk: f("gdn_chunk")?,
             rope: f("rope")?,
             rope_neox: f("rope_neox")?,
             idx_key: f("idx_key")?,
             idx_score: f("idx_score")?,
             topk: f("topk")?,
-            mla_decode: f("mla_decode")?,
+            mla: f("mla")?,
             iq3xxs,
             iq3s,
             iq4xs,
@@ -164,25 +165,29 @@ struct Scratch {
 /// Floats in each of the general scratch rows: the widest projection, GDN's qkv.
 const ROW: usize = 8192;
 
+/// Tokens of a prompt run together.
+pub const CHUNK: usize = 64;
+
 impl Scratch {
     fn new(c: &Config, ctx: usize) -> anyhow::Result<Self> {
         let slots = c.experts_used;
+        let t = CHUNK;
         Ok(Self {
-            x: zeros(c.embd)?,
-            h: zeros(ROW)?,
-            a: zeros(ROW.max(slots * c.ff_exp))?,
-            b: zeros(ROW.max(slots * c.ff_exp))?,
-            c: zeros(ROW.max(slots * c.embd))?,
-            d: zeros(ROW)?,
-            e: zeros(ROW)?,
-            logits: zeros(c.vocab.max(c.experts))?,
-            ids: zeros(slots)?,
-            wts: zeros(slots)?,
-            iq: zeros(c.idx_heads * c.idx_dim)?,
-            ik: zeros(c.idx_dim)?,
-            iw: zeros(c.idx_heads)?,
-            score: zeros(ctx)?,
-            sel: zeros(c.idx_top_k)?,
+            x: zeros(t * c.embd)?,
+            h: zeros(t * ROW)?,
+            a: zeros(t * ROW.max(slots * c.ff_exp))?,
+            b: zeros(t * ROW.max(slots * c.ff_exp))?,
+            c: zeros(t * ROW.max(slots * c.embd))?,
+            d: zeros(t * ROW)?,
+            e: zeros(t * ROW)?,
+            logits: zeros(c.vocab.max(t * c.experts))?,
+            ids: zeros(t * slots)?,
+            wts: zeros(t * slots)?,
+            iq: zeros(t * c.idx_heads * c.idx_dim)?,
+            ik: zeros(t * c.idx_dim)?,
+            iw: zeros(t * c.idx_heads)?,
+            score: zeros(t * ctx)?,
+            sel: zeros(t * c.idx_top_k)?,
         })
     }
 }
@@ -228,6 +233,7 @@ enum Mixer {
         conv_w: Ptr,
         norm_w: Ptr,
         out: Dense,
+        /// Two `[conv_kernel - 1][conv_dim]` halves, read and written by turns.
         ring: Ptr,
         state: Ptr,
     },
@@ -292,6 +298,10 @@ pub struct Engine<'g> {
     pos: usize,
     /// Positions the caches hold.
     ctx: usize,
+    /// Which half of each GDN ring the next chunk reads.
+    parity: usize,
+    /// The row of the residual buffer holding the last token fed.
+    last: usize,
     _cuda: Cuda<'static>,
 }
 
@@ -390,6 +400,8 @@ impl<'g> Engine<'g> {
             out,
             pos: 0,
             ctx,
+            parity: 0,
+            last: 0,
             _cuda: cuda,
         };
         me.reset()?;
@@ -487,7 +499,7 @@ impl<'g> Engine<'g> {
                 conv_w: Self::f32s(g, &p("ssm_conv1d.weight"))?,
                 norm_w: Self::f32s(g, &p("ssm_norm.weight"))?,
                 out: Self::dense(g, &p("ssm_out.weight"))?,
-                ring: zeros(c.conv_kernel * conv_dim)?,
+                ring: zeros(2 * (c.conv_kernel - 1) * conv_dim)?,
                 state: zeros(c.ssm_v_heads * c.ssm_state * c.ssm_state)?,
             }
         } else {
@@ -550,7 +562,7 @@ impl<'g> Engine<'g> {
                 self.gpus[l.gpu].dev.make_current()?;
                 // Safety: the sizes they were allocated with.
                 unsafe {
-                    mem::zero_words(*ring, c.conv_kernel * conv_dim)?;
+                    mem::zero_words(*ring, 2 * (c.conv_kernel - 1) * conv_dim)?;
                     mem::zero_words(*state, c.ssm_v_heads * c.ssm_state * c.ssm_state)?;
                 }
             }
@@ -560,6 +572,7 @@ impl<'g> Engine<'g> {
             synchronize()?;
         }
         self.pos = 0;
+        self.parity = 0;
         Ok(())
     }
 
@@ -577,13 +590,13 @@ impl<'g> Engine<'g> {
             self.pos,
             self.ctx
         );
-        for (i, &t) in tokens.iter().enumerate() {
-            self.step(t, i + 1 == tokens.len())?;
+        for chunk in tokens.chunks(CHUNK) {
+            self.chunk(chunk)?;
         }
         self.read_logits()
     }
 
-    fn gemv(k: &Kernels, w: &Dense, x: Ptr, y: Ptr) -> anyhow::Result<()> {
+    fn gemv(k: &Kernels, w: &Dense, x: Ptr, y: Ptr, t: usize) -> anyhow::Result<()> {
         run(
             k.gemv_q8,
             [w.n.div_ceil(4) as u32, 1, 1],
@@ -595,11 +608,14 @@ impl<'g> Engine<'g> {
                 A::P(y),
                 A::I(w.n as i32),
                 A::I(w.k as i32),
+                A::I(t as i32),
             ],
         )
     }
 
-    /// The gated norm of `x` (times `mult`) into `out`, or added to `residual`.
+    /// The gated norm of `t` rows of `x` (row stride `sin`), times `mult`, into `out`
+    /// or added to `residual` (row stride `sout`).
+    #[allow(clippy::too_many_arguments)]
     fn norm_into(
         k: &Kernels,
         n: &Norm,
@@ -608,10 +624,13 @@ impl<'g> Engine<'g> {
         residual: Ptr,
         eps: f32,
         mult: f32,
+        t: usize,
+        sin: usize,
+        sout: usize,
     ) -> anyhow::Result<()> {
         run(
             k.gated_norm,
-            [1, 1, 1],
+            [t as u32, 1, 1],
             256,
             &[
                 A::P(x),
@@ -623,8 +642,25 @@ impl<'g> Engine<'g> {
                 A::I(n.dim as i32),
                 A::F(eps),
                 A::F(mult),
+                A::I(sin as i32),
+                A::I(sout as i32),
             ],
         )
+    }
+
+    /// [`Self::norm_into`] over packed rows of `dim`.
+    #[allow(clippy::too_many_arguments)]
+    fn norm_rows(
+        k: &Kernels,
+        n: &Norm,
+        x: Ptr,
+        out: Ptr,
+        residual: Ptr,
+        eps: f32,
+        mult: f32,
+        t: usize,
+    ) -> anyhow::Result<()> {
+        Self::norm_into(k, n, x, out, residual, eps, mult, t, n.dim, n.dim)
     }
 
     fn swiglu(k: &Kernels, g: Ptr, u: Ptr, out: Ptr, n: usize, limit: f32) -> anyhow::Result<()> {
@@ -672,30 +708,54 @@ impl<'g> Engine<'g> {
         )
     }
 
-    /// One token through every layer, at `self.pos`.
-    fn step(&mut self, token: u32, _last: bool) -> anyhow::Result<()> {
+    /// Moves the `t` residual rows from GPU `from` to GPU `to`, through the host.
+    fn cross(&self, from: usize, to: usize, t: usize) -> anyhow::Result<()> {
+        let n = t * self.cfg.embd;
+        let mut rows = vec![0f32; n];
+        self.gpus[from].dev.make_current()?;
+        synchronize()?;
+        // Safety: both residual buffers hold CHUNK rows of embd.
+        unsafe { mem::copy_d_to_h(rows.as_mut_ptr(), self.gpus[from].s.x, n)? };
+        self.gpus[to].dev.make_current()?;
+        unsafe { mem::copy_h_to_d(self.gpus[to].s.x, rows.as_ptr(), n)? };
+        Ok(())
+    }
+
+    /// Up to [`CHUNK`] tokens through every layer, from `self.pos`.
+    fn chunk(&mut self, tokens: &[u32]) -> anyhow::Result<()> {
         let c = &self.cfg;
-        let mut row = Vec::with_capacity(c.embd);
-        self.g
-            .rows("token_embd.weight", token as usize, 1, &mut row)?;
+        let t = tokens.len();
+        debug_assert!(t <= CHUNK);
+        let mut rows = Vec::with_capacity(t * c.embd);
+        for &tok in tokens {
+            self.g
+                .rows("token_embd.weight", tok as usize, 1, &mut rows)?;
+        }
         let mut cur = self.layers[0].gpu;
         self.gpus[cur].dev.make_current()?;
-        // Safety: `x` holds embd floats.
-        unsafe { mem::copy_h_to_d(self.gpus[cur].s.x, row.as_ptr(), c.embd)? };
+        // Safety: `x` holds CHUNK rows of embd.
+        unsafe { mem::copy_h_to_d(self.gpus[cur].s.x, rows.as_ptr(), t * c.embd)? };
         let pos = self.pos;
         let eps = c.eps;
-        for (l, layer) in self.layers.iter().enumerate() {
+        let embd = c.embd;
+        let conv_half = ((c.conv_kernel - 1)
+            * (2 * c.ssm_k_heads * c.ssm_state + c.ssm_v_heads * c.ssm_state)
+            * 4) as Ptr;
+        let [corr0, corr1] = c.yarn_corr_dims();
+        let yarn = [
+            A::I(pos as i32),
+            A::F(c.rope_base),
+            A::F(c.rope_scale),
+            A::F(corr0),
+            A::F(corr1),
+        ];
+        for layer in &self.layers {
             if layer.gpu != cur {
-                // The residual row to the next GPU, through the host.
-                synchronize()?;
-                // Safety: both rows hold embd floats.
-                unsafe { mem::copy_d_to_h(row.as_mut_ptr(), self.gpus[cur].s.x, c.embd)? };
+                self.cross(cur, layer.gpu, t)?;
                 cur = layer.gpu;
-                self.gpus[cur].dev.make_current()?;
-                unsafe { mem::copy_h_to_d(self.gpus[cur].s.x, row.as_ptr(), c.embd)? };
             }
             let Gpu { k, s, .. } = &self.gpus[cur];
-            Self::norm_into(k, &layer.attn_norm, s.x, s.h, 0, eps, 1.0)?;
+            Self::norm_rows(k, &layer.attn_norm, s.x, s.h, 0, eps, 1.0, t)?;
             match &layer.mixer {
                 Mixer::Gdn {
                     qkv,
@@ -710,12 +770,17 @@ impl<'g> Engine<'g> {
                     ring,
                     state,
                 } => {
-                    Self::gemv(k, qkv, s.h, s.a)?;
-                    Self::gemv(k, z, s.h, s.b)?;
-                    Self::gemv(k, beta, s.h, s.d)?;
-                    Self::gemv(k, alpha, s.h, s.e)?;
+                    Self::gemv(k, qkv, s.h, s.a, t)?;
+                    Self::gemv(k, z, s.h, s.b, t)?;
+                    Self::gemv(k, beta, s.h, s.d, t)?;
+                    Self::gemv(k, alpha, s.h, s.e, t)?;
+                    let (ring_in, ring_out) = if self.parity == 0 {
+                        (*ring, *ring + conv_half)
+                    } else {
+                        (*ring + conv_half, *ring)
+                    };
                     run(
-                        k.gdn_step,
+                        k.gdn_chunk,
                         [c.ssm_v_heads as u32, 1, 1],
                         c.ssm_state as u32,
                         &[
@@ -727,14 +792,15 @@ impl<'g> Engine<'g> {
                             A::P(*a),
                             A::P(*conv_w),
                             A::P(*norm_w),
-                            A::P(*ring),
+                            A::P(ring_in),
+                            A::P(ring_out),
                             A::P(*state),
                             A::P(s.c),
-                            A::I(pos as i32),
+                            A::I(t as i32),
                             A::F(eps),
                         ],
                     )?;
-                    Self::gemv(k, out, s.c, s.a)?;
+                    Self::gemv(k, out, s.c, s.a, t)?;
                 }
                 Mixer::Mla {
                     gate,
@@ -754,99 +820,118 @@ impl<'g> Engine<'g> {
                     idx_cache,
                 } => {
                     let row_len = c.kv_lora + c.rope_dims;
-                    let [corr0, corr1] = c.yarn_corr_dims();
-                    let rope = |v: Ptr, rows: usize, stride: usize, offset: usize| {
-                        run(
-                            k.rope,
-                            [rows as u32, 1, 1],
-                            (c.rope_dims / 2) as u32,
-                            &[
-                                A::P(v),
-                                A::I(stride as i32),
-                                A::I(offset as i32),
-                                A::I(pos as i32),
-                                A::F(c.rope_base),
-                                A::F(c.rope_scale),
-                                A::F(corr0),
-                                A::F(corr1),
-                            ],
-                        )
+                    let qrow = c.heads * c.head_k;
+                    Self::gemv(k, gate, s.h, s.b, t)?;
+                    Self::gemv(k, q_a, s.h, s.d, t)?;
+                    let alpha_q = (embd as f32 / c.q_lora as f32).sqrt();
+                    Self::norm_rows(k, q_a_norm, s.d, s.e, 0, eps, alpha_q, t)?;
+                    Self::gemv(k, q_b, s.e, s.a, t)?;
+                    run(
+                        k.rope,
+                        [c.heads as u32, t as u32, 1],
+                        (c.rope_dims / 2) as u32,
+                        &[
+                            [
+                                A::P(s.a),
+                                A::I(c.head_k as i32),
+                                A::I((c.head_k - c.rope_dims) as i32),
+                                A::I(qrow as i32),
+                            ]
+                            .as_slice(),
+                            &yarn,
+                        ]
+                        .concat(),
+                    )?;
+                    // The chunk's latents and rotated keys into the cache rows.
+                    Self::gemv(k, kv_a, s.h, s.d, t)?;
+                    let slot = *cache + (pos * row_len * 4) as Ptr;
+                    let alpha_kv = (embd as f32 / c.kv_lora as f32).sqrt();
+                    Self::norm_into(
+                        k, kv_a_norm, s.d, slot, 0, eps, alpha_kv, t, row_len, row_len,
+                    )?;
+                    run(
+                        k.rope,
+                        [1, t as u32, 1],
+                        (c.rope_dims / 2) as u32,
+                        &[
+                            [
+                                A::P(s.d),
+                                A::I(row_len as i32),
+                                A::I(c.kv_lora as i32),
+                                A::I(row_len as i32),
+                            ]
+                            .as_slice(),
+                            &yarn,
+                        ]
+                        .concat(),
+                    )?;
+                    // Safety: t rows of the rotated keys, after each cache row's latent.
+                    unsafe {
+                        mem::copy_2d_d_to_d(
+                            slot + (c.kv_lora * 4) as Ptr,
+                            row_len * 4,
+                            s.d + (c.kv_lora * 4) as Ptr,
+                            row_len * 4,
+                            c.rope_dims * 4,
+                            t,
+                        )?
                     };
-                    Self::gemv(k, gate, s.h, s.b)?;
-                    Self::gemv(k, q_a, s.h, s.d)?;
-                    let alpha_q = (c.embd as f32 / c.q_lora as f32).sqrt();
-                    Self::norm_into(k, q_a_norm, s.d, s.e, 0, eps, alpha_q)?;
-                    Self::gemv(k, q_b, s.e, s.a)?;
-                    rope(s.a, c.heads, c.head_k, c.head_k - c.rope_dims)?;
-                    // The DSA indexer: this token's key into its cache, and past the
-                    // top-k, the positions the attention reads.
-                    let yarn = [
-                        A::I(pos as i32),
-                        A::F(c.rope_base),
-                        A::F(c.rope_scale),
-                        A::F(corr0),
-                        A::F(corr1),
-                    ];
-                    Self::gemv(k, idx_k, s.h, s.ik)?;
+                    // The DSA indexer: the chunk's keys into its cache, and for the
+                    // tokens that see more than the top-k, the positions they read.
+                    Self::gemv(k, idx_k, s.h, s.ik, t)?;
                     let key = *idx_cache + (pos * c.idx_dim * 4) as Ptr;
                     run(
                         k.idx_key,
-                        [1, 1, 1],
+                        [t as u32, 1, 1],
                         c.idx_dim as u32,
                         &[[A::P(s.ik), A::P(*idx_k_norm), A::P(key)].as_slice(), &yarn].concat(),
                     )?;
-                    let seen = pos + 1;
-                    let sparse = seen > c.idx_top_k;
-                    if sparse {
-                        Self::gemv(k, idx_q_b, s.e, s.iq)?;
+                    let last_seen = pos + t;
+                    if last_seen > c.idx_top_k {
+                        let irow = c.idx_heads * c.idx_dim;
+                        Self::gemv(k, idx_q_b, s.e, s.iq, t)?;
                         run(
                             k.rope_neox,
-                            [c.idx_heads as u32, 1, 1],
+                            [c.idx_heads as u32, t as u32, 1],
                             (c.rope_dims / 2) as u32,
-                            &[[A::P(s.iq), A::I(c.idx_dim as i32)].as_slice(), &yarn].concat(),
+                            &[
+                                [A::P(s.iq), A::I(c.idx_dim as i32), A::I(irow as i32)].as_slice(),
+                                &yarn,
+                            ]
+                            .concat(),
                         )?;
-                        Self::gemv(k, idx_proj, s.h, s.iw)?;
+                        Self::gemv(k, idx_proj, s.h, s.iw, t)?;
                         run(
                             k.idx_score,
-                            [seen.div_ceil(4).min(1024) as u32, 1, 1],
+                            [last_seen.div_ceil(4).min(1024) as u32, t as u32, 1],
                             128,
                             &[
                                 A::P(s.iq),
                                 A::P(*idx_cache),
                                 A::P(s.iw),
                                 A::P(s.score),
-                                A::I(seen as i32),
+                                A::I(pos as i32),
+                                A::I(self.ctx as i32),
+                                A::I(c.idx_top_k as i32),
                                 A::F(1.0 / ((c.idx_dim * c.idx_heads) as f32).sqrt()),
                             ],
                         )?;
                         run(
                             k.topk,
-                            [1, 1, 1],
+                            [t as u32, 1, 1],
                             1024,
                             &[
                                 A::P(s.score),
-                                A::I(seen as i32),
+                                A::I(pos as i32),
+                                A::I(self.ctx as i32),
                                 A::I(c.idx_top_k as i32),
                                 A::P(s.sel),
                             ],
                         )?;
                     }
-                    Self::gemv(k, kv_a, s.h, s.d)?;
-                    let slot = *cache + (pos * row_len * 4) as Ptr;
-                    let alpha_kv = (c.embd as f32 / c.kv_lora as f32).sqrt();
-                    Self::norm_into(k, kv_a_norm, s.d, slot, 0, eps, alpha_kv)?;
-                    rope(s.d, 1, row_len, c.kv_lora)?;
-                    // Safety: the rotated key fits the cache row after the latent.
-                    unsafe {
-                        mem::copy_d_to_d::<f32>(
-                            slot + (c.kv_lora * 4) as Ptr,
-                            s.d + (c.kv_lora * 4) as Ptr,
-                            c.rope_dims,
-                        )?
-                    };
                     run(
-                        k.mla_decode,
-                        [c.heads as u32, 1, 1],
+                        k.mla,
+                        [c.heads as u32, t as u32, 1],
                         128,
                         &[
                             A::P(s.a),
@@ -855,22 +940,22 @@ impl<'g> Engine<'g> {
                             A::P(*wv_b),
                             A::P(s.b),
                             A::P(s.c),
-                            A::I(seen.min(c.idx_top_k) as i32),
+                            A::I(pos as i32),
                             A::F(c.kq_scale()),
-                            A::P(if sparse { s.sel } else { 0 }),
+                            A::P(s.sel),
                         ],
                     )?;
-                    Self::gemv(k, out, s.c, s.a)?;
+                    Self::gemv(k, out, s.c, s.a, t)?;
                 }
             }
-            Self::norm_into(k, &layer.post_attn_norm, s.a, 0, s.x, eps, 1.0)?;
-            Self::norm_into(k, &layer.ffn_norm, s.x, s.h, 0, eps, 1.0)?;
+            Self::norm_rows(k, &layer.post_attn_norm, s.a, 0, s.x, eps, 1.0, t)?;
+            Self::norm_rows(k, &layer.ffn_norm, s.x, s.h, 0, eps, 1.0, t)?;
             match &layer.ffn {
                 Ffn::Dense { gate, up, down } => {
-                    Self::gemv(k, gate, s.h, s.a)?;
-                    Self::gemv(k, up, s.h, s.b)?;
-                    Self::swiglu(k, s.a, s.b, s.d, gate.n, layer.clamp_sh)?;
-                    Self::gemv(k, down, s.d, s.e)?;
+                    Self::gemv(k, gate, s.h, s.a, t)?;
+                    Self::gemv(k, up, s.h, s.b, t)?;
+                    Self::swiglu(k, s.a, s.b, s.d, t * gate.n, layer.clamp_sh)?;
+                    Self::gemv(k, down, s.d, s.e, t)?;
                 }
                 Ffn::Moe {
                     router,
@@ -882,7 +967,8 @@ impl<'g> Engine<'g> {
                     sh_up,
                     sh_down,
                 } => {
-                    let slots = c.experts_used;
+                    let top = c.experts_used;
+                    let slots = t * top;
                     run(
                         k.gemv_f32,
                         [c.experts.div_ceil(4) as u32, 1, 1],
@@ -892,12 +978,13 @@ impl<'g> Engine<'g> {
                             A::P(s.h),
                             A::P(s.logits),
                             A::I(c.experts as i32),
-                            A::I(c.embd as i32),
+                            A::I(embd as i32),
+                            A::I(t as i32),
                         ],
                     )?;
                     run(
                         k.route,
-                        [1, 1, 1],
+                        [t as u32, 1, 1],
                         256,
                         &[
                             A::P(s.logits),
@@ -905,54 +992,54 @@ impl<'g> Engine<'g> {
                             A::P(s.ids),
                             A::P(s.wts),
                             A::I(c.experts as i32),
-                            A::I(slots as i32),
+                            A::I(top as i32),
                             A::F(c.expert_scale),
                             A::I(i32::from(c.expert_norm)),
                         ],
                     )?;
                     // The shared expert into `e`, the routed ones added to it.
-                    Self::gemv(k, sh_gate, s.h, s.a)?;
-                    Self::gemv(k, sh_up, s.h, s.b)?;
-                    Self::swiglu(k, s.a, s.b, s.d, sh_gate.n, layer.clamp_sh)?;
-                    Self::gemv(k, sh_down, s.d, s.e)?;
-                    Self::expert(k, gate, s.h, s.ids, s.a, slots, slots)?;
-                    Self::expert(k, up, s.h, s.ids, s.b, slots, slots)?;
+                    Self::gemv(k, sh_gate, s.h, s.a, t)?;
+                    Self::gemv(k, sh_up, s.h, s.b, t)?;
+                    Self::swiglu(k, s.a, s.b, s.d, t * sh_gate.n, layer.clamp_sh)?;
+                    Self::gemv(k, sh_down, s.d, s.e, t)?;
+                    Self::expert(k, gate, s.h, s.ids, s.a, slots, top)?;
+                    Self::expert(k, up, s.h, s.ids, s.b, slots, top)?;
                     Self::swiglu(k, s.a, s.b, s.d, slots * gate.n, layer.clamp_exp)?;
                     // Each slot's activations are their own row: one slot per "token".
                     Self::expert(k, down, s.d, s.ids, s.c, slots, 1)?;
                     run(
                         k.moe_combine,
-                        [c.embd.div_ceil(256) as u32, 1, 1],
+                        [embd.div_ceil(256) as u32, t as u32, 1],
                         256,
                         &[
                             A::P(s.e),
                             A::P(s.c),
                             A::P(s.wts),
-                            A::I(c.embd as i32),
-                            A::I(slots as i32),
+                            A::I(embd as i32),
+                            A::I(top as i32),
                         ],
                     )?;
                 }
             }
-            Self::norm_into(k, &layer.post_ffw_norm, s.e, 0, s.x, eps, 1.0)?;
-            let _ = l;
+            Self::norm_rows(k, &layer.post_ffw_norm, s.e, 0, s.x, eps, 1.0, t)?;
         }
         if cur != self.out_gpu {
-            synchronize()?;
-            unsafe { mem::copy_d_to_h(row.as_mut_ptr(), self.gpus[cur].s.x, c.embd)? };
-            self.gpus[self.out_gpu].dev.make_current()?;
-            unsafe { mem::copy_h_to_d(self.gpus[self.out_gpu].s.x, row.as_ptr(), c.embd)? };
+            self.cross(cur, self.out_gpu, t)?;
         }
-        self.pos += 1;
+        self.pos += t;
+        self.parity ^= 1;
+        self.last = t - 1;
         Ok(())
     }
 
+    /// The logits of the last token fed.
     fn read_logits(&mut self) -> anyhow::Result<Vec<f32>> {
         let c = &self.cfg;
         let Gpu { dev, k, s } = &self.gpus[self.out_gpu];
         dev.make_current()?;
-        Self::norm_into(k, &self.out_norm, s.x, s.h, 0, c.eps, 1.0)?;
-        Self::gemv(k, &self.out, s.h, s.logits)?;
+        let x = s.x + (self.last * c.embd * 4) as Ptr;
+        Self::norm_rows(k, &self.out_norm, x, s.h, 0, c.eps, 1.0, 1)?;
+        Self::gemv(k, &self.out, s.h, s.logits, 1)?;
         if c.softcap > 0.0 {
             run(
                 k.softcap,

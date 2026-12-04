@@ -1,7 +1,9 @@
 // Copyright (c) 2026 teenygrad (https://teenygrad.org). Licensed under the Apache License 2.0.
 //
-// GigaChat4's own kernels for a decoded token: the Gated DeltaNet step, YaRN RoPE and
-// the absorbed multi-head latent attention. Each follows teeny-llm's CPU reference
+// GigaChat4's own kernels for a chunk of T tokens (T = 1 decoding): dense projections,
+// norms, routing, the Gated DeltaNet scan, YaRN RoPE, the DSA indexer and the absorbed
+// multi-head latent attention. Per-token rows are contiguous: row t of a [T][n]
+// buffer starts at t * n. Each follows teeny-llm's CPU reference
 // (models/gigachat4/reference.rs), which follows llama.cpp's gigachat4 graph; the
 // host loads this module and resolves the kernels by name. `gigachat4_native` is the
 // entry the build's metadata names and does nothing.
@@ -53,61 +55,114 @@ __device__ __forceinline__ float block_sum(float v, float* red) {
 
 extern "C" __global__ void gigachat4_native() {}
 
-// y = W x for a dense weight stored as int8 rows and one f32 scale per 32 (Q8_0's
-// values, re-laid at load so the quants are aligned): q [N][K], s [N][K / 32].
-// A warp per row, four rows per block of 128; grid N / 4. K is a multiple of 128.
+// Tokens a dense projection's warp takes per pass over its weight row.
+constexpr int TT = 16;
+
+// Y = X W^T for a dense weight stored as int8 rows and one f32 scale per 32 (Q8_0's
+// values, re-laid at load so the quants are aligned): q [N][K], s [N][K / 32];
+// X [T][K], Y [T][N]. A warp per row, four rows per block of 128; grid N / 4. Each
+// pass reads the row once for TT tokens. K is a multiple of 128.
 extern "C" __global__ void __launch_bounds__(128) gigachat4_gemv_q8(
     const int8_t* __restrict__ q, const float* __restrict__ s, const float* __restrict__ x,
-    float* __restrict__ y, int N, int K) {
+    float* __restrict__ y, int N, int K, int T) {
     const int lane = threadIdx.x & 31;
     const int n = blockIdx.x * 4 + (threadIdx.x >> 5);
     if (n >= N) return;
     const int* qr = reinterpret_cast<const int*>(q + size_t(n) * K);
     const float* sr = s + size_t(n) * (K / 32);
-    float acc = 0.f;
-    // Lane l takes four quants at 4l of each 128: one 32-block per eight lanes.
-    for (int k0 = 0; k0 < K; k0 += 128) {
-        const int k = k0 + 4 * lane;
-        const int w = __ldg(qr + k / 4);
-        const float4 xv = *reinterpret_cast<const float4*>(x + k);
-        const float d = __ldg(sr + k / 32);
-        acc += d * (float(int8_t(w)) * xv.x + float(int8_t(w >> 8)) * xv.y + float(int8_t(w >> 16)) * xv.z +
-                    float(int8_t(w >> 24)) * xv.w);
+    if (T == 1) {
+        // A decoded token: no per-token accumulators to carry.
+        float acc = 0.f;
+        for (int k0 = 0; k0 < K; k0 += 128) {
+            const int k = k0 + 4 * lane;
+            const int w = __ldg(qr + k / 4);
+            const float4 xv = *reinterpret_cast<const float4*>(x + k);
+            acc += __ldg(sr + k / 32) * (float(int8_t(w)) * xv.x + float(int8_t(w >> 8)) * xv.y +
+                                         float(int8_t(w >> 16)) * xv.z + float(int8_t(w >> 24)) * xv.w);
+        }
+        acc = warp_sum(acc);
+        if (lane == 0) y[n] = acc;
+        return;
     }
-    acc = warp_sum(acc);
-    if (lane == 0) y[n] = acc;
+    for (int t0 = 0; t0 < T; t0 += TT) {
+        const int tn = min(TT, T - t0);
+        float acc[TT];
+#pragma unroll
+        for (int t = 0; t < TT; ++t) acc[t] = 0.f;
+        // Lane l takes four quants at 4l of each 128: one 32-block per eight lanes.
+        for (int k0 = 0; k0 < K; k0 += 128) {
+            const int k = k0 + 4 * lane;
+            const int w = __ldg(qr + k / 4);
+            const float d = __ldg(sr + k / 32);
+            const float w0 = d * float(int8_t(w)), w1 = d * float(int8_t(w >> 8)),
+                        w2 = d * float(int8_t(w >> 16)), w3 = d * float(int8_t(w >> 24));
+#pragma unroll
+            for (int t = 0; t < TT; ++t) {
+                if (t < tn) {
+                    const float4 xv = *reinterpret_cast<const float4*>(x + size_t(t0 + t) * K + k);
+                    acc[t] += w0 * xv.x + w1 * xv.y + w2 * xv.z + w3 * xv.w;
+                }
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < TT; ++t) {
+            if (t < tn) {
+                const float v = warp_sum(acc[t]);
+                if (lane == 0) y[size_t(t0 + t) * N + n] = v;
+            }
+        }
+    }
 }
 
-// y = W x for an f32 weight [N][K]; as gigachat4_gemv_q8. K is a multiple of 128.
+// Y = X W^T for an f32 weight [N][K]; as gigachat4_gemv_q8.
 extern "C" __global__ void __launch_bounds__(128) gigachat4_gemv_f32(
-    const float* __restrict__ w, const float* __restrict__ x, float* __restrict__ y, int N, int K) {
+    const float* __restrict__ w, const float* __restrict__ x, float* __restrict__ y, int N, int K, int T) {
     const int lane = threadIdx.x & 31;
     const int n = blockIdx.x * 4 + (threadIdx.x >> 5);
     if (n >= N) return;
     const float* wr = w + size_t(n) * K;
-    float acc = 0.f;
-    for (int k = 4 * lane; k < K; k += 128) {
-        const float4 a = *reinterpret_cast<const float4*>(wr + k);
-        const float4 b = *reinterpret_cast<const float4*>(x + k);
-        acc += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+    for (int t0 = 0; t0 < T; t0 += TT) {
+        const int tn = min(TT, T - t0);
+        float acc[TT];
+#pragma unroll
+        for (int t = 0; t < TT; ++t) acc[t] = 0.f;
+        for (int k = 4 * lane; k < K; k += 128) {
+            const float4 a = *reinterpret_cast<const float4*>(wr + k);
+#pragma unroll
+            for (int t = 0; t < TT; ++t) {
+                if (t < tn) {
+                    const float4 b = *reinterpret_cast<const float4*>(x + size_t(t0 + t) * K + k);
+                    acc[t] += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+                }
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < TT; ++t) {
+            if (t < tn) {
+                const float v = warp_sum(acc[t]);
+                if (lane == 0) y[size_t(t0 + t) * N + n] = v;
+            }
+        }
     }
-    acc = warp_sum(acc);
-    if (lane == 0) y[n] = acc;
 }
 
-// GigaChat4's gated RMS norm of one row (build_gated_norm), times `mult`:
+// GigaChat4's gated RMS norm of each row (build_gated_norm), times `mult`:
 // r = rms(x) w * 2 sigmoid(down(silu(up(rms(x) w)))). up: [GATE_RANK][dim], down:
 // [dim][GATE_RANK]. With `residual` set, residual += r and `out` is unused; else
-// out = r. One block of 256 threads; dim <= 4096.
+// out = r. Row t of x starts at t * in_stride, of out and residual at t * out_stride.
+// A block of 256 threads per row; dim <= 4096.
 constexpr int GATE_RANK = 16;
 extern "C" __global__ void __launch_bounds__(256) gigachat4_gated_norm(
     const float* __restrict__ x, const float* __restrict__ w, const float* __restrict__ up,
     const float* __restrict__ down, float* __restrict__ out, float* __restrict__ residual, int dim,
-    float eps, float mult) {
+    float eps, float mult, int in_stride, int out_stride) {
     __shared__ float nx[4096];
     __shared__ float act[GATE_RANK];
     __shared__ float red[8];
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    x += size_t(blockIdx.x) * in_stride;
+    if (residual) residual += size_t(blockIdx.x) * out_stride;
+    else out += size_t(blockIdx.x) * out_stride;
     float ss = 0.f;
     for (int i = tid; i < dim; i += 256) ss += x[i] * x[i];
     ss = warp_sum(ss);
@@ -137,9 +192,10 @@ extern "C" __global__ void __launch_bounds__(256) gigachat4_gated_norm(
     }
 }
 
-// Sigmoid routing (build_moe_ffn): the `top` experts by sigmoid(logit) + bias, then
-// their unbiased probabilities, normalised when `norm`, times `scale`. One block of
-// 256 threads, experts <= 256. ids as floats, the expert projections' format.
+// Sigmoid routing (build_moe_ffn) of token blockIdx.x: the `top` experts by
+// sigmoid(logit) + bias, then their unbiased probabilities, normalised when `norm`,
+// times `scale`. A block of 256 threads per token, experts <= 256. ids as floats, the
+// expert projections' format; logits [T][experts], ids and wts [T][top].
 extern "C" __global__ void __launch_bounds__(256) gigachat4_route(
     const float* __restrict__ logits, const float* __restrict__ bias, float* __restrict__ ids,
     float* __restrict__ wts, int experts, int top, float scale, int norm) {
@@ -147,6 +203,9 @@ extern "C" __global__ void __launch_bounds__(256) gigachat4_route(
     __shared__ float prob[256];
     __shared__ int pick[32];
     const int t = threadIdx.x;
+    logits += size_t(blockIdx.x) * experts;
+    ids += size_t(blockIdx.x) * top;
+    wts += size_t(blockIdx.x) * top;
     if (t < experts) {
         prob[t] = sigmoid(logits[t]);
         key[t] = prob[t] + bias[t];
@@ -187,11 +246,16 @@ extern "C" __global__ void gigachat4_swiglu(const float* __restrict__ g, const f
     if (i < n) out[i] = silu(fminf(g[i], limit)) * fminf(fmaxf(u[i], -limit), limit);
 }
 
-// out[i] += sum_s wts[s] * down[s][i]: the routed experts into the shared expert's.
+// out[t][i] += sum_s wts[t][s] * down[t * slots + s][i]: the routed experts into the
+// shared expert's. Grid (n / 256, T).
 extern "C" __global__ void gigachat4_moe_combine(float* __restrict__ out, const float* __restrict__ down,
                                                  const float* __restrict__ wts, int n, int slots) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
+    const size_t t = blockIdx.y;
+    out += t * n;
+    down += t * slots * n;
+    wts += t * slots;
     float s = out[i];
     for (int k = 0; k < slots; ++k) s += wts[k] * down[size_t(k) * n + i];
     out[i] = s;
@@ -203,66 +267,79 @@ extern "C" __global__ void gigachat4_softcap(float* __restrict__ x, int n, float
     if (i < n) x[i] = cap * tanhf(x[i] / cap);
 }
 
-// One GDN token for one value head per block of 128 (SV) threads; grid V_HEADS.
+// T GDN tokens for one value head per block of 128 (SV) threads; grid V_HEADS.
 //
-// The convolution inputs live in a ring of CONV_K rows indexed by position, so the
-// two value heads that share a key head may both write its key channels' row for
-// `pos` (the same values) while every block reads only rows pos - 3 .. pos - 1.
-// The ring starts zeroed. The state of head h is stored column-major for thread j's
-// row: m[h][i][j] = S[j][i], so the 128 threads' loads at one i are contiguous.
+// The convolution reads the last CONV_K - 1 inputs before the chunk from `ring_in`
+// ([CONV_K - 1][CONV_DIM], oldest first, zero at the start) and writes the chunk's
+// last ones to `ring_out`; the host swaps the two each chunk. Two value heads share a
+// key head, so both blocks write its channels to `ring_out`, the same values, and
+// neither reads it. Thread j owns its q, k and v channel j.
 //
-// qkv: CONV_DIM projections; z: VALUE_DIM gate; beta, alpha: V_HEADS; dt, a: V_HEADS;
-// conv_w: [CONV_DIM][CONV_K]; norm_w: SV; y: VALUE_DIM, normed and gated, ready for
-// ssm_out.
-extern "C" __global__ void __launch_bounds__(SV) gigachat4_gdn_step(
+// The state of head h is stored column-major for thread j's row: m[h][i][j] = S[j][i],
+// so the 128 threads' loads at one i are contiguous.
+//
+// qkv [T][CONV_DIM]; z [T][VALUE_DIM]; beta, alpha [T][V_HEADS]; dt, a: V_HEADS;
+// conv_w: [CONV_DIM][CONV_K]; norm_w: SV; y [T][VALUE_DIM], normed and gated, ready
+// for ssm_out.
+extern "C" __global__ void __launch_bounds__(SV) gigachat4_gdn_chunk(
     const float* __restrict__ qkv, const float* __restrict__ z, const float* __restrict__ beta,
     const float* __restrict__ alpha, const float* __restrict__ dt, const float* __restrict__ a,
-    const float* __restrict__ conv_w, const float* __restrict__ norm_w, float* __restrict__ ring,
-    float* __restrict__ state, float* __restrict__ y, int pos, float eps) {
+    const float* __restrict__ conv_w, const float* __restrict__ norm_w, const float* __restrict__ ring_in,
+    float* __restrict__ ring_out, float* __restrict__ state, float* __restrict__ y, int T, float eps) {
     __shared__ float red[4];
     __shared__ float sq[SV], sk[SV];
     const int h = blockIdx.x;
     const int j = threadIdx.x;
     const int kh = h / (V_HEADS / K_HEADS);
     const int chans[3] = {kh * SV + j, KEY_DIM + kh * SV + j, 2 * KEY_DIM + h * SV + j};
-    float mixed[3];
+    // Input i of the chunk (i >= -(CONV_K - 1)) of channel ch.
+    auto input = [&](int i, int ch) {
+        return i < 0 ? ring_in[(i + CONV_K - 1) * CONV_DIM + ch] : qkv[size_t(i) * CONV_DIM + ch];
+    };
+    float wconv[3][CONV_K];
 #pragma unroll
-    for (int c = 0; c < 3; ++c) {
-        const int ch = chans[c];
-        const float cur = qkv[ch];
-        float s = cur * conv_w[ch * CONV_K + CONV_K - 1];
+    for (int c = 0; c < 3; ++c)
 #pragma unroll
-        for (int i = 0; i < CONV_K - 1; ++i) {
-            // Input i of the window is position pos - (CONV_K - 1) + i.
-            const int p = pos - (CONV_K - 1) + i;
-            if (p >= 0) s += ring[(p % CONV_K) * CONV_DIM + ch] * conv_w[ch * CONV_K + i];
-        }
-        mixed[c] = silu(s);
-        ring[(pos % CONV_K) * CONV_DIM + ch] = cur;
-    }
-    // ggml's GDN L2 norm, x / sqrt(sum x^2 + eps), on the query and key heads.
-    const float q = mixed[0] * rsqrtf(block_sum(mixed[0] * mixed[0], red) + 1e-6f);
-    const float k = mixed[1] * rsqrtf(block_sum(mixed[1] * mixed[1], red) + 1e-6f);
-    sq[j] = q;
-    sk[j] = k;
-    __syncthreads();
-
-    const float b = sigmoid(beta[h]);
-    const float decay = expf(softplus(alpha[h] + dt[h]) * a[h]);
+        for (int i = 0; i < CONV_K; ++i) wconv[c][i] = conv_w[chans[c] * CONV_K + i];
+    const float bn = rsqrtf(float(SV));
+    const float dth = dt[h], ah = a[h], nw = norm_w[j];
     float* m = state + size_t(h) * SV * SV + j;
-    float kv = 0.f;
-    for (int i = 0; i < SV; ++i) kv += m[i * SV] * decay * sk[i];
-    const float delta = (mixed[2] - kv) * b;
-    float out = 0.f;
-    for (int i = 0; i < SV; ++i) {
-        const float s = m[i * SV] * decay + sk[i] * delta;
-        m[i * SV] = s;
-        out += s * sq[i];
+    for (int t = 0; t < T; ++t) {
+        float mixed[3];
+#pragma unroll
+        for (int c = 0; c < 3; ++c) {
+            float s = 0.f;
+#pragma unroll
+            for (int i = 0; i < CONV_K; ++i) s += input(t - (CONV_K - 1) + i, chans[c]) * wconv[c][i];
+            mixed[c] = silu(s);
+        }
+        // ggml's GDN L2 norm, x / sqrt(sum x^2 + eps), on the query and key heads.
+        const float q = mixed[0] * rsqrtf(block_sum(mixed[0] * mixed[0], red) + 1e-6f);
+        const float k = mixed[1] * rsqrtf(block_sum(mixed[1] * mixed[1], red) + 1e-6f);
+        sq[j] = q;
+        sk[j] = k;
+        __syncthreads();
+        const float b = sigmoid(beta[t * V_HEADS + h]);
+        const float decay = expf(softplus(alpha[t * V_HEADS + h] + dth) * ah);
+        float kv = 0.f;
+        for (int i = 0; i < SV; ++i) kv += m[i * SV] * decay * sk[i];
+        const float delta = (mixed[2] - kv) * b;
+        float out = 0.f;
+        for (int i = 0; i < SV; ++i) {
+            const float s = m[i * SV] * decay + sk[i] * delta;
+            m[i * SV] = s;
+            out += s * sq[i];
+        }
+        out *= bn;
+        // rms(ssm_norm) per head, then 2 sigmoid(z).
+        const float r = rsqrtf(block_sum(out * out, red) / float(SV) + eps);
+        y[size_t(t) * VALUE_DIM + h * SV + j] = out * r * nw * 2.f * sigmoid(z[size_t(t) * VALUE_DIM + h * SV + j]);
+        __syncthreads();  // sq and sk are rewritten by the next token
     }
-    out *= rsqrtf(float(SV));
-    // rms(ssm_norm) per head, then 2 sigmoid(z).
-    const float r = rsqrtf(block_sum(out * out, red) / float(SV) + eps);
-    y[h * SV + j] = out * r * norm_w[j] * 2.f * sigmoid(z[h * SV + j]);
+#pragma unroll
+    for (int c = 0; c < 3; ++c)
+#pragma unroll
+        for (int i = 0; i < CONV_K - 1; ++i) ring_out[i * CONV_DIM + chans[c]] = input(T - (CONV_K - 1) + i, chans[c]);
 }
 
 // The YaRN angle of rotated pair `i` at `pos` (Config::rope_theta).
@@ -275,32 +352,35 @@ __device__ __forceinline__ float yarn_theta(int i, int pos, float base, float sc
 }
 
 // The indexer's rotation (LLAMA_ROPE_TYPE_NEOX over the first ROPE of each row):
-// element i pairs with i + ROPE / 2. Rows of `stride`; grid rows, ROPE / 2 threads.
-extern "C" __global__ void gigachat4_rope_neox(float* __restrict__ v, int stride, int pos, float base,
-                                               float scale, float corr0, float corr1) {
+// element i pairs with i + ROPE / 2. Grid (rows, T): row r of token t starts at
+// t * tstride + r * stride, at position pos0 + t. ROPE / 2 threads.
+extern "C" __global__ void gigachat4_rope_neox(float* __restrict__ v, int stride, int tstride, int pos0,
+                                               float base, float scale, float corr0, float corr1) {
     const int i = threadIdx.x;
-    float* row = v + size_t(blockIdx.x) * stride;
+    float* row = v + size_t(blockIdx.y) * tstride + size_t(blockIdx.x) * stride;
     float s, c;
-    sincosf(yarn_theta(i, pos, base, scale, corr0, corr1), &s, &c);
+    sincosf(yarn_theta(i, pos0 + blockIdx.y, base, scale, corr0, corr1), &s, &c);
     const float x0 = row[i], x1 = row[i + ROPE / 2];
     row[i] = x0 * c - x1 * s;
     row[i + ROPE / 2] = x0 * s + x1 * c;
 }
 
-// The indexer key of one token: rms(k) w with eps 1e-6, NEOX-rotated, into `out`.
-// One block of IDX_DIM threads.
+// The indexer key of token blockIdx.x (position pos0 + t): rms(k) w with eps 1e-6,
+// NEOX-rotated. k and out [T][IDX_DIM]. A block of IDX_DIM threads per token.
 extern "C" __global__ void __launch_bounds__(IDX_DIM) gigachat4_idx_key(
-    const float* __restrict__ k, const float* __restrict__ w, float* __restrict__ out, int pos, float base,
+    const float* __restrict__ k, const float* __restrict__ w, float* __restrict__ out, int pos0, float base,
     float scale, float corr0, float corr1) {
     __shared__ float red[4];
     __shared__ float row[IDX_DIM];
     const int i = threadIdx.x;
+    k += size_t(blockIdx.x) * IDX_DIM;
+    out += size_t(blockIdx.x) * IDX_DIM;
     const float v = k[i];
     row[i] = v * rsqrtf(block_sum(v * v, red) / float(IDX_DIM) + 1e-6f) * w[i];
     __syncthreads();
     if (i < ROPE / 2) {
         float s, c;
-        sincosf(yarn_theta(i, pos, base, scale, corr0, corr1), &s, &c);
+        sincosf(yarn_theta(i, pos0 + blockIdx.x, base, scale, corr0, corr1), &s, &c);
         const float x0 = row[i], x1 = row[i + ROPE / 2];
         out[i] = x0 * c - x1 * s;
         out[i + ROPE / 2] = x0 * s + x1 * c;
@@ -309,14 +389,20 @@ extern "C" __global__ void __launch_bounds__(IDX_DIM) gigachat4_idx_key(
     }
 }
 
-// The lightning indexer's score of each position p < seen for one token:
-// sum_h relu(q_h . k_p) w_h * wscale. q: [IDX_HEADS][IDX_DIM]; keys: [seen][IDX_DIM].
-// A warp per position, 128 threads a block.
+// The lightning indexer's scores for token t = blockIdx.y, which sees positions
+// 0 .. pos0 + t: sum_h relu(q_h . k_p) w_h * wscale. q [T][IDX_HEADS][IDX_DIM],
+// w [T][IDX_HEADS], keys [positions][IDX_DIM], score [T][sstride]. Tokens that see
+// no more than `top` positions are skipped. A warp per position, 128 threads a block.
 extern "C" __global__ void __launch_bounds__(128) gigachat4_idx_score(
     const float* __restrict__ q, const float* __restrict__ keys, const float* __restrict__ w,
-    float* __restrict__ score, int seen, float wscale) {
+    float* __restrict__ score, int pos0, int sstride, int top, float wscale) {
+    const int seen = pos0 + blockIdx.y + 1;
+    if (seen <= top) return;
     __shared__ float sq[IDX_HEADS * IDX_DIM];
     __shared__ float sw[IDX_HEADS];
+    q += size_t(blockIdx.y) * IDX_HEADS * IDX_DIM;
+    w += size_t(blockIdx.y) * IDX_HEADS;
+    score += size_t(blockIdx.y) * sstride;
     for (int i = threadIdx.x; i < IDX_HEADS * IDX_DIM; i += 128) sq[i] = q[i];
     if (threadIdx.x < IDX_HEADS) sw[threadIdx.x] = w[threadIdx.x] * wscale;
     __syncthreads();
@@ -333,16 +419,21 @@ extern "C" __global__ void __launch_bounds__(128) gigachat4_idx_score(
     }
 }
 
-// The positions of the `k` highest of `n` scores, in no order, into `sel`: a radix
-// select of the k-th largest key, then everything above it and enough of its ties.
-// One block of 1024 threads.
+// For token t = blockIdx.x, which sees n = pos0 + t + 1 positions, the positions of
+// its `k` highest scores, in no order, into sel [T][k]: a radix select of the k-th
+// largest key, then everything above it and enough of its ties. Tokens that see no
+// more than k positions are skipped. A block of 1024 threads per token.
 __device__ __forceinline__ uint32_t order_key(float f) {
     const uint32_t u = __float_as_uint(f);
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
 
-extern "C" __global__ void __launch_bounds__(1024) gigachat4_topk(const float* __restrict__ score, int n, int k,
-                                                                  int* __restrict__ sel) {
+extern "C" __global__ void __launch_bounds__(1024) gigachat4_topk(const float* __restrict__ score, int pos0,
+                                                                  int sstride, int k, int* __restrict__ sel) {
+    const int n = pos0 + blockIdx.x + 1;
+    if (n <= k) return;
+    score += size_t(blockIdx.x) * sstride;
+    sel += size_t(blockIdx.x) * k;
     __shared__ int count;
     __shared__ int taken;
     uint32_t prefix = 0, mask = 0;
@@ -377,38 +468,45 @@ extern "C" __global__ void __launch_bounds__(1024) gigachat4_topk(const float* _
     }
 }
 
-// YaRN rotation of consecutive pairs (LLAMA_ROPE_TYPE_NORM) at `pos`, in place, for
-// `rows` rows of `stride` floats each starting `offset` in: grid rows, ROPE / 2
-// threads. Config::rope_theta's formula.
-extern "C" __global__ void gigachat4_rope(float* __restrict__ v, int stride, int offset, int pos, float base,
-                                          float scale, float corr0, float corr1) {
+// YaRN rotation of consecutive pairs (LLAMA_ROPE_TYPE_NORM), in place. Grid (rows,
+// T): row r of token t starts at t * tstride + r * stride + offset, at position
+// pos0 + t. ROPE / 2 threads.
+extern "C" __global__ void gigachat4_rope(float* __restrict__ v, int stride, int offset, int tstride, int pos0,
+                                          float base, float scale, float corr0, float corr1) {
     const int i = threadIdx.x;
-    float* pair = v + size_t(blockIdx.x) * stride + offset + 2 * i;
+    float* pair = v + size_t(blockIdx.y) * tstride + size_t(blockIdx.x) * stride + offset + 2 * i;
     float s, c;
-    sincosf(yarn_theta(i, pos, base, scale, corr0, corr1), &s, &c);
+    sincosf(yarn_theta(i, pos0 + blockIdx.y, base, scale, corr0, corr1), &s, &c);
     const float x0 = pair[0], x1 = pair[1];
     pair[0] = x0 * c - x1 * s;
     pair[1] = x0 * s + x1 * c;
 }
 
-// One decoded token's absorbed MLA for one head per block of 128 threads; grid heads.
+// The absorbed MLA of token t = blockIdx.y (position pos0 + t) for head blockIdx.x,
+// 128 threads a block; grid (heads, T).
 //
-// q: [heads][HEAD_K], its RoPE part already rotated; cache: [positions][CACHE_ROW],
-// the normalised latents and rotated keys (this token's included). The attention reads
-// positions sel[0 .. seen - 1], or 0 .. seen - 1 when `sel` is null (seen <= MAX_SEEN); wk_b: [heads][LAT][NOPE]; wv_b: [heads][HEAD_V][LAT]; gate: heads *
-// HEAD_V logits; out: heads * HEAD_V, gated, ready for attn_output.
-extern "C" __global__ void __launch_bounds__(128) gigachat4_mla_decode(
+// q [T][heads][HEAD_K], its RoPE part already rotated; cache [positions][CACHE_ROW],
+// the normalised latents and rotated keys, the whole chunk's included. Token t reads
+// positions 0 .. pos0 + t while they are at most MAX_SEEN, else the MAX_SEEN in its
+// row of sel [T][MAX_SEEN]. wk_b [heads][LAT][NOPE]; wv_b [heads][HEAD_V][LAT];
+// gate and out [T][heads * HEAD_V], out gated, ready for attn_output.
+extern "C" __global__ void __launch_bounds__(128) gigachat4_mla(
     const float* __restrict__ q, const float* __restrict__ cache, const float* __restrict__ wk_b,
-    const float* __restrict__ wv_b, const float* __restrict__ gate, float* __restrict__ out, int seen,
+    const float* __restrict__ wv_b, const float* __restrict__ gate, float* __restrict__ out, int pos0,
     float kq_scale, const int* __restrict__ sel) {
     __shared__ float qa[CACHE_ROW];  // the absorbed query, then the RoPE query
     __shared__ float sc[MAX_SEEN];
     __shared__ float ol[LAT];
     __shared__ float red[4];
-    const int h = blockIdx.x;
+    const int h = blockIdx.x, heads = gridDim.x;
+    const size_t t = blockIdx.y;
     const int tid = threadIdx.x;
     const int lane = tid & 31, warp = tid >> 5;
-    const float* qh = q + size_t(h) * HEAD_K;
+    const int all = pos0 + int(t) + 1;
+    const bool sparse = all > MAX_SEEN;
+    const int seen = sparse ? MAX_SEEN : all;
+    const int* tsel = sel + t * MAX_SEEN;
+    const float* qh = q + (t * heads + h) * HEAD_K;
 
     // wk_b^T q_nope, lane-parallel over NOPE per latent channel: four channels per
     // warp step, so each row of wk_b is read contiguously.
@@ -425,7 +523,7 @@ extern "C" __global__ void __launch_bounds__(128) gigachat4_mla_decode(
     // A warp per position.
     float mx = -INFINITY;
     for (int p = warp; p < seen; p += 4) {
-        const float* kr = cache + size_t(sel ? sel[p] : p) * CACHE_ROW;
+        const float* kr = cache + size_t(sparse ? tsel[p] : p) * CACHE_ROW;
         float s = 0.f;
         for (int e = lane; e < CACHE_ROW; e += 32) s += qa[e] * kr[e];
         s = warp_sum(s) * kq_scale;
@@ -447,17 +545,18 @@ extern "C" __global__ void __launch_bounds__(128) gigachat4_mla_decode(
     // The weighted latent, each thread four channels so the cache rows read in order.
     for (int ci = tid; ci < LAT; ci += 128) {
         float s = 0.f;
-        for (int p = 0; p < seen; ++p) s += sc[p] * cache[size_t(sel ? sel[p] : p) * CACHE_ROW + ci];
+        for (int p = 0; p < seen; ++p) s += sc[p] * cache[size_t(sparse ? tsel[p] : p) * CACHE_ROW + ci];
         ol[ci] = s * inv;
     }
     __syncthreads();
 
     // wv_b per output channel, a warp per channel.
+    const size_t o = t * heads * HEAD_V + h * HEAD_V;
     for (int e = warp; e < HEAD_V; e += 4) {
         const float* w = wv_b + (size_t(h) * HEAD_V + e) * LAT;
         float s = 0.f;
         for (int ci = lane; ci < LAT; ci += 32) s += w[ci] * ol[ci];
         s = warp_sum(s);
-        if (lane == 0) out[h * HEAD_V + e] = s * sigmoid(gate[h * HEAD_V + e]);
+        if (lane == 0) out[o + e] = s * sigmoid(gate[o + e]);
     }
 }
