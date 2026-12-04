@@ -380,6 +380,11 @@ fn main() -> anyhow::Result<()> {
             std::fs::copy(&src, out_dir.join(f))?;
         }
     }
+    // The conversion drops the vision tower; serving finds it in the source.
+    std::fs::write(
+        out_dir.join(teeny_llm::models::inkling2::serve::CONVERTED_FROM),
+        format!("{}\n", std::fs::canonicalize(&args.model)?.display()),
+    )?;
     println!(
         "wrote {:.1} GB (format {CONVERTED_FORMAT}) to {}",
         total as f64 / 1e9,

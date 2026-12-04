@@ -418,6 +418,42 @@ struct Worker<'d> {
     vision: Option<VisionTower<'d>>,
 }
 
+/// Where the vision tower's weights are, or `None` to serve text only.
+///
+/// `INKLING2_VISION=<dir>` names them and `INKLING2_VISION=0` turns vision off.
+/// Otherwise a checkpoint whose `config.json` declares a `vision_config` is served
+/// with its tower, read from the model's own folder or, for a converted one (which
+/// keeps only the text model), from the checkpoint its `converted-from` file names.
+fn vision_dir(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    match std::env::var_os("INKLING2_VISION").filter(|v| !v.is_empty()) {
+        Some(v) if v == "0" || v == "off" => return None,
+        Some(v) => return Some(v.into()),
+        None => {}
+    }
+    let config: Value = std::fs::read(dir.join("config.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())?;
+    config.get("vision_config")?;
+    let source = std::fs::read_to_string(dir.join(CONVERTED_FROM))
+        .ok()
+        .map(|s| std::path::PathBuf::from(s.trim()));
+    let found = std::iter::once(dir.to_path_buf()).chain(source).find(|d| {
+        Checkpoint::open(d).is_ok_and(|ck| ck.names().any(|n| n.starts_with("model.visual.")))
+    });
+    if found.is_none() {
+        eprintln!(
+            "inkling2: the config declares a vision tower but no weights for it were found in \
+             {} or a `{CONVERTED_FROM}` checkpoint; serving text only (set INKLING2_VISION to \
+             their folder)",
+            dir.display()
+        );
+    }
+    found
+}
+
+/// The file a converted checkpoint names its source in, one path on one line.
+pub const CONVERTED_FROM: &str = "converted-from";
+
 /// Whether the vision tower goes on the second device rather than the first:
 /// `INKLING2_VISION_DEVICE=0` or `1`, the second by default. The first holds the
 /// core and two thirds of the split head, with too little room left for an image's
@@ -551,7 +587,7 @@ impl<'d> Worker<'d> {
             std::env::var("INKLING2_MTP_VOCAB").unwrap_or_default(),
             std::env::var("INKLING2_MTP_VOCAB_SIZE").unwrap_or_default(),
         );
-        let vision = match std::env::var_os("INKLING2_VISION").filter(|v| !v.is_empty()) {
+        let vision = match vision_dir(dir) {
             Some(vdir) => {
                 options.report("loading the vision tower");
                 let on = engine.second_device().filter(|_| vision_on_second()).unwrap_or(device);
