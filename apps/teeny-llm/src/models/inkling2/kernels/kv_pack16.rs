@@ -187,6 +187,18 @@ impl RuntimeOp for KvPack16RuntimeOp {
         [output_shape[0] as u32, 1, 1]
     }
 
+    /// On CUDA, teeny-cuda's `native/kv_pack16.cu`: the Triton kernel does not compile
+    /// there (see that file).
+    #[cfg(feature = "cuda")]
+    fn native_library(&self) -> Option<std::path::PathBuf> {
+        teeny_cuda::native::kernel("kv_pack16").ok()
+    }
+
+    #[cfg(feature = "cuda")]
+    fn writes_whole_output(&self) -> bool {
+        self.native_library().is_some()
+    }
+
     fn compute_concrete_output_shape(
         &self,
         input_shapes: &[&[usize]],
