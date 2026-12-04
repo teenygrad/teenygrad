@@ -489,39 +489,6 @@ extern "C" __global__ void __launch_bounds__(IDX_DIM) gigachat4_idx_key(
     }
 }
 
-// The lightning indexer's scores for token t = blockIdx.y, which sees positions
-// 0 .. pos0 + t: sum_h relu(q_h . k_p) w_h * wscale. q [T][IDX_HEADS][IDX_DIM],
-// w [T][IDX_HEADS], keys [positions][IDX_DIM] f16, score [T][sstride]. Tokens that see
-// no more than `top` positions are skipped. A warp per position, 128 threads a block.
-extern "C" __global__ void __launch_bounds__(128) gigachat4_idx_score(
-    const float* __restrict__ q, const __half* __restrict__ keys, const float* __restrict__ w,
-    float* __restrict__ score, int pos0, int sstride, int top, float wscale) {
-    const int seen = pos0 + blockIdx.y + 1;
-    if (seen <= top) return;
-    __shared__ float sq[IDX_HEADS * IDX_DIM];
-    __shared__ float sw[IDX_HEADS];
-    q += size_t(blockIdx.y) * IDX_HEADS * IDX_DIM;
-    w += size_t(blockIdx.y) * IDX_HEADS;
-    score += size_t(blockIdx.y) * sstride;
-    for (int i = threadIdx.x; i < IDX_HEADS * IDX_DIM; i += 128) sq[i] = q[i];
-    if (threadIdx.x < IDX_HEADS) sw[threadIdx.x] = w[threadIdx.x] * wscale;
-    __syncthreads();
-    const int lane = threadIdx.x & 31;
-    for (int p = blockIdx.x * 4 + (threadIdx.x >> 5); p < seen; p += gridDim.x * 4) {
-        const uint2 raw = *reinterpret_cast<const uint2*>(keys + size_t(p) * IDX_DIM + 4 * lane);
-        const float2 lo = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
-        const float2 hi = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
-        const float4 k = make_float4(lo.x, lo.y, hi.x, hi.y);
-        float total = 0.f;
-        for (int h = 0; h < IDX_HEADS; ++h) {
-            const float* qh = sq + h * IDX_DIM + 4 * lane;
-            const float d = warp_sum(qh[0] * k.x + qh[1] * k.y + qh[2] * k.z + qh[3] * k.w);
-            total += fmaxf(d, 0.f) * sw[h];
-        }
-        if (lane == 0) score[p] = total;
-    }
-}
-
 // For token t = blockIdx.x, which sees n = pos0 + t + 1 positions, the positions of
 // its `k` highest scores, in no order, into sel [T][k]: a radix select of the k-th
 // largest key, then everything above it and enough of its ties. Tokens that see no
@@ -879,3 +846,81 @@ extern "C" __global__ void __launch_bounds__(128) gigachat4_mla_out(const float*
     }
 }
 
+
+// The lightning indexer's scores for tokens t = 0 .. n of the chunk, token t seeing
+// positions 0 .. pos0 + t: sum_h relu(q_h . k_p) w_h * wscale. q [T][IDX_HEADS][IDX_DIM],
+// w [T][IDX_HEADS], keys [positions][IDX_DIM] f16, score [T][sstride]. Tokens that see
+// no more than `top` positions are skipped.
+//
+// On tensor cores: a block scores
+// IS_POS positions for IS_TOK tokens, the key tile loaded once for all of them. Each
+// token's 64x128 query (split into f16 high and low halves, the keys being f16 already)
+// times the tile's keys gives every head's dot products; then relu, the head weights
+// and the sum over heads. Grid (position tiles, token groups), 128 threads.
+constexpr int IS_POS = 32, IS_TOK = 8, IS_LD = IDX_DIM + 8;
+
+extern "C" __global__ void __launch_bounds__(128) gigachat4_idx_score_tc(
+    const float* __restrict__ q, const __half* __restrict__ keys, const float* __restrict__ w,
+    float* __restrict__ score, int pos0, int sstride, int top, float wscale, int n) {
+    __shared__ __align__(32) half sk[IS_POS][IS_LD];
+    // The query halves; once a token's products are done, its scores reuse them.
+    __shared__ __align__(32) half sq[2][IDX_HEADS][IS_LD];
+    __shared__ float sw[IDX_HEADS];
+    float (*ss)[IS_POS + 4] = reinterpret_cast<float (*)[IS_POS + 4]>(&sq[0][0][0]);
+    const int tid = threadIdx.x, warp = tid >> 5;
+    const int p0 = blockIdx.x * IS_POS;
+    const int t0 = blockIdx.y * IS_TOK;
+    const int last = min(n, t0 + IS_TOK) - 1;
+    // Positions this tile holds that some token of the group sees.
+    if (p0 >= pos0 + last + 1) return;
+    for (int i = tid; i < IS_POS * IDX_DIM / 8; i += 128) {
+        const int r = i / (IDX_DIM / 8), c = 8 * (i % (IDX_DIM / 8));
+        const int p = p0 + r;
+        uint4 v = make_uint4(0, 0, 0, 0);
+        if (p <= pos0 + last) v = *reinterpret_cast<const uint4*>(keys + size_t(p) * IDX_DIM + c);
+        *reinterpret_cast<uint4*>(&sk[r][c]) = v;
+    }
+    for (int t = t0; t <= last; ++t) {
+        const int seen = pos0 + t + 1;
+        if (seen <= top || p0 >= seen) continue;  // uniform across the block
+        __syncthreads();
+        const float* qt = q + size_t(t) * IDX_HEADS * IDX_DIM;
+        for (int i = tid; i < IDX_HEADS * IDX_DIM / 4; i += 128) {
+            const int h = i / (IDX_DIM / 4), c = 4 * (i % (IDX_DIM / 4));
+            const float4 v = *reinterpret_cast<const float4*>(qt + h * IDX_DIM + c);
+            const float f[4] = {v.x, v.y, v.z, v.w};
+            for (int j = 0; j < 4; ++j) {
+                const half hi = __float2half(f[j]);
+                sq[0][h][c + j] = hi;
+                sq[1][h][c + j] = __float2half(f[j] - __half2float(hi));
+            }
+        }
+        if (tid < IDX_HEADS) sw[tid] = w[size_t(t) * IDX_HEADS + tid] * wscale;
+        __syncthreads();
+        // Warp: heads 16 warp .. + 15, all IS_POS positions.
+        wm::fragment<wm::accumulator, 16, 16, 16, float> acc[IS_POS / 16];
+        for (int j = 0; j < IS_POS / 16; ++j) wm::fill_fragment(acc[j], 0.f);
+        for (int d = 0; d < IDX_DIM; d += 16) {
+            wm::fragment<wm::matrix_a, 16, 16, 16, half, wm::row_major> ah, al;
+            wm::load_matrix_sync(ah, &sq[0][16 * warp][d], IS_LD);
+            wm::load_matrix_sync(al, &sq[1][16 * warp][d], IS_LD);
+            for (int j = 0; j < IS_POS / 16; ++j) {
+                wm::fragment<wm::matrix_b, 16, 16, 16, half, wm::col_major> b;
+                wm::load_matrix_sync(b, &sk[16 * j][d], IS_LD);
+                wm::mma_sync(acc[j], ah, b, acc[j]);
+                wm::mma_sync(acc[j], al, b, acc[j]);
+            }
+        }
+        __syncthreads();  // every warp is done with the query before ss overwrites it
+        for (int j = 0; j < IS_POS / 16; ++j)
+            wm::store_matrix_sync(&ss[16 * warp][16 * j], acc[j], IS_POS + 4, wm::mem_row_major);
+        __syncthreads();
+        // Four threads per position, 16 heads each.
+        const int p = tid >> 2, part = tid & 3;
+        float total = 0.f;
+        for (int h = 16 * part; h < 16 * part + 16; ++h) total += fmaxf(ss[h][p], 0.f) * sw[h];
+        total += __shfl_xor_sync(0xFFFFFFFFu, total, 1);
+        total += __shfl_xor_sync(0xFFFFFFFFu, total, 2);
+        if (part == 0 && p0 + p < seen) score[size_t(t) * sstride + p0 + p] = total;
+    }
+}

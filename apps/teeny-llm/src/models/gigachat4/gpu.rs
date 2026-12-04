@@ -105,7 +105,7 @@ struct Kernels {
     rope: Function,
     rope_neox: Function,
     idx_key: Function,
-    idx_score: Function,
+    idx_score_tc: Function,
     topk: Function,
     mla: Function,
     mla_absorb: Function,
@@ -148,7 +148,7 @@ impl Kernels {
             rope: f("rope")?,
             rope_neox: f("rope_neox")?,
             idx_key: f("idx_key")?,
-            idx_score: f("idx_score")?,
+            idx_score_tc: f("idx_score_tc")?,
             topk: f("topk")?,
             mla: f("mla")?,
             mla_absorb: f("mla_absorb")?,
@@ -196,6 +196,9 @@ struct Scratch {
     fresh: Ptr,
     stage: Ptr,
     psel: Ptr,
+    /// The host buffer the stage's rows are gathered into, pinned in this GPU's
+    /// context: pinned memory is only fast to copy to the context it was pinned in.
+    pinned: *mut f32,
 }
 
 /// Cache rows a paged layer's attention can read at once. A token reads at most the
@@ -234,6 +237,7 @@ impl Scratch {
             fresh: 0,
             stage: 0,
             psel: 0,
+            pinned: std::ptr::null_mut(),
             sel: zeros(t * c.idx_top_k)?,
             lists: zeros(c.experts * (t + 1))?,
             qa: zeros(t * c.heads * (c.kv_lora + c.rope_dims))?,
@@ -250,6 +254,7 @@ impl Scratch {
         let row = c.kv_lora + c.rope_dims;
         self.fresh = zeros(CHUNK * row)?;
         self.stage = zeros(STAGE * row)?;
+        self.pinned = mem::alloc_host::<f32>(STAGE * row)?;
         self.psel = zeros(CHUNK * c.idx_top_k)?;
         Ok(())
     }
@@ -439,12 +444,13 @@ impl<'g> Engine<'g> {
             gpus.push(Gpu { dev, k, s });
         }
         // Page the MLA caches out to host memory when they do not fit beside the
-        // weights (or when TEENY_GIGACHAT4_PAGED says so, 1 or 0).
+        // weights (or when TEENY_GIGACHAT4_PAGED says so, 1 for every layer or 0).
         let resident: usize = (0..cfg.layers)
             .map(|l| Self::layer_bytes(g, &cfg, l, ctx, false))
             .sum::<anyhow::Result<usize>>()?
             + Self::dense_bytes(g, "output.weight")?;
-        let paged = match std::env::var("TEENY_GIGACHAT4_PAGED").ok().as_deref() {
+        let forced = std::env::var("TEENY_GIGACHAT4_PAGED").ok();
+        let paged = match forced.as_deref() {
             Some("1") => true,
             Some("0") => false,
             _ => resident > free.iter().sum::<usize>(),
@@ -494,6 +500,10 @@ impl<'g> Engine<'g> {
         gpus[out_gpu].dev.make_current()?;
         let out_norm = Self::norm(g, "output_norm")?;
         let out = Self::dense(g, "output.weight")?;
+        // Forced paging pages every layer, to test it.
+        if paged && forced.is_none() {
+            Self::unpage_what_fits(&gpus, &mut layers, &cfg, ctx)?;
+        }
         let pager = if paged {
             Some(Pager::new(ctx, &cfg)?)
         } else {
@@ -516,6 +526,44 @@ impl<'g> Engine<'g> {
         };
         me.reset()?;
         Ok(me)
+    }
+
+    /// Gives each paged attention layer a GPU cache after all when its GPU has room
+    /// left over, so only the caches that do not fit cross PCIe; a GPU on a narrow
+    /// link (the second GPU here has two lanes) is then never paged at moderate
+    /// contexts.
+    fn unpage_what_fits(
+        gpus: &[Gpu],
+        layers: &mut [Layer],
+        c: &Config,
+        ctx: usize,
+    ) -> anyhow::Result<()> {
+        let floats = ctx * (c.kv_lora + c.rope_dims);
+        // Fill the GPUs with the most room first.
+        let mut order: Vec<usize> = (0..gpus.len()).collect();
+        let mut room = Vec::new();
+        for gpu in gpus {
+            gpu.dev.make_current()?;
+            room.push(mem::mem_info()?.0.saturating_sub(RESERVE));
+        }
+        order.sort_by_key(|&i| std::cmp::Reverse(room[i]));
+        for &gi in &order {
+            gpus[gi].dev.make_current()?;
+            for layer in layers.iter_mut().filter(|l| l.gpu == gi) {
+                if let Mixer::Mla { cache, .. } = &mut layer.mixer {
+                    if *cache == 0 && room[gi] >= floats * 4 {
+                        *cache = zeros(floats)?;
+                        room[gi] -= floats * 4;
+                    }
+                }
+            }
+        }
+        let left = layers
+            .iter()
+            .filter(|l| matches!(l.mixer, Mixer::Mla { cache: 0, .. }))
+            .count();
+        eprintln!("{left} attention layer caches paged to host memory");
+        Ok(())
     }
 
     fn dense_bytes(g: &Gguf, name: &str) -> anyhow::Result<usize> {
@@ -1020,7 +1068,8 @@ impl<'g> Engine<'g> {
                     )?;
                     // The chunk's latents and rotated keys into the cache rows.
                     Self::gemv(k, kv_a, s.h, s.d, t)?;
-                    let slot = if self.paged.is_some() {
+                    let paged = *cache == 0;
+                    let slot = if paged {
                         s.fresh
                     } else {
                         *cache + (pos * row_len * 4) as Ptr
@@ -1056,7 +1105,7 @@ impl<'g> Engine<'g> {
                             t,
                         )?
                     };
-                    if let Some(pager) = self.paged.as_mut() {
+                    if let Some(pager) = self.paged.as_mut().filter(|_| paged) {
                         let rows = &mut pager.host[*host][pos * row_len..(pos + t) * row_len];
                         synchronize()?;
                         // Safety: `rows` holds the t new rows.
@@ -1094,8 +1143,8 @@ impl<'g> Engine<'g> {
                                 continue;
                             }
                             run(
-                                k.idx_score,
-                                [seen.div_ceil(4).min(1024) as u32, n as u32, 1],
+                                k.idx_score_tc,
+                                [seen.div_ceil(32) as u32, n.div_ceil(8) as u32, 1],
                                 128,
                                 &[
                                     A::P(s.iq + (a * irow * 4) as Ptr),
@@ -1106,6 +1155,7 @@ impl<'g> Engine<'g> {
                                     A::I(self.ctx as i32),
                                     A::I(c.idx_top_k as i32),
                                     A::F(1.0 / ((c.idx_dim * c.idx_heads) as f32).sqrt()),
+                                    A::I(n as i32),
                                 ],
                             )?;
                             run(
@@ -1135,14 +1185,15 @@ impl<'g> Engine<'g> {
                     let attend = |rows: Ptr, sel: Ptr, a: usize, n: usize| {
                         Self::attend(k, s, c, tc, *wk_b, *wv_b, rows, sel, pos, a, n)
                     };
-                    match self.paged.as_mut() {
+                    match self.paged.as_mut().filter(|_| paged) {
                         None => attend(*cache, s.sel, 0, t)?,
                         Some(pager) => {
                             for g in pager.groups(s, pos, t, c.idx_top_k)? {
                                 pager.stage(s, *host, &g, row_len)?;
+                                // No wait: the CPU gathers the next group while this one
+                                // runs. Its upload is a blocking copy on the same stream,
+                                // so it overwrites the stage only after this attention.
                                 attend(s.stage, s.psel, g.first, g.tokens)?;
-                                // The next group's rows overwrite the stage.
-                                synchronize()?;
                             }
                         }
                     }
@@ -1349,8 +1400,6 @@ impl<'g> Engine<'g> {
 struct Pager {
     /// One store per attention layer, `ctx` rows each.
     host: Vec<Vec<f32>>,
-    /// The pinned buffer a group's rows are gathered into, `STAGE` rows.
-    pinned: *mut f32,
     /// The chunk's picks, read back from the GPU.
     sel: Vec<i32>,
     /// For each position, the group that last staged it and its stage row.
@@ -1377,7 +1426,6 @@ impl Pager {
             // Zeroed allocations are mapped lazily, so only the positions used cost
             // memory.
             host: (0..layers).map(|_| vec![0f32; ctx * row]).collect(),
-            pinned: mem::alloc_host::<f32>(STAGE * row)?,
             sel: Vec::new(),
             stamp: vec![0; ctx],
             slot: vec![0; ctx],
@@ -1390,7 +1438,7 @@ impl Pager {
     fn stage(&mut self, s: &Scratch, layer: usize, g: &Group, row: usize) -> anyhow::Result<()> {
         let n = g.list.len();
         // Safety: the pinned buffer holds STAGE rows, and a group stages at most that.
-        let pinned = unsafe { std::slice::from_raw_parts_mut(self.pinned, n * row) };
+        let pinned = unsafe { std::slice::from_raw_parts_mut(s.pinned, n * row) };
         let store = &self.host[layer];
         pinned
             .par_chunks_mut(row * 64)
@@ -1402,7 +1450,7 @@ impl Pager {
             });
         // Safety: at most STAGE rows and CHUNK tokens of picks, the sizes allocated.
         unsafe {
-            mem::copy_h_to_d(s.stage, self.pinned.cast_const(), n * row)?;
+            mem::copy_h_to_d(s.stage, s.pinned.cast_const(), n * row)?;
             mem::copy_h_to_d(s.psel, g.psel.as_ptr(), g.psel.len().max(1))?;
         }
         Ok(())
