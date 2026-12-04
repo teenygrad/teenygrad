@@ -29,8 +29,13 @@
 //!
 //! A prompt is fed in chunks of up to [`CHUNK`] tokens: each dense weight is read once
 //! per 64 tokens of a chunk, and each expert's weights once per chunk. Past the DSA indexer's top-k (2048) each
-//! attention layer reads only the positions its indexer picks; the context is capped
-//! by the caches allocated at load.
+//! attention layer reads only the positions its indexer picks.
+//!
+//! **Long contexts.** The attention layers' latent caches (18 KB a position) move to
+//! host memory when they do not fit beside the weights, and only the rows the indexer
+//! picks are brought to the GPU (see [`Pager`]); the indexer's own keys (f16, 2 KB a
+//! position) stay on the GPUs, since every token scores every position. A million
+//! positions take 19 GB of host memory.
 
 use std::ffi::c_void;
 
@@ -184,7 +189,21 @@ struct Scratch {
     /// A chunk's absorbed queries and weighted latents, per token and head.
     qa: Ptr,
     ol: Ptr,
+    /// Tokens the indexer scores at once, so `score` stays small at long contexts.
+    score_rows: usize,
+    /// With a paged cache: the chunk's new cache rows, the rows its attention reads
+    /// (`STAGE` of them), and the picks renumbered to staged rows. Null otherwise.
+    fresh: Ptr,
+    stage: Ptr,
+    psel: Ptr,
 }
+
+/// Cache rows a paged layer's attention can read at once. A token reads at most the
+/// indexer's top-k, so a chunk's tokens are attended in groups whose rows fit.
+const STAGE: usize = 32 * 1024;
+
+/// Floats of indexer scores per GPU: one row of the context per token scored at once.
+const SCORE_FLOATS: usize = 16 << 20;
 
 /// Floats in each of the general scratch rows: the widest projection, GDN's qkv.
 const ROW: usize = 8192;
@@ -210,12 +229,34 @@ impl Scratch {
             iq: zeros(t * c.idx_heads * c.idx_dim)?,
             ik: zeros(t * c.idx_dim)?,
             iw: zeros(t * c.idx_heads)?,
-            score: zeros(t * ctx)?,
+            score: zeros(Self::score_rows(ctx) * ctx)?,
+            score_rows: Self::score_rows(ctx),
+            fresh: 0,
+            stage: 0,
+            psel: 0,
             sel: zeros(t * c.idx_top_k)?,
             lists: zeros(c.experts * (t + 1))?,
             qa: zeros(t * c.heads * (c.kv_lora + c.rope_dims))?,
             ol: zeros(t * c.heads * c.kv_lora)?,
         })
+    }
+
+    fn score_rows(ctx: usize) -> usize {
+        (SCORE_FLOATS / ctx).clamp(1, CHUNK)
+    }
+
+    /// The staging buffers a paged cache needs.
+    fn page(&mut self, c: &Config) -> anyhow::Result<()> {
+        let row = c.kv_lora + c.rope_dims;
+        self.fresh = zeros(CHUNK * row)?;
+        self.stage = zeros(STAGE * row)?;
+        self.psel = zeros(CHUNK * c.idx_top_k)?;
+        Ok(())
+    }
+
+    fn page_bytes(c: &Config) -> usize {
+        let row = c.kv_lora + c.rope_dims;
+        (CHUNK * row + STAGE * row + CHUNK * c.idx_top_k) * 4
     }
 }
 
@@ -274,12 +315,16 @@ enum Mixer {
         wk_b: Ptr,
         wv_b: Ptr,
         out: Dense,
+        /// The latent and rotated-key rows, one per position, on the GPU; null when
+        /// the cache is paged, and the rows are in the [`Pager`]'s host store `host`.
         cache: Ptr,
+        host: usize,
         idx_q_b: Dense,
         idx_k: Dense,
         idx_k_norm: Ptr,
         idx_proj: Dense,
-        /// The indexer keys, one row of `idx_dim` per position.
+        /// The indexer keys, one f16 row of `idx_dim` per position. They stay on the
+        /// GPU even when the cache is paged: every token scores every position.
         idx_cache: Ptr,
     },
 }
@@ -325,6 +370,8 @@ pub struct Engine<'g> {
     pos: usize,
     /// Positions the caches hold.
     ctx: usize,
+    /// Whether the MLA caches live in host memory; see [`Pager`].
+    paged: Option<Pager>,
     /// Which half of each GDN ring the next chunk reads.
     parity: usize,
     /// The row of the residual buffer holding the last token fed.
@@ -391,6 +438,32 @@ impl<'g> Engine<'g> {
             free.push(mem::mem_info()?.0.saturating_sub(RESERVE));
             gpus.push(Gpu { dev, k, s });
         }
+        // Page the MLA caches out to host memory when they do not fit beside the
+        // weights (or when TEENY_GIGACHAT4_PAGED says so, 1 or 0).
+        let resident: usize = (0..cfg.layers)
+            .map(|l| Self::layer_bytes(g, &cfg, l, ctx, false))
+            .sum::<anyhow::Result<usize>>()?
+            + Self::dense_bytes(g, "output.weight")?;
+        let paged = match std::env::var("TEENY_GIGACHAT4_PAGED").ok().as_deref() {
+            Some("1") => true,
+            Some("0") => false,
+            _ => resident > free.iter().sum::<usize>(),
+        };
+        if paged {
+            for (gpu, f) in gpus.iter_mut().zip(free.iter_mut()) {
+                gpu.dev.make_current()?;
+                gpu.s.page(&cfg)?;
+                *f = f.saturating_sub(Scratch::page_bytes(&cfg));
+            }
+            eprintln!(
+                "paging the attention caches to host memory ({:.1} GB)",
+                (ctx * (cfg.kv_lora + cfg.rope_dims)
+                    * 4
+                    * (cfg.layers - (0..cfg.layers).filter(|&l| cfg.is_recurrent(l)).count()))
+                    as f64
+                    / 1e9
+            );
+        }
         // Most free memory first.
         let mut order: Vec<usize> = (0..gpus.len()).collect();
         order.sort_by_key(|&i| std::cmp::Reverse(free[i]));
@@ -400,7 +473,7 @@ impl<'g> Engine<'g> {
         let mut used = 0usize;
         let out_bytes = Self::dense_bytes(g, "output.weight")?;
         for l in 0..cfg.layers {
-            let need = Self::layer_bytes(g, &cfg, l, ctx)?
+            let need = Self::layer_bytes(g, &cfg, l, ctx, paged)?
                 + if l + 1 == cfg.layers { out_bytes } else { 0 };
             while used + need > free[order[at]] {
                 at += 1;
@@ -413,7 +486,7 @@ impl<'g> Engine<'g> {
             used += need;
             let gpu = order[at];
             gpus[gpu].dev.make_current()?;
-            layers.push(Self::load_layer(g, &cfg, l, gpu, ctx)?);
+            layers.push(Self::load_layer(g, &cfg, l, gpu, ctx, paged)?);
             eprint!("\rloaded layer {}/{} on GPU {gpu}", l + 1, cfg.layers);
         }
         eprintln!();
@@ -421,6 +494,11 @@ impl<'g> Engine<'g> {
         gpus[out_gpu].dev.make_current()?;
         let out_norm = Self::norm(g, "output_norm")?;
         let out = Self::dense(g, "output.weight")?;
+        let pager = if paged {
+            Some(Pager::new(ctx, &cfg)?)
+        } else {
+            None
+        };
         let mut me = Self {
             g,
             cfg,
@@ -431,6 +509,7 @@ impl<'g> Engine<'g> {
             out,
             pos: 0,
             ctx,
+            paged: pager,
             parity: 0,
             last: 0,
             _cuda: cuda,
@@ -443,12 +522,23 @@ impl<'g> Engine<'g> {
         Ok(g.info(name)?.elements() * 9 / 8)
     }
 
-    fn layer_bytes(g: &Gguf, c: &Config, l: usize, ctx: usize) -> anyhow::Result<usize> {
+    fn layer_bytes(
+        g: &Gguf,
+        c: &Config,
+        l: usize,
+        ctx: usize,
+        paged: bool,
+    ) -> anyhow::Result<usize> {
         let p = format!("blk.{l}.");
         let mut n = if c.is_recurrent(l) {
             0
         } else {
-            ctx * (c.kv_lora + c.rope_dims + c.idx_dim) * 4
+            let latent = if paged {
+                0
+            } else {
+                (c.kv_lora + c.rope_dims) * 4
+            };
+            ctx * (latent + c.idx_dim * 2)
         };
         for (name, info) in &g.tensors {
             if !name.starts_with(&p) {
@@ -516,7 +606,14 @@ impl<'g> Engine<'g> {
         })
     }
 
-    fn load_layer(g: &Gguf, c: &Config, l: usize, gpu: usize, ctx: usize) -> anyhow::Result<Layer> {
+    fn load_layer(
+        g: &Gguf,
+        c: &Config,
+        l: usize,
+        gpu: usize,
+        ctx: usize,
+        paged: bool,
+    ) -> anyhow::Result<Layer> {
         let p = |s: &str| format!("blk.{l}.{s}");
         let mixer = if c.is_recurrent(l) {
             let conv_dim = 2 * c.ssm_k_heads * c.ssm_state + c.ssm_v_heads * c.ssm_state;
@@ -544,12 +641,17 @@ impl<'g> Engine<'g> {
                 wk_b: Self::f32s(g, &p("attn_k_b.weight"))?,
                 wv_b: Self::f32s(g, &p("attn_v_b.weight"))?,
                 out: Self::dense(g, &p("attn_output.weight"))?,
-                cache: zeros(ctx * (c.kv_lora + c.rope_dims))?,
+                cache: if paged {
+                    0
+                } else {
+                    zeros(ctx * (c.kv_lora + c.rope_dims))?
+                },
+                host: (0..l).filter(|&m| !c.is_recurrent(m)).count(),
                 idx_q_b: Self::dense(g, &p("indexer.attn_q_b.weight"))?,
                 idx_k: Self::dense(g, &p("indexer.attn_k.weight"))?,
                 idx_k_norm: Self::f32s(g, &p("indexer.k_norm.weight"))?,
                 idx_proj: Self::dense(g, &p("indexer.proj.weight"))?,
-                idx_cache: zeros(ctx * c.idx_dim)?,
+                idx_cache: zeros(ctx * c.idx_dim / 2)?,
             }
         };
         let ffn = if l < c.dense_lead {
@@ -886,6 +988,7 @@ impl<'g> Engine<'g> {
                     wv_b,
                     out,
                     cache,
+                    host,
                     idx_q_b,
                     idx_k,
                     idx_k_norm,
@@ -917,7 +1020,11 @@ impl<'g> Engine<'g> {
                     )?;
                     // The chunk's latents and rotated keys into the cache rows.
                     Self::gemv(k, kv_a, s.h, s.d, t)?;
-                    let slot = *cache + (pos * row_len * 4) as Ptr;
+                    let slot = if self.paged.is_some() {
+                        s.fresh
+                    } else {
+                        *cache + (pos * row_len * 4) as Ptr
+                    };
                     let alpha_kv = (embd as f32 / c.kv_lora as f32).sqrt();
                     Self::norm_into(
                         k, kv_a_norm, s.d, slot, 0, eps, alpha_kv, t, row_len, row_len,
@@ -949,10 +1056,16 @@ impl<'g> Engine<'g> {
                             t,
                         )?
                     };
+                    if let Some(pager) = self.paged.as_mut() {
+                        let rows = &mut pager.host[*host][pos * row_len..(pos + t) * row_len];
+                        synchronize()?;
+                        // Safety: `rows` holds the t new rows.
+                        unsafe { mem::copy_d_to_h(rows.as_mut_ptr(), s.fresh, t * row_len)? };
+                    }
                     // The DSA indexer: the chunk's keys into its cache, and for the
                     // tokens that see more than the top-k, the positions they read.
                     Self::gemv(k, idx_k, s.h, s.ik, t)?;
-                    let key = *idx_cache + (pos * c.idx_dim * 4) as Ptr;
+                    let key = *idx_cache + (pos * c.idx_dim * 2) as Ptr;
                     run(
                         k.idx_key,
                         [t as u32, 1, 1],
@@ -974,78 +1087,71 @@ impl<'g> Engine<'g> {
                             .concat(),
                         )?;
                         Self::gemv(k, idx_proj, s.h, s.iw, t)?;
-                        run(
-                            k.idx_score,
-                            [last_seen.div_ceil(4).min(1024) as u32, t as u32, 1],
-                            128,
-                            &[
-                                A::P(s.iq),
-                                A::P(*idx_cache),
-                                A::P(s.iw),
-                                A::P(s.score),
-                                A::I(pos as i32),
-                                A::I(self.ctx as i32),
-                                A::I(c.idx_top_k as i32),
-                                A::F(1.0 / ((c.idx_dim * c.idx_heads) as f32).sqrt()),
-                            ],
-                        )?;
-                        run(
-                            k.topk,
-                            [t as u32, 1, 1],
-                            1024,
-                            &[
-                                A::P(s.score),
-                                A::I(pos as i32),
-                                A::I(self.ctx as i32),
-                                A::I(c.idx_top_k as i32),
-                                A::P(s.sel),
-                            ],
-                        )?;
+                        for a in (0..t).step_by(s.score_rows) {
+                            let n = s.score_rows.min(t - a);
+                            let seen = pos + a + n;
+                            if seen <= c.idx_top_k {
+                                continue;
+                            }
+                            run(
+                                k.idx_score,
+                                [seen.div_ceil(4).min(1024) as u32, n as u32, 1],
+                                128,
+                                &[
+                                    A::P(s.iq + (a * irow * 4) as Ptr),
+                                    A::P(*idx_cache),
+                                    A::P(s.iw + (a * c.idx_heads * 4) as Ptr),
+                                    A::P(s.score),
+                                    A::I((pos + a) as i32),
+                                    A::I(self.ctx as i32),
+                                    A::I(c.idx_top_k as i32),
+                                    A::F(1.0 / ((c.idx_dim * c.idx_heads) as f32).sqrt()),
+                                ],
+                            )?;
+                            run(
+                                k.topk,
+                                [n as u32, 1, 1],
+                                1024,
+                                &[
+                                    A::P(s.score),
+                                    A::I((pos + a) as i32),
+                                    A::I(self.ctx as i32),
+                                    A::I(c.idx_top_k as i32),
+                                    A::P(s.sel + (a * c.idx_top_k * 4) as Ptr),
+                                ],
+                            )?;
+                        }
                     }
-                    if t >= 16 {
+                    let tc = t >= 16;
+                    if tc {
                         // A chunk: the heads share each key row on tensor cores.
-                        let grid = [c.heads as u32, t as u32, 1];
                         run(
                             k.mla_absorb,
-                            grid,
+                            [c.heads as u32, t as u32, 1],
                             128,
                             &[A::P(s.a), A::P(*wk_b), A::P(s.qa)],
                         )?;
-                        run(
-                            k.mla_attn_tc,
-                            [t as u32, 1, 1],
-                            128,
-                            &[
-                                A::P(s.qa),
-                                A::P(*cache),
-                                A::P(s.ol),
-                                A::I(pos as i32),
-                                A::F(c.kq_scale()),
-                                A::P(s.sel),
-                            ],
-                        )?;
+                    }
+                    let attend = |rows: Ptr, sel: Ptr, a: usize, n: usize| {
+                        Self::attend(k, s, c, tc, *wk_b, *wv_b, rows, sel, pos, a, n)
+                    };
+                    match self.paged.as_mut() {
+                        None => attend(*cache, s.sel, 0, t)?,
+                        Some(pager) => {
+                            for g in pager.groups(s, pos, t, c.idx_top_k)? {
+                                pager.stage(s, *host, &g, row_len)?;
+                                attend(s.stage, s.psel, g.first, g.tokens)?;
+                                // The next group's rows overwrite the stage.
+                                synchronize()?;
+                            }
+                        }
+                    }
+                    if tc {
                         run(
                             k.mla_out,
-                            grid,
-                            128,
-                            &[A::P(s.ol), A::P(*wv_b), A::P(s.b), A::P(s.c)],
-                        )?;
-                    } else {
-                        run(
-                            k.mla,
                             [c.heads as u32, t as u32, 1],
                             128,
-                            &[
-                                A::P(s.a),
-                                A::P(*cache),
-                                A::P(*wk_b),
-                                A::P(*wv_b),
-                                A::P(s.b),
-                                A::P(s.c),
-                                A::I(pos as i32),
-                                A::F(c.kq_scale()),
-                                A::P(s.sel),
-                            ],
+                            &[A::P(s.ol), A::P(*wv_b), A::P(s.b), A::P(s.c)],
                         )?;
                     }
                     Self::gemv(k, out, s.c, s.a, t)?;
@@ -1154,6 +1260,58 @@ impl<'g> Engine<'g> {
     }
 
     /// The logits of the last token fed.
+    /// MLA attention for tokens `a .. a + n` of the chunk, reading cache rows from
+    /// `rows` and, for tokens past the top-k, the picks in `sel` (from token `a`).
+    #[allow(clippy::too_many_arguments)]
+    fn attend(
+        k: &Kernels,
+        s: &Scratch,
+        c: &Config,
+        tc: bool,
+        wk_b: Ptr,
+        wv_b: Ptr,
+        rows: Ptr,
+        sel: Ptr,
+        pos: usize,
+        a: usize,
+        n: usize,
+    ) -> anyhow::Result<()> {
+        let row_len = c.kv_lora + c.rope_dims;
+        if tc {
+            run(
+                k.mla_attn_tc,
+                [n as u32, 1, 1],
+                128,
+                &[
+                    A::P(s.qa + (a * c.heads * row_len * 4) as Ptr),
+                    A::P(rows),
+                    A::P(s.ol + (a * c.heads * c.kv_lora * 4) as Ptr),
+                    A::I((pos + a) as i32),
+                    A::F(c.kq_scale()),
+                    A::P(sel),
+                ],
+            )
+        } else {
+            let v = (a * c.heads * c.head_v * 4) as Ptr;
+            run(
+                k.mla,
+                [c.heads as u32, n as u32, 1],
+                128,
+                &[
+                    A::P(s.a + (a * c.heads * c.head_k * 4) as Ptr),
+                    A::P(rows),
+                    A::P(wk_b),
+                    A::P(wv_b),
+                    A::P(s.b + v),
+                    A::P(s.c + v),
+                    A::I((pos + a) as i32),
+                    A::F(c.kq_scale()),
+                    A::P(sel),
+                ],
+            )
+        }
+    }
+
     fn read_logits(&mut self) -> anyhow::Result<Vec<f32>> {
         let c = &self.cfg;
         let Gpu { dev, k, s } = &self.gpus[self.out_gpu];
@@ -1174,5 +1332,143 @@ impl<'g> Engine<'g> {
         // Safety: `logits` holds vocab floats.
         unsafe { mem::copy_d_to_h(logits.as_mut_ptr(), s.logits, c.vocab)? };
         Ok(logits)
+    }
+}
+
+/// A paged MLA cache: every position's latent row in host memory.
+///
+/// For each attention layer of a chunk, the rows its tokens read (the first positions,
+/// for tokens that see no more than the top-k, and each other token's picks) are
+/// copied into a pinned buffer, sent to the GPU's stage in one transfer, and the
+/// picks renumbered to stage rows; the attention kernels then run on the stage
+/// unchanged. Attention is exact: the indexer already chose what each token reads,
+/// and paging only moves those rows.
+///
+/// The store is ordinary memory, not pinned: pinning a million positions (19 GB)
+/// would exceed the usual locked-memory limit.
+struct Pager {
+    /// One store per attention layer, `ctx` rows each.
+    host: Vec<Vec<f32>>,
+    /// The pinned buffer a group's rows are gathered into, `STAGE` rows.
+    pinned: *mut f32,
+    /// The chunk's picks, read back from the GPU.
+    sel: Vec<i32>,
+    /// For each position, the group that last staged it and its stage row.
+    stamp: Vec<u32>,
+    slot: Vec<i32>,
+    group: u32,
+}
+
+/// Chunk tokens whose rows are staged together.
+struct Group {
+    first: usize,
+    tokens: usize,
+    /// The position of each stage row.
+    list: Vec<i32>,
+    /// Each token's picks as stage rows, `top` per token.
+    psel: Vec<i32>,
+}
+
+impl Pager {
+    fn new(ctx: usize, c: &Config) -> anyhow::Result<Self> {
+        let row = c.kv_lora + c.rope_dims;
+        let layers = (0..c.layers).filter(|&l| !c.is_recurrent(l)).count();
+        Ok(Self {
+            // Zeroed allocations are mapped lazily, so only the positions used cost
+            // memory.
+            host: (0..layers).map(|_| vec![0f32; ctx * row]).collect(),
+            pinned: mem::alloc_host::<f32>(STAGE * row)?,
+            sel: Vec::new(),
+            stamp: vec![0; ctx],
+            slot: vec![0; ctx],
+            group: 0,
+        })
+    }
+
+    /// Puts group `g`'s rows of attention layer `layer` and its renumbered picks on
+    /// the GPU.
+    fn stage(&mut self, s: &Scratch, layer: usize, g: &Group, row: usize) -> anyhow::Result<()> {
+        let n = g.list.len();
+        // Safety: the pinned buffer holds STAGE rows, and a group stages at most that.
+        let pinned = unsafe { std::slice::from_raw_parts_mut(self.pinned, n * row) };
+        let store = &self.host[layer];
+        pinned
+            .par_chunks_mut(row * 64)
+            .zip(g.list.par_chunks(64))
+            .for_each(|(dst, rows)| {
+                for (d, &p) in dst.chunks_mut(row).zip(rows) {
+                    d.copy_from_slice(&store[p as usize * row..(p as usize + 1) * row]);
+                }
+            });
+        // Safety: at most STAGE rows and CHUNK tokens of picks, the sizes allocated.
+        unsafe {
+            mem::copy_h_to_d(s.stage, self.pinned.cast_const(), n * row)?;
+            mem::copy_h_to_d(s.psel, g.psel.as_ptr(), g.psel.len().max(1))?;
+        }
+        Ok(())
+    }
+
+    /// Splits the chunk's `t` tokens at `pos` into groups whose rows fit the stage.
+    fn groups(
+        &mut self,
+        s: &Scratch,
+        pos: usize,
+        t: usize,
+        top: usize,
+    ) -> anyhow::Result<Vec<Group>> {
+        if pos + t > top {
+            self.sel.resize(t * top, 0);
+            synchronize()?;
+            // Safety: `sel` holds t rows of `top` picks.
+            unsafe { mem::copy_d_to_h(self.sel.as_mut_ptr(), s.sel, t * top)? };
+        }
+        let mut groups = Vec::new();
+        let mut g = Self::open(&mut self.group, 0);
+        for i in 0..t {
+            let seen = pos + i + 1;
+            if seen <= top {
+                // Tokens that see every position come first in a chunk and read rows
+                // 0 .. seen in order, so they extend the stage's leading positions.
+                for p in g.list.len()..seen {
+                    self.stamp[p] = self.group;
+                    self.slot[p] = p as i32;
+                    g.list.push(p as i32);
+                }
+                g.psel.resize(g.psel.len() + top, 0);
+            } else {
+                let picks = &self.sel[i * top..(i + 1) * top];
+                let new = picks
+                    .iter()
+                    .filter(|&&p| self.stamp[p as usize] != self.group)
+                    .count();
+                if g.list.len() + new > STAGE {
+                    g.tokens = i - g.first;
+                    groups.push(std::mem::replace(&mut g, Self::open(&mut self.group, i)));
+                }
+                for &p in picks {
+                    let p = p as usize;
+                    if self.stamp[p] != self.group {
+                        self.stamp[p] = self.group;
+                        self.slot[p] = g.list.len() as i32;
+                        g.list.push(p as i32);
+                    }
+                    g.psel.push(self.slot[p]);
+                }
+            }
+        }
+        g.tokens = t - g.first;
+        groups.push(g);
+        Ok(groups)
+    }
+
+    fn open(group: &mut u32, first: usize) -> Group {
+        // A new stamp marks every position unstaged; zero is never one.
+        *group = group.wrapping_add(1).max(1);
+        Group {
+            first,
+            tokens: 0,
+            list: Vec::new(),
+            psel: Vec::new(),
+        }
     }
 }

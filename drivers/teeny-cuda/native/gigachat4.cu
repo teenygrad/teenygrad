@@ -464,9 +464,11 @@ extern "C" __global__ void gigachat4_rope_neox(float* __restrict__ v, int stride
 }
 
 // The indexer key of token blockIdx.x (position pos0 + t): rms(k) w with eps 1e-6,
-// NEOX-rotated. k and out [T][IDX_DIM]. A block of IDX_DIM threads per token.
+// NEOX-rotated. k [T][IDX_DIM], out [T][IDX_DIM] in f16: the keys only rank positions,
+// and at a million positions their cache must fit beside the weights. A block of
+// IDX_DIM threads per token.
 extern "C" __global__ void __launch_bounds__(IDX_DIM) gigachat4_idx_key(
-    const float* __restrict__ k, const float* __restrict__ w, float* __restrict__ out, int pos0, float base,
+    const float* __restrict__ k, const float* __restrict__ w, __half* __restrict__ out, int pos0, float base,
     float scale, float corr0, float corr1) {
     __shared__ float red[4];
     __shared__ float row[IDX_DIM];
@@ -480,19 +482,19 @@ extern "C" __global__ void __launch_bounds__(IDX_DIM) gigachat4_idx_key(
         float s, c;
         sincosf(yarn_theta(i, pos0 + blockIdx.x, base, scale, corr0, corr1), &s, &c);
         const float x0 = row[i], x1 = row[i + ROPE / 2];
-        out[i] = x0 * c - x1 * s;
-        out[i + ROPE / 2] = x0 * s + x1 * c;
+        out[i] = __float2half(x0 * c - x1 * s);
+        out[i + ROPE / 2] = __float2half(x0 * s + x1 * c);
     } else if (i >= ROPE) {
-        out[i] = row[i];
+        out[i] = __float2half(row[i]);
     }
 }
 
 // The lightning indexer's scores for token t = blockIdx.y, which sees positions
 // 0 .. pos0 + t: sum_h relu(q_h . k_p) w_h * wscale. q [T][IDX_HEADS][IDX_DIM],
-// w [T][IDX_HEADS], keys [positions][IDX_DIM], score [T][sstride]. Tokens that see
+// w [T][IDX_HEADS], keys [positions][IDX_DIM] f16, score [T][sstride]. Tokens that see
 // no more than `top` positions are skipped. A warp per position, 128 threads a block.
 extern "C" __global__ void __launch_bounds__(128) gigachat4_idx_score(
-    const float* __restrict__ q, const float* __restrict__ keys, const float* __restrict__ w,
+    const float* __restrict__ q, const __half* __restrict__ keys, const float* __restrict__ w,
     float* __restrict__ score, int pos0, int sstride, int top, float wscale) {
     const int seen = pos0 + blockIdx.y + 1;
     if (seen <= top) return;
@@ -506,7 +508,10 @@ extern "C" __global__ void __launch_bounds__(128) gigachat4_idx_score(
     __syncthreads();
     const int lane = threadIdx.x & 31;
     for (int p = blockIdx.x * 4 + (threadIdx.x >> 5); p < seen; p += gridDim.x * 4) {
-        const float4 k = *reinterpret_cast<const float4*>(keys + size_t(p) * IDX_DIM + 4 * lane);
+        const uint2 raw = *reinterpret_cast<const uint2*>(keys + size_t(p) * IDX_DIM + 4 * lane);
+        const float2 lo = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
+        const float2 hi = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
+        const float4 k = make_float4(lo.x, lo.y, hi.x, hi.y);
         float total = 0.f;
         for (int h = 0; h < IDX_HEADS; ++h) {
             const float* qh = sq + h * IDX_DIM + 4 * lane;
@@ -873,3 +878,4 @@ extern "C" __global__ void __launch_bounds__(128) gigachat4_mla_out(const float*
         if (lane == 0) out[o + e] = s * sigmoid(gate[o + e]);
     }
 }
+
