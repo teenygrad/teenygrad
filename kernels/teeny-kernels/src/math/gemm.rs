@@ -351,6 +351,22 @@ fn k_tail_arguments(k: usize, block_k: usize) -> Option<(usize, usize)> {
     Some((off, covered - off))
 }
 
+/// Whether [`matmul_forward`]'s tensor descriptors can describe `plan`'s operands.
+///
+/// A descriptor's row stride has to be a multiple of 16 bytes: Triton requires it of
+/// `make_tensor_descriptor`, and on CUDA the descriptor becomes a TMA descriptor, which
+/// requires it in hardware. A, B and C have row strides of `k`, `n` and `n` elements, so
+/// a `k` or `n` that is not a multiple of 4 breaks it. Nothing checks a descriptor built
+/// inside a kernel, so on CUDA such a shape gives wrong answers, or error 716
+/// (misaligned address) at some tile sizes, instead of an error (teenygrad#143).
+/// [`matmul_rows_forward`] takes those shapes instead.
+///
+/// Four elements is 16 bytes for the 4-byte types and more than enough for the 8-byte
+/// ones, which only need two.
+pub fn descriptor_strides_fit(plan: &MatMulPlan) -> bool {
+    plan.k.is_multiple_of(4) && plan.n.is_multiple_of(4)
+}
+
 fn plan_k_tiles(plan: &MatMulPlan, block_k: i32) -> usize {
     plan.k / (block_k as usize).max(1)
 }
@@ -376,8 +392,13 @@ pub struct MatMulRuntimeOp<D: Num + Send + Sync + 'static> {
 
 impl<D: Num + Send + Sync + 'static> MatMulRuntimeOp<D> {
     /// `None` if `block_k` is wider than the plan's contracted extent, which leaves
-    /// the forward kernel's last K tile nowhere inside the operands to be read from.
+    /// the forward kernel's last K tile nowhere inside the operands to be read from,
+    /// or if the plan's row strides do not suit the kernel's tensor descriptors (see
+    /// [`descriptor_strides_fit`]); [`MatMulRowsRuntimeOp`] runs those shapes.
     pub fn new(block_m: i32, block_n: i32, block_k: i32, plan: MatMulPlan) -> Option<Self> {
+        if !descriptor_strides_fit(&plan) {
+            return None;
+        }
         let (tail_off, tail_keep_from) = k_tail_arguments(plan.k, block_k as usize)?;
         let full_tiles = plan_k_tiles(&plan, block_k) as i32;
         Some(Self {
@@ -622,6 +643,55 @@ mod k_tail_tests {
     }
 }
 
+#[cfg(test)]
+mod descriptor_stride_tests {
+    use super::{MatMulRuntimeOp, descriptor_strides_fit};
+    use teeny_core::graph::MatMulPlan;
+
+    fn plan(m: usize, n: usize, k: usize) -> MatMulPlan {
+        MatMulPlan {
+            batch: 1,
+            m,
+            n,
+            k,
+            a_batch_rows: m,
+            b_batch_rows: k,
+        }
+    }
+
+    /// Only the two innermost extents set a row stride; `m` never does.
+    #[test]
+    fn test_only_k_and_n_decide_whether_the_strides_fit() {
+        assert!(descriptor_strides_fit(&plan(64, 48, 64)));
+        assert!(descriptor_strides_fit(&plan(7, 8, 8)));
+        assert!(descriptor_strides_fit(&plan(9, 12, 4)));
+        for (n, k) in [
+            (5, 8),
+            (6, 8),
+            (7, 8),
+            (9, 8),
+            (8, 5),
+            (8, 6),
+            (8, 9),
+            (5, 9),
+        ] {
+            assert!(
+                !descriptor_strides_fit(&plan(8, n, k)),
+                "n={n} k={k}: a row stride of {n} or {k} f32 is not a multiple of 16 bytes"
+            );
+        }
+    }
+
+    /// The tiled op refuses a shape its descriptors would get wrong on CUDA
+    /// (teenygrad#143), rather than being built and launched anyway.
+    #[test]
+    fn test_the_tiled_op_refuses_unaligned_row_strides() {
+        assert!(MatMulRuntimeOp::<f32>::new(8, 8, 8, plan(8, 5, 8)).is_none());
+        assert!(MatMulRuntimeOp::<f32>::new(8, 8, 8, plan(8, 8, 9)).is_none());
+        assert!(MatMulRuntimeOp::<f32>::new(8, 8, 8, plan(8, 8, 8)).is_some());
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Row kernel: any K and N
 // ---------------------------------------------------------------------------
@@ -632,7 +702,7 @@ mod k_tail_tests {
 ///
 /// [`matmul_forward`]'s descriptors need 16-byte row strides, so on CUDA it is wrong
 /// whenever `K` or `N` is not a multiple of 4 floats (teenygrad#143); the lowering uses
-/// this kernel for those shapes instead. It reads through plain masked pointers, so every
+/// this kernel for those shapes instead, as [`descriptor_strides_fit`] decides. It reads through plain masked pointers, so every
 /// shape is exact on every backend. Batches and shared operands follow [`MatMulPlan`].
 ///
 /// Grid: `(M * cdiv(N, BLOCK_N), batch)`.

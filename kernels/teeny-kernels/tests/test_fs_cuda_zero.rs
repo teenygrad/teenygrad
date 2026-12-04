@@ -4,9 +4,8 @@
 // terminal of the right length is the export's own `disp` (see test_fs_terminals), so
 // the zeros come from inside the network. This is the same model and the same feeds on
 // CUDA, which takes minutes instead of hours, with a ladder of intermediate nodes
-// pinned so the first all-zero one shows up. CUDA has its own wrong answers for ragged
-// matmuls (teenygrad#143), so what this can tell apart is zero from non-zero, not right
-// from wrong.
+// pinned so the first all-zero one shows up. It tells zero from non-zero, not right
+// from wrong: test_fs_vs_ort checks the values.
 //
 // The export at 480x640 compiles but cannot run here: the executor allocates one buffer
 // per node and holds them all, which is 273 GiB for that graph. This runs the same

@@ -4526,7 +4526,7 @@ impl TritonLowering {
                     // The tiled kernel's tensor descriptors need 16-byte row strides, so
                     // a K or N that is not a multiple of 4 is wrong on CUDA
                     // (teenygrad#143); the row kernel is exact for any shape.
-                    if plan.k % 4 != 0 || plan.n % 4 != 0 {
+                    if !crate::math::gemm::descriptor_strides_fit(&plan) {
                         use crate::math::gemm::{MatMulRowsRuntimeOp, MatmulRowsForward};
                         macro_rules! rows {
                             ($ty:ty) => {{
