@@ -14,7 +14,6 @@
 
 use std::collections::BTreeMap;
 
-use teeny_core::graph::Op;
 use teeny_core::model::{Lowering, LoweringMode};
 use teeny_kernels::graph::TritonLowering;
 use teeny_onnx::materialize::MaterializeConfig;
@@ -261,9 +260,7 @@ fn test_every_node_agrees_with_onnxruntime() {
     rows.sort();
 
     // A node whose inputs already disagree inherits it; the interesting ones are the
-    // nodes that diverge from inputs that still agree. And teenygrad#143 means a CUDA
-    // matmul whose k or n is not a multiple of 4 is wrong here whatever we do, so those
-    // are counted apart rather than mixed in.
+    // nodes that diverge from inputs that still agree.
     let agreed_at: BTreeMap<usize, bool> = rows
         .iter()
         .map(|(_, name, d)| {
@@ -285,44 +282,26 @@ fn test_every_node_agrees_with_onnxruntime() {
         tainted[d] = from_above;
     }
     let inputs_agree = |d: usize| !tainted[d];
-    let ragged_matmul = |d: usize| {
-        let g = dag_to_graph[d];
-        if g == usize::MAX || !matches!(import.graph.nodes[g].op, Op::MatMul) {
-            return false;
-        }
-        // k and n are the innermost extents of the operands.
-        import.graph.nodes[g]
-            .inputs
-            .iter()
-            .filter_map(|&i| import.graph.nodes[i].shape.last().copied().flatten())
-            .any(|inner| inner % 4 != 0)
-    };
 
     let mut disagreed = 0usize;
     let mut origins = 0usize;
-    let mut ragged = 0usize;
     for (step, name, d) in &rows {
         if !agreed_at[d] {
             disagreed += 1;
             if inputs_agree(*d) {
-                if ragged_matmul(*d) {
-                    ragged += 1;
-                } else {
-                    origins += 1;
-                    let g = dag_to_graph[*d];
-                    if origins <= 12 {
-                        println!(
-                            "ORIGIN step {step} dag {d} {:?} {name}",
-                            import.graph.nodes[g].op
-                        );
-                    }
+                origins += 1;
+                let g = dag_to_graph[*d];
+                if origins <= 12 {
+                    println!(
+                        "ORIGIN step {step} dag {d} {:?} {name}",
+                        import.graph.nodes[g].op
+                    );
                 }
             }
         }
     }
     println!(
-        "\n{disagreed} of {} disagree; {ragged} are ragged matmuls (teenygrad#143), \
-         {origins} are something else",
+        "\n{disagreed} of {} disagree; {origins} are where a disagreement starts",
         rows.len()
     );
 

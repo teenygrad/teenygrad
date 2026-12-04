@@ -196,36 +196,25 @@ fn test_an_unshaped_operand_is_refused() {
 // Execution
 // ---------------------------------------------------------------------------
 
-/// These ran only on RISC-V until now. They were ignored on CUDA against
-/// teenygrad#133, integer division by a scalar kernel argument; that was the wrong
-/// cause. #133 is fixed as of teenyc `18d0e1214`, and every other test ignored for
-/// it now passes on CUDA, while all nine here still fail:
+/// Run on every backend, CUDA included.
+///
+/// They were ignored on CUDA for teenygrad#143, and before that, wrongly, for #133.
+/// The tiled `matmul_forward` describes its operands with tensor descriptors, whose
+/// row strides must be a multiple of 16 bytes, and on CUDA it is wrong, or faults with
+/// error 716, whenever `k` or `n` is not a multiple of 4 f32. The lowering now sends
+/// those shapes to `matmul_rows_forward`, which reads through masked pointers, so
+/// these exercise that kernel on CUDA and the tiled one wherever `k` and `n` are
+/// aligned. Every case here has a `k` or an `n` that is not:
 ///
 /// ```text
-/// [8, 8]       @ [8, 5]       relative error 3.78
-/// [8, 1]       @ [1, 8]                      0.66
-/// [64, 6]      @ [6, 64]                     1.19
-/// [1, 7, 8]    @ [4, 8, 9]                 172.56
-/// [4, 7, 8]    @ [4, 8, 9]                   6.03
-/// [3, 8, 8]    @ [8, 5]                      3.78
-/// [3, 8, 129]  @ [129, 8]                    0.0077
+/// [8, 8]       @ [8, 5]
+/// [8, 1]       @ [1, 8]
+/// [64, 6]      @ [6, 64]
+/// [1, 7, 8]    @ [4, 8, 9]
+/// [4, 7, 8]    @ [4, 8, 9]
+/// [3, 8, 8]    @ [8, 5]
+/// [3, 8, 129]  @ [129, 8]
 /// ```
-///
-/// The unbatched `[8, 8] @ [8, 5]` is wrong too, so this is not about batching, and it
-/// is not ours either: teenygrad#143. Upstream's own unmodified `MatmulForward`, run
-/// directly in a clean worktree, is wrong on CUDA whenever `k` or `n` is not a multiple
-/// of 4, exact whenever it is, and exact for every case on RISC-V. Those are the
-/// innermost extents of the three tensor descriptors, so a `k` or `n` that is not a
-/// multiple of 4 f32 gives a row stride that is not a multiple of 16 bytes and
-/// `PaddingOption::Zero` stops holding. At `BLOCK_N` 4 the same shape faults with
-/// `CUDA error: 716 (misaligned address)` instead of answering wrongly.
-///
-/// Every case here fits that: `n` of 5 and 9, and `k` of 1, 6 and 129. The
-/// `[3, 8, 129]` case at 0.0077 is just TF32 against a 1e-3 tolerance and would pass a
-/// looser one.
-///
-/// So these stay ignored on CUDA until #143 is fixed, not because of anything in
-/// `matmul_forward`'s batching or K tail, both of which are exact on RISC-V.
 #[cfg(all(
     feature = "hardware",
     any(feature = "cuda", riscv_backend, x86_backend)
@@ -322,10 +311,6 @@ mod execution {
         ($name:ident, $a:expr, $b:expr, $doc:expr) => {
             #[doc = $doc]
             #[test]
-            #[cfg_attr(
-                feature = "cuda",
-                ignore = "CUDA matmul is wrong for ragged k or n, teenygrad#143"
-            )]
             fn $name() {
                 run(&$a, &$b);
             }
@@ -385,10 +370,6 @@ mod execution {
     /// 8, including `k` equal to `BLOCK_K`, where the extra tile is nothing but
     /// overlap and its mask has to come out zero everywhere.
     #[test]
-    #[cfg_attr(
-        feature = "cuda",
-        ignore = "CUDA matmul is wrong for ragged k or n, teenygrad#143"
-    )]
     fn test_every_contracted_extent_is_summed_whole() {
         for k in [1usize, 2, 3, 4, 5, 6, 7, 8, 9, 12, 20, 28, 33] {
             println!("k = {k}");
@@ -396,25 +377,13 @@ mod execution {
         }
     }
 
-    /// On CUDA a contraction whose length is not a multiple of four loses its last
-    /// one to three terms.
-    ///
-    /// A tensor descriptor there loads the innermost axis in 16-byte units, so a
-    /// partial tile is rounded down to a whole number of them and a tail of one, two
-    /// or three f32 lanes falls off; the lanes beyond a short contraction are not
-    /// zero either, which is why `k = 6` comes back as noise rather than as a short
-    /// sum. Reading the tail tile back from inside the operands, which is what the
-    /// RISC-V backend does, is no answer there: the offset it needs is not 16-byte
-    /// aligned, and an unaligned descriptor offset is an illegal instruction on CUDA.
-    ///
-    /// Unchanged by the fix for the RISC-V side, and verified unchanged: these same
-    /// widths were equally wrong before it. The tail wants reading with masked
-    /// pointer loads rather than a descriptor to be right on both, and nothing in
-    /// this workspace does a 2-D masked load yet.
-    #[cfg(feature = "cuda")]
+    /// A contraction whose length is not a multiple of four, which the tiled kernel's
+    /// descriptors cannot describe on CUDA: before the lowering sent it to the row
+    /// kernel, its last one to three terms fell off and `k = 6` came back as noise
+    /// (teenygrad#143). Wider than the other cases, so the row kernel's loop over `k`
+    /// and its tiles along `n` both run more than once.
     #[test]
-    #[ignore = "CUDA is wrong for ragged k or n, teenygrad#143"]
-    fn test_a_short_k_tail_on_cuda() {
+    fn test_a_short_k_tail() {
         run(&[64, 6], &[6, 64]);
         run(&[64, 257], &[257, 64]);
     }
@@ -425,10 +394,6 @@ mod execution {
     /// 4 and 1 lane in tiles the first sweep never reaches. The batched pair also
     /// checks that the tail tile is read per batch and not once for the buffer.
     #[test]
-    #[cfg_attr(
-        feature = "cuda",
-        ignore = "CUDA matmul is wrong for ragged k or n, teenygrad#143"
-    )]
     fn test_k_tail_in_the_wider_tiles() {
         run(&[8, 44], &[44, 8]);
         run(&[8, 132], &[132, 8]);
