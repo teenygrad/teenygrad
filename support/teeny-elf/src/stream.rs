@@ -91,6 +91,21 @@ impl<'a, D: Device<'a>> Stream<'a> for HostStream<D> {
         Ok(())
     }
 
+    fn add_f32(&self, dst: RawPtr, src: RawPtr, n: usize) -> Result<()> {
+        // Safety: host memory, as above; the caller passes `n` floats at each, in buffers
+        // that do not overlap.
+        let (dst, src) = unsafe {
+            (
+                core::slice::from_raw_parts_mut(dst.cast::<f32>(), n),
+                core::slice::from_raw_parts(src.cast::<f32>(), n),
+            )
+        };
+        for (d, s) in dst.iter_mut().zip(src) {
+            *d += *s;
+        }
+        Ok(())
+    }
+
     /// Nothing was recorded, so there is nothing to run: the caller issues the work again.
     fn replay(&self, _recording: &()) -> Result<()> {
         Ok(())

@@ -74,6 +74,16 @@ pub trait Stream<'a>: Sized {
         height: usize,
     ) -> Result<()>;
 
+    /// Adds `n` `f32`s at `src` into those at `dst`, in stream order: how training sums a
+    /// gradient that reaches a node along two paths. A stream that can't refuses, which by
+    /// default every stream does.
+    fn add_f32(&self, dst: RawPtr, src: RawPtr, n: usize) -> Result<()> {
+        let _ = (dst, src);
+        Err(anyhow::anyhow!(
+            "this backend's stream cannot add {n} f32s: build its driver with the `training` feature"
+        ))
+    }
+
     /// Runs `recording` again. On a stream that doesn't record, does nothing: the caller
     /// issues the work again.
     fn replay(&self, recording: &Self::Recording) -> Result<()>;

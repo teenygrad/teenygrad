@@ -39,7 +39,7 @@ use crate::{
 // ---------------------------------------------------------------------------
 
 #[cfg(feature = "training")]
-const GRAD_ACCUM_F32_PTX: &[u8] = b"\
+pub(crate) const GRAD_ACCUM_F32_PTX: &[u8] = b"\
 // meta:name=grad_accum_f32\n\
 // meta:num_warps=4\n\
 .version 7.0\n\

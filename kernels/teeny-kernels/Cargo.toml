@@ -36,7 +36,7 @@ host = ["teeny-runtime/host"]
 # (`--features cuda` / `--features riscv`, hardware off) while a GPU-equipped runner opts in with
 # `--features cuda,hardware`.
 hardware = []
-training = ["teeny-core/training"]
+training = ["teeny-core/training", "teeny-runtime?/training"]
 
 [dependencies]
 thiserror.workspace = true
