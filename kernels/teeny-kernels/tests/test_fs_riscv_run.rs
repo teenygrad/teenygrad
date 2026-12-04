@@ -26,7 +26,7 @@ use teeny_onnx::materialize::MaterializeConfig;
 use teeny_onnx::{Onnx, branches::materialize_and_resolve};
 use teeny_riscv::compiler::target::Capability;
 use teeny_runtime::Target;
-use teeny_test::model::RuntimeModel;
+use teeny_runtime::model::RuntimeModel;
 
 /// A file of little-endian f32s.
 fn read_f32(path: &str) -> Vec<f32> {

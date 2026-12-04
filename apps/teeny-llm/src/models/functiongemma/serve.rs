@@ -31,7 +31,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use futures::channel::{mpsc as async_mpsc, oneshot};
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
-use teeny_test::model::runtime;
+use teeny_runtime as runtime;
 
 use super::GemmaConfig;
 use super::chat::{Chat, parse_calls};

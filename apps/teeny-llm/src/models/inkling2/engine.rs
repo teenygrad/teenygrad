@@ -45,7 +45,8 @@ use anyhow::Context;
 use teeny_core::graph::{DtypeRepr, Graph, Op, SymTensor};
 use teeny_core::model::LoweringMode;
 use teeny_kernels::graph::TritonLowering;
-use teeny_test::model::{Feed, RuntimeModel, runtime};
+use teeny_runtime as runtime;
+use teeny_runtime::model::{Feed, RuntimeModel};
 
 use super::config::Inkling2TextConfig;
 use super::kernels::attention::PastLen;

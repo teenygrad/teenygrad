@@ -46,7 +46,8 @@ use teeny_llm::models::inkling2::model::{
 };
 use teeny_llm::models::inkling2::runner::{Quant, checkpoint_name, quant_of};
 use teeny_llm::models::inkling2::session::message_states;
-use teeny_test::model::{RuntimeModel, runtime};
+use teeny_runtime as runtime;
+use teeny_runtime::model::RuntimeModel;
 
 /// Deterministic values in `[-1, 1)`.
 /// `values`, truncated to bf16: weights for a `.weight_bf16` slot, so the device's
@@ -1734,7 +1735,7 @@ fn test_layer_zero_query_and_bias_against_the_reference() {
 fn test_one_token_logits_against_the_reference() {
     use teeny_llm::models::inkling2::engine::Engine;
     use teeny_llm::models::inkling2::weights::Checkpoint;
-    use teeny_test::model::runtime;
+    use teeny_runtime as runtime;
 
     let dir = std::env::var("INKLING2_MODEL_DIR").expect("set INKLING2_MODEL_DIR");
     let dir = std::path::Path::new(&dir);
@@ -1873,7 +1874,7 @@ fn pack_bf16_slot(
 }
 /// Each slot's declared shape, which `load::read` takes alongside the names.
 fn declared_shapes(
-    model: &teeny_test::model::RuntimeModel<'_>,
+    model: &teeny_runtime::model::RuntimeModel<'_>,
     slots: &[(String, usize, usize)],
 ) -> Vec<Vec<usize>> {
     slots

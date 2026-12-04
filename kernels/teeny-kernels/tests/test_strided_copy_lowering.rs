@@ -631,7 +631,7 @@ fn test_a_dynamic_extent_is_refused_with_advice() {
 mod execution {
     use super::*;
     use teeny_runtime::Target;
-    use teeny_test::model::RuntimeModel;
+    use teeny_runtime::model::RuntimeModel;
 
     #[cfg(feature = "cuda")]
     fn device_and_target<'a>() -> (teeny_runtime::Device<'a>, Target) {

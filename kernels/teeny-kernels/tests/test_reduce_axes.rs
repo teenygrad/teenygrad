@@ -138,7 +138,7 @@ fn test_only_a_reduced_axis_needs_a_known_extent() {
 mod execution {
     use super::*;
     use teeny_runtime::Target;
-    use teeny_test::model::RuntimeModel;
+    use teeny_runtime::model::RuntimeModel;
 
     fn device_and_target<'a>() -> (teeny_runtime::Device<'a>, Target) {
         #[cfg(feature = "cuda")]

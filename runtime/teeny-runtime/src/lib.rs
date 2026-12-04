@@ -34,6 +34,9 @@
 //! Not to be confused with `teeny_riscv::runtime` (a `dlopen` wrapper module inside the RISC-V
 //! driver crate) -- this is a different, top-level crate.
 //!
+//! [`model::RuntimeModel`] runs a whole lowered graph on that backend, and [`ExecKernel`] adapts
+//! one lowered op to [`teeny_core::device::program::Kernel`] for [`compile_kernel`].
+//!
 //! `teeny-riscv`'s `Device::launch` runs kernels natively when built for a `riscv64` host;
 //! elsewhere it runs them under `qemu-riscv64` with this crate's `qemu` feature, and panics
 //! without it. `teeny-x86`'s runs them natively on an `x86_64` host.
@@ -415,6 +418,11 @@ mod backend {
         LaunchConfig::new(grid)
     }
 }
+
+mod exec_kernel;
+pub mod model;
+
+pub use exec_kernel::ExecKernel;
 
 pub use backend::{
     BACKEND_NAME, Buffer, Context, Device, HOST_MEMORY, LaunchConfig, Program, Target,

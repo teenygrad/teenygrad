@@ -32,7 +32,7 @@ use teeny_kernels::graph::TritonLowering;
 use teeny_onnx::materialize::MaterializeConfig;
 use teeny_onnx::{Onnx, branches::materialize_and_resolve};
 use teeny_runtime::Target;
-use teeny_test::model::RuntimeModel;
+use teeny_runtime::model::RuntimeModel;
 
 /// A file of little-endian f32s.
 /// Whether an all-zero output from this op is worth looking at.

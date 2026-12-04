@@ -244,7 +244,7 @@ fn tile_graph(in_shape: &[usize], repeats: &[i64]) -> (Graph, usize) {
 mod execution {
     use super::*;
     use teeny_runtime::Target;
-    use teeny_test::model::RuntimeModel;
+    use teeny_runtime::model::RuntimeModel;
 
     #[cfg(feature = "cuda")]
     fn device_and_target<'a>() -> (teeny_runtime::Device<'a>, Target) {

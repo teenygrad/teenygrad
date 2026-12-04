@@ -14,33 +14,27 @@
  * limitations under the License.
  */
 
-//! A device-generic graph executor: runs a lowered `teeny-core` [`Graph`] on whichever backend
-//! [`teeny_runtime`] was built for (`cuda`, or `riscv` under `qemu-riscv64`), so the same model
-//! can be checked for numerical agreement across backends.
+//! Runs a lowered `teeny-core` [`Graph`] on the backend this crate was built for: CUDA,
+//! RISC-V (natively, or under `qemu-riscv64`) or x86. [`RuntimeModel`] is how teenygrad runs a
+//! model, from teeny-llm's step graphs to an imported ONNX model, and the same model gives
+//! the same answer on every backend.
 //!
-//! Unlike `teeny_cuda::model::CudaModel` this is deliberately simple -- every node's output
-//! buffer is allocated once at load time, kernels are launched one at a time through
-//! [`teeny_core::device::Device::launch`], and there is no graph capture or optimisation -- since
-//! its purpose is cross-backend correctness rather than speed.
+//! Kernels are launched one at a time through [`teeny_core::device::Device::launch`].
+//! Parameters and inputs get their own buffers; activations come from a pool and go back to
+//! it as soon as nothing reads them again.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::{Buffer, Device, ExecKernel, Program, Target};
 use anyhow::{Context, Result, anyhow, ensure};
 use teeny_core::device::Device as _;
 use teeny_core::device::buffer::Buffer as _;
 use teeny_core::device::program::{ArgVisitor, Kernel, KernelArgs};
 use teeny_core::graph::{DtypeRepr, Graph, Shape};
 use teeny_core::model::{Lowering, LoweringMode, ParamBinding, RawPtr, RuntimeOp};
-use teeny_runtime::{Buffer, Device, Program, Target};
-
-use crate::ExecKernel;
-
-/// The [`teeny_runtime`] backend this module runs on, re-exported so callers can open a
-/// device and resolve a target without depending on teeny-runtime directly.
-pub use teeny_runtime as runtime;
 
 /// One recorded kernel argument -- see [`PackedArgs`].
 #[derive(Debug, Clone, Copy)]
@@ -518,7 +512,7 @@ struct NodeOp<'a> {
     padded: Option<Padded<'a>>,
 }
 
-/// A lowered graph compiled for, and loaded onto, the [`teeny_runtime`] backend, with every
+/// A lowered graph compiled for, and loaded onto, this crate's backend, with every
 /// buffer pre-allocated for a fixed `batch_size`.
 pub struct RuntimeModel<'a> {
     nodes: Vec<Node<'a>>,
@@ -569,18 +563,16 @@ thread_local! {
 /// device is an invalid handle on the next (a test opening a device per case hit
 /// `CUDA error: 400`); CUDA loads it afresh for each model.
 fn loaded_program(path: &str) -> Result<Rc<Program<'static, PackedKernel>>> {
-    if teeny_runtime::BACKEND_NAME == "cuda" {
+    if crate::BACKEND_NAME == "cuda" {
         return Ok(Rc::new(
-            teeny_runtime::load_program::<PackedKernel>(path)
-                .with_context(|| format!("loading {path}"))?,
+            crate::load_program::<PackedKernel>(path).with_context(|| format!("loading {path}"))?,
         ));
     }
     if let Some(p) = PROGRAMS.with(|m| m.borrow().get(path).cloned()) {
         return Ok(p);
     }
     let p = Rc::new(
-        teeny_runtime::load_program::<PackedKernel>(path)
-            .with_context(|| format!("loading {path}"))?,
+        crate::load_program::<PackedKernel>(path).with_context(|| format!("loading {path}"))?,
     );
     PROGRAMS.with(|m| m.borrow_mut().insert(path.to_string(), Rc::clone(&p)));
     Ok(p)
@@ -661,7 +653,7 @@ impl<'a> RuntimeModel<'a> {
                 op.name()
             );
             let t_lookup = Instant::now();
-            let path = teeny_runtime::compile_kernel(&ExecKernel(op), target, force, false)
+            let path = crate::compile_kernel(&ExecKernel(op), target, force, false)
                 .with_context(|| format!("compiling node {idx} ({})", op.name()))?;
             Self::profile_add("\0compile:lookup", t_lookup.elapsed());
             let t_program = Instant::now();
@@ -1110,7 +1102,7 @@ impl<'a> RuntimeModel<'a> {
     }
 
     /// A parameter's storage as writable host memory, when the backend keeps
-    /// buffers in host memory ([`teeny_runtime::host_slice`]): a loader can then fill
+    /// buffers in host memory ([`crate::host_slice`]): a loader can then fill
     /// it in place, from any thread, instead of handing values to
     /// [`Self::load_param_f32`].
     pub fn param_host_slice(
@@ -1126,7 +1118,7 @@ impl<'a> RuntimeModel<'a> {
             .params
             .get_mut(param_idx)
             .ok_or_else(|| anyhow!("node {node_idx} has no param at index {param_idx}"))?;
-        let slice = teeny_runtime::host_slice(buf);
+        let slice = crate::host_slice(buf);
         // The caller fills the slot through the slice.
         if slice.is_some() {
             self.unloaded.remove(&(node_idx, param_idx));
@@ -1291,7 +1283,7 @@ impl<'a> RuntimeModel<'a> {
     /// if a slot that holds an operand's value was never loaded.
     ///
     /// A [`Feed::Borrow`] input is read by the kernels where it is, for this run only,
-    /// when the backend's kernels can read host memory ([`teeny_runtime::HOST_MEMORY`]);
+    /// when the backend's kernels can read host memory ([`crate::HOST_MEMORY`]);
     /// elsewhere it is copied like a [`Feed::Copy`].
     pub fn run_feeds(
         &mut self,
@@ -1342,7 +1334,7 @@ impl<'a> RuntimeModel<'a> {
                 ));
             }
             match *feed {
-                Feed::Borrow(data) if teeny_runtime::HOST_MEMORY => {
+                Feed::Borrow(data) if crate::HOST_MEMORY => {
                     self.borrowed.insert(idx, data.as_ptr() as RawPtr);
                 }
                 Feed::Copy(data) | Feed::Borrow(data) => {
@@ -1537,7 +1529,7 @@ impl<'a> RuntimeModel<'a> {
                 }
                 continue;
             }
-            let cfg = teeny_runtime::launch_config_grid(grid, &op.program);
+            let cfg = crate::launch_config_grid(grid, &op.program);
             device.launch(&op.program, &cfg, args).with_context(|| {
                 format!(
                     "launch {launch_idx}/{n_launches} failed at node {idx} ({}, grid={grid:?}, \

@@ -68,7 +68,8 @@ use teeny_llm::models::inkling2::kernels::{
 };
 use teeny_llm::models::inkling2::naming::{RecordNamed, name_scope};
 use teeny_llm::models::inkling2::weights::{Checkpoint, pack_rows};
-use teeny_test::model::{RuntimeModel, runtime};
+use teeny_runtime as runtime;
+use teeny_runtime::model::RuntimeModel;
 
 /// Deterministic values in `[-1, 1)`.
 fn values(n: usize, seed: u64) -> Vec<f32> {

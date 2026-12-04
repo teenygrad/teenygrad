@@ -24,7 +24,7 @@ use teeny_core::model::LoweringMode;
 use teeny_kernels::graph::TritonLowering;
 use teeny_onnx::materialize::MaterializeConfig;
 use teeny_onnx::{Onnx, branches::materialize_and_resolve};
-use teeny_test::model::RuntimeModel;
+use teeny_runtime::model::RuntimeModel;
 
 /// Raw bytes as the f32 words a buffer is made of: a tensor of any dtype travels this
 /// way, since the executor's buffers are words and its feeds are f32 slices.

@@ -18,7 +18,7 @@ use teeny_core::device::program::Kernel;
 use teeny_core::model::ExecutableOp;
 
 /// Adapts a lowered [`ExecutableOp`] to [`Kernel`], for any backend's `compile_kernel`
-/// (e.g. `teeny_cuda::compiler::compile_kernel`, `teeny_riscv::compiler::compile_kernel`).
+/// ([`crate::compile_kernel`]).
 pub struct ExecKernel<'a>(pub &'a dyn ExecutableOp);
 
 impl Kernel for ExecKernel<'_> {
