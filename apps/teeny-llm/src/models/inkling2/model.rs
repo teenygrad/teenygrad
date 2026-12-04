@@ -547,6 +547,23 @@ fn grouped_projections<D: FloatBytes + Send + Sync + 'static>(
     if !plain_i8 || !group_i8_linears(hid, &ns) {
         return None;
     }
+    // The executor merges repeated inputs, and one normed state may feed all three
+    // projections, so each distinct tensor is passed once and read by index.
+    let mut extra: Vec<&SymTensor> = Vec::new();
+    let mut reads = [0usize; 2];
+    for (r, t) in reads.iter_mut().zip([k_in, v_in]) {
+        if t.node_id == q_in.node_id {
+            continue;
+        }
+        *r = match extra.iter().position(|e| e.node_id == t.node_id) {
+            Some(i) => i + 1,
+            None => {
+                extra.push(t);
+                extra.len()
+            }
+        };
+    }
+    let [k_read, v_read] = reads;
     let qkv = q_in.record_named(
         CustomData::new(LinearI8GroupOp::<D>::new(
             hid,
@@ -558,9 +575,9 @@ fn grouped_projections<D: FloatBytes + Send + Sync + 'static>(
                 "gate_attn.weight_i8",
                 "wr_du.weight_i8",
             ],
-            vec![0, 1, 2, 0, 0],
+            vec![0, k_read, v_read, 0, 0],
         )),
-        &[k_in, v_in],
+        &extra,
         None,
     );
     let view = |offset: usize, width: usize, scope: &str| {
@@ -663,6 +680,37 @@ pub struct Attention {
 // The looped core's two mechanisms
 // ---------------------------------------------------------------------------
 
+/// The weighted norm a block attention's output feeds, applied by the block attention
+/// itself ([`BlockAttnOp::out_norm`]); the names are its parameter slots.
+#[derive(Clone, Copy)]
+pub enum OutNorm {
+    /// One query feeding `attn_norm`.
+    Attn,
+    /// Three queries feeding `q_input_norm`, `k_input_norm` and `v_input_norm`.
+    Qkv,
+    /// One query feeding `mlp_norm`.
+    Mlp,
+}
+
+impl OutNorm {
+    /// The slots of a launch of every query (`None`) or of query `q` alone.
+    fn slots(self, q: Option<usize>) -> &'static [&'static str] {
+        match (self, q) {
+            (OutNorm::Attn, _) => &["query", "attn_norm.weight"],
+            (OutNorm::Mlp, _) => &["query", "mlp_norm.weight"],
+            (OutNorm::Qkv, None) => &[
+                "query",
+                "q_input_norm.weight",
+                "k_input_norm.weight",
+                "v_input_norm.weight",
+            ],
+            (OutNorm::Qkv, Some(0)) => &["query", "q_input_norm.weight"],
+            (OutNorm::Qkv, Some(1)) => &["query", "k_input_norm.weight"],
+            (OutNorm::Qkv, Some(_)) => &["query", "v_input_norm.weight"],
+        }
+    }
+}
+
 /// Records `attn_res`: each token retrieves a message from its block states using
 /// learned queries.
 ///
@@ -680,6 +728,7 @@ pub fn build_attn_res<D: FloatBytes + Send + Sync + 'static>(
     partial: &SymTensor,
     n_states: usize,
     queries: usize,
+    out_norm: Option<OutNorm>,
 ) -> Vec<SymTensor> {
     let _a = name_scope("attn_res");
     // The reference norms the stack once; normalising the committed states and the
@@ -710,6 +759,7 @@ pub fn build_attn_res<D: FloatBytes + Send + Sync + 'static>(
                     let mut op = BlockAttnOp::<D>::new(n_states, hid, queries, 0);
                     op.norm_inputs = fused;
                     op.count = queries;
+                    op.out_norm = out_norm.map(|n| n.slots(None));
                     op
                 }),
                 &[&normed_partial],
@@ -732,6 +782,7 @@ pub fn build_attn_res<D: FloatBytes + Send + Sync + 'static>(
                 CustomData::new({
                     let mut op = BlockAttnOp::<D>::new(n_states, cfg.hidden_size, queries, q);
                     op.norm_inputs = fused;
+                    op.out_norm = out_norm.map(|n| n.slots(Some(q)));
                     op
                 }),
                 &[&normed_partial],
@@ -1054,6 +1105,14 @@ pub fn build_layer<D: FloatBytes + Send + Sync + 'static>(
     // dynamic layers (which norm q, k and v separately), one everywhere else. A
     // single query feeds the same state to all three projections.
     let n_queries = super::runner::attn_queries_of(cfg, layer);
+    // With no controller between them, the block attention applies the norm itself.
+    let out_norm = (inputs.messages.is_none() && super::kernels::block_attn::fused_out_norm())
+        .then_some(if is_dynamic {
+            OutNorm::Qkv
+        } else {
+            OutNorm::Attn
+        })
+        .filter(|_| n_queries == if is_dynamic { 3 } else { 1 });
     let qkv: Vec<SymTensor> = if n_queries == 0 {
         // Layer 0 has no block states to attend over and no queries in the
         // checkpoint, so it uses its own input.
@@ -1066,6 +1125,7 @@ pub fn build_layer<D: FloatBytes + Send + Sync + 'static>(
             inputs.x,
             inputs.n_states,
             n_queries,
+            out_norm,
         );
         if n_queries == 1 {
             vec![got[0].clone(), got[0].clone(), got[0].clone()]
@@ -1074,26 +1134,36 @@ pub fn build_layer<D: FloatBytes + Send + Sync + 'static>(
         }
     };
 
-    let gated: Vec<SymTensor> = match inputs.messages {
-        None => qkv,
-        // The checkpoint names the query controller `attn`, not `q`.
-        Some(msgs) => ["attn", "k", "v"]
-            .iter()
-            .enumerate()
-            .map(|(i, which)| build_controller::<D>(cfg, which, &qkv[i], msgs[i], inputs.msg_scale))
-            .collect(),
-    };
-    let normed: Vec<SymTensor> = if is_dynamic {
-        ["q_input_norm", "k_input_norm", "v_input_norm"]
-            .iter()
-            .enumerate()
-            .map(|(i, n)| build_norm::<D>(n, &gated[i], hid))
-            .collect()
+    let normed: Vec<SymTensor> = if out_norm.is_some() {
+        qkv
     } else {
-        gated
-            .iter()
-            .map(|g| build_norm::<D>("attn_norm", g, hid))
-            .collect()
+        let gated: Vec<SymTensor> = match inputs.messages {
+            None => qkv,
+            // The checkpoint names the query controller `attn`, not `q`.
+            Some(msgs) => ["attn", "k", "v"]
+                .iter()
+                .enumerate()
+                .map(|(i, which)| {
+                    build_controller::<D>(cfg, which, &qkv[i], msgs[i], inputs.msg_scale)
+                })
+                .collect(),
+        };
+        if is_dynamic {
+            ["q_input_norm", "k_input_norm", "v_input_norm"]
+                .iter()
+                .enumerate()
+                .map(|(i, n)| build_norm::<D>(n, &gated[i], hid))
+                .collect()
+        } else if inputs.messages.is_none() {
+            // One state feeds all three projections: norm it once.
+            let n = build_norm::<D>("attn_norm", &gated[0], hid);
+            vec![n.clone(), n.clone(), n]
+        } else {
+            gated
+                .iter()
+                .map(|g| build_norm::<D>("attn_norm", g, hid))
+                .collect()
+        }
     };
 
     let attn = build_attention::<D>(
@@ -1132,6 +1202,8 @@ pub fn build_layer<D: FloatBytes + Send + Sync + 'static>(
         }
     };
 
+    let mlp_out_norm = (inputs.messages.is_none() && super::kernels::block_attn::fused_out_norm())
+        .then_some(OutNorm::Mlp);
     let m = build_attn_res::<D>(
         cfg,
         "mlp_queries",
@@ -1139,13 +1211,18 @@ pub fn build_layer<D: FloatBytes + Send + Sync + 'static>(
         &residual,
         inputs.mlp_n_states,
         1,
+        mlp_out_norm,
     )
     .remove(0);
-    let m = match inputs.messages {
-        None => m,
-        Some(msgs) => build_controller::<D>(cfg, "mlp", &m, msgs[3], inputs.msg_scale),
+    let m = match (inputs.messages, mlp_out_norm) {
+        (_, Some(_)) => m,
+        (None, None) => build_norm::<D>("mlp_norm", &m, hid),
+        (Some(msgs), None) => build_norm::<D>(
+            "mlp_norm",
+            &build_controller::<D>(cfg, "mlp", &m, msgs[3], inputs.msg_scale),
+            hid,
+        ),
     };
-    let m = build_norm::<D>("mlp_norm", &m, hid);
     let routed = build_router::<D>(cfg, &m);
     let moe = build_moe::<D>(cfg, &m, &routed, Some(super::runner::quant_of(cfg, layer)));
     // The convolution adds the residual stream itself.
@@ -1253,7 +1330,7 @@ pub fn build_head_norm<D: FloatBytes + Send + Sync + 'static>(
     // One last block-attention residual before the norm, with its own query:
     // `TextModel.forward` ends `hidden = self.final_input(block_states, hidden)[0]`.
     // Skipping it feeds the head a hidden state the model never produces.
-    let x = build_attn_res::<D>(cfg, "output_query", block_states, x, n_states, 1).remove(0);
+    let x = build_attn_res::<D>(cfg, "output_query", block_states, x, n_states, 1, None).remove(0);
     build_norm::<D>("norm", &x, cfg.hidden_size)
 }
 

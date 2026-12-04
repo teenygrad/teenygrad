@@ -230,6 +230,113 @@ pub fn block_attn_norm_forward<T: Triton, D: Float, const BLOCK: i32>(
     );
 }
 
+/// [`block_attn_norm_forward`] with the weighted RMS norm that follows it in the
+/// layer (`attn_norm`, `q/k/v_input_norm` or `mlp_norm`) applied to its output:
+/// the output row is whole in registers too, so this saves the norm's launch.
+/// `w0`..`w2` are the norm weights of grid rows y = 0..2; a launch of fewer
+/// queries passes the same one again.
+#[allow(clippy::multiple_bound_locations)]
+#[kernel]
+pub fn block_attn_norm_w_forward<T: Triton, D: Float, const BLOCK: i32>(
+    s_ptr: InPtr<T::Pointer<D>>,
+    p_ptr: InPtr<T::Pointer<D>>,
+    q_ptr: InPtr<T::Pointer<D>>,
+    w0_ptr: InPtr<T::Pointer<D>>,
+    w1_ptr: InPtr<T::Pointer<D>>,
+    w2_ptr: InPtr<T::Pointer<D>>,
+    y_ptr: OutPtr<T::Pointer<D>>,
+    S: i32,
+    H: i32,
+    QI: i32,
+    M: i32,
+    scale: f32,
+) where
+    T: Triton<I32Tensor = <T as Triton>::Tensor<i32>>,
+    T::I32Tensor: Tensor<i32, 1>,
+    T::I32Tensor: core::ops::Add<i32, Output = T::I32Tensor>,
+    T::I32Tensor: core::ops::Mul<i32, Output = T::I32Tensor>,
+    T::I32Tensor: Comparison<i32, BoolTensor = T::BoolTensor>,
+    T::Pointer<D>: AddOffsets<i32, 1, T::I32Tensor, Output = T::Tensor<T::Pointer<D>>>,
+{
+    // One program per token: QI picks which of the Q learned queries this op uses,
+    // so a layer that needs several records the op several times.
+    let token = T::program_id(Axis::X);
+    // Grid y runs consecutive queries from QI in one launch, each writing its own
+    // `[M, H]` block of the output (see [`BlockAttnOp::count`]).
+    let qy = T::program_id(Axis::Y);
+    let qi = QI + qy;
+
+    let d = T::arange(0, BLOCK);
+    let dm = d.lt(H);
+    let zeros = T::zeros::<D>(&[BLOCK]);
+    let q = T::load(
+        q_ptr.add_offsets(d + qi * H),
+        Some(dm),
+        Some(zeros),
+        &[],
+        None,
+        None,
+        None,
+        false,
+    ) * T::full(&[BLOCK], D::from_f64(scale as f64));
+
+    // Online softmax over the S states, as the attention kernel does over keys.
+    let mut m_run = T::full(&[1], D::from_f64(-1.0e30));
+    let mut l_run = T::zeros::<D>(&[1]);
+    let mut acc = T::zeros::<D>(&[BLOCK]);
+    // S committed states, then the partial: S + 1 in all.
+    for s in 0..(S + 1) {
+        let st = if s < S {
+            T::load(
+                s_ptr.add_offsets(d + (token * S + s) * H),
+                Some(dm),
+                Some(zeros),
+                &[],
+                None,
+                None,
+                None,
+                false,
+            )
+        } else {
+            T::load(
+                p_ptr.add_offsets(d + token * H),
+                Some(dm),
+                Some(zeros),
+                &[],
+                None,
+                None,
+                None,
+                false,
+            )
+        };
+        let hn = T::cast::<i32, D>(T::zeros::<i32>(&[BLOCK]) + H, None, false);
+        let st = st * T::rsqrt(T::sum(st * st, Some(0), true) / hn + T::full(&[BLOCK], D::from_f64(1e-6)));
+        let logit = T::sum(q * st, Some(0), true);
+        let m_new = T::maximum(m_run, logit);
+        let p = T::exp(logit - m_new);
+        let alpha = T::exp(m_run - m_new);
+        l_run = l_run * alpha + p;
+        acc = acc * (alpha + zeros) + (p + zeros) * st;
+        m_run = m_new;
+    }
+    let w0 = T::load(w0_ptr.add_offsets(d), Some(dm), Some(zeros), &[], None, None, None, false);
+    let w1 = T::load(w1_ptr.add_offsets(d), Some(dm), Some(zeros), &[], None, None, None, false);
+    let w2 = T::load(w2_ptr.add_offsets(d), Some(dm), Some(zeros), &[], None, None, None, false);
+    let qv = T::zeros::<i32>(&[BLOCK]) + qy;
+    let w = T::where_(qv.lt(1), w0, T::where_(qv.lt(2), w1, w2));
+    let out = acc / (l_run + zeros);
+    let hn = T::cast::<i32, D>(T::zeros::<i32>(&[BLOCK]) + H, None, false);
+    let inv = T::rsqrt(T::sum(out * out, Some(0), true) / hn + T::full(&[BLOCK], D::from_f64(1e-6)));
+    T::store(
+        y_ptr.add_offsets(d + (qy * M + token) * H),
+        out * inv * w,
+        Some(dm),
+        &[],
+        None,
+        None,
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Graph-level op
 // ---------------------------------------------------------------------------
@@ -260,6 +367,10 @@ pub struct BlockAttnOp<D: FloatBytes + Send + Sync + 'static> {
     /// is then `count` planar `[T, hidden]` blocks, declared `[T, count * hidden]`,
     /// for views to hand on (see [`grouped_queries`]).
     pub count: usize,
+    /// The weighted norm that follows, applied to the output (see
+    /// [`fused_out_norm`]): the op's whole parameter list, `query` and then one norm
+    /// weight slot, or one per query of the launch. `None` leaves the output raw.
+    pub out_norm: Option<&'static [&'static str]>,
     block: i32,
     _phantom: PhantomData<D>,
 }
@@ -270,6 +381,15 @@ pub struct BlockAttnOp<D: FloatBytes + Send + Sync + 'static> {
 pub fn grouped_queries() -> bool {
     !cfg!(all(feature = "xpu", not(feature = "x86")))
         && std::env::var("INKLING2_GROUP_QUERIES").map_or(true, |v| v != "0")
+}
+
+/// Whether a [`BlockAttnOp`] whose output goes straight into a weighted norm applies
+/// that norm itself ([`BlockAttnOp::out_norm`]): with [`fused_norm`], on devices that
+/// run the Triton kernels, unless `INKLING2_UNFUSED_OUT_NORM` is set.
+pub fn fused_out_norm() -> bool {
+    !cfg!(all(feature = "xpu", not(feature = "x86")))
+        && fused_norm()
+        && std::env::var_os("INKLING2_UNFUSED_OUT_NORM").is_none()
 }
 
 /// Whether [`BlockAttnOp`]s normalise their own inputs, so the graph records no
@@ -301,6 +421,7 @@ impl<D: FloatBytes + Send + Sync + 'static> BlockAttnOp<D> {
             query_index,
             norm_inputs: false,
             count: 1,
+            out_norm: None,
             block: hidden.next_power_of_two() as i32,
             _phantom: PhantomData,
         }
@@ -327,7 +448,10 @@ impl<D: FloatBytes + Send + Sync + 'static> CustomOp for BlockAttnOp<D> {
         self
     }
     fn lower(&self) -> Option<(String, String, String, Arc<dyn RuntimeOp>)> {
-        let (name, source) = if self.norm_inputs {
+        let (name, source) = if self.out_norm.is_some() {
+            assert!(self.norm_inputs, "block attn: an output norm needs normed inputs");
+            ("block_attn_norm_w_forward", BlockAttnNormWForward::<D>::new(self.block).source)
+        } else if self.norm_inputs {
             ("block_attn_norm_forward", BlockAttnNormForward::<D>::new(self.block).source)
         } else {
             ("block_attn_forward", BlockAttnForward::<D>::new(self.block).source)
@@ -343,6 +467,7 @@ impl<D: FloatBytes + Send + Sync + 'static> CustomOp for BlockAttnOp<D> {
                 query_index: self.query_index,
                 norm_inputs: self.norm_inputs,
                 count: self.count,
+                out_norm: self.out_norm,
                 _phantom: PhantomData,
             }),
         ))
@@ -357,6 +482,7 @@ pub struct BlockAttnRuntimeOp<D: FloatBytes + Send + Sync + 'static> {
     query_index: usize,
     norm_inputs: bool,
     count: usize,
+    out_norm: Option<&'static [&'static str]>,
     _phantom: PhantomData<D>,
 }
 
@@ -365,10 +491,13 @@ impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for BlockAttnRuntimeOp<D> 
         2
     }
     fn param_shapes(&self, _i: &[&[usize]], _o: &[usize]) -> Vec<Vec<usize>> {
-        vec![vec![self.queries, self.hidden]]
+        let norms = self.out_norm.map_or(0, |n| n.len() - 1);
+        std::iter::once(vec![self.queries, self.hidden])
+            .chain((0..norms).map(|_| vec![self.hidden]))
+            .collect()
     }
     fn param_names(&self) -> &'static [&'static str] {
-        &["query"]
+        self.out_norm.unwrap_or(&["query"])
     }
     fn pack_args(
         &self,
@@ -383,6 +512,13 @@ impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for BlockAttnRuntimeOp<D> 
         visitor.visit_ptr(inputs[0].0);
         visitor.visit_ptr(inputs[1].0);
         visitor.visit_ptr(params[0]);
+        if let Some(names) = self.out_norm {
+            // One weight per query of the launch, or one shared by all.
+            let w = |q: usize| params[if names.len() > 2 { 1 + q } else { 1 }];
+            for q in 0..3 {
+                visitor.visit_ptr(w(q.min(self.count - 1)));
+            }
+        }
         visitor.visit_ptr(output);
         visitor.visit_i32(self.states as i32);
         visitor.visit_i32(self.hidden as i32);

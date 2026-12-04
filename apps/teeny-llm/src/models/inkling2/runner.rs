@@ -188,6 +188,13 @@ pub fn checkpoint_name(slot: &str, layer: usize) -> String {
     let prefix = format!("model.llm.layers.{layer}.");
     let top = "model.llm.";
     match slot {
+        // A block attention that applies the following norm names that norm's weight
+        // within its own scope: `attn_res.attn_queries_0.attn_norm.weight`.
+        s if s.starts_with("attn_res.") && s.ends_with("_norm.weight") => {
+            let mut parts = s.rsplitn(3, '.');
+            let (w, norm) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+            checkpoint_name(&format!("{norm}.{w}"), layer)
+        }
         // controllers: down.weight -> down_weight, and the same for forget and gain
         s if s.starts_with("controllers.") && s.ends_with(".weight") => {
             let body = s.trim_end_matches(".weight");
@@ -416,6 +423,22 @@ mod tests {
             ),
             ("attn_norm.weight", 9, "model.llm.layers.9.attn_norm.weight"),
             ("mlp.gate.bias", 9, "model.llm.layers.9.mlp.gate.bias"),
+            // A block attention applying the norm after it reads the layer's norm.
+            (
+                "attn_res.attn_queries_0.attn_norm.weight",
+                9,
+                "model.llm.layers.9.attn_norm.weight",
+            ),
+            (
+                "attn_res.attn_queries_0.k_input_norm.weight",
+                5,
+                "model.llm.layers.5.k_input_norm.weight",
+            ),
+            (
+                "attn_res.mlp_queries_0.mlp_norm.weight",
+                3,
+                "model.llm.layers.3.mlp_norm.weight",
+            ),
         ] {
             assert_eq!(checkpoint_name(slot, layer), want, "mapping {slot}");
         }
