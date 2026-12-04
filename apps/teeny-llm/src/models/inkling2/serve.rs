@@ -684,6 +684,10 @@ impl<'d> Worker<'d> {
     /// marked where a user's message starts and is not saved already, and drops the
     /// least recently used beyond [`prefix_entries`].
     fn save_prefix(&mut self) {
+        // A paged cache keeps most rows in host memory, which the files do not hold.
+        if self.engine.paged() {
+            return;
+        }
         let (Some(dir), Some(tokens)) = (prefix_dir(), self.engine.marked()) else {
             return;
         };

@@ -49,6 +49,7 @@ use teeny_test::model::{Feed, RuntimeModel, runtime};
 
 use super::config::Inkling2TextConfig;
 use super::kernels::attention::PastLen;
+use super::paging::{PAGE, Pager, Span, fill_all};
 use super::kernels::kv_pack16::{KvPack16Op, kv_pack16_words};
 use super::kernels::kv_quant::{KvQuantOp, kv_quant_words};
 use super::model::{
@@ -394,6 +395,26 @@ pub struct Engine<'d> {
     /// The whole head, unless it is split ([`Self::split_head`]).
     head: Option<Compiled<'d>>,
     past: PastLen,
+    /// What the paged full-attention layers see as the sequence's length: their hot
+    /// buffers' rows ([`Pager::vlen`]). The same as `past` when nothing is paged.
+    vpast: PastLen,
+    /// The host side of paging, when [`paged_hot`] is on.
+    pager: Option<Pager>,
+    /// The cache slots paged, in the pager's order.
+    paged_slots: Vec<usize>,
+    /// Each paged slot's latest token's queries, `[heads * head_dim]`, on its device:
+    /// what pages are chosen by.
+    qstash: Vec<Option<runtime::Buffer<'d, f32>>>,
+    /// The hot buffer's length when the current step began, which its appends follow.
+    vstart: usize,
+    /// Whether a prompt chunk ran since pages were last chosen: the next decoded token
+    /// chooses them again, by the new turn's queries.
+    query_stale: bool,
+    /// Hot-buffer layouts made so far, and the count at the mark: a rewind past a
+    /// layout made since must lay the buffers out again, before the next step.
+    layouts: usize,
+    mark_layouts: usize,
+    relayout_due: bool,
     state: State,
     /// Tokens whose keys and values are in the cache.
     pub tokens: Vec<u32>,
@@ -525,9 +546,31 @@ pub fn cache_rows(cfg: &Inkling2TextConfig, layer: usize, capacity: usize) -> us
     let no_ring = std::env::var_os("INKLING2_NO_RING").is_some_and(|v| v == "1");
     if cfg.is_sliding(layer) && !no_ring {
         capacity.min(cfg.sliding_window_size + MAX_TOKENS)
+    } else if let Some(hot) = paged_hot(capacity) {
+        hot
     } else {
         capacity
     }
+}
+
+/// Whether a slot of `layer` is a ring: a sliding-window layer's, holding fewer rows
+/// than the capacity. A paged slot ([`paged_hot`]) holds fewer too, but never wraps.
+fn ring_slot(cfg: &Inkling2TextConfig, layer: usize, capacity: usize) -> bool {
+    cfg.is_sliding(layer) && cache_rows(cfg, layer, capacity) < capacity
+}
+
+/// The rows of each full-attention slot's hot buffer when its keys and values are
+/// paged to host memory ([`super::paging`]), or `None` when the whole context stays on
+/// the device: `INKLING2_KV_HOT=<tokens>` sizes it (65536 by default) and `0` turns
+/// paging off. Paging is on when the context is longer than the hot buffer, with
+/// [`kv16`]'s bf16 rows.
+pub fn paged_hot(capacity: usize) -> Option<usize> {
+    let hot = match std::env::var("INKLING2_KV_HOT") {
+        Ok(v) => v.parse::<usize>().ok()?,
+        Err(_) => 65_536,
+    };
+    let hot = hot / PAGE * PAGE;
+    (hot >= 16 * PAGE && capacity > hot && kv16(capacity)).then_some(hot)
 }
 
 /// Whether the full-attention layers' caches hold int8 rows ([`kv_quant`]): a
@@ -901,7 +944,7 @@ impl<'d> Resident<'d> {
                 .enumerate()
                 .map(|(slot, c)| -> anyhow::Result<_> {
                     Ok(
-                        if cache_rows(cfg, slot_layer(cfg, slot), capacity) < capacity {
+                        if ring_slot(cfg, slot_layer(cfg, slot), capacity) {
                             Some([
                                 alloc(slot_dev[slot], c.len())?,
                                 alloc(slot_dev[slot], c.len())?,
@@ -913,7 +956,7 @@ impl<'d> Resident<'d> {
                 })
                 .collect::<anyhow::Result<_>>()?,
             ring: (0..host.k.len())
-                .map(|slot| cache_rows(cfg, slot_layer(cfg, slot), capacity) < capacity)
+                .map(|slot| ring_slot(cfg, slot_layer(cfg, slot), capacity))
                 .collect(),
         };
         runtime::make_current(devices[0])?;
@@ -1056,6 +1099,118 @@ struct StepUndo {
 }
 
 impl<'d> Engine<'d> {
+    /// Whether the full-attention caches are paged to host memory ([`paged_hot`]).
+    pub fn paged(&self) -> bool {
+        self.pager.is_some()
+    }
+
+    /// Sets what the paged layers see as the sequence's length from the real one.
+    fn sync_vpast(&mut self) {
+        let v = self.pager.as_ref().map_or(self.state.len, |p| p.vlen(self.state.len));
+        self.vstart = v;
+        self.vpast.set(v);
+    }
+
+    /// The device a cache slot's layer runs on, `first` being the caller's.
+    fn slot_device<'a>(&'a self, first: &'a runtime::Device<'d>, slot: usize) -> &'a runtime::Device<'d> {
+        match self.place.layer[slot_layer(&self.cfg, slot)] {
+            0 => first,
+            _ => self.second.as_ref().expect("a second device holds the layer"),
+        }
+    }
+
+    /// Before a step of `t` tokens: lays the hot buffers out again when the step would
+    /// overflow them, or when a decoded token follows a prompt and so has the new
+    /// turn's queries to choose pages by.
+    fn page_before(&mut self, device: &runtime::Device<'d>, t: usize) -> anyhow::Result<()> {
+        let Some(p) = &self.pager else {
+            return Ok(());
+        };
+        let len = self.state.len;
+        let new_turn = self.query_stale && t <= GRAPH_MAX_TOKENS && p.layout.is_some();
+        let due = self.relayout_due;
+        if p.full(len, t) || new_turn || due {
+            let started = std::time::Instant::now();
+            self.flush_pages(device)?;
+            self.lay_out(device, len, due)?;
+            self.query_stale = false;
+            self.relayout_due = false;
+            if std::env::var_os("INKLING2_TIMING").is_some() || new_turn || len % 4096 < t {
+                let p = self.pager.as_ref().expect("paged");
+                eprintln!(
+                    "inkling2: paged {len} tokens into {} rows ({} pages chosen) in {:.2} s",
+                    p.vlen(len),
+                    p.layout.as_ref().map_or(0, |l| l.pages.len()),
+                    started.elapsed().as_secs_f64()
+                );
+            }
+        }
+        if t > GRAPH_MAX_TOKENS {
+            self.query_stale = true;
+        }
+        runtime::make_current(device)?;
+        self.sync_vpast();
+        Ok(())
+    }
+
+    /// Reads back every paged slot's rows the host does not have yet.
+    fn flush_pages(&mut self, device: &runtime::Device<'d>) -> anyhow::Result<()> {
+        let len = self.state.len;
+        let Some(span) = self.pager.as_ref().and_then(|p| p.flush_range(len)) else {
+            return Ok(());
+        };
+        let rw = self.pager.as_ref().expect("paged").row_words();
+        for (i, &slot) in self.paged_slots.clone().iter().enumerate() {
+            runtime::make_current(self.slot_device(device, slot))?;
+            let at = span.hot_row * rw;
+            // Safety: the span lies inside the hot buffer (`Pager::flush_range`).
+            let k = runtime::read_words(unsafe { dptr(&self.resident.k[slot]).add(at) }, span.rows * rw)?;
+            let v = runtime::read_words(unsafe { dptr(&self.resident.v[slot]).add(at) }, span.rows * rw)?;
+            self.pager.as_mut().expect("paged").store(i, &k, &v);
+        }
+        self.pager.as_mut().expect("paged").stored(len);
+        Ok(())
+    }
+
+    /// Chooses the pages for a sequence of `len` tokens, all in host memory, and
+    /// writes the hot buffers to match; with `whole`, every row, whatever is there.
+    fn lay_out(&mut self, device: &runtime::Device<'d>, len: usize, whole: bool) -> anyhow::Result<()> {
+        let (nh, hd) = (self.cfg.num_attention_heads, self.cfg.head_dim);
+        let mut qs = Vec::with_capacity(self.paged_slots.len());
+        for &slot in &self.paged_slots {
+            runtime::make_current(self.slot_device(device, slot))?;
+            let stash = self.qstash[slot].as_ref().expect("a paged slot's queries");
+            qs.push(runtime::read_words(dptr(stash), nh * hd)?);
+        }
+        let p = self.pager.as_ref().expect("paged");
+        let next = p.choose(len, &qs, nh, hd);
+        let whole_rows = Span { hot_row: 0, token: 0, rows: len };
+        let spans: Vec<Span> = match (&next, &p.layout) {
+            (None, None) if !whole => Vec::new(),
+            // Back to the sequence as it is: every row in place.
+            (None, _) => vec![whole_rows],
+            (Some(l), _) if whole => fill_all(l, len),
+            (Some(l), _) => p.fill(l, len),
+        };
+        let rw = p.row_words();
+        for (i, &slot) in self.paged_slots.iter().enumerate() {
+            runtime::make_current(self.slot_device(device, slot))?;
+            for &span in &spans {
+                let (k, v) = p.host_rows(i, span);
+                let at = span.hot_row * rw;
+                // Safety: the layout fits the hot buffer (`Pager::choose`).
+                unsafe {
+                    runtime::write_words(dptr(&self.resident.k[slot]).add(at), k)?;
+                    runtime::write_words(dptr(&self.resident.v[slot]).add(at), v)?;
+                }
+            }
+        }
+        self.pager.as_mut().expect("paged").layout = next;
+        self.layouts += 1;
+        self.sync_vpast();
+        Ok(())
+    }
+
     /// Keeps, from now on, what [`Self::truncate`] needs to take back the latest step's
     /// tokens. Speculative decoding turns this on; plain decoding has no need of it.
     pub fn keep_undo(&mut self, on: bool) {
@@ -1079,6 +1234,11 @@ impl<'d> Engine<'d> {
         self.state.blocks.clear();
         self.state.len = 0;
         self.past.set(0);
+        if let Some(p) = &mut self.pager {
+            p.reset();
+        }
+        self.query_stale = false;
+        self.sync_vpast();
         self.tokens.clear();
         self.undo = None;
         self.resident.mark_tokens = None;
@@ -1090,6 +1250,10 @@ impl<'d> Engine<'d> {
     /// it after later steps: a copy of each convolution window, a few rows each. The
     /// key and value caches need none, since a shorter sequence reads only its rows.
     pub fn mark(&mut self) -> anyhow::Result<()> {
+        // Paged slots keep no copy. Until the next layout their rows stay where they
+        // are; a layout first reads every row back to host memory, from which a rewind
+        // past it lays the buffers out again.
+        self.mark_layouts = self.layouts;
         let r = &mut self.resident;
         for slot in 0..r.conv.len() {
             for which in 0..4 {
@@ -1143,10 +1307,18 @@ impl<'d> Engine<'d> {
         }
         r.undo_start = None;
         self.undo = None;
-        self.state.len = tokens.len();
-        self.past.set(tokens.len());
+        let n = tokens.len();
+        self.state.len = n;
+        self.past.set(n);
         self.tokens = tokens;
         self.host_stale = true;
+        if let Some(p) = &mut self.pager
+            && self.layouts != self.mark_layouts
+        {
+            p.truncate_host(n);
+            self.relayout_due = true;
+        }
+        self.sync_vpast();
         Ok(())
     }
 
@@ -1155,6 +1327,7 @@ impl<'d> Engine<'d> {
     /// each convolution window at the mark, each ring slot's copy, and the other slots'
     /// first rows. The tokens themselves are the caller's to keep. Fails without a mark.
     pub fn save_mark(&self, capacity: usize, w: &mut impl std::io::Write) -> anyhow::Result<()> {
+        anyhow::ensure!(self.pager.is_none(), "saved prompts are off while the cache is paged");
         let r = &self.resident;
         let n = r
             .mark_tokens
@@ -1190,6 +1363,7 @@ impl<'d> Engine<'d> {
         rd: &mut impl std::io::Read,
     ) -> anyhow::Result<()> {
         use teeny_core::device::buffer::Buffer as _;
+        anyhow::ensure!(self.pager.is_none(), "saved prompts are off while the cache is paged");
         anyhow::ensure!(
             tokens.len() < capacity,
             "{} tokens do not fit",
@@ -1248,6 +1422,7 @@ impl<'d> Engine<'d> {
             }
             self.state.len = len;
             self.past.set(len);
+            self.sync_vpast();
             self.tokens.truncate(len);
             self.host_stale = true;
             return Ok(());
@@ -1305,6 +1480,8 @@ impl<'d> Engine<'d> {
             most.max(boundaries)
         );
         let past = PastLen::default();
+        let vpast = PastLen::default();
+        let paged = paged_hot(capacity).is_some();
         let core = cfg.loop_config.core_start..cfg.loop_config.core_end;
 
         // A second device, when the backend lists one and INKLING2_SPLIT does not say
@@ -1502,7 +1679,9 @@ impl<'d> Engine<'d> {
                     // the keys within the relative extent of a step's queries.
                     bias_width: Some(cfg.rel_extent - 1 + MAX_TOKENS),
                 };
-                let out = build_layer::<f32>(&cfg, layer, &inputs, past.clone());
+                let paged_layer = paged && !cfg.is_sliding(layer);
+                let lp = if paged_layer { vpast.clone() } else { past.clone() };
+                let out = build_layer::<f32>(&cfg, layer, &inputs, lp);
                 // What the cache keeps of this step's keys and values: int8 rows or
                 // bf16 pairs for a long full-attention cache.
                 let (kvh, hd) = (cfg.num_key_value_heads, cfg.head_dim);
@@ -1522,7 +1701,7 @@ impl<'d> Engine<'d> {
                     (out.k.clone(), out.v.clone())
                 };
                 let g: &Graph = &b.graph.borrow();
-                let outs = [
+                let mut outs = vec![
                     &out.out,
                     &k_keep,
                     &v_keep,
@@ -1531,6 +1710,10 @@ impl<'d> Engine<'d> {
                     &out.conv_in[2],
                     &out.conv_in[3],
                 ];
+                // A paged layer's queries too, which the next choice of pages reads.
+                if paged_layer {
+                    outs.push(&out.q);
+                }
                 layers.push(stage(g, &outs, layer, place.layer[layer])?);
             }
 
@@ -1701,6 +1884,31 @@ impl<'d> Engine<'d> {
             }
             None => None,
         };
+        let paged_slots: Vec<usize> = if paged {
+            (0..state.k.len())
+                .filter(|&slot| !cfg.is_sliding(slot_layer(&cfg, slot)))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let q_words = cfg.num_attention_heads * cfg.head_dim;
+        let mut qstash: Vec<Option<runtime::Buffer<'d, f32>>> = (0..state.k.len()).map(|_| None).collect();
+        for &slot in &paged_slots {
+            use teeny_core::device::Device as _;
+            let d = devices[place.layer[slot_layer(&cfg, slot)]];
+            runtime::make_current(d)?;
+            let mut b = d.buffer::<f32>(q_words)?;
+            runtime::zero_fill(&mut b, &vec![0.0; q_words])?;
+            qstash[slot] = Some(b);
+        }
+        let pager = paged_hot(capacity).map(|hot| {
+            let (kvh, hd) = (cfg.num_key_value_heads, cfg.head_dim);
+            eprintln!(
+                "inkling2: paging {} full-attention slots to host memory, {hot} tokens on the device",
+                paged_slots.len()
+            );
+            Pager::new(paged_slots.len(), hot, kvh * hd, kv_pack16_words(kvh, hd))
+        });
         drop(devices);
         runtime::make_current(device)?;
         Ok(Self {
@@ -1710,6 +1918,15 @@ impl<'d> Engine<'d> {
             embed,
             head,
             past,
+            vpast,
+            pager,
+            paged_slots,
+            qstash,
+            vstart: 0,
+            query_stale: false,
+            layouts: 0,
+            mark_layouts: 0,
+            relayout_due: false,
             state,
             tokens: Vec::new(),
             keep_undo: false,
@@ -1859,6 +2076,7 @@ impl<'d> Engine<'d> {
             }
             self.undo = None;
             self.resident.undo_start = self.keep_undo.then_some(self.state.len);
+            self.page_before(device, t)?;
             return self.step_rows_resident(device, tokens, all_rows);
         }
         anyhow::ensure!(
@@ -2144,6 +2362,7 @@ impl<'d> Engine<'d> {
         let keep_hid = (self.cfg.sconv_kernel_size - 1) * hid;
         let th = t * hid;
         self.past.set(self.state.len);
+        self.vpast.set(self.vstart);
         self.device_pick = None;
         self.resident.n_blocks = 0;
         self.host_stale = true;
@@ -2342,7 +2561,8 @@ impl<'d> Engine<'d> {
                     // straddles its end.
                     // Words a token's row takes in this slot: f32 or int8.
                     let words = out[1].1;
-                    let at = self.state.len * (words / t);
+                    let paged_slot = self.qstash[slot].is_some();
+                    let at = if paged_slot { self.vstart } else { self.state.len } * (words / t);
                     anyhow::ensure!(
                         self.resident.ring[slot] || at + words <= cap,
                         "slot {slot} is full"
@@ -2366,6 +2586,12 @@ impl<'d> Engine<'d> {
                         let (p, len) = out[3 + which];
                         batch.push(self.resident.roll_conv(slot, which, p, len)?);
                     }
+                    if let (Some(stash), Some(&(q, n))) = (&self.qstash[slot], out.get(7)) {
+                        // The last token's queries, kept for choosing pages.
+                        let row = n / t;
+                        // Safety: row `t - 1` of the `[t, row]` queries.
+                        batch.push((dptr(stash), unsafe { q.add((t - 1) * row) }, row));
+                    }
                     Self::copy_many(&mut self.copiers[on], devices[on], &batch)?;
                     // The output is read where it lies: it stays put until this layer
                     // runs again, on the next pass, after everything that reads it.
@@ -2376,6 +2602,10 @@ impl<'d> Engine<'d> {
 
         self.state.len += t;
         self.past.set(self.state.len);
+        // As `sync_vpast`, which `devices` holding a borrow of `self` rules out here.
+        let v = self.pager.as_ref().map_or(self.state.len, |p| p.vlen(self.state.len));
+        self.vstart = v;
+        self.vpast.set(v);
         self.tokens.extend_from_slice(tokens);
         move_to!(self.place.head);
         let head_dev = devices[self.place.head];

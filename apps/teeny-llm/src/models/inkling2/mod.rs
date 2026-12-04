@@ -159,6 +159,7 @@ pub mod mtp;
 pub mod naming;
 pub mod runner;
 #[cfg(any(feature = "cuda", feature = "qemu", feature = "riscv", feature = "x86", feature = "xpu"))]
+pub mod paging;
 pub mod serve;
 pub mod session;
 #[cfg(any(feature = "cuda", feature = "qemu", feature = "riscv", feature = "x86", feature = "xpu"))]

@@ -649,6 +649,7 @@ pub fn build_attention<D: FloatBytes + Send + Sync + 'static>(
     );
     Attention {
         out: build_o_proj::<D>(cfg, &attn, q_in, gate_lin),
+        q,
         k,
         v,
         k_proj,
@@ -666,6 +667,9 @@ pub fn build_attention<D: FloatBytes + Send + Sync + 'static>(
 pub struct Attention {
     /// The attention block's output, `[T, hidden]`.
     pub out: SymTensor,
+    /// The queries attention used, `[T, heads * head_dim]`: what a paged cache
+    /// chooses its pages by.
+    pub q: SymTensor,
     /// Keys to append to the cache, `[T, kv_heads * head_dim]`.
     pub k: SymTensor,
     /// Values to append, as `k`.
@@ -1240,6 +1244,7 @@ pub fn build_layer<D: FloatBytes + Send + Sync + 'static>(
     };
     Layer {
         out,
+        q: attn.q,
         k: attn.k,
         v: attn.v,
         // The four convolution states, in the order State::conv holds them: the key
@@ -1253,6 +1258,8 @@ pub fn build_layer<D: FloatBytes + Send + Sync + 'static>(
 pub struct Layer {
     /// The layer's output, `[T, hidden]`.
     pub out: SymTensor,
+    /// The attention's queries (see [`Attention::q`]).
+    pub q: SymTensor,
     /// Keys to append to this layer's cache slot.
     pub k: SymTensor,
     /// Values to append.
