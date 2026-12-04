@@ -105,7 +105,7 @@ struct Kernels {
     rope: Function,
     rope_neox: Function,
     idx_key: Function,
-    idx_score_tc: Function,
+    idx_score: Function,
     topk: Function,
     mla: Function,
     mla_absorb: Function,
@@ -148,7 +148,7 @@ impl Kernels {
             rope: f("rope")?,
             rope_neox: f("rope_neox")?,
             idx_key: f("idx_key")?,
-            idx_score_tc: f("idx_score_tc")?,
+            idx_score: f("idx_score_mma")?,
             topk: f("topk")?,
             mla: f("mla")?,
             mla_absorb: f("mla_absorb")?,
@@ -206,7 +206,7 @@ struct Scratch {
 const STAGE: usize = 32 * 1024;
 
 /// Floats of indexer scores per GPU: one row of the context per token scored at once.
-const SCORE_FLOATS: usize = 16 << 20;
+const SCORE_FLOATS: usize = 32 << 20;
 
 /// Floats in each of the general scratch rows: the widest projection, GDN's qkv.
 const ROW: usize = 8192;
@@ -1143,9 +1143,9 @@ impl<'g> Engine<'g> {
                                 continue;
                             }
                             run(
-                                k.idx_score_tc,
-                                [seen.div_ceil(32) as u32, n.div_ceil(8) as u32, 1],
-                                128,
+                                k.idx_score,
+                                [seen.div_ceil(2048) as u32, n.div_ceil(4) as u32, 1],
+                                512,
                                 &[
                                     A::P(s.iq + (a * irow * 4) as Ptr),
                                     A::P(*idx_cache),

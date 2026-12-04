@@ -506,21 +506,50 @@ extern "C" __global__ void __launch_bounds__(1024) gigachat4_topk(const float* _
     sel += size_t(blockIdx.x) * k;
     __shared__ int count;
     __shared__ int taken;
+    __shared__ int hist[256];
+    __shared__ uint32_t pick;
+    __shared__ int left;
+    // A radix select, eight bits a pass: each pass counts the next digit of the keys
+    // that share the digits found so far, and takes the digit where the k-th falls.
     uint32_t prefix = 0, mask = 0;
     int need = k;
-    for (int b = 31; b >= 0; --b) {
-        const uint32_t cand = prefix | (1u << b), m = mask | (1u << b);
-        if (threadIdx.x == 0) count = 0;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (int i = threadIdx.x; i < 256; i += 1024) hist[i] = 0;
         __syncthreads();
-        int local = 0;
-        for (int i = threadIdx.x; i < n; i += 1024) local += (order_key(score[i]) & m) == cand;
-        local = __reduce_add_sync(0xFFFFFFFFu, local);
-        if ((threadIdx.x & 31) == 0 && local) atomicAdd(&count, local);
+        for (int i = threadIdx.x; i < n; i += 1024) {
+            const uint32_t key = order_key(score[i]);
+            if ((key & mask) == prefix) atomicAdd(&hist[(key >> shift) & 255], 1);
+        }
         __syncthreads();
-        const int c = count;
-        if (c >= need) prefix = cand;
-        else need -= c;
-        mask = m;
+        if (threadIdx.x < 32) {
+            // Warp 0 scans from the top digit: each lane sums eight bins.
+            const int lane = threadIdx.x;
+            int mine = 0;
+            for (int b = 0; b < 8; ++b) mine += hist[255 - 8 * lane - b];
+            // Inclusive count of keys in this lane's bins and above.
+            int incl = mine;
+            for (int o = 1; o < 32; o <<= 1) {
+                const int v = __shfl_up_sync(0xFFFFFFFFu, incl, o);
+                if (lane >= o) incl += v;
+            }
+            const int excl = incl - mine;
+            if (excl < need && incl >= need) {
+                int above = excl;
+                for (int b = 0; b < 8; ++b) {
+                    const int d = 255 - 8 * lane - b, h = hist[d];
+                    if (above + h >= need) {
+                        pick = uint32_t(d);
+                        left = need - above;
+                        break;
+                    }
+                    above += h;
+                }
+            }
+        }
+        __syncthreads();
+        prefix |= pick << shift;
+        mask |= 255u << shift;
+        need = left;
         __syncthreads();
     }
     // `prefix` is the k-th largest key; `need` of its ties complete the k.
@@ -852,75 +881,111 @@ extern "C" __global__ void __launch_bounds__(128) gigachat4_mla_out(const float*
 // w [T][IDX_HEADS], keys [positions][IDX_DIM] f16, score [T][sstride]. Tokens that see
 // no more than `top` positions are skipped.
 //
-// On tensor cores: a block scores
-// IS_POS positions for IS_TOK tokens, the key tile loaded once for all of them. Each
-// token's 64x128 query (split into f16 high and low halves, the keys being f16 already)
-// times the tile's keys gives every head's dot products; then relu, the head weights
-// and the sum over heads. Grid (position tiles, token groups), 128 threads.
-constexpr int IS_POS = 32, IS_TOK = 8, IS_LD = IDX_DIM + 8;
+// A GEMM of every head's query against the keys, on tensor cores in f16 (DeepSeek's
+// indexer runs in FP8: the scores only rank positions). A block takes IS_TOK tokens
+// and IS_SPAN positions; each warp keeps its 16 query rows (one token's heads
+// 16 (warp % 4) ..) in registers for the whole span, so only the keys stream through
+// shared memory, IS_POS positions at a time. Grid (spans, token groups), 32 * 4 *
+// IS_TOK threads.
+constexpr int IS_TOK = 4, IS_POS = 64, IS_SPAN = 2048, IS_LD = IDX_DIM + 8;
 
-extern "C" __global__ void __launch_bounds__(128) gigachat4_idx_score_tc(
+__device__ __forceinline__ uint32_t pack_half2(float a, float b) {
+    const __half2 h = __floats2half2_rn(a, b);
+    return *reinterpret_cast<const uint32_t*>(&h);
+}
+
+extern "C" __global__ void __launch_bounds__(32 * 4 * IS_TOK) gigachat4_idx_score_mma(
     const float* __restrict__ q, const __half* __restrict__ keys, const float* __restrict__ w,
     float* __restrict__ score, int pos0, int sstride, int top, float wscale, int n) {
-    __shared__ __align__(32) half sk[IS_POS][IS_LD];
-    // The query halves; once a token's products are done, its scores reuse them.
-    __shared__ __align__(32) half sq[2][IDX_HEADS][IS_LD];
-    __shared__ float sw[IDX_HEADS];
-    float (*ss)[IS_POS + 4] = reinterpret_cast<float (*)[IS_POS + 4]>(&sq[0][0][0]);
-    const int tid = threadIdx.x, warp = tid >> 5;
-    const int p0 = blockIdx.x * IS_POS;
+    __shared__ __align__(16) half sk[IS_POS][IS_LD];
+    __shared__ float red[4 * IS_TOK][IS_POS];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int g = lane >> 2, c = lane & 3;
+    const int tok = warp >> 2, h0 = 16 * (warp & 3);
     const int t0 = blockIdx.y * IS_TOK;
     const int last = min(n, t0 + IS_TOK) - 1;
-    // Positions this tile holds that some token of the group sees.
-    if (p0 >= pos0 + last + 1) return;
-    for (int i = tid; i < IS_POS * IDX_DIM / 8; i += 128) {
-        const int r = i / (IDX_DIM / 8), c = 8 * (i % (IDX_DIM / 8));
-        const int p = p0 + r;
-        uint4 v = make_uint4(0, 0, 0, 0);
-        if (p <= pos0 + last) v = *reinterpret_cast<const uint4*>(keys + size_t(p) * IDX_DIM + c);
-        *reinterpret_cast<uint4*>(&sk[r][c]) = v;
+    const int span0 = blockIdx.x * IS_SPAN;
+    // Positions of the span that some token of the group sees, and that one needs.
+    const int end = min(span0 + IS_SPAN, pos0 + last + 1);
+    if (span0 >= end || pos0 + last + 1 <= top) return;
+    const int t = min(t0 + tok, last);
+
+    // This warp's query rows as mma A fragments, for each 16 of the dimension.
+    uint32_t qa[IDX_DIM / 16][4];
+    float wt[2];
+    {
+        const float* qr = q + (size_t(t) * IDX_HEADS + h0) * IDX_DIM;
+        for (int d = 0; d < IDX_DIM / 16; ++d) {
+            const int col = 16 * d + 2 * c;
+            const float2 r0 = *reinterpret_cast<const float2*>(qr + g * IDX_DIM + col);
+            const float2 r1 = *reinterpret_cast<const float2*>(qr + (g + 8) * IDX_DIM + col);
+            const float2 r2 = *reinterpret_cast<const float2*>(qr + g * IDX_DIM + col + 8);
+            const float2 r3 = *reinterpret_cast<const float2*>(qr + (g + 8) * IDX_DIM + col + 8);
+            qa[d][0] = pack_half2(r0.x, r0.y);
+            qa[d][1] = pack_half2(r1.x, r1.y);
+            qa[d][2] = pack_half2(r2.x, r2.y);
+            qa[d][3] = pack_half2(r3.x, r3.y);
+        }
+        const float* wr = w + size_t(t) * IDX_HEADS + h0;
+        wt[0] = wr[g] * wscale;
+        wt[1] = wr[g + 8] * wscale;
     }
-    for (int t = t0; t <= last; ++t) {
-        const int seen = pos0 + t + 1;
-        if (seen <= top || p0 >= seen) continue;  // uniform across the block
+
+    for (int p0 = span0; p0 < end; p0 += IS_POS) {
+        __syncthreads();  // the previous tile's keys and sums are read
+        for (int i = tid; i < IS_POS * IDX_DIM / 8; i += blockDim.x) {
+            const int r = i / (IDX_DIM / 8), col = 8 * (i % (IDX_DIM / 8));
+            const int p = p0 + r;
+            uint4 v = make_uint4(0, 0, 0, 0);
+            if (p < end) v = *reinterpret_cast<const uint4*>(keys + size_t(p) * IDX_DIM + col);
+            *reinterpret_cast<uint4*>(&sk[r][col]) = v;
+        }
         __syncthreads();
-        const float* qt = q + size_t(t) * IDX_HEADS * IDX_DIM;
-        for (int i = tid; i < IDX_HEADS * IDX_DIM / 4; i += 128) {
-            const int h = i / (IDX_DIM / 4), c = 4 * (i % (IDX_DIM / 4));
-            const float4 v = *reinterpret_cast<const float4*>(qt + h * IDX_DIM + c);
-            const float f[4] = {v.x, v.y, v.z, v.w};
-            for (int j = 0; j < 4; ++j) {
-                const half hi = __float2half(f[j]);
-                sq[0][h][c + j] = hi;
-                sq[1][h][c + j] = __float2half(f[j] - __half2float(hi));
+        // Accumulated in f16, at twice the f32 rate on GeForce tensor cores: 128 products
+        // of f16 values only rank positions.
+        uint32_t acc[IS_POS / 8][2];
+        for (int j = 0; j < IS_POS / 8; ++j) acc[j][0] = acc[j][1] = 0u;
+        for (int d = 0; d < IDX_DIM / 16; ++d) {
+            for (int j = 0; j < IS_POS / 8; j += 2) {
+                // Both halves of the dimension for positions 8 j .. 8 j + 15, the eight
+                // lanes of each quarter addressing one 8x8 matrix's rows.
+                uint32_t b[4];
+                const half* kr = &sk[8 * j + 8 * (lane >> 4) + (lane & 7)][16 * d + 8 * ((lane >> 3) & 1)];
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                             : "=r"(b[0]), "=r"(b[1]), "=r"(b[2]), "=r"(b[3])
+                             : "r"(uint32_t(__cvta_generic_to_shared(kr))));
+                for (int u = 0; u < 2; ++u)
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 "
+                        "{%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
+                        : "+r"(acc[j + u][0]), "+r"(acc[j + u][1])
+                        : "r"(qa[d][0]), "r"(qa[d][1]), "r"(qa[d][2]), "r"(qa[d][3]), "r"(b[2 * u]),
+                          "r"(b[2 * u + 1]));
             }
         }
-        if (tid < IDX_HEADS) sw[tid] = w[size_t(t) * IDX_HEADS + tid] * wscale;
-        __syncthreads();
-        // Warp: heads 16 warp .. + 15, all IS_POS positions.
-        wm::fragment<wm::accumulator, 16, 16, 16, float> acc[IS_POS / 16];
-        for (int j = 0; j < IS_POS / 16; ++j) wm::fill_fragment(acc[j], 0.f);
-        for (int d = 0; d < IDX_DIM; d += 16) {
-            wm::fragment<wm::matrix_a, 16, 16, 16, half, wm::row_major> ah, al;
-            wm::load_matrix_sync(ah, &sq[0][16 * warp][d], IS_LD);
-            wm::load_matrix_sync(al, &sq[1][16 * warp][d], IS_LD);
-            for (int j = 0; j < IS_POS / 16; ++j) {
-                wm::fragment<wm::matrix_b, 16, 16, 16, half, wm::col_major> b;
-                wm::load_matrix_sync(b, &sk[16 * j][d], IS_LD);
-                wm::mma_sync(acc[j], ah, b, acc[j]);
-                wm::mma_sync(acc[j], al, b, acc[j]);
+        // relu, the head weights, and the sum over this warp's 16 heads.
+        for (int j = 0; j < IS_POS / 8; ++j) {
+            const float2 lo = __half22float2(*reinterpret_cast<const __half2*>(&acc[j][0]));
+            const float2 hi = __half22float2(*reinterpret_cast<const __half2*>(&acc[j][1]));
+            float s0 = fmaxf(lo.x, 0.f) * wt[0] + fmaxf(hi.x, 0.f) * wt[1];
+            float s1 = fmaxf(lo.y, 0.f) * wt[0] + fmaxf(hi.y, 0.f) * wt[1];
+            for (int o = 4; o < 32; o <<= 1) {
+                s0 += __shfl_xor_sync(0xFFFFFFFFu, s0, o);
+                s1 += __shfl_xor_sync(0xFFFFFFFFu, s1, o);
+            }
+            if (g == 0) {
+                red[warp][8 * j + 2 * c] = s0;
+                red[warp][8 * j + 2 * c + 1] = s1;
             }
         }
-        __syncthreads();  // every warp is done with the query before ss overwrites it
-        for (int j = 0; j < IS_POS / 16; ++j)
-            wm::store_matrix_sync(&ss[16 * warp][16 * j], acc[j], IS_POS + 4, wm::mem_row_major);
         __syncthreads();
-        // Four threads per position, 16 heads each.
-        const int p = tid >> 2, part = tid & 3;
-        float total = 0.f;
-        for (int h = 16 * part; h < 16 * part + 16; ++h) total += fmaxf(ss[h][p], 0.f) * sw[h];
-        total += __shfl_xor_sync(0xFFFFFFFFu, total, 1);
-        total += __shfl_xor_sync(0xFFFFFFFFu, total, 2);
-        if (part == 0 && p0 + p < seen) score[size_t(t) * sstride + p0 + p] = total;
+        // The four warps of each token.
+        for (int i = tid; i < IS_TOK * IS_POS; i += blockDim.x) {
+            const int k = i / IS_POS, p = i % IS_POS;
+            const int tt = t0 + k, pp = p0 + p;
+            if (tt > last || pos0 + tt + 1 <= top || pp >= pos0 + tt + 1) continue;
+            score[size_t(tt) * sstride + pp] =
+                red[4 * k][p] + red[4 * k + 1][p] + red[4 * k + 2][p] + red[4 * k + 3][p];
+        }
     }
 }
