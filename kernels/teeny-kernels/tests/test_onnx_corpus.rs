@@ -251,27 +251,6 @@ fn try_onnx(
         }
     }
 
-    // Feeds, in the executor's order (Input nodes in topological order): the model's
-    // own inputs by name, everything else from the file's tensor values.
-    let mut feeds: Vec<Vec<f32>> = Vec::new();
-    for dag_idx in dag.topological_sort() {
-        if !dag.node(dag_idx).value.as_ref().is_input() {
-            continue;
-        }
-        let g = dag_to_graph[dag_idx];
-        let name = import.graph.names.get(&g).cloned().unwrap_or_default();
-        if let Some(bytes) = inputs.get(&name) {
-            feeds.push(as_words(bytes));
-        } else if let Some(t) = import.tensors.get(&g) {
-            feeds.push(as_words(&t.bytes));
-        } else {
-            return Err(Outcome::Failed(
-                "inputs",
-                format!("Input node {g} ('{name}') is neither a model input nor a constant"),
-            ));
-        }
-    }
-
     let device = stage("device", teeny_runtime::open)?;
     let mut model = stage("compile", || {
         let target = teeny_runtime::default_target(&device)?;
@@ -286,62 +265,32 @@ fn try_onnx(
         )
     })?;
 
-    // Parameter slots hold weights folded into ops: bind each from the constants its
-    // graph node reads, in operand order (as the FoundationStereo probes do).
-    let slots: Vec<(String, usize, usize)> = model
-        .param_slots()
-        .map(|(slot, node, idx)| (format!(".{slot}"), node, idx))
-        .collect();
-    if std::env::var("ONNX_CORPUS_SLOTS").is_ok() {
-        for (name, node, idx) in &slots {
-            println!("slot {name} node {node} param {idx}");
+    // An Input's value: the model's own input by name, or else the file's tensor.
+    let value = |d: usize| -> Result<Vec<f32>, Outcome> {
+        let g = dag_to_graph[d];
+        let name = import.graph.names.get(&g).cloned().unwrap_or_default();
+        if let Some(bytes) = inputs.get(&name) {
+            Ok(as_words(bytes))
+        } else if let Some(t) = import.tensors.get(&g) {
+            Ok(as_words(&t.bytes))
+        } else {
+            Err(Outcome::Failed(
+                "inputs",
+                format!("Input node {g} ('{name}') is neither a model input nor a constant"),
+            ))
         }
+    };
+    // The weights ops read from parameter slots are loaded once; everything else
+    // that is an Input is fed to each run, in the order the model reports.
+    for d in model.operand_inputs().collect::<Vec<_>>() {
+        let data = value(d)?;
+        stage("weights", || model.load_operand_f32(d, &data))?;
     }
-    // Weight, bias and running-statistics slots hold the file's constants, in operand
-    // order. Other named slots are an op's own metadata (a broadcast's `axes`, a
-    // gather's `indices`), which its runtime initialises itself.
-    let mut by_node: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    for (name, node_idx, param_idx) in slots {
-        if [".weight", ".bias", ".running_mean", ".running_var"]
-            .iter()
-            .any(|w| name.ends_with(w))
-        {
-            by_node.entry(node_idx).or_default().push(param_idx);
-        }
-    }
-    stage("weights", || {
-        for (node_idx, mut params) in by_node {
-            params.sort_unstable();
-            let g = dag_to_graph[node_idx];
-            if g == usize::MAX {
-                continue;
-            }
-            let operands: Vec<usize> = import.graph.nodes[g]
-                .inputs
-                .iter()
-                .copied()
-                .filter(|i| import.tensors.contains_key(i))
-                .collect();
-            let sources = if operands.is_empty() {
-                import
-                    .tensors
-                    .contains_key(&g)
-                    .then_some(g)
-                    .into_iter()
-                    .collect()
-            } else {
-                operands
-            };
-            for (param_idx, src) in params.into_iter().zip(sources) {
-                model.load_param_f32(
-                    node_idx,
-                    param_idx,
-                    &as_words(&import.tensors[&src].bytes),
-                )?;
-            }
-        }
-        Ok(())
-    })?;
+    let feeds: Vec<Vec<f32>> = model
+        .feed_nodes()
+        .iter()
+        .map(|&d| value(d))
+        .collect::<Result<_, _>>()?;
 
     let wanted: Vec<usize> = stage("outputs", || {
         outputs

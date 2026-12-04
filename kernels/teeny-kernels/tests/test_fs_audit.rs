@@ -172,11 +172,23 @@ fn test_every_reduction_and_softmax_agrees_with_the_host() {
 
     let left = read_f32(&format!("{data}/left.f32"));
     let right = read_f32(&format!("{data}/right.f32"));
+    let device = teeny_runtime::open().expect("device");
+    let target = teeny_runtime::default_target(&device).expect("target");
+    let mut model = RuntimeModel::compile(
+        &device,
+        &import.graph,
+        &lowering,
+        LoweringMode::Inference,
+        &target,
+        1,
+        false,
+    )
+    .expect("compile");
+
     let mut feeds: Vec<Vec<f32>> = Vec::new();
-    for dag_idx in dag.topological_sort() {
-        if !dag.node(dag_idx).value.as_ref().is_input() {
-            continue;
-        }
+    // One feed per input `run` takes, in its order; the weights ops read from
+    // parameter slots take none (teenygrad#131).
+    for &dag_idx in model.feed_nodes() {
         let graph_idx = dag_to_graph[dag_idx];
         let name = import
             .graph
@@ -196,19 +208,6 @@ fn test_every_reduction_and_softmax_agrees_with_the_host() {
             }
         }
     }
-
-    let device = teeny_runtime::open().expect("device");
-    let target = teeny_runtime::default_target(&device).expect("target");
-    let mut model = RuntimeModel::compile(
-        &device,
-        &import.graph,
-        &lowering,
-        LoweringMode::Inference,
-        &target,
-        1,
-        false,
-    )
-    .expect("compile");
 
     // Parameter slots hold the weights; see test_fs_cuda_zero.
     let slots: Vec<(String, usize, usize)> = model.param_info_named().collect();

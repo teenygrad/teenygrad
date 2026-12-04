@@ -21,7 +21,7 @@ use teeny_core::{
         ResizeMode, ResizeNearest, Shape, SlicePlan, einsum_plan, matmul_plan, reduce_axes,
         reduce_transpose_perm, resize_axis_plan, slice_plan,
     },
-    model::{ExecutableOp, Lowering, LoweringMode, RuntimeOp},
+    model::{ExecutableOp, Lowering, LoweringMode, ParamBinding, RuntimeOp},
     utils::dag::Dag,
 };
 
@@ -2865,7 +2865,9 @@ impl TritonLowering {
                     backward_entry_point: String::new(),
                     runtime_op: conv_rop,
                 }) as Box<dyn ExecutableOp>);
-                for &input_graph_idx in &node.inputs {
+                // The convolution reads the data and the weight; the bias belongs to
+                // the NchwBiasAdd below, which is the node that reads it.
+                for &input_graph_idx in node.inputs.iter().take(2) {
                     dag.add_edge(graph_to_dag[input_graph_idx], conv_dag_idx);
                 }
 
@@ -2921,6 +2923,9 @@ impl TritonLowering {
                     runtime_op: bias_rop,
                 }) as Box<dyn ExecutableOp>);
                 dag.add_edge(conv_dag_idx, biasadd_dag_idx);
+                for &input_graph_idx in node.inputs.iter().skip(2) {
+                    dag.add_edge(graph_to_dag[input_graph_idx], biasadd_dag_idx);
+                }
                 graph_to_dag[node_index] = biasadd_dag_idx;
                 // conv_dag_idx == biasadd_dag_idx - 1 (added consecutively).
                 // extra_dag_names() uses this invariant to propagate the name to conv_dag_idx.
@@ -6009,6 +6014,67 @@ impl<'a> Lowering<'a> for TritonLowering {
             }
         }
         extra
+    }
+
+    /// Which operands each op reads from a parameter slot, mirroring the lowering
+    /// above: a Conv2d's weight and bias, a BatchNorm2d's scale, shift and running
+    /// statistics, and a LayerNorm's scale and shift. Each op's kernel reads its data
+    /// operand (`inputs[0]`) as an activation and everything else from these slots.
+    ///
+    /// None are reported under a graph optimizer, which rewrites the graph so that
+    /// `graph`'s indices no longer describe what was lowered.
+    fn param_bindings(
+        &self,
+        graph: &Graph,
+        graph_to_dag: &[usize],
+        mode: LoweringMode,
+    ) -> Vec<ParamBinding> {
+        if self.optimizer.is_some() {
+            return Vec::new();
+        }
+        let elided = elidable_constants(graph);
+        let mut bindings = Vec::new();
+        for (graph_idx, node) in graph.nodes.iter().enumerate() {
+            let Some(&dag_idx) = graph_to_dag.get(graph_idx) else {
+                continue;
+            };
+            // (operand position, DAG node, slot) for every operand the op's kernel
+            // reads from a slot.
+            let slots: Vec<(usize, usize, usize)> = match &node.op {
+                // Training splits a biased Conv2d into the convolution (weight) and
+                // an NchwBiasAdd after it (bias), added consecutively; see
+                // `extra_dag_names`. Inference fuses both into one kernel.
+                Op::Conv2d { has_bias: true, .. } if mode != LoweringMode::Inference => {
+                    match dag_idx.checked_sub(1) {
+                        Some(conv) => vec![(1, conv, 0), (2, dag_idx, 0)],
+                        None => Vec::new(),
+                    }
+                }
+                Op::Conv2d { has_bias: true, .. } => vec![(1, dag_idx, 0), (2, dag_idx, 1)],
+                Op::Conv2d { .. } => vec![(1, dag_idx, 0)],
+                Op::BatchNorm2d { .. } => (1..=4).map(|pos| (pos, dag_idx, pos - 1)).collect(),
+                Op::LayerNorm { .. } => vec![(1, dag_idx, 0), (2, dag_idx, 1)],
+                _ => Vec::new(),
+            };
+            for (pos, slot_node, param) in slots {
+                // An optional operand (a LayerNorm's bias) may be left out.
+                let Some(&operand) = node.inputs.get(pos) else {
+                    continue;
+                };
+                if elided[operand] || matches!(graph.nodes[operand].op, Op::Omitted) {
+                    continue;
+                }
+                bindings.push(ParamBinding {
+                    operand,
+                    node: slot_node,
+                    param,
+                    value: matches!(graph.nodes[operand].op, Op::Constant { .. })
+                        .then(|| self.constants.get(&operand).cloned())
+                        .flatten(),
+                });
+            }
+        }
+        bindings
     }
 }
 

@@ -408,6 +408,22 @@ pub enum LoweringMode {
     Training,
 }
 
+/// A graph operand whose value a lowered op reads from one of its parameter slots;
+/// see [`Lowering::param_bindings`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParamBinding {
+    /// The operand's graph node.
+    pub operand: usize,
+    /// The DAG node whose slot holds the operand's value.
+    pub node: usize,
+    /// The slot, an index into that node's `param_shapes`.
+    pub param: usize,
+    /// The operand's value, when the lowering knows it (an `Op::Constant` it was given
+    /// the value of), for the executor to load into the slot itself. `None` for an
+    /// `Op::Input`, whose value the caller supplies.
+    pub value: Option<crate::graph::ConstantTensor>,
+}
+
 /// Lowers a [`Graph`] into a DAG of [`ExecutableOp`]s, ready to compile/execute.
 pub trait Lowering<'a> {
     /// Lowers `graph` for `mode`.
@@ -443,6 +459,23 @@ pub trait Lowering<'a> {
     /// the "extra" DAG nodes would otherwise have no name and their weight
     /// parameters would not be loaded.
     fn extra_dag_names(&self, _graph: &Graph, _graph_to_dag: &[usize]) -> Vec<(usize, String)> {
+        Vec::new()
+    }
+
+    /// The graph operands that lowered ops read from a parameter slot rather than as an
+    /// activation: a Conv2d's weight and bias, say, which an ONNX import carries as
+    /// `Op::Input` nodes holding the file's initializers.
+    ///
+    /// The DAG keeps an edge from such an operand to its consumer, but the kernel never
+    /// reads the operand's buffer: it reads the slot. An executor uses these to put the
+    /// operand's value into the slot, and to stop asking for it as a run-time feed.
+    /// The default, for a lowering that never routes an operand into a slot, is none.
+    fn param_bindings(
+        &self,
+        _graph: &Graph,
+        _graph_to_dag: &[usize],
+        _mode: LoweringMode,
+    ) -> Vec<ParamBinding> {
         Vec::new()
     }
 

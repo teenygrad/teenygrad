@@ -20,7 +20,7 @@
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-use teeny_core::model::{Lowering, LoweringMode};
+use teeny_core::model::LoweringMode;
 use teeny_kernels::graph::TritonLowering;
 use teeny_onnx::materialize::MaterializeConfig;
 use teeny_onnx::{Onnx, branches::materialize_and_resolve};
@@ -70,9 +70,8 @@ fn test_the_export_runs_on_riscv_and_matches_pytorch() {
         .expect("the whole graph should lower");
     println!("lowered {} nodes", dag.len());
 
-    // The executor hands its feeds to the input nodes in the DAG's topological order,
-    // so the feeds have to be built in that order too. Walking it here is what lets a
-    // weight be matched to its own node rather than to whichever came next.
+    // Feeds are matched to inputs by DAG node, so a weight fed as an activation gets
+    // its own tensor rather than whichever came next.
     let mut dag_to_graph = vec![usize::MAX; dag.len()];
     for (graph_idx, &dag_idx) in graph_to_dag.iter().enumerate() {
         if dag_idx < dag.len() {
@@ -90,12 +89,26 @@ fn test_the_export_runs_on_riscv_and_matches_pytorch() {
         want.len()
     );
 
+    let device = teeny_runtime::Device::new(Default::default());
+    let target = Target::new(Capability::SpacemitK3);
+    let started = Instant::now();
+    let mut model = RuntimeModel::compile(
+        &device,
+        &import.graph,
+        &lowering,
+        LoweringMode::Inference,
+        &target,
+        1,
+        false,
+    )
+    .expect("compiling the model for riscv64");
+    println!("compiled and allocated in {:.1?}", started.elapsed());
+
     let mut feeds: Vec<Vec<f32>> = Vec::new();
     let mut fed_weights = 0usize;
-    for dag_idx in dag.topological_sort() {
-        if !dag.node(dag_idx).value.as_ref().is_input() {
-            continue;
-        }
+    // One feed per input `run` takes, in its order; the weights ops read from
+    // parameter slots take none (teenygrad#131).
+    for &dag_idx in model.feed_nodes() {
         let graph_idx = dag_to_graph[dag_idx];
         let name = import
             .graph
@@ -120,21 +133,6 @@ fn test_the_export_runs_on_riscv_and_matches_pytorch() {
         feeds.len(),
         fed_weights as f64 / (1 << 30) as f64
     );
-
-    let device = teeny_runtime::Device::new(Default::default());
-    let target = Target::new(Capability::SpacemitK3);
-    let started = Instant::now();
-    let mut model = RuntimeModel::compile(
-        &device,
-        &import.graph,
-        &lowering,
-        LoweringMode::Inference,
-        &target,
-        1,
-        false,
-    )
-    .expect("compiling the model for riscv64");
-    println!("compiled and allocated in {:.1?}", started.elapsed());
 
     // Conv2d and friends keep their weights in parameter slots, not as graph inputs,
     // and a slot nobody fills is zero: every one of the graph's 382 Conv2d nodes

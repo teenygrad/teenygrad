@@ -459,14 +459,21 @@ impl LoadedModel {
     /// Yields `(full_key, node_idx, param_idx)` where `full_key` is the dotted
     /// safetensors key (e.g. `"model.0.conv.weight"`), built by joining the
     /// node name from the graph with the slot name from the runtime op.
-    /// Nodes without a name or without parameters are skipped.
+    /// Nodes without parameters are skipped; one without a name is keyed by its
+    /// index, as `#7.weight`.
     pub fn param_info_named(&self) -> impl Iterator<Item = (String, usize, usize)> + '_ {
         self.nodes
             .iter()
             .enumerate()
             .filter_map(|(node_idx, node)| {
                 let n = node.as_ref().filter(|n| !n.param_shapes.is_empty())?;
-                let node_name = self.names.get(&node_idx)?;
+                // A node with no name (ONNX node names are optional) is keyed by its
+                // index, as `#7.weight`, so its slots are still listed.
+                let node_name = self
+                    .names
+                    .get(&node_idx)
+                    .cloned()
+                    .unwrap_or_else(|| format!("#{node_idx}"));
                 let slot_names = n.runtime_op.param_names();
                 Some((node_idx, node_name, n, slot_names))
             })
