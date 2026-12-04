@@ -81,6 +81,20 @@ extern "C" __global__ void __launch_bounds__(THREADS) expert_gemv_nvfp4_native(
     const uint8_t* sb = s + size_t(row_block) * size_t(blocks) * ROWS;
     const float ex = es[ES_OFFSET + expert];
 
+    // Byte j of block b for rows 4g .. 4g + 3, one word each, and the rows' scales. The
+    // next block's are loaded before this one is decoded, and the first block's before
+    // the activations are staged: weights are fixed, so nothing an earlier kernel writes
+    // can change them, and their round trip overlaps the staging's.
+    auto fetch = [&](int b, uint32_t (&W)[8], uint32_t& sw) {
+        const uint32_t* wp = reinterpret_cast<const uint32_t*>(wb + size_t(b) * 8 * ROWS) + g;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) W[j] = __ldg(wp + j * (ROWS / 4));
+        sw = __ldg(reinterpret_cast<const uint32_t*>(sb + size_t(b) * ROWS) + g);
+    };
+    uint32_t W_next[8], sw_next = 0;
+    if (lane < blocks) fetch(lane, W_next, sw_next);
+    bool first = true;
+
     for (int sl = slot; sl < SLOTS; ++sl) {
         if (slot_id(ids, sl, TOP_K, IDS_STRIDE, IDS_OFFSET) != expert) continue;
         const float* xr = xq + size_t(sl / TOP_K) * X_STRIDE;
@@ -90,16 +104,18 @@ extern "C" __global__ void __launch_bounds__(THREADS) expert_gemv_nvfp4_native(
         __syncthreads();
 
         float acc[4] = {0.f, 0.f, 0.f, 0.f};
+        // The first slot's first block was loaded before its activations were staged.
+        if (!first && lane < blocks) fetch(lane, W_next, sw_next);
+        first = false;
         for (int b = lane; b < blocks; b += LANES) {
-            // Byte j of the block for rows 4g .. 4g + 3, one word each.
-            const uint32_t* wp = reinterpret_cast<const uint32_t*>(wb + size_t(b) * 8 * ROWS) + g;
             uint32_t W[8];
 #pragma unroll
-            for (int j = 0; j < 8; ++j) W[j] = __ldg(wp + j * (ROWS / 4));
+            for (int j = 0; j < 8; ++j) W[j] = W_next[j];
+            const uint32_t sw = sw_next;
+            if (b + LANES < blocks) fetch(b + LANES, W_next, sw_next);
             const uint32_t* xp = reinterpret_cast<const uint32_t*>(xs8 + b * 16);
             const uint32_t x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];
             const float xs = xsc[b];
-            const uint32_t sw = __ldg(reinterpret_cast<const uint32_t*>(sb + size_t(b) * ROWS) + g);
 #pragma unroll
             for (int r = 0; r < 4; ++r) {
                 // Row r's bytes 0..3 and 4..7 of the block.
