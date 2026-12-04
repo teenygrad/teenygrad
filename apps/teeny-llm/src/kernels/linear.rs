@@ -2482,10 +2482,10 @@ impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for LinearLanesI8RuntimeOp
 // Grouped int8 linears
 // ---------------------------------------------------------------------------
 
-/// Whether [`LinearI8GroupOp`] can stand in for three [`LinearLanesI8Op`]s of `ns`
+/// Whether [`LinearI8GroupOp`] can stand in for [`LinearLanesI8Op`]s of `ns`
 /// outputs over `k`: on CUDA with teeny-cuda's grouped decode kernel and its prompt
 /// GEMM, for whole GEMM tiles, unless `INKLING2_GROUP_LINEARS=0`.
-pub fn group_i8_linears(k: usize, ns: &[usize; 3]) -> bool {
+pub fn group_i8_linears(k: usize, ns: &[usize]) -> bool {
     if !cuda_tiled_linears()
         || std::env::var("INKLING2_GROUP_LINEARS").is_ok_and(|v| v == "0")
         || !ns.iter().all(|&n| native_linear_gemm(n, k))
@@ -2502,36 +2502,61 @@ pub fn group_i8_linears(k: usize, ns: &[usize; 3]) -> bool {
     }
 }
 
-/// Three bias-free int8 linears over the same `K`, each of its own input, as one op:
-/// decode launches them as one kernel (`native/linear_lanes_i8_group.cu`) rather than
-/// three, each paying a few microseconds of fixed cost. A prompt chunk still runs the
+/// The most projections a [`LinearI8GroupOp`] takes: the kernel's arguments.
+pub const GROUP_MAX: usize = 5;
+
+/// Two to five bias-free int8 linears over the same `K`, each of its own input, as one
+/// op: decode launches them as one kernel (`native/linear_lanes_i8_group.cu`) rather
+/// than one each, each paying a few microseconds of fixed cost. A prompt chunk still runs the
 /// GEMM, once a projection.
 ///
 /// The output is planar, not `[M, N0 + N1 + N2]` rows: projection `p`'s `[M, Np]`
 /// starts at element `M * (N0 + .. + Np-1)`, so a [`ColumnsViewOp`] can hand each one
 /// on as an ordinary contiguous tensor. Weight slots are `names`, each
 /// [`quantize_lanes_i8`]'s buffer as [`LinearLanesI8Op`]'s `weight_i8` is; recorded in
-/// the scope the three linears would have shared, `"wq_du.weight_i8"` names the same
+/// the scope the linears would have shared, `"wq_du.weight_i8"` names the same
 /// checkpoint slot `wq_du`'s own linear did.
 pub struct LinearI8GroupOp<D: FloatBytes + Send + Sync + 'static> {
     /// Input features `K`.
     pub k: usize,
     /// Output features of each projection.
-    pub ns: [usize; 3],
+    pub ns: Vec<usize>,
     /// The weight slots, in projection order.
     pub names: &'static [&'static str],
+    /// Which activation input each projection reads: the executor merges repeated
+    /// inputs into one, so two projections of one tensor name the same index.
+    pub reads: Vec<usize>,
     _phantom: PhantomData<D>,
 }
 
 impl<D: FloatBytes + Send + Sync + 'static> LinearI8GroupOp<D> {
     /// Creates the op.
-    pub fn new(k: usize, ns: [usize; 3], names: &'static [&'static str]) -> Self {
-        assert_eq!(names.len(), 3, "int8 group: three weight slots");
-        assert!(ns.iter().all(|n| n.is_multiple_of(I8_LANES)), "int8 group: {ns:?} outputs");
+    pub fn new(
+        k: usize,
+        ns: Vec<usize>,
+        names: &'static [&'static str],
+        reads: Vec<usize>,
+    ) -> Self {
+        assert_eq!(reads.len(), ns.len(), "int8 group: an input a projection");
+        assert_eq!(
+            names.len(),
+            ns.len(),
+            "int8 group: a weight slot a projection"
+        );
+        assert!(
+            (2..=GROUP_MAX).contains(&ns.len()),
+            "int8 group: {} projections",
+            ns.len()
+        );
+        assert!(
+            ns.iter().all(|n| n.is_multiple_of(I8_LANES)),
+            "int8 group: {ns:?} outputs"
+        );
         Self {
             k,
             ns,
             names,
+            reads,
             _phantom: PhantomData,
         }
     }
@@ -2559,8 +2584,9 @@ impl<D: FloatBytes + Send + Sync + 'static> CustomOp for LinearI8GroupOp<D> {
             "entry_point".to_string(),
             Arc::new(LinearI8GroupRuntimeOp {
                 k: self.k,
-                ns: self.ns,
+                ns: self.ns.clone(),
                 names: self.names,
+                reads: self.reads.clone(),
             }),
         ))
     }
@@ -2569,8 +2595,9 @@ impl<D: FloatBytes + Send + Sync + 'static> CustomOp for LinearI8GroupOp<D> {
 /// Runtime dispatch for [`LinearI8GroupOp`].
 pub struct LinearI8GroupRuntimeOp {
     k: usize,
-    ns: [usize; 3],
+    ns: Vec<usize>,
     names: &'static [&'static str],
+    reads: Vec<usize>,
 }
 
 impl LinearI8GroupRuntimeOp {
@@ -2588,7 +2615,7 @@ impl LinearI8GroupRuntimeOp {
 
 impl RuntimeOp for LinearI8GroupRuntimeOp {
     fn n_activation_inputs(&self) -> usize {
-        3
+        self.reads.iter().max().map_or(0, |m| m + 1)
     }
 
     fn param_shapes(&self, _input_shapes: &[&[usize]], _output_shape: &[usize]) -> Vec<Vec<usize>> {
@@ -2600,7 +2627,7 @@ impl RuntimeOp for LinearI8GroupRuntimeOp {
     }
 
     fn n_launches(&self) -> usize {
-        3
+        self.ns.len()
     }
 
     fn pack_args(
@@ -2612,7 +2639,15 @@ impl RuntimeOp for LinearI8GroupRuntimeOp {
         output_row_stride: i32,
         visitor: &mut dyn ArgVisitor,
     ) {
-        self.pack_args_for_launch(0, inputs, params, output, output_shape, output_row_stride, visitor);
+        self.pack_args_for_launch(
+            0,
+            inputs,
+            params,
+            output,
+            output_shape,
+            output_row_stride,
+            visitor,
+        );
     }
 
     fn pack_args_for_launch(
@@ -2625,9 +2660,6 @@ impl RuntimeOp for LinearI8GroupRuntimeOp {
         _output_row_stride: i32,
         visitor: &mut dyn ArgVisitor,
     ) {
-        for (x, _) in inputs.iter().take(3) {
-            debug_assert!(!x.is_null());
-        }
         for (_, shape) in inputs {
             assert_eq!(shape[1], self.k, "int8 group: input features");
         }
@@ -2635,7 +2667,7 @@ impl RuntimeOp for LinearI8GroupRuntimeOp {
         if self.prefer_alternate(output_shape) {
             // The GEMM, one projection a launch: linear_lanes_i8's arguments.
             let p = launch_idx;
-            visitor.visit_ptr(inputs[p].0);
+            visitor.visit_ptr(inputs[self.reads[p]].0);
             visitor.visit_ptr(params[p]);
             visitor.visit_ptr(params[p]);
             // Safety: the output holds every projection's rows (`infer_output_shape`).
@@ -2646,21 +2678,27 @@ impl RuntimeOp for LinearI8GroupRuntimeOp {
             visitor.visit_i32(linear_gemm_splits(rows, self.ns[p], self.k) as i32);
             return;
         }
-        // One launch does all three; the other two have empty grids and are skipped.
-        for (x, _) in inputs.iter().take(3) {
-            visitor.visit_ptr(*x);
+        // One launch does them all; the others have empty grids and are skipped. The
+        // kernel takes GROUP_MAX of each argument, an absent projection having N = 0.
+        let slot = |p: usize| p < self.ns.len();
+        for p in 0..GROUP_MAX {
+            visitor.visit_ptr(inputs[if slot(p) { self.reads[p] } else { 0 }].0);
         }
-        for w in params.iter().take(3) {
-            visitor.visit_ptr(*w);
+        for p in 0..GROUP_MAX {
+            visitor.visit_ptr(if slot(p) { params[p] } else { params[0] });
         }
         visitor.visit_ptr(output);
         visitor.visit_i32(rows as i32);
         visitor.visit_i32(self.k as i32);
-        for n in self.ns {
-            visitor.visit_i32(n as i32);
+        for p in 0..GROUP_MAX {
+            visitor.visit_i32(if slot(p) { self.ns[p] as i32 } else { 0 });
         }
-        for p in 0..3 {
-            visitor.visit_i32(self.splits(p, rows) as i32);
+        for p in 0..GROUP_MAX {
+            visitor.visit_i32(if slot(p) {
+                self.splits(p, rows) as i32
+            } else {
+                1
+            });
         }
     }
 
@@ -2668,18 +2706,30 @@ impl RuntimeOp for LinearI8GroupRuntimeOp {
         self.grid_for_launch(0, &[], output_shape)
     }
 
-    fn grid_for_launch(&self, launch_idx: usize, _input_shapes: &[&[usize]], output_shape: &[usize]) -> [u32; 3] {
+    fn grid_for_launch(
+        &self,
+        launch_idx: usize,
+        _input_shapes: &[&[usize]],
+        output_shape: &[usize],
+    ) -> [u32; 3] {
         let rows = output_shape[0];
         if self.prefer_alternate(output_shape) {
             let n = self.ns[launch_idx];
             let splits = linear_gemm_splits(rows, n, self.k);
-            return [(n / LINEAR_GEMM_N) as u32, rows.div_ceil(LINEAR_GEMM_M) as u32, splits as u32];
+            return [
+                (n / LINEAR_GEMM_N) as u32,
+                rows.div_ceil(LINEAR_GEMM_M) as u32,
+                splits as u32,
+            ];
         }
         if launch_idx > 0 {
             return [0, 0, 0];
         }
         let blocks: usize = self.ns.iter().map(|n| n / I8_LANES).sum();
-        let splits = (0..3).map(|p| self.splits(p, rows)).max().unwrap_or(1);
+        let splits = (0..self.ns.len())
+            .map(|p| self.splits(p, rows))
+            .max()
+            .unwrap_or(1);
         debug_assert!(blocks * rows <= 4096 && splits <= 8);
         [blocks as u32, rows as u32, splits as u32]
     }

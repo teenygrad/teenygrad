@@ -462,12 +462,13 @@ pub fn build_o_proj<D: FloatBytes + Send + Sync + 'static>(
     cfg: &Inkling2TextConfig,
     attn: &SymTensor,
     x: &SymTensor,
+    projected_gate: Option<SymTensor>,
 ) -> SymTensor {
     let (nh, hd) = (cfg.num_attention_heads, cfg.head_dim);
-    let gate = {
+    let gate = projected_gate.unwrap_or_else(|| {
         let _g = name_scope("gate_attn");
         linear::<D>(x, cfg.hidden_size, nh * hd)
-    };
+    });
     let gated = attn.record_named(CustomData::new(GatedMulOp::<D>::default()), &[&gate], None);
     let _g = name_scope("wo_ud");
     linear::<D>(&gated, nh * hd, cfg.hidden_size)
@@ -490,12 +491,13 @@ pub fn build_rel_bias<D: FloatBytes + Send + Sync + 'static>(
     x: &SymTensor,
     past: PastLen,
     width: Option<usize>,
+    projected: Option<SymTensor>,
 ) -> SymTensor {
     let (nh, dr) = (cfg.num_attention_heads, cfg.d_rel);
-    let rel = {
+    let rel = projected.unwrap_or_else(|| {
         let _g = name_scope("wr_du");
         linear::<D>(x, cfg.hidden_size, nh * dr)
-    };
+    });
     // Clip, projection and gather in one kernel; the projection is read in the
     // checkpoint's own [d_rel, rel_extent] layout.
     let _g = name_scope("rel_l2_clip");
@@ -520,20 +522,25 @@ pub fn build_rel_bias<D: FloatBytes + Send + Sync + 'static>(
 /// differently, and the checkpoint's three `attn_queries` produce three states. The
 /// two `_hist` tensors are the key and value convolutions' state.
 #[allow(clippy::too_many_arguments)]
-/// The query, key and value projections as one [`LinearI8GroupOp`] and three views of
-/// it, where [`linear`] would give each a plain int8 linear and the grouped kernel is
-/// there: decode then launches one kernel for the three. `None` keeps the three
-/// linears. Recorded in the attention's own scope, so the weight slots it names
-/// (`wq_du.weight_i8`, ...) are the ones the separate linears had.
-fn grouped_qkv<D: FloatBytes + Send + Sync + 'static>(
+/// The attention's int8 projections of its three inputs as one [`LinearI8GroupOp`] and
+/// a view of it each: query, key, value, and the output gate and relative bias, which
+/// read the query's input. Used where [`linear`] would give each a plain int8 linear
+/// and the grouped kernel is there; decode then launches one kernel for all five.
+/// `None` keeps the separate linears. Recorded in the attention's own scope, so the
+/// weight slots it names (`wq_du.weight_i8`, ...) are the ones the linears had.
+fn grouped_projections<D: FloatBytes + Send + Sync + 'static>(
     cfg: &Inkling2TextConfig,
     q_in: &SymTensor,
     k_in: &SymTensor,
     v_in: &SymTensor,
-) -> Option<[SymTensor; 3]> {
+) -> Option<[SymTensor; 5]> {
     let hid = cfg.hidden_size;
-    let (nq, nkv) = (cfg.num_attention_heads * cfg.head_dim, cfg.num_key_value_heads * cfg.head_dim);
-    let ns = [nq, nkv, nkv];
+    let (nq, nkv) = (
+        cfg.num_attention_heads * cfg.head_dim,
+        cfg.num_key_value_heads * cfg.head_dim,
+    );
+    let nr = cfg.num_attention_heads * cfg.d_rel;
+    let ns = vec![nq, nkv, nkv, nq, nr];
     let plain_i8 = std::env::var_os("INKLING2_BF16_LINEARS").is_none()
         && !std::env::var("INKLING2_IME").is_ok_and(|v| v == "1")
         && !vnni_i8_linears();
@@ -544,16 +551,33 @@ fn grouped_qkv<D: FloatBytes + Send + Sync + 'static>(
         CustomData::new(LinearI8GroupOp::<D>::new(
             hid,
             ns,
-            &["wq_du.weight_i8", "wk_dv.weight_i8", "wv_dv.weight_i8"],
+            &[
+                "wq_du.weight_i8",
+                "wk_dv.weight_i8",
+                "wv_dv.weight_i8",
+                "gate_attn.weight_i8",
+                "wr_du.weight_i8",
+            ],
+            vec![0, 1, 2, 0, 0],
         )),
         &[k_in, v_in],
         None,
     );
     let view = |offset: usize, width: usize, scope: &str| {
         let _g = name_scope(format!("{scope}_view"));
-        qkv.record_named(CustomData::new(ColumnsViewOp::<D>::new(offset, width)), &[], None)
+        qkv.record_named(
+            CustomData::new(ColumnsViewOp::<D>::new(offset, width)),
+            &[],
+            None,
+        )
     };
-    Some([view(0, nq, "wq_du"), view(nq, nkv, "wk_dv"), view(nq + nkv, nkv, "wv_dv")])
+    Some([
+        view(0, nq, "wq_du"),
+        view(nq, nkv, "wk_dv"),
+        view(nq + nkv, nkv, "wv_dv"),
+        view(nq + 2 * nkv, nq, "gate_attn"),
+        view(2 * nq + 2 * nkv, nr, "wr_du"),
+    ])
 }
 
 pub fn build_attention<D: FloatBytes + Send + Sync + 'static>(
@@ -576,10 +600,11 @@ pub fn build_attention<D: FloatBytes + Send + Sync + 'static>(
         cfg.num_key_value_heads,
         cfg.head_dim,
     );
-    let [q_lin, k_lin, v_lin] = match grouped_qkv::<D>(cfg, q_in, k_in, v_in) {
-        Some([q, k, v]) => [Some(q), Some(k), Some(v)],
-        None => [None, None, None],
-    };
+    let [q_lin, k_lin, v_lin, gate_lin, rel_lin] =
+        match grouped_projections::<D>(cfg, q_in, k_in, v_in) {
+            Some(views) => views.map(Some),
+            None => [None, None, None, None, None],
+        };
     let q = build_q_proj::<D>(cfg, q_in, q_lin);
     // A dynamic convolution's per-token taps are projected from the projection's own
     // input -- the normed key states for the key, the normed value states for the
@@ -588,7 +613,7 @@ pub fn build_attention<D: FloatBytes + Send + Sync + 'static>(
     let (k_proj, k) = build_kv_proj::<D>(cfg, k_in, k_hist, true, dynamic.then_some(k_in), k_lin);
     let (v_proj, v) = build_kv_proj::<D>(cfg, v_in, v_hist, false, dynamic.then_some(v_in), v_lin);
     // The bias and the sinks are conditioned on the query's hidden states.
-    let bias = build_rel_bias::<D>(cfg, q_in, past_len.clone(), bias_width);
+    let bias = build_rel_bias::<D>(cfg, q_in, past_len.clone(), bias_width, rel_lin);
     let sinks = {
         let _g = name_scope("attn_sink_proj");
         linear::<D>(q_in, cfg.hidden_size, nh)
@@ -606,7 +631,7 @@ pub fn build_attention<D: FloatBytes + Send + Sync + 'static>(
         None,
     );
     Attention {
-        out: build_o_proj::<D>(cfg, &attn, q_in),
+        out: build_o_proj::<D>(cfg, &attn, q_in, gate_lin),
         k,
         v,
         k_proj,

@@ -1,17 +1,17 @@
 // Copyright (c) 2026 teenygrad (https://teenygrad.org). Licensed under the Apache License 2.0.
 //
-// Three int8 linears over the same K in one launch (kernels/linear_group.rs,
+// Up to five int8 linears over the same K in one launch (kernels/linear_group.rs,
 // LinearI8GroupOp): linear_lanes_i8.cu's kernel, with the grid's lane blocks dealt out
-// to the three projections in order. Decode ran an attention layer's query, key and
-// value projections as three launches of a few microseconds' fixed cost each; here they
-// are one.
+// to the projections in order. Decode ran an attention layer's query, key, value,
+// output-gate and relative-bias projections as five launches of a few microseconds'
+// fixed cost each; here they are one. An unused projection has N = 0.
 //
-// Each projection keeps its own split of K (KS0..KS2, what linear_lanes_i8 alone would
+// Each projection keeps its own split of K (KS0..KS4, what linear_lanes_i8 alone would
 // use) and the same loop and reduction, so every output is bit-for-bit what the single
 // kernel computes. Programs with z past their projection's split return at once.
 //
 // Output: planar, projection p's [M][Np] rows starting at word M * (N0 + .. + Np-1).
-// Grid: x = (N0 + N1 + N2) / 32 lane blocks, y = rows M, z = max(KS0, KS1, KS2).
+// Grid: x = (N0 + .. + N4) / 32 lane blocks, y = rows M, z = max(KS0, .., KS4).
 
 #include <cstdint>
 
@@ -36,8 +36,10 @@ __device__ __forceinline__ void fma4(float* a, uint32_t q, float xv) {
 
 extern "C" __global__ void __launch_bounds__(THREADS) linear_lanes_i8_group_native(
     const float* __restrict__ x0, const float* __restrict__ x1, const float* __restrict__ x2,
-    const uint8_t* __restrict__ w0, const uint8_t* __restrict__ w1, const uint8_t* __restrict__ w2,
-    float* __restrict__ y, int M, int K, int N0, int N1, int N2, int KS0, int KS1, int KS2,
+    const float* __restrict__ x3, const float* __restrict__ x4, const uint8_t* __restrict__ w0,
+    const uint8_t* __restrict__ w1, const uint8_t* __restrict__ w2, const uint8_t* __restrict__ w3,
+    const uint8_t* __restrict__ w4, float* __restrict__ y, int M, int K, int N0, int N1, int N2,
+    int N3, int N4, int KS0, int KS1, int KS2, int KS3, int KS4,
     void* global_scratch, void* profile_scratch) {
     (void)global_scratch;
     (void)profile_scratch;
@@ -48,7 +50,7 @@ extern "C" __global__ void __launch_bounds__(THREADS) linear_lanes_i8_group_nati
     const int tid = threadIdx.x;
 
     // Which projection this lane block belongs to.
-    const int b0 = N0 / LANES, b1 = N1 / LANES;
+    const int b0 = N0 / LANES, b1 = N1 / LANES, b2 = N2 / LANES, b3 = N3 / LANES;
     const float* x;
     const uint8_t* w;
     int N, KS, nb;
@@ -57,8 +59,14 @@ extern "C" __global__ void __launch_bounds__(THREADS) linear_lanes_i8_group_nati
         x = x0; w = w0; N = N0; KS = KS0; nb = gb; base = 0;
     } else if (gb < b0 + b1) {
         x = x1; w = w1; N = N1; KS = KS1; nb = gb - b0; base = size_t(M) * N0;
-    } else {
+    } else if (gb < b0 + b1 + b2) {
         x = x2; w = w2; N = N2; KS = KS2; nb = gb - b0 - b1; base = size_t(M) * (N0 + N1);
+    } else if (gb < b0 + b1 + b2 + b3) {
+        x = x3; w = w3; N = N3; KS = KS3; nb = gb - b0 - b1 - b2;
+        base = size_t(M) * (N0 + N1 + N2);
+    } else {
+        x = x4; w = w4; N = N4; KS = KS4; nb = gb - b0 - b1 - b2 - b3;
+        base = size_t(M) * (N0 + N1 + N2 + N3);
     }
     if (z >= KS) return;
 
