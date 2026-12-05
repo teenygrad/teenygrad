@@ -581,85 +581,6 @@ extern "C" __global__ void gigachat4_rope(float* __restrict__ v, int stride, int
     pair[1] = x0 * s + x1 * c;
 }
 
-// The absorbed MLA of token t = blockIdx.y (position pos0 + t) for head blockIdx.x,
-// 128 threads a block; grid (heads, T).
-//
-// q [T][heads][HEAD_K], its RoPE part already rotated; cache [positions][CACHE_ROW],
-// the normalised latents and rotated keys, the whole chunk's included. Token t reads
-// positions 0 .. pos0 + t while they are at most MAX_SEEN, else the MAX_SEEN in its
-// row of sel [T][MAX_SEEN]. wk_b [heads][LAT][NOPE]; wv_b [heads][HEAD_V][LAT];
-// gate and out [T][heads * HEAD_V], out gated, ready for attn_output.
-extern "C" __global__ void __launch_bounds__(128) gigachat4_mla(
-    const float* __restrict__ q, const float* __restrict__ cache, const float* __restrict__ wk_b,
-    const float* __restrict__ wv_b, const float* __restrict__ gate, float* __restrict__ out, int pos0,
-    float kq_scale, const int* __restrict__ sel) {
-    __shared__ float qa[CACHE_ROW];  // the absorbed query, then the RoPE query
-    __shared__ float sc[MAX_SEEN];
-    __shared__ float ol[LAT];
-    __shared__ float red[4];
-    const int h = blockIdx.x, heads = gridDim.x;
-    const size_t t = blockIdx.y;
-    const int tid = threadIdx.x;
-    const int lane = tid & 31, warp = tid >> 5;
-    const int all = pos0 + int(t) + 1;
-    const bool sparse = all > MAX_SEEN;
-    const int seen = sparse ? MAX_SEEN : all;
-    const int* tsel = sel + t * MAX_SEEN;
-    const float* qh = q + (t * heads + h) * HEAD_K;
-
-    // wk_b^T q_nope, lane-parallel over NOPE per latent channel: four channels per
-    // warp step, so each row of wk_b is read contiguously.
-    for (int ci = warp; ci < LAT; ci += 4) {
-        const float* w = wk_b + (size_t(h) * LAT + ci) * NOPE;
-        float s = 0.f;
-        for (int e = lane; e < NOPE; e += 32) s += w[e] * qh[e];
-        s = warp_sum(s);
-        if (lane == 0) qa[ci] = s;
-    }
-    if (tid < ROPE) qa[LAT + tid] = qh[NOPE + tid];
-    __syncthreads();
-
-    // A warp per position.
-    float mx = -INFINITY;
-    for (int p = warp; p < seen; p += 4) {
-        const float* kr = cache + size_t(sparse ? tsel[p] : p) * CACHE_ROW;
-        float s = 0.f;
-        for (int e = lane; e < CACHE_ROW; e += 32) s += qa[e] * kr[e];
-        s = warp_sum(s) * kq_scale;
-        if (lane == 0) sc[p] = s;
-        mx = fmaxf(mx, s);
-    }
-    __syncthreads();
-    if (lane == 0) red[warp] = mx;
-    __syncthreads();
-    mx = fmaxf(fmaxf(red[0], red[1]), fmaxf(red[2], red[3]));
-    float part = 0.f;
-    for (int p = tid; p < seen; p += 128) {
-        const float e = expf(sc[p] - mx);
-        sc[p] = e;
-        part += e;
-    }
-    const float inv = 1.f / block_sum(part, red);
-
-    // The weighted latent, each thread four channels so the cache rows read in order.
-    for (int ci = tid; ci < LAT; ci += 128) {
-        float s = 0.f;
-        for (int p = 0; p < seen; ++p) s += sc[p] * cache[size_t(sparse ? tsel[p] : p) * CACHE_ROW + ci];
-        ol[ci] = s * inv;
-    }
-    __syncthreads();
-
-    // wv_b per output channel, a warp per channel.
-    const size_t o = t * heads * HEAD_V + h * HEAD_V;
-    for (int e = warp; e < HEAD_V; e += 4) {
-        const float* w = wv_b + (size_t(h) * HEAD_V + e) * LAT;
-        float s = 0.f;
-        for (int ci = lane; ci < LAT; ci += 32) s += w[ci] * ol[ci];
-        s = warp_sum(s);
-        if (lane == 0) out[o + e] = s * sigmoid(gate[o + e]);
-    }
-}
-
 // ---- A prompt chunk's MLA on tensor cores: gigachat4_mla split in three. ----
 
 // The absorbed queries of token t = blockIdx.y, head blockIdx.x: qa [T][heads][CACHE_ROW]
@@ -898,6 +819,99 @@ extern "C" __global__ void __launch_bounds__(128) gigachat4_mla_attn_tc(
         }
 }
 
+// Attention for a few tokens (decoding), split over the keys: block (split, t) takes
+// token t's keys SPLIT_ROWS * split .. (positions 0 .. pos0 + t, or its MAX_SEEN
+// selected ones in sel [T][MAX_SEEN]) for all AH heads, an online softmax over them in
+// f32, and leaves the unnormalised weighted latents with the max and sum in
+// part [T][splits][AH][LAT + 2] for gigachat4_mla_combine. qa [T][AH][CACHE_ROW] are
+// the absorbed queries, cache the rows. 256 threads: warp w takes heads 4w .. 4w + 3,
+// its lanes the columns.
+constexpr int SPLIT_ROWS = 32, SPLIT_TILE = 16;
+extern "C" __global__ void __launch_bounds__(256) gigachat4_mla_split(
+    const float* __restrict__ qa, const float* __restrict__ cache, const int* __restrict__ sel,
+    float* __restrict__ part, int pos0, float kq_scale, int splits) {
+    __shared__ __align__(16) float rows[SPLIT_TILE][CACHE_ROW];
+    const int t = blockIdx.y, sp = blockIdx.x;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int all = pos0 + t + 1;
+    const bool sparse = all > MAX_SEEN;
+    const int seen = sparse ? MAX_SEEN : all;
+    const int* tsel = sel + size_t(t) * MAX_SEEN;
+    const int k0 = sp * SPLIT_ROWS, k1 = min(seen, k0 + SPLIT_ROWS);
+    constexpr int QC = CACHE_ROW / 32, OC = LAT / 32;
+    float q[4][QC], o[4][OC], m[4], l[4];
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        const float* qh = qa + (size_t(t) * AH + 4 * warp + h) * CACHE_ROW;
+#pragma unroll
+        for (int i = 0; i < QC; ++i) q[h][i] = qh[lane + 32 * i] * kq_scale;
+#pragma unroll
+        for (int i = 0; i < OC; ++i) o[h][i] = 0.f;
+        m[h] = -INFINITY;
+        l[h] = 0.f;
+    }
+    for (int kt = k0; kt < k1; kt += SPLIT_TILE) {
+        const int nr = min(SPLIT_TILE, k1 - kt);
+        __syncthreads();
+        for (int i = tid; i < nr * CACHE_ROW / 4; i += 256) {
+            const int r = i / (CACHE_ROW / 4), c = 4 * (i % (CACHE_ROW / 4));
+            const int p = sparse ? tsel[kt + r] : kt + r;
+            *reinterpret_cast<float4*>(&rows[r][c]) =
+                *reinterpret_cast<const float4*>(cache + size_t(p) * CACHE_ROW + c);
+        }
+        __syncthreads();
+        for (int r = 0; r < nr; ++r) {
+#pragma unroll
+            for (int h = 0; h < 4; ++h) {
+                float s = 0.f;
+#pragma unroll
+                for (int i = 0; i < QC; ++i) s += q[h][i] * rows[r][lane + 32 * i];
+                s = warp_sum(s);
+                const float mn = fmaxf(m[h], s);
+                const float sc = expf(m[h] - mn), p = expf(s - mn);
+                l[h] = l[h] * sc + p;
+                m[h] = mn;
+#pragma unroll
+                for (int i = 0; i < OC; ++i) o[h][i] = o[h][i] * sc + p * rows[r][lane + 32 * i];
+            }
+        }
+    }
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        float* out = part + ((size_t(t) * splits + sp) * AH + 4 * warp + h) * (LAT + 2);
+#pragma unroll
+        for (int i = 0; i < OC; ++i) out[lane + 32 * i] = o[h][i];
+        if (lane == 0) {
+            out[LAT] = m[h];
+            out[LAT + 1] = l[h];
+        }
+    }
+}
+
+// The splits of gigachat4_mla_split merged: ol [T][AH][LAT], the weighted latents of
+// token blockIdx.y and head blockIdx.x. 128 threads.
+extern "C" __global__ void __launch_bounds__(128) gigachat4_mla_combine(const float* __restrict__ part,
+                                                                        float* __restrict__ ol, int splits) {
+    const int h = blockIdx.x, t = blockIdx.y;
+    const float* base = part + (size_t(t) * splits * AH + h) * (LAT + 2);
+    const size_t stride = size_t(AH) * (LAT + 2);
+    float mx = -INFINITY;
+    for (int s = 0; s < splits; ++s) mx = fmaxf(mx, base[s * stride + LAT]);
+    float sum = 0.f;
+    for (int s = 0; s < splits; ++s) {
+        const float* b = base + s * stride;
+        if (b[LAT + 1] > 0.f) sum += b[LAT + 1] * expf(b[LAT] - mx);
+    }
+    for (int d = threadIdx.x; d < LAT; d += 128) {
+        float acc = 0.f;
+        for (int s = 0; s < splits; ++s) {
+            const float* b = base + s * stride;
+            if (b[LAT + 1] > 0.f) acc += b[d] * expf(b[LAT] - mx);
+        }
+        ol[(size_t(t) * AH + h) * LAT + d] = acc / sum;
+    }
+}
+
 // out [T][heads * HEAD_V] = wv_b ol, gated: token blockIdx.y, head blockIdx.x.
 extern "C" __global__ void __launch_bounds__(128) gigachat4_mla_out(const float* __restrict__ ol,
                                                                     const float* __restrict__ wv_b,
@@ -1032,4 +1046,15 @@ extern "C" __global__ void __launch_bounds__(32 * 4 * IS_TOK) gigachat4_idx_scor
                 red[4 * k][p] + red[4 * k + 1][p] + red[4 * k + 2][p] + red[4 * k + 3][p];
         }
     }
+}
+
+// Rows src [n][CACHE_ROW] into the rows idx[i] of dst: a decoded token's newly picked
+// cache rows into the slots they take in a paged layer's resident rows. Grid n, 128
+// threads.
+extern "C" __global__ void __launch_bounds__(128) gigachat4_scatter_rows(const float* __restrict__ src,
+                                                                         float* __restrict__ dst,
+                                                                         const int* __restrict__ idx) {
+    const float4* s = reinterpret_cast<const float4*>(src + size_t(blockIdx.x) * CACHE_ROW);
+    float4* d = reinterpret_cast<float4*>(dst + size_t(idx[blockIdx.x]) * CACHE_ROW);
+    for (int i = threadIdx.x; i < CACHE_ROW / 4; i += 128) d[i] = s[i];
 }

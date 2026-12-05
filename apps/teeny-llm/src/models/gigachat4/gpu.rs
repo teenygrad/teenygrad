@@ -42,6 +42,7 @@
 
 use std::ffi::c_void;
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use rayon::prelude::*;
@@ -138,7 +139,10 @@ struct Kernels {
     /// quantisation and the scores.
     fp8: Option<(Function, Function)>,
     topk: Function,
-    mla: Function,
+    /// Attention for a few tokens, split over the keys, and the splits merged.
+    mla_split: Function,
+    mla_combine: Function,
+    scatter_rows: Function,
     mla_absorb: Function,
     mla_attn_tc: Function,
     mla_out: Function,
@@ -192,7 +196,9 @@ impl Kernels {
             idx_score: f("idx_score_mma")?,
             fp8: f8.as_ref().map(|(_, pair)| *pair),
             topk: f("topk")?,
-            mla: f("mla")?,
+            mla_split: f("mla_split")?,
+            mla_combine: f("mla_combine")?,
+            scatter_rows: f("scatter_rows")?,
             mla_absorb: f("mla_absorb")?,
             mla_attn_tc: f("mla_attn_tc")?,
             mla_out: f("mla_out")?,
@@ -244,6 +250,8 @@ struct Scratch {
     /// The host buffer the stage's rows are gathered into, pinned in this GPU's
     /// context: pinned memory is only fast to copy to the context it was pinned in.
     pinned: *mut f32,
+    /// A decoded token's newly picked rows, on their way to their resident slots.
+    incoming: Ptr,
 }
 
 /// Cache rows a paged layer's attention can read at once. A token reads at most the
@@ -277,12 +285,17 @@ impl Scratch {
             iq: zeros(t * c.idx_heads * c.idx_dim)?,
             ik: zeros(t * c.idx_dim)?,
             iw: zeros(t * c.idx_heads)?,
-            score: zeros(Self::score_rows(ctx) * ctx)?,
+            // Also the partial attentions of up to 15 tokens split over the keys.
+            score: zeros(
+                (Self::score_rows(ctx) * ctx)
+                    .max(15 * c.idx_top_k.div_ceil(32) * c.heads * (c.kv_lora + 2)),
+            )?,
             score_rows: Self::score_rows(ctx),
             fresh: 0,
             stage: 0,
             psel: 0,
             pinned: std::ptr::null_mut(),
+            incoming: 0,
             sel: zeros(t * c.idx_top_k)?,
             lists: zeros(c.experts * (t + 1))?,
             qa: zeros(t * c.heads * (c.kv_lora + c.rope_dims))?,
@@ -301,12 +314,13 @@ impl Scratch {
         self.stage = zeros(STAGE * row)?;
         self.pinned = mem::alloc_host::<f32>(STAGE * row)?;
         self.psel = zeros(CHUNK * c.idx_top_k)?;
+        self.incoming = zeros(c.idx_top_k * row)?;
         Ok(())
     }
 
     fn page_bytes(c: &Config) -> usize {
         let row = c.kv_lora + c.rope_dims;
-        (CHUNK * row + STAGE * row + CHUNK * c.idx_top_k) * 4
+        (CHUNK * row + STAGE * row + CHUNK * c.idx_top_k + c.idx_top_k * row) * 4
     }
 }
 
@@ -557,7 +571,7 @@ impl<'g> Engine<'g> {
             Self::unpage_what_fits(&gpus, &mut layers, &cfg, ctx)?;
         }
         let pager = if paged {
-            Some(Pager::new(ctx, &cfg)?)
+            Some(Pager::new(ctx, &cfg, &layers, gpus.len())?)
         } else {
             None
         };
@@ -881,6 +895,9 @@ impl<'g> Engine<'g> {
         }
         self.pos = 0;
         self.parity = 0;
+        if let Some(p) = &self.paged {
+            p.invalidate();
+        }
         Ok(())
     }
 
@@ -1242,13 +1259,12 @@ impl<'g> Engine<'g> {
         let end = pos + n;
         let Gpu { k, s, .. } = &self.gpus[gpu];
         let bufs = b.bufs[gpu];
-        let store = lock(
-            &self
-                .paged
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("a paged layer without a pager"))?
-                .host[host],
-        )?;
+        let pager = self
+            .paged
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("a paged layer without a pager"))?;
+        pager.invalidate();
+        let store = lock(&pager.host[host])?;
         // Tokens that see no more than the top-k read every position they see; the
         // rest their picks. Sorted, a block's picks are a contiguous run of each row.
         sel.par_chunks_mut(top).enumerate().for_each(|(i, p)| {
@@ -1592,17 +1608,15 @@ impl<'g> Engine<'g> {
                             )?;
                         }
                     }
-                    // A batch's halves take the absorbed path whatever the chunk's size.
-                    let tc = t >= 16 || matches!(part, Part::Pre { .. });
-                    if tc {
-                        // A chunk: the heads share each key row on tensor cores.
-                        run(
-                            k.mla_absorb,
-                            [c.heads as u32, t as u32, 1],
-                            128,
-                            &[A::P(s.a), A::P(*wk_b), A::P(s.qa)],
-                        )?;
-                    }
+                    // A chunk's heads share each key row on tensor cores; a few tokens
+                    // split their keys across blocks instead.
+                    let tc = t >= 16;
+                    run(
+                        k.mla_absorb,
+                        [c.heads as u32, t as u32, 1],
+                        128,
+                        &[A::P(s.a), A::P(*wk_b), A::P(s.qa)],
+                    )?;
                     if let Part::Pre { qa, gate: gates } = part {
                         // Safety: t rows of each, as above.
                         unsafe {
@@ -1612,11 +1626,19 @@ impl<'g> Engine<'g> {
                         return Ok(());
                     }
                     let attend = |rows: Ptr, sel: Ptr, a: usize, n: usize| {
-                        Self::attend(k, s, c, tc, *wk_b, *wv_b, rows, sel, pos, a, n)
+                        Self::attend(k, s, c, tc, rows, sel, pos, a, n)
                     };
                     match pager.as_ref().filter(|_| paged) {
                         None => attend(*cache, s.sel, 0, t)?,
+                        Some(pager)
+                            if t == 1
+                                && pos >= c.idx_top_k
+                                && pager.decode(k, s, *host, pos, c.idx_top_k, row_len)? =>
+                        {
+                            attend(s.stage, s.psel, 0, 1)?;
+                        }
                         Some(pager) => {
+                            pager.invalidate();
                             let groups = lock(&pager.picks)?.groups(s, pos, t, c.idx_top_k)?;
                             for g in groups {
                                 pager.stage(s, *host, &g, row_len)?;
@@ -1627,14 +1649,12 @@ impl<'g> Engine<'g> {
                             }
                         }
                     }
-                    if tc {
-                        run(
-                            k.mla_out,
-                            [c.heads as u32, t as u32, 1],
-                            128,
-                            &[A::P(s.ol), A::P(*wv_b), A::P(s.b), A::P(s.c)],
-                        )?;
-                    }
+                    run(
+                        k.mla_out,
+                        [c.heads as u32, t as u32, 1],
+                        128,
+                        &[A::P(s.ol), A::P(*wv_b), A::P(s.b), A::P(s.c)],
+                    )?;
                     Self::gemv(k, out, s.c, s.a, t)?;
                 }
             }
@@ -1743,8 +1763,6 @@ impl<'g> Engine<'g> {
         s: &Scratch,
         c: &Config,
         tc: bool,
-        wk_b: Ptr,
-        wv_b: Ptr,
         rows: Ptr,
         sel: Ptr,
         pos: usize,
@@ -1770,21 +1788,32 @@ impl<'g> Engine<'g> {
                 ],
             )
         } else {
-            let v = (a * c.heads * c.head_v * 4) as Ptr;
+            // Few tokens: the keys split across blocks, as many as the most keys a
+            // token reads need, so a decoded token still fills the GPU.
+            let seen = (pos + a + n).min(c.idx_top_k);
+            let splits = seen.div_ceil(32);
             run(
-                k.mla,
+                k.mla_split,
+                [splits as u32, n as u32, 1],
+                256,
+                &[
+                    A::P(s.qa + (a * c.heads * row_len * 4) as Ptr),
+                    A::P(rows),
+                    A::P(sel),
+                    A::P(s.score),
+                    A::I((pos + a) as i32),
+                    A::F(c.kq_scale()),
+                    A::I(splits as i32),
+                ],
+            )?;
+            run(
+                k.mla_combine,
                 [c.heads as u32, n as u32, 1],
                 128,
                 &[
-                    A::P(s.a + (a * c.heads * c.head_k * 4) as Ptr),
-                    A::P(rows),
-                    A::P(wk_b),
-                    A::P(wv_b),
-                    A::P(s.b + v),
-                    A::P(s.c + v),
-                    A::I((pos + a) as i32),
-                    A::F(c.kq_scale()),
-                    A::P(sel),
+                    A::P(s.score),
+                    A::P(s.ol + (a * c.heads * c.kv_lora * 4) as Ptr),
+                    A::I(splits as i32),
                 ],
             )
         }
@@ -1830,6 +1859,30 @@ struct Pager {
     host: Vec<Mutex<Vec<f32>>>,
     /// The chunk-by-chunk path's bookkeeping.
     picks: Mutex<Picks>,
+    /// Per attention layer, when paged: the rows decoding keeps on the GPU.
+    resident: Vec<Option<Mutex<Resident>>>,
+    /// Bumped whenever something else writes the stage, which the resident rows
+    /// live in.
+    stage_gen: AtomicU64,
+}
+
+/// A paged layer's rows kept on the GPU while decoding, in its share of its GPU's
+/// stage: consecutive tokens pick mostly the same positions, so each uploads only
+/// the rows it newly picks, into the slots of rows no longer picked.
+struct Resident {
+    /// The first stage row of the layer's share, and its rows.
+    base: usize,
+    len: usize,
+    /// The stage generation the slots are valid for.
+    generation: u64,
+    /// Each position's slot or -1, and each slot's position or -1.
+    slot_of: Vec<i32>,
+    pos_of: Vec<i32>,
+    /// The token that last used each slot, and the current one.
+    used: Vec<u32>,
+    token: u32,
+    /// Where the search for a slot to reuse resumes.
+    clock: usize,
 }
 
 /// Which stage row each position went to, for [`Pager::stage`].
@@ -1971,10 +2024,42 @@ struct Group {
 }
 
 impl Pager {
-    fn new(ctx: usize, c: &Config) -> anyhow::Result<Self> {
+    fn new(ctx: usize, c: &Config, all: &[Layer], gpus: usize) -> anyhow::Result<Self> {
         let row = c.kv_lora + c.rope_dims;
         let layers = (0..c.layers).filter(|&l| !c.is_recurrent(l)).count();
+        // Each GPU's stage split evenly between its paged layers.
+        let mut resident: Vec<Option<Mutex<Resident>>> = (0..layers).map(|_| None).collect();
+        for gpu in 0..gpus {
+            let hosts: Vec<usize> = all
+                .iter()
+                .filter(|l| l.gpu == gpu)
+                .filter_map(|l| match l.mixer {
+                    Mixer::Mla { cache: 0, host, .. } => Some(host),
+                    _ => None,
+                })
+                .collect();
+            let Some(len) = STAGE.checked_div(hosts.len()) else {
+                continue;
+            };
+            if len < c.idx_top_k {
+                continue;
+            }
+            for (i, &h) in hosts.iter().enumerate() {
+                resident[h] = Some(Mutex::new(Resident {
+                    base: i * len,
+                    len,
+                    generation: u64::MAX,
+                    slot_of: Vec::new(),
+                    pos_of: Vec::new(),
+                    used: Vec::new(),
+                    token: 0,
+                    clock: 0,
+                }));
+            }
+        }
         Ok(Self {
+            resident,
+            stage_gen: AtomicU64::new(0),
             // Zeroed allocations are mapped lazily, so only the positions used cost
             // memory.
             host: (0..layers)
@@ -1987,6 +2072,108 @@ impl Pager {
                 group: 0,
             }),
         })
+    }
+
+    /// Marks the resident rows stale: the stage is about to hold something else.
+    fn invalidate(&self) {
+        self.stage_gen.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// For a decoded token at `pos` past the top-k, its picks (in the scratch) of
+    /// paged attention layer `layer` as rows of the stage: the picks already resident
+    /// stay, the rest are uploaded into slots no pick uses. Returns false when the
+    /// layer keeps no resident rows.
+    fn decode(
+        &self,
+        k: &Kernels,
+        s: &Scratch,
+        layer: usize,
+        pos: usize,
+        top: usize,
+        row: usize,
+    ) -> anyhow::Result<bool> {
+        let Some(res) = self.resident[layer].as_ref() else {
+            return Ok(false);
+        };
+        let mut r = lock(res)?;
+        let current = self.stage_gen.load(Ordering::Relaxed);
+        if r.generation != current {
+            let ctx = lock(&self.host[layer])?.len() / row;
+            r.slot_of = vec![-1; ctx];
+            r.pos_of = vec![-1; r.len];
+            r.used = vec![0; r.len];
+            r.clock = 0;
+            r.generation = current;
+        }
+        // This token's own row was just written: never serve an older one.
+        let old = r.slot_of[pos];
+        if old >= 0 {
+            r.pos_of[old as usize] = -1;
+            r.slot_of[pos] = -1;
+        }
+        r.token = r.token.wrapping_add(1).max(1);
+        let token = r.token;
+        let mut picks = vec![0i32; top];
+        synchronize()?;
+        // Safety: the scratch holds a token's `top` picks.
+        unsafe { mem::copy_d_to_h(picks.as_mut_ptr(), s.sel, top)? };
+        let mut psel = vec![0i32; top];
+        let mut new = Vec::new();
+        for (i, &p) in picks.iter().enumerate() {
+            let slot = r.slot_of[p as usize];
+            if slot >= 0 {
+                r.used[slot as usize] = token;
+                psel[i] = (r.base + slot as usize) as i32;
+            } else {
+                new.push(i);
+            }
+        }
+        let mut slots = Vec::with_capacity(new.len());
+        for &i in &new {
+            // A slot no pick of this token uses; there are len >= top of them.
+            let slot = loop {
+                let c = r.clock;
+                r.clock = (c + 1) % r.len;
+                if r.used[c] != token {
+                    break c;
+                }
+            };
+            let p = picks[i];
+            let gone = r.pos_of[slot];
+            if gone >= 0 {
+                r.slot_of[gone as usize] = -1;
+            }
+            r.pos_of[slot] = p;
+            r.slot_of[p as usize] = slot as i32;
+            r.used[slot] = token;
+            psel[i] = (r.base + slot) as i32;
+            slots.push(psel[i]);
+        }
+        if !new.is_empty() {
+            let store = lock(&self.host[layer])?;
+            // Safety: the pinned buffer holds STAGE >= top rows.
+            let pinned = unsafe { std::slice::from_raw_parts_mut(s.pinned, new.len() * row) };
+            for (d, &i) in pinned.chunks_mut(row).zip(&new) {
+                let p = picks[i] as usize;
+                d.copy_from_slice(&store[p * row..(p + 1) * row]);
+            }
+            let dst = s.psel + (top * 4) as Ptr;
+            // Safety: at most `top` rows into `incoming`, and their slots after the
+            // picks in psel, which holds CHUNK * top.
+            unsafe {
+                mem::copy_h_to_d(s.incoming, s.pinned.cast_const(), new.len() * row)?;
+                mem::copy_h_to_d(dst, slots.as_ptr(), slots.len())?;
+            }
+            run(
+                k.scatter_rows,
+                [new.len() as u32, 1, 1],
+                128,
+                &[A::P(s.incoming), A::P(s.stage), A::P(dst)],
+            )?;
+        }
+        // Safety: a token's picks.
+        unsafe { mem::copy_h_to_d(s.psel, psel.as_ptr(), top)? };
+        Ok(true)
     }
 
     /// Puts group `g`'s rows of attention layer `layer` and its renumbered picks on
