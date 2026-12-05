@@ -54,6 +54,8 @@ pub mod program;
     allow(dead_code)
 )]
 mod spin_pool;
+/// The CPU drivers' stream: work runs as it is issued.
+pub mod stream;
 
 /// A CPU architecture a driver compiles and runs kernels for.
 ///
@@ -117,4 +119,9 @@ impl Default for GridLaunchConfig {
     }
 }
 
-impl teeny_core::device::LaunchConfig for GridLaunchConfig {}
+impl teeny_core::device::LaunchConfig for GridLaunchConfig {
+    /// A launch over `grid`; a CPU launch has no blocks or clusters.
+    fn from_geometry(grid: [u32; 3], _block: [u32; 3], _cluster: [u32; 3]) -> Self {
+        Self::new(grid)
+    }
+}

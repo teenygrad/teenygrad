@@ -76,6 +76,7 @@ impl<'a> Device<'a> for RiscvDevice<'a> {
     type Buffer<N: Num> = RiscvBuffer<'a, N>;
     type Program<K: Kernel> = RiscvProgram<'a, K>;
     type LaunchConfig = RiscvLaunchConfig;
+    type Stream = teeny_elf::stream::HostStream<Self>;
 
     /// Allocates a zero-initialized host buffer -- host memory *is* the device memory here.
     fn buffer<N: Num>(&self, count: usize) -> Result<Self::Buffer<N>> {

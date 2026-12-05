@@ -32,7 +32,8 @@ use crate::{Buffer, Device, ExecKernel, Program, Target};
 use anyhow::{Context, Result, anyhow, ensure};
 use teeny_core::device::Device as _;
 use teeny_core::device::buffer::Buffer as _;
-use teeny_core::device::program::{ArgVisitor, Kernel, KernelArgs};
+use teeny_core::device::program::{ArgVisitor, Kernel, KernelArgs, Program as _};
+use teeny_core::device::stream::Stream as _;
 use teeny_core::graph::{DtypeRepr, Graph, Shape};
 use teeny_core::model::{Lowering, LoweringMode, ParamBinding, RawPtr, RuntimeOp};
 
@@ -461,7 +462,7 @@ pub enum Feed<'f> {
 }
 
 fn ptr(buf: &Buffer<'_, f32>) -> RawPtr {
-    buf.as_device_ptr() as RawPtr
+    buf.as_raw_ptr()
 }
 
 /// A padded output buffer, for ops whose kernel writes rows with a stride wider than the
@@ -1658,9 +1659,9 @@ pub struct Capture<'a> {
     /// Activations and kernel scratch, held for as long as the capture is.
     buffers: Vec<Buffer<'a, f32>>,
     steps: Vec<Step>,
-    stream: crate::capture::Stream,
+    stream: crate::capture::Stream<'a>,
     /// What the stream recorded: `None` where the backend records nothing.
-    recording: Option<crate::capture::Recording>,
+    recording: Option<crate::capture::Recording<'a>>,
     /// The activation buffers the capture holds.
     stats: BufferStats,
 }
@@ -1763,7 +1764,7 @@ impl<'a> RuntimeModel<'a> {
             let out_ptr = op.padded.as_ref().map_or(at[idx], |p| ptr(&p.buf));
             for launch in self.node_launches(idx, &input_ptrs, out_ptr) {
                 let cfg = crate::launch_config_grid(launch.grid, &op.program);
-                let bytes = crate::capture::scratch_bytes(&op.program, &cfg);
+                let bytes = op.program.scratch_bytes(&cfg);
                 let scratch_ptr = if bytes == 0 {
                     core::ptr::null_mut()
                 } else {

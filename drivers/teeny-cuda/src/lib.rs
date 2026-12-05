@@ -25,6 +25,8 @@
 
 #![warn(missing_docs)]
 
+/// teeny-core's [`teeny_core::device::backend::Backend`] for CUDA.
+pub mod backend;
 /// AOT/JIT kernel compilation.
 pub mod compiler;
 /// Device and context management.

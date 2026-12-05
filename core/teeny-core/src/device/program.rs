@@ -217,4 +217,23 @@ pub trait Kernel {
 }
 
 /// A kernel `K` compiled and loaded onto a device, ready to launch.
-pub trait Program<'a, K: Kernel>: Sized {}
+pub trait Program<'a, K: Kernel>: Sized {
+    /// The launch configuration this program is launched with: its device's
+    /// [`crate::device::Device::LaunchConfig`].
+    type LaunchConfig: crate::device::LaunchConfig;
+
+    /// A launch over `grid` program ids, with whatever else the device needs from the
+    /// program's metadata (on CUDA, its threads per block and CTAs per cluster).
+    fn launch_config(&self, grid: [u32; 3]) -> Self::LaunchConfig;
+
+    /// A launch that covers `n_elements` elements of a pointwise kernel, one program id per
+    /// block of elements, or per element where the block size isn't known. Program ids past
+    /// the end are masked out by the kernel.
+    fn launch_config_for_elements(&self, n_elements: usize) -> Self::LaunchConfig;
+
+    /// Global scratch, in bytes, that a launch over `cfg` must be given (see
+    /// [`crate::device::stream::Stream::launch`]). Zero unless the device's kernels use it.
+    fn scratch_bytes(&self, _cfg: &Self::LaunchConfig) -> usize {
+        0
+    }
+}

@@ -29,6 +29,8 @@
 
 #![warn(missing_docs)]
 
+/// teeny-core's [`teeny_core::device::backend::Backend`] for this driver.
+pub mod backend;
 /// `Target`/`Capability` types for compiling kernels via `LlvmCompiler`.
 pub mod compiler;
 /// `teeny_core::device` trait implementations -- a "device" here is just the local machine,

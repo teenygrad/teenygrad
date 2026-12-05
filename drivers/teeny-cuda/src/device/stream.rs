@@ -45,26 +45,6 @@ pub struct CudaStream {
 }
 
 impl CudaStream {
-    /// Creates a stream in the current context.
-    pub fn new() -> Result<Self> {
-        let mut stream: cuda::CUstream = std::ptr::null_mut();
-        check(
-            unsafe { cuda::cuStreamCreate(&mut stream, 0) },
-            "cuStreamCreate",
-        )?;
-        Ok(Self {
-            stream,
-            capturing: false,
-        })
-    }
-
-    /// Global scratch, in bytes, that `program` needs for a launch over `cfg`'s grid:
-    /// what [`Self::launch`] must be given. Zero for most kernels.
-    pub fn scratch_bytes<K: Kernel>(program: &CudaProgram<'_, K>, cfg: &CudaLaunchConfig) -> usize {
-        let ctas = cfg.grid.iter().map(|&g| g as u64).product::<u64>();
-        (program.metadata.global_scratch_size * ctas) as usize
-    }
-
     /// Starts recording everything issued on this stream into a graph, rather than
     /// running it. [`Self::end_capture`] returns the graph.
     ///
@@ -118,45 +98,77 @@ impl CudaStream {
             }
         }
     }
+}
 
-    /// Launches `program` on this stream without waiting for it.
-    ///
-    /// `scratch` is the kernel's global scratch, at least [`Self::scratch_bytes`] long,
-    /// or null when that is zero; the caller zeroes it first (with [`Self::memset_d8`])
-    /// if the kernel needs it clean, as Triton's TMA descriptors do.
-    pub fn launch<K: Kernel>(
+impl Drop for CudaStream {
+    fn drop(&mut self) {
+        self.abandon_capture();
+        unsafe { cuda::cuStreamDestroy_v2(self.stream) };
+    }
+}
+
+impl<'a> teeny_core::device::stream::Stream<'a> for CudaStream {
+    type Device = CudaDevice<'a>;
+    type Recording = CudaGraphExec;
+    const RECORDS: bool = true;
+
+    /// A stream in the current context. It synchronises with the legacy default stream, so
+    /// a plain host-to-device copy is ordered before work issued here.
+    fn new(_device: &CudaDevice<'a>) -> Result<Self> {
+        let mut stream: cuda::CUstream = std::ptr::null_mut();
+        check(
+            unsafe { cuda::cuStreamCreate(&mut stream, 0) },
+            "cuStreamCreate",
+        )?;
+        Ok(Self {
+            stream,
+            capturing: false,
+        })
+    }
+
+    fn begin(&mut self) -> Result<()> {
+        self.begin_capture()
+    }
+
+    fn end(&mut self) -> Result<CudaGraphExec> {
+        self.end_capture()
+    }
+
+    fn abandon(&mut self) {
+        self.abandon_capture();
+    }
+
+    fn launch<K: Kernel>(
         &self,
-        program: &CudaProgram<'_, K>,
+        _device: &CudaDevice<'a>,
+        program: &CudaProgram<'a, K>,
         cfg: &CudaLaunchConfig,
-        args: &impl KernelArgs,
-        scratch: DevicePtr,
+        args: K::Args<'a>,
+        scratch: teeny_core::model::RawPtr,
     ) -> Result<()> {
         let mut packer = CudaArgPacker::new();
         args.visit_args(&mut packer);
         // Triton's trailing parameters: the global scratch pad, then the profile one.
-        packer.visit_ptr(scratch as *mut core::ffi::c_void);
+        packer.visit_ptr(scratch);
         packer.visit_ptr(std::ptr::null_mut());
         CudaDevice::launch_on_stream_raw(program, cfg, &mut packer, self.stream)
     }
 
-    /// Sets `bytes` bytes at `dst` to `value`, in stream order.
-    pub fn memset_d8(&self, dst: DevicePtr, value: u8, bytes: usize) -> Result<()> {
+    fn zero(&self, dst: teeny_core::model::RawPtr, bytes: usize) -> Result<()> {
         if bytes == 0 {
             return Ok(());
         }
         check(
-            unsafe { cuda::cuMemsetD8Async(dst, value, bytes, self.stream) },
+            unsafe { cuda::cuMemsetD8Async(dst as DevicePtr, 0, bytes, self.stream) },
             "cuMemsetD8Async",
         )
     }
 
-    /// Copies `height` rows of `width` bytes from `src`, whose rows start `src_pitch`
-    /// bytes apart, to `dst`, whose rows start `dst_pitch` bytes apart, in stream order.
-    pub fn copy_2d(
+    fn copy_2d(
         &self,
-        src: DevicePtr,
+        src: teeny_core::model::RawPtr,
         src_pitch: usize,
-        dst: DevicePtr,
+        dst: teeny_core::model::RawPtr,
         dst_pitch: usize,
         width: usize,
         height: usize,
@@ -166,10 +178,10 @@ impl CudaStream {
         }
         let params = cuda::CUDA_MEMCPY2D {
             srcMemoryType: cuda::CUmemorytype_enum_CU_MEMORYTYPE_DEVICE,
-            srcDevice: src,
+            srcDevice: src as DevicePtr,
             srcPitch: src_pitch,
             dstMemoryType: cuda::CUmemorytype_enum_CU_MEMORYTYPE_DEVICE,
-            dstDevice: dst,
+            dstDevice: dst as DevicePtr,
             dstPitch: dst_pitch,
             WidthInBytes: width,
             Height: height,
@@ -181,19 +193,15 @@ impl CudaStream {
         )
     }
 
-    /// Waits for everything issued on this stream to finish.
-    pub fn synchronize(&self) -> Result<()> {
+    fn replay(&self, recording: &CudaGraphExec) -> Result<()> {
+        recording.launch(self)
+    }
+
+    fn synchronize(&self) -> Result<()> {
         check(
             unsafe { cuda::cuStreamSynchronize(self.stream) },
             "cuStreamSynchronize",
         )
-    }
-}
-
-impl Drop for CudaStream {
-    fn drop(&mut self) {
-        self.abandon_capture();
-        unsafe { cuda::cuStreamDestroy_v2(self.stream) };
     }
 }
 

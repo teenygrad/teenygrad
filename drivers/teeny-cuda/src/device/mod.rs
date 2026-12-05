@@ -154,7 +154,15 @@ pub struct CudaLaunchConfig {
     pub cluster: [u32; 3],
 }
 
-impl LaunchConfig for CudaLaunchConfig {}
+impl LaunchConfig for CudaLaunchConfig {
+    fn from_geometry(grid: [u32; 3], block: [u32; 3], cluster: [u32; 3]) -> Self {
+        Self {
+            grid,
+            block,
+            cluster,
+        }
+    }
+}
 
 /// A CUDA device's static properties, read from `cudaGetDeviceProperties` at
 /// [`CudaDevice::try_new`] time.
@@ -335,6 +343,7 @@ impl<'a> Device<'a> for CudaDevice<'a> {
     type Buffer<N: Num> = CudaBuffer<'a, N>;
     type Program<K: teeny_core::device::program::Kernel> = CudaProgram<'a, K>;
     type LaunchConfig = CudaLaunchConfig;
+    type Stream = stream::CudaStream;
 
     fn buffer<N: Num>(&self, count: usize) -> teeny_core::errors::Result<Self::Buffer<N>> {
         CudaBuffer::try_new(count)

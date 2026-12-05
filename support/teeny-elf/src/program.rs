@@ -66,4 +66,16 @@ impl<'a, K: Kernel> ElfProgram<'a, K> {
     }
 }
 
-impl<'a, K: Kernel> Program<'a, K> for ElfProgram<'a, K> {}
+impl<'a, K: Kernel> Program<'a, K> for ElfProgram<'a, K> {
+    type LaunchConfig = crate::GridLaunchConfig;
+
+    fn launch_config(&self, grid: [u32; 3]) -> crate::GridLaunchConfig {
+        crate::GridLaunchConfig::new(grid)
+    }
+
+    /// One program id per element. The kernel's block size isn't known here, so this covers
+    /// any block size; the kernel masks out program ids past `n_elements`.
+    fn launch_config_for_elements(&self, n_elements: usize) -> crate::GridLaunchConfig {
+        crate::GridLaunchConfig::new([n_elements as u32, 1, 1])
+    }
+}
