@@ -11,9 +11,43 @@ documentation = "https://docs.teenygrad.org/api/teenygrad/teeny_audio/"
 keywords = ["audio", "speech", "transcription", "inference", "teenygrad"]
 categories = ["science", "multimedia::audio"]
 
+[features]
+# Piper (VITS) voices for text to speech, run by teenygrad's kernels. Needs a backend:
+# `--features piper,x86` (CPU) or `--features piper,xpu` (Intel GPU).
+piper = [
+  "dep:anyhow",
+  "dep:memmap2",
+  "dep:safetensors",
+  "dep:serde",
+  "dep:serde_json",
+  "dep:teeny-core",
+  "dep:teeny-kernels",
+  "dep:teeny-macros",
+  "dep:teeny-test",
+  "dep:teeny-triton",
+]
+# The backend Piper compiles and runs on. Pick one, with `piper`.
+cuda = ["teeny-test?/cuda", "teeny-kernels?/cuda"]
+x86 = ["teeny-test?/x86", "teeny-kernels?/x86"]
+xpu = ["teeny-test?/xpu", "teeny-kernels?/xpu"]
+
 [dependencies]
 futures = { workspace = true }
 thiserror = { workspace = true, features = ["std"] }
+
+# Piper's dependencies, all behind the `piper` feature.
+anyhow = { workspace = true, optional = true }
+memmap2 = { workspace = true, optional = true }
+safetensors = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+teeny-core = { workspace = true, features = ["std"], optional = true }
+teeny-macros = { workspace = true, optional = true }
+teeny-triton = { workspace = true, optional = true }
+# `training` only because teeny-kernels does not build warning-free without it (as in teeny-llm).
+teeny-kernels = { workspace = true, default-features = false, features = ["training"], optional = true }
+# Compiles and runs Piper's graphs (`RuntimeModel`), as teeny-llm's models do.
+teeny-test = { path = "../../testing/teeny-test", version = "0.3.2", optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true }
