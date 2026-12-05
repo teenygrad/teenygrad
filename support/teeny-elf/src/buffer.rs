@@ -169,6 +169,17 @@ impl<N: Num> Drop for HostBuffer<'_, N> {
 }
 
 impl<'a, N: Num> Buffer<'a, N> for HostBuffer<'a, N> {
+    fn as_raw_ptr(&self) -> teeny_core::model::RawPtr {
+        self.as_device_ptr().cast()
+    }
+
+    /// The buffer is host memory, whether its kernels run in this process or under QEMU.
+    fn host_slice(&mut self) -> Option<&mut [N]> {
+        // Safety: the buffer owns `count()` contiguous elements at this pointer, and the
+        // exclusive borrow of `self` keeps anything else from touching them.
+        Some(unsafe { std::slice::from_raw_parts_mut(self.as_device_ptr(), self.count()) })
+    }
+
     fn to_device(&mut self, src: &[N]) -> Result<()> {
         if src.len() > self.data.len() {
             return Err(Error::BufferOverflow {

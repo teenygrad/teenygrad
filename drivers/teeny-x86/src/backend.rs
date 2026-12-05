@@ -1,0 +1,81 @@
+/*
+ * Copyright (c) 2026 teenygrad (https://teenygrad.org).
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+use teeny_core::device::backend::Backend;
+use teeny_core::device::program::Kernel;
+
+use crate::compiler::target::{Capability, Target};
+use crate::device::{X86Device, context::X86, program::X86Program};
+use crate::errors::Result;
+
+/// The x86_64 backend. `HOST` is whether teeny-runtime chose it through its `host` feature:
+/// opening it then checks this CPU has what the backend needs (AVX2 and FMA), and fails with
+/// what it lacks.
+pub struct X86Backend<const HOST: bool>;
+
+/// The backend teeny-runtime's `x86` feature selects.
+pub type X86Explicit = X86Backend<false>;
+/// The backend teeny-runtime's `host` feature selects on an x86_64 build.
+pub type X86Host = X86Backend<true>;
+
+impl<const HOST: bool> Backend for X86Backend<HOST> {
+    const NAME: &'static str = "x86";
+    /// True on x86_64, where the kernels run in this process.
+    const HOST_MEMORY: bool = cfg!(target_arch = "x86_64");
+
+    type Context<'a> = X86<'a>;
+    type Device<'a> = X86Device<'a>;
+    type Target = Target;
+
+    fn context<'a>() -> Result<X86<'a>> {
+        if HOST {
+            crate::host::check_host_cpu().map_err(anyhow::Error::msg)?;
+        }
+        X86::try_new()
+    }
+
+    /// Every vector feature of the CPU this process runs on (`native`), unless
+    /// `TEENYC_CAPABILITY` names a target (`x86-64-v3`, `znver4`, or `host`).
+    fn default_target(_device: &X86Device<'_>) -> Result<Target> {
+        let capability = match std::env::var("TEENYC_CAPABILITY") {
+            Ok(val) => val
+                .parse::<Capability>()
+                .map_err(|e| anyhow::anyhow!("TEENYC_CAPABILITY={val:?}: {e}"))?,
+            Err(_) => Capability::Native,
+        };
+        Ok(Target::new(capability))
+    }
+
+    /// `x86-64-v3` (AVX2), not the machine-dependent `native`, so snapshots match everywhere.
+    fn reference_target() -> Target {
+        Target::new(Capability::X86_64V3)
+    }
+
+    fn compile_kernel(
+        kernel: &impl Kernel,
+        target: &Target,
+        force: bool,
+        debug: bool,
+    ) -> Result<String> {
+        crate::compiler::compile_kernel(kernel, target, force, debug)
+    }
+
+    /// Opens the x86_64 ELF shared library at `path` and finds its entry point; the library
+    /// is loaded at its first launch.
+    fn load_program<K: Kernel>(path: &str) -> Result<X86Program<'static, K>> {
+        X86Program::<K>::try_new(path)
+    }
+}

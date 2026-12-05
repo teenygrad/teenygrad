@@ -421,7 +421,30 @@ impl<'a, K: Kernel> Drop for CudaProgram<'a, K> {
     }
 }
 
-impl<'a, K: Kernel> Program<'a, K> for CudaProgram<'a, K> {}
+impl<'a, K: Kernel> Program<'a, K> for CudaProgram<'a, K> {
+    type LaunchConfig = super::CudaLaunchConfig;
+
+    /// `grid` CTAs, each of the kernel's threads per block, in clusters of its CTA count.
+    fn launch_config(&self, grid: [u32; 3]) -> Self::LaunchConfig {
+        super::CudaLaunchConfig {
+            grid,
+            block: [self.threads_per_block().max(1), 1, 1],
+            cluster: [self.num_ctas().max(1), 1, 1],
+        }
+    }
+
+    /// One CTA per `threads_per_block` elements.
+    fn launch_config_for_elements(&self, n_elements: usize) -> Self::LaunchConfig {
+        let threads = self.threads_per_block().max(1);
+        self.launch_config([(n_elements as u32).div_ceil(threads), 1, 1])
+    }
+
+    /// The kernel's global scratch per CTA, times the CTAs in `cfg`'s grid.
+    fn scratch_bytes(&self, cfg: &Self::LaunchConfig) -> usize {
+        let ctas = cfg.grid.iter().map(|&g| g as u64).product::<u64>();
+        (self.metadata.global_scratch_size * ctas) as usize
+    }
+}
 
 /// A dummy `Kernel` marker used to load PTX without a concrete kernel type.
 /// Enables `CudaProgram<ErasedKernel>` for type-erased model execution.

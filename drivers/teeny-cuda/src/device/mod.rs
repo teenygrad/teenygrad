@@ -40,6 +40,8 @@ pub mod context;
 pub mod mem;
 /// Compiled kernel programs.
 pub mod program;
+/// Streams, and recording their work as CUDA graphs.
+pub mod stream;
 
 /// The alignment, in bytes, every kernel pointer argument must have. teenyc declares each one
 /// `tt.divisibility = 16`, and Triton then issues 16-byte vector loads and stores through it; a
@@ -152,7 +154,15 @@ pub struct CudaLaunchConfig {
     pub cluster: [u32; 3],
 }
 
-impl LaunchConfig for CudaLaunchConfig {}
+impl LaunchConfig for CudaLaunchConfig {
+    fn from_geometry(grid: [u32; 3], block: [u32; 3], cluster: [u32; 3]) -> Self {
+        Self {
+            grid,
+            block,
+            cluster,
+        }
+    }
+}
 
 /// A CUDA device's static properties, read from `cudaGetDeviceProperties` at
 /// [`CudaDevice::try_new`] time.
@@ -333,6 +343,7 @@ impl<'a> Device<'a> for CudaDevice<'a> {
     type Buffer<N: Num> = CudaBuffer<'a, N>;
     type Program<K: teeny_core::device::program::Kernel> = CudaProgram<'a, K>;
     type LaunchConfig = CudaLaunchConfig;
+    type Stream = stream::CudaStream;
 
     fn buffer<N: Num>(&self, count: usize) -> teeny_core::errors::Result<Self::Buffer<N>> {
         CudaBuffer::try_new(count)
@@ -421,6 +432,16 @@ impl<'a> CudaDevice<'a> {
     /// to `packer` before calling this.
     pub(crate) fn launch_on_stream<K: Kernel>(
         &self,
+        program: &CudaProgram<'_, K>,
+        cfg: &CudaLaunchConfig,
+        packer: &mut CudaArgPacker,
+        stream: cuda::CUstream,
+    ) -> Result<()> {
+        Self::launch_on_stream_raw(program, cfg, packer, stream)
+    }
+
+    /// [`Self::launch_on_stream`], for callers without a device at hand.
+    pub(crate) fn launch_on_stream_raw<K: Kernel>(
         program: &CudaProgram<'_, K>,
         cfg: &CudaLaunchConfig,
         packer: &mut CudaArgPacker,
