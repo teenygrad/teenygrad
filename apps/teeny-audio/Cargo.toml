@@ -26,6 +26,9 @@ piper = [
   "dep:teeny-test",
   "dep:teeny-triton",
 ]
+# Vosk TTS (Russian: Matcha decoder, Vocos vocoder, ruBert prosody), being ported to teenygrad. So far
+# its text front end, which needs no backend.
+vosk = ["dep:anyhow", "dep:safetensors", "dep:serde", "dep:serde_json"]
 # Text to phonemes for Piper through libespeak-ng (`apt install libespeak-ng-dev`).
 espeak = ["piper", "dep:unicode-normalization"]
 # The backend Piper compiles and runs on. Pick one, with `piper`.

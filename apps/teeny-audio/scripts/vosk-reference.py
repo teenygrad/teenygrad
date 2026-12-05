@@ -43,6 +43,35 @@ SENTENCES = [
     # Straight quotes exercise the in-quote stream (vosk-tts has no « » and fails on them).
     'Нашёл кое-что интересное: альбом Канье Уэста и новую пластинку "Ариран".',
 ]
+# Front end only (ids and tokens, no audio): punctuation, quotes, dashes, stress marks, words the
+# dictionary lacks. Saved to front_end.json.
+FRONT_END_SENTENCES = [
+    "Ну... что ж, посмотрим.",
+    "Это - не то, что ты думаешь!",
+    "Это — тоже тире, длинное.",
+    "Кто там? Никого нет.",
+    "Он сказал: \"Пойдём домой\", и ушёл.",
+    "\"Да\", - ответила она. \"Конечно\".",
+    "Скобки (вот такие) тоже бывают.",
+    "Точка с запятой; двоеточие: и всё.",
+    "Зам+ок и з+амок пишутся одинаково.",
+    "Кое-где, кое-как, во-первых, во-вторых.",
+    "Сверхъестественный подъезд объявил съезд.",
+    "Щёлкнуть, жёлудь, чёрный, шёпот.",
+    "Йогурт, ёлка, юла, яма, эхо.",
+    "Флюоресцентный хрущобный бутербродище.",
+    "Нашёл кое-что интересное. По свежим подборкам этого года выделяют альбомы Канье Уэста, новую пластинку Би-Ти-Эс, Мицки, а ещё много хорошего в инди-сцене - Джошуа Бернсайд, Бордс оф Канада, Пол Маккартни, Лана Дель Рей.",
+    "Если хочешь, могу покопаться в твоей папке - там лежат файлы из приложения, и я посмотрю, что это за треки, прежде чем что-то советовать.",
+    "А?",
+    "Да!",
+    "   Пробелы   по   краям   ",
+    "Многоточие в конце...",
+    "Вопрос и восклицание?!",
+    "Тире-в-слове и тире - между словами.",
+    "Тест конца строки -",
+    "ПРОПИСНЫЕ БУКВЫ И Смешанные.",
+    "Абракадабрыч бздынь шмяк.",
+]
 SPEAKERS = range(5)
 STEPS_SAVED = (0, 9, 19)
 
@@ -126,8 +155,9 @@ def main() -> None:
         )[0]
         words = synth.get_word_bert(text, nopunc=True)
         phoneme_ids, word_vectors = synth.g2p_multistream(text, words)
-        ids = np.expand_dims(np.transpose(np.array(phoneme_ids, dtype=np.int64)), 0)
-        bert_words = np.expand_dims(np.transpose(np.array(word_vectors, dtype=np.float32)), 0)
+        # Contiguous: safetensors writes an array's memory, and a transpose is only a view.
+        ids = np.ascontiguousarray(np.expand_dims(np.transpose(np.array(phoneme_ids, dtype=np.int64)), 0))
+        bert_words = np.ascontiguousarray(np.expand_dims(np.transpose(np.array(word_vectors, dtype=np.float32)), 0))
         for sid in SPEAKERS:
             feeds = {
                 "input": ids,
@@ -165,6 +195,20 @@ def main() -> None:
             )
             print(f"{name} sentence {k} speaker {sid}: {ids.shape[2]} phonemes -> {audio.size / rate:.2f}s audio")
     (out_dir / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # The front end alone on more text: what vosk-tts gives, or the error it raises.
+    front = []
+    for text in FRONT_END_SENTENCES:
+        cleaned = text.strip().replace("—", "-")
+        try:
+            tokens = vosk.tokenizer.encode(cleaned.replace("+", "")).ids
+            words = synth.get_word_bert(cleaned, nopunc=True)
+            phoneme_ids, _ = synth.g2p_multistream(cleaned, words)
+            front.append({"text": text, "ids": [list(map(int, p)) for p in phoneme_ids], "bert_tokens": tokens})
+        except (KeyError, IndexError) as e:
+            front.append({"text": text, "error": f"{type(e).__name__}: {e}"})
+    (out_dir / "front_end.json").write_text(json.dumps(front, ensure_ascii=False, indent=1), encoding="utf-8")
+    print(f"front end: {sum('ids' in f for f in front)} of {len(front)} texts encode")
     print(f"wrote {out_dir}")
 
 
