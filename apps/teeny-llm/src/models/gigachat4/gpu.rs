@@ -122,6 +122,26 @@ fn zeros(floats: usize) -> anyhow::Result<Ptr> {
 /// Up to this many rows, the gated norm is spread over many blocks.
 const NORM_SPLIT_ROWS: usize = 4;
 
+/// gigachat4_topk_hist's bins and gigachat4_topk_gather's capacity per token.
+const TOPK_BINS: usize = 4096;
+const TOPK_CAP: usize = 32768;
+/// Up to this many tokens of at least TOPK_MANY_FROM positions take TopkMany.
+const TOPK_MANY_ROWS: usize = 4;
+const TOPK_MANY_FROM: usize = 32768;
+
+/// The kernels of the many-block top-k and their buffers (the counts kept zeroed
+/// between uses).
+struct TopkMany {
+    hist: Function,
+    cut: Function,
+    gather: Function,
+    cand: Function,
+    counts: Ptr,
+    tops: Ptr,
+    scores: Ptr,
+    idx: Ptr,
+}
+
 /// The kernels, resolved in one GPU's context.
 struct Kernels {
     _modules: Vec<Module>,
@@ -144,9 +164,11 @@ struct Kernels {
     idx_key: Function,
     idx_score: Function,
     /// The FP8 indexer (gigachat4_fp8.cu), on GPUs with FP8 tensor cores: the keys'
-    /// quantisation and the scores.
-    fp8: Option<(Function, Function)>,
+    /// quantisation, the scores, and the scores of one token.
+    fp8: Option<(Function, Function, Function)>,
     topk: Function,
+    /// The top-k of a few tokens over many positions, spread over many blocks.
+    topk_many: TopkMany,
     /// Attention for a few tokens, split over the keys, and the splits merged.
     mla_split: Function,
     mla_combine: Function,
@@ -173,6 +195,7 @@ impl Kernels {
             let pair = (
                 m.function("gigachat4_fp8_idx_quant")?,
                 m.function("gigachat4_fp8_idx_score")?,
+                m.function("gigachat4_fp8_idx_score1")?,
             );
             Some((m, pair))
         } else {
@@ -207,6 +230,16 @@ impl Kernels {
             idx_score: f("idx_score_mma")?,
             fp8: f8.as_ref().map(|(_, pair)| *pair),
             topk: f("topk")?,
+            topk_many: TopkMany {
+                hist: f("topk_hist")?,
+                cut: f("topk_cut")?,
+                gather: f("topk_gather")?,
+                cand: f("topk_cand")?,
+                counts: zeros(TOPK_MANY_ROWS * TOPK_BINS)?,
+                tops: zeros(TOPK_MANY_ROWS * 2)?,
+                scores: zeros(TOPK_MANY_ROWS * TOPK_CAP)?,
+                idx: zeros(TOPK_MANY_ROWS * TOPK_CAP)?,
+            },
             mla_split: f("mla_split")?,
             mla_combine: f("mla_combine")?,
             scatter_rows: f("scatter_rows")?,
@@ -1586,7 +1619,7 @@ impl<'g> Engine<'g> {
                         c.idx_dim as u32,
                         &[[A::P(s.ik), A::P(*idx_k_norm), A::P(key)].as_slice(), &yarn].concat(),
                     )?;
-                    if let Some((quant, _)) = k.fp8 {
+                    if let Some((quant, _, _)) = k.fp8 {
                         run(
                             quant,
                             [t as u32, 1, 1],
@@ -1615,14 +1648,20 @@ impl<'g> Engine<'g> {
                             if seen <= c.idx_top_k {
                                 continue;
                             }
-                            let (f, keys): (Function, &[A]) = match k.fp8 {
-                                Some((_, score)) => (score, &[A::P(*idx_cache), A::P(kscale)]),
-                                None => (k.idx_score, &[A::P(*idx_cache)]),
+                            let (f, keys, per, threads): (Function, &[A], usize, u32) = match k.fp8
+                            {
+                                Some((_, _, one)) if n == 1 => {
+                                    (one, &[A::P(*idx_cache), A::P(kscale)], 1, 128)
+                                }
+                                Some((_, score, _)) => {
+                                    (score, &[A::P(*idx_cache), A::P(kscale)], 4, 512)
+                                }
+                                None => (k.idx_score, &[A::P(*idx_cache)], 4, 512),
                             };
                             run(
                                 f,
-                                [seen.div_ceil(2048) as u32, n.div_ceil(4) as u32, 1],
-                                512,
+                                [seen.div_ceil(2048) as u32, n.div_ceil(per) as u32, 1],
+                                threads,
                                 &[
                                     [A::P(s.iq + (a * irow * 4) as Ptr)].as_slice(),
                                     keys,
@@ -1639,6 +1678,59 @@ impl<'g> Engine<'g> {
                                 ]
                                 .concat(),
                             )?;
+                            if n <= TOPK_MANY_ROWS && seen >= TOPK_MANY_FROM {
+                                let m = &k.topk_many;
+                                let blocks = seen.div_ceil(256 * 16).min(256) as u32;
+                                let common = [
+                                    A::P(s.score),
+                                    A::I((pos + a) as i32),
+                                    A::I(ctx as i32),
+                                    A::I(c.idx_top_k as i32),
+                                ];
+                                run(
+                                    m.hist,
+                                    [blocks, n as u32, 1],
+                                    256,
+                                    &[common.as_slice(), &[A::P(m.counts)]].concat(),
+                                )?;
+                                run(
+                                    m.cut,
+                                    [n as u32, 1, 1],
+                                    1024,
+                                    &[
+                                        A::I((pos + a) as i32),
+                                        A::I(c.idx_top_k as i32),
+                                        A::P(m.counts),
+                                        A::P(m.tops),
+                                    ],
+                                )?;
+                                run(
+                                    m.gather,
+                                    [blocks, n as u32, 1],
+                                    256,
+                                    &[
+                                        common.as_slice(),
+                                        &[A::P(m.tops), A::P(m.tops), A::P(m.scores), A::P(m.idx)],
+                                    ]
+                                    .concat(),
+                                )?;
+                                run(
+                                    m.cand,
+                                    [n as u32, 1, 1],
+                                    1024,
+                                    &[
+                                        common.as_slice(),
+                                        &[
+                                            A::P(m.tops),
+                                            A::P(m.scores),
+                                            A::P(m.idx),
+                                            A::P(s.sel + (a * c.idx_top_k * 4) as Ptr),
+                                        ],
+                                    ]
+                                    .concat(),
+                                )?;
+                                continue;
+                            }
                             run(
                                 k.topk,
                                 [n as u32, 1, 1],

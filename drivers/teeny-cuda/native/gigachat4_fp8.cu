@@ -60,9 +60,10 @@ extern "C" __global__ void __launch_bounds__(IDX_DIM) gigachat4_fp8_idx_quant(
 // head's goes into its weight, a position's onto its score. Grid (spans, token
 // groups), 32 * 4 * IS_TOK threads: warp w takes token w / 4 and positions
 // 16 (w % 4) .. of each tile.
-constexpr int IS_TOK = 4, IS_POS = 64, IS_SPAN = 2048, IS_LD = IDX_DIM + 16;
+constexpr int IS_POS = 64, IS_SPAN = 2048, IS_LD = IDX_DIM + 16;
 
-extern "C" __global__ void __launch_bounds__(32 * 4 * IS_TOK) gigachat4_fp8_idx_score(
+template <int IS_TOK>
+__device__ __forceinline__ void fp8_idx_score(
     const float* __restrict__ q, const uint8_t* __restrict__ keys, const float* __restrict__ kscale,
     const float* __restrict__ w, float* __restrict__ score, int pos0, int sstride, int top, float wscale,
     int n) {
@@ -168,4 +169,18 @@ extern "C" __global__ void __launch_bounds__(32 * 4 * IS_TOK) gigachat4_fp8_idx_
             if (pb < seen) row[pb] = sks[pw + g + 8] * s1;
         }
     }
+}
+
+#define FP8_SCORE_ARGS                                                                                   \
+    const float* __restrict__ q, const uint8_t* __restrict__ keys, const float* __restrict__ kscale,     \
+        const float* __restrict__ w, float* __restrict__ score, int pos0, int sstride, int top, float wscale, \
+        int n
+#define FP8_SCORE_PASS q, keys, kscale, w, score, pos0, sstride, top, wscale, n
+// Four tokens a block for chunks, one for decoding: a block of four would leave three
+// quarters of its warps idle.
+extern "C" __global__ void __launch_bounds__(512) gigachat4_fp8_idx_score(FP8_SCORE_ARGS) {
+    fp8_idx_score<4>(FP8_SCORE_PASS);
+}
+extern "C" __global__ void __launch_bounds__(128) gigachat4_fp8_idx_score1(FP8_SCORE_ARGS) {
+    fp8_idx_score<1>(FP8_SCORE_PASS);
 }

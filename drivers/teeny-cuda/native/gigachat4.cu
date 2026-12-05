@@ -575,12 +575,10 @@ __device__ __forceinline__ uint32_t order_key(float f) {
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
 
-extern "C" __global__ void __launch_bounds__(1024) gigachat4_topk(const float* __restrict__ score, int pos0,
-                                                                  int sstride, int k, int* __restrict__ sel) {
-    const int n = pos0 + blockIdx.x + 1;
-    if (n <= k) return;
-    score += size_t(blockIdx.x) * sstride;
-    sel += size_t(blockIdx.x) * k;
+// The radix select of one block of 1024 threads over n scores; sel gets idx[i] (or i
+// without idx) of the k largest.
+__device__ void topk_block(const float* __restrict__ score, const int* __restrict__ idx, int n, int k,
+                           int* __restrict__ sel) {
     __shared__ int count;
     __shared__ int taken;
     __shared__ int hist[256];
@@ -635,13 +633,116 @@ extern "C" __global__ void __launch_bounds__(1024) gigachat4_topk(const float* _
     for (int i = threadIdx.x; i < n; i += 1024) {
         const uint32_t key = order_key(score[i]);
         if (key > prefix) {
-            sel[atomicAdd(&count, 1)] = i;
+            sel[atomicAdd(&count, 1)] = idx ? idx[i] : i;
         } else if (key == prefix) {
             const int t = atomicAdd(&taken, 1);
             // Ties fill the slots after the k - need strictly greater ones.
-            if (t < need) sel[k - need + t] = i;
+            if (t < need) sel[k - need + t] = idx ? idx[i] : i;
         }
     }
+}
+
+extern "C" __global__ void __launch_bounds__(1024) gigachat4_topk(const float* __restrict__ score, int pos0,
+                                                                  int sstride, int k, int* __restrict__ sel) {
+    const int n = pos0 + blockIdx.x + 1;
+    if (n <= k) return;
+    topk_block(score + size_t(blockIdx.x) * sstride, nullptr, n, k, sel + size_t(blockIdx.x) * k);
+}
+
+// gigachat4_topk for a few decoded tokens over many positions, where one block per
+// token is bound by its own reads. topk_hist (grid [blocks, T], 256 threads) counts
+// the scores' top TOPK_BITS bits into hist [T][TOPK_BINS]; topk_cut (grid T) finds the
+// bin holding the k-th; topk_gather (grid [blocks, T]) keeps the scores from that bin
+// up in cand [T][TOPK_CAP], and topk_cand (grid T) selects among them, or among all
+// the scores when more than TOPK_CAP tie at the cut. tops [T][2]: the cut, the count.
+constexpr int TOPK_BITS = 12, TOPK_BINS = 1 << TOPK_BITS, TOPK_CAP = 32768;
+extern "C" __global__ void __launch_bounds__(256) gigachat4_topk_hist(const float* __restrict__ score, int pos0,
+                                                                     int sstride, int k, int* __restrict__ hist) {
+    __shared__ int h[TOPK_BINS];
+    const int t = blockIdx.y, n = pos0 + t + 1;
+    if (n <= k) return;
+    for (int i = threadIdx.x; i < TOPK_BINS; i += 256) h[i] = 0;
+    __syncthreads();
+    score += size_t(t) * sstride;
+    for (int i = blockIdx.x * 256 + threadIdx.x; i < n; i += gridDim.x * 256)
+        atomicAdd(&h[order_key(score[i]) >> (32 - TOPK_BITS)], 1);
+    __syncthreads();
+    hist += size_t(t) * TOPK_BINS;
+    for (int i = threadIdx.x; i < TOPK_BINS; i += 256)
+        if (h[i]) atomicAdd(&hist[i], h[i]);
+}
+
+extern "C" __global__ void __launch_bounds__(1024) gigachat4_topk_cut(int pos0, int k, int* __restrict__ hist,
+                                                                     int* __restrict__ tops) {
+    __shared__ int part[1024];
+    const int t = blockIdx.x, n = pos0 + t + 1, tid = threadIdx.x;
+    hist += size_t(t) * TOPK_BINS;
+    // Thread i sums the bins 4i .. 4i + 3, counted from the top.
+    constexpr int PER = TOPK_BINS / 1024;
+    int mine = 0;
+#pragma unroll
+    for (int j = 0; j < PER; ++j) mine += hist[TOPK_BINS - 1 - PER * tid - j];
+    part[tid] = mine;
+    __syncthreads();
+    for (int o = 1; o < 1024; o <<= 1) {
+        const int v = tid >= o ? part[tid - o] : 0;
+        __syncthreads();
+        part[tid] += v;
+        __syncthreads();
+    }
+    const int incl = part[tid], excl = incl - mine;
+    if (n > k && excl < k && incl >= k) {
+        int above = excl;
+        for (int j = 0; j < PER; ++j) {
+            const int d = TOPK_BINS - 1 - PER * tid - j;
+            above += hist[d];
+            if (above >= k) {
+                tops[2 * t] = d;
+                break;
+            }
+        }
+    }
+    if (tid == 0) tops[2 * t + 1] = 0;
+    __syncthreads();
+    // Leave the counts zeroed for the next token.
+#pragma unroll
+    for (int j = 0; j < PER; ++j) hist[PER * tid + j] = 0;
+}
+
+extern "C" __global__ void __launch_bounds__(256) gigachat4_topk_gather(const float* __restrict__ score, int pos0,
+                                                                       int sstride, int k, const int* __restrict__ tops_in,
+                                                                       int* __restrict__ tops, float* __restrict__ cand,
+                                                                       int* __restrict__ cidx) {
+    const int t = blockIdx.y, n = pos0 + t + 1;
+    if (n <= k) return;
+    const uint32_t cut = uint32_t(tops_in[2 * t]);
+    score += size_t(t) * sstride;
+    cand += size_t(t) * TOPK_CAP;
+    cidx += size_t(t) * TOPK_CAP;
+    for (int i = blockIdx.x * 256 + threadIdx.x; i < n; i += gridDim.x * 256) {
+        const float v = score[i];
+        if ((order_key(v) >> (32 - TOPK_BITS)) >= cut) {
+            const int at = atomicAdd(&tops[2 * t + 1], 1);
+            if (at < TOPK_CAP) {
+                cand[at] = v;
+                cidx[at] = i;
+            }
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(1024) gigachat4_topk_cand(const float* __restrict__ score, int pos0,
+                                                                     int sstride, int k, const int* __restrict__ tops,
+                                                                     const float* __restrict__ cand,
+                                                                     const int* __restrict__ cidx, int* __restrict__ sel) {
+    const int t = blockIdx.x, n = pos0 + t + 1;
+    if (n <= k) return;
+    const int c = tops[2 * t + 1];
+    sel += size_t(t) * k;
+    if (c <= TOPK_CAP)
+        topk_block(cand + size_t(t) * TOPK_CAP, cidx + size_t(t) * TOPK_CAP, c, k, sel);
+    else
+        topk_block(score + size_t(t) * sstride, nullptr, n, k, sel);
 }
 
 // YaRN rotation of consecutive pairs (LLAMA_ROPE_TYPE_NORM), in place. Grid (rows,
