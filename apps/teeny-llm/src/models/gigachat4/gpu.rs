@@ -1065,6 +1065,13 @@ impl<'g> Engine<'g> {
     }
 
     /// Feeds `tokens` at the next positions and returns the last one's logits.
+    /// How many prompt tokens to feed [`Self::forward`] at a time when a caller wants
+    /// to check between pieces (to stop for a client that left) without slowing the
+    /// read: a few batches when they are read in batches, else 4096.
+    pub fn piece(&self) -> usize {
+        self.batch.as_ref().map_or(4096, |b| 2 * b.size)
+    }
+
     pub fn forward(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<f32>> {
         anyhow::ensure!(!tokens.is_empty(), "no tokens");
         anyhow::ensure!(

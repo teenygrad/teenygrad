@@ -448,8 +448,14 @@ struct Worker {
 
 impl Worker {
     fn run(&mut self, job: Job) {
+        // A client that left while this waited in the queue: nothing to do.
+        if job.events.is_closed() {
+            eprintln!("skipped a request whose client left");
+            return;
+        }
         let events = job.events.clone();
         let send = |e: Result<ChatEvent>| events.unbounded_send(e).is_ok();
+        let gone = || events.is_closed();
         let prompt = match self.prompt(&job) {
             Ok(p) => p,
             Err(e) => {
@@ -468,7 +474,7 @@ impl Worker {
             eprintln!("keeping the conversation aside failed: {e}");
             self.saved = None;
         }
-        match self.generate(&prompt, job.reasoning, job.max_tokens, &send) {
+        match self.generate(&prompt, job.reasoning, job.max_tokens, &send, &gone) {
             Ok((reason, completion, reused)) => {
                 send(Ok(ChatEvent::Finish { index: 0, reason }));
                 send(Ok(ChatEvent::Usage(ChatUsage {
@@ -681,6 +687,7 @@ impl Worker {
         reasoning: bool,
         max_tokens: Option<u32>,
         send: &dyn Fn(Result<ChatEvent>) -> bool,
+        gone: &dyn Fn() -> bool,
     ) -> Result<(ChatFinishReason, usize, usize)> {
         let fail = |e: anyhow::Error| Error::Inference(format!("{e:#}"));
         // Reuse the cache when the prompt extends it by at least one token (the engine
@@ -692,8 +699,22 @@ impl Worker {
             self.cached.clear();
             0
         };
-        let mut logits = self.engine().forward(&prompt[reused..]).map_err(fail)?;
-        self.cached.extend_from_slice(&prompt[reused..]);
+        // The prompt in pieces, stopping when the client leaves (closes the stream or
+        // presses stop). What was read stays cached, so a retry continues from there.
+        let piece = self.engine().piece();
+        let mut logits = Vec::new();
+        for part in prompt[reused..].chunks(piece) {
+            if gone() {
+                eprintln!(
+                    "stopped reading a prompt at {} of {} tokens: the client left",
+                    self.cached.len(),
+                    prompt.len()
+                );
+                return Ok((ChatFinishReason::Stop, 0, reused));
+            }
+            logits = self.engine().forward(part).map_err(fail)?;
+            self.cached.extend_from_slice(part);
+        }
 
         let room = self.max - self.cached.len();
         let limit = max_tokens.map_or(room, |m| (m as usize).min(room));
@@ -713,7 +734,8 @@ impl Worker {
             let ended = stopped || text.contains(MESSAGE_SEP);
             let done = ended || out.len() >= limit;
             let text = text.split(MESSAGE_SEP).next().unwrap_or_default();
-            let mut gone = false;
+            // Also while nothing is streamed (a tool call still being parsed).
+            let mut gone = gone();
             for delta in parser.feed(text, done) {
                 if !send(Ok(ChatEvent::Delta { index: 0, delta })) {
                     gone = true;
