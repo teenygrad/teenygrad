@@ -25,7 +25,7 @@ use teeny_core::dtype::FloatBytes;
 use teeny_core::graph::{CustomOp, Shape};
 use teeny_core::model::{RawPtr, RuntimeOp};
 
-use super::vits::{AffineForward, EmbedForward, GateForward, RelAttentionForward, RopeForward, RowNormForward};
+use super::vits::{AffineForward, EmbedForward, GateForward, RelAttentionForward, RopeForward, RowNormForward, SpectrumForward};
 
 /// Channels per program for the row-wise kernels.
 const BLOCK: i32 = 64;
@@ -443,5 +443,64 @@ impl RuntimeOp for AffineRuntimeOp {
     }
     fn grid(&self, output_shape: &[usize]) -> [u32; 3] {
         [(output_shape[0] * self.channels.div_ceil(BLOCK as usize)) as u32, 1, 1]
+    }
+}
+
+/// Vocos's head: `[T, 2N]` log magnitude and phase to `[T, 2N]` real and imaginary parts, the
+/// magnitude clipped at `max`.
+pub struct SpectrumOp<D> {
+    pub bins: usize,
+    pub max: f32,
+    _phantom: PhantomData<D>,
+}
+
+impl<D: FloatBytes + Send + Sync + 'static> SpectrumOp<D> {
+    pub fn new(bins: usize, max: f32) -> Self {
+        Self { bins, max, _phantom: PhantomData }
+    }
+    fn output_shape(&self, input: &Shape) -> Shape {
+        input.clone()
+    }
+    fn kernel(&self) -> (&'static str, String) {
+        ("spectrum_forward", SpectrumForward::<D>::new(BLOCK).source)
+    }
+    fn runtime(&self) -> SpectrumRuntimeOp {
+        SpectrumRuntimeOp { bins: self.bins, max: self.max }
+    }
+}
+custom_op!(SpectrumOp, "vosk.spectrum");
+
+pub struct SpectrumRuntimeOp {
+    bins: usize,
+    max: f32,
+}
+
+impl RuntimeOp for SpectrumRuntimeOp {
+    fn writes_whole_output(&self) -> bool {
+        true
+    }
+    fn n_activation_inputs(&self) -> usize {
+        1
+    }
+    fn param_shapes(&self, _: &[&[usize]], _: &[usize]) -> Vec<Vec<usize>> {
+        vec![]
+    }
+    fn pack_args(
+        &self,
+        inputs: &[(RawPtr, &[usize])],
+        _params: &[RawPtr],
+        output: RawPtr,
+        _output_shape: &[usize],
+        _output_row_stride: i32,
+        visitor: &mut dyn ArgVisitor,
+    ) {
+        assert_eq!(inputs[0].1[1], 2 * self.bins, "spectrum: channels");
+        visitor.visit_ptr(inputs[0].0);
+        visitor.visit_ptr(output);
+        visitor.visit_i32(self.bins as i32);
+        visitor.visit_f32(self.max);
+    }
+    fn grid(&self, output_shape: &[usize]) -> [u32; 3] {
+        [(output_shape[0] * self.bins.div_ceil(BLOCK as usize)) as u32, 1, 1]
     }
 }
