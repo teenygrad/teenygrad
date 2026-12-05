@@ -26,13 +26,26 @@ use teeny_core::graph::{CustomOp, Shape};
 use teeny_core::model::{RawPtr, RuntimeOp};
 
 use super::conv::{
-    Conv1dForward, ConvTranspose1dForward, Mean3Forward, POST_BIAS, POST_RESIDUAL, POST_TANH,
+    Conv1dTiledForward, ConvTranspose1dTiledForward, Mean3Forward, POST_BIAS, POST_RESIDUAL, POST_TANH,
 };
 
-/// Output channels per program.
-const BLOCK: i32 = 32;
 /// Elements per program for elementwise kernels.
 const ELEMENTS: i32 = 1024;
+/// A tiled convolution's tile: frames, output channels, input channels per `dot`.
+const TILE_T: i32 = 32;
+const TILE_CO: i32 = 32;
+const TILE_CI: i32 = 32;
+
+/// The convolutions' `dot` precision: TF32x3 by default (three TF32 products on matrix units:
+/// fp32 accuracy, and on the Arc GPU 5x faster than IEEE); `PIPER_DOT=ieee` or `PIPER_DOT=tf32`
+/// (about 1e-3 relative error) to compare.
+fn dot_precision() -> i32 {
+    match std::env::var("PIPER_DOT").unwrap_or_default().to_ascii_lowercase().as_str() {
+        "ieee" => 0,
+        "tf32" => 1,
+        _ => 2,
+    }
+}
 
 /// What a convolution adds after its bias.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -150,15 +163,18 @@ impl<D: FloatBytes + Send + Sync + 'static> CustomOp for Conv1dOp<D> {
 
     fn lower(&self) -> Option<(String, String, String, Arc<dyn RuntimeOp>)> {
         let c = &self.conv;
-        let kernel = Conv1dForward::<D>::new(
-            BLOCK,
+        let kernel = Conv1dTiledForward::<D>::new(
+            TILE_T,
+            TILE_CO,
+            TILE_CI,
             c.width as i32,
             c.dilation as i32,
             c.pre.code(),
             c.post(),
+            dot_precision(),
         );
         Some((
-            "conv1d_forward".to_string(),
+            "conv1d_tiled_forward".to_string(),
             kernel.source,
             "entry_point".to_string(),
             Arc::new(Conv1dRuntimeOp { conv: c.clone() }),
@@ -227,8 +243,8 @@ impl RuntimeOp for Conv1dRuntimeOp {
     }
 
     fn grid(&self, output_shape: &[usize]) -> [u32; 3] {
-        let blocks = self.conv.c_out.div_ceil(BLOCK as usize);
-        [(output_shape[0] * blocks) as u32, 1, 1]
+        let tiles = output_shape[0].div_ceil(TILE_T as usize) * self.conv.c_out.div_ceil(TILE_CO as usize);
+        [tiles as u32, 1, 1]
     }
 }
 
@@ -284,15 +300,18 @@ impl<D: FloatBytes + Send + Sync + 'static> CustomOp for ConvTranspose1dOp<D> {
 
     fn lower(&self) -> Option<(String, String, String, Arc<dyn RuntimeOp>)> {
         let c = &self.conv;
-        let kernel = ConvTranspose1dForward::<D>::new(
-            BLOCK,
+        let kernel = ConvTranspose1dTiledForward::<D>::new(
+            TILE_T,
+            TILE_CO,
+            TILE_CI,
             c.width as i32,
             c.stride as i32,
             c.padding() as i32,
             c.pre.code(),
+            dot_precision(),
         );
         Some((
-            "conv_transpose1d_forward".to_string(),
+            "conv_transpose1d_tiled_forward".to_string(),
             kernel.source,
             "entry_point".to_string(),
             Arc::new(ConvTranspose1dRuntimeOp { conv: c.clone() }),
@@ -346,8 +365,11 @@ impl RuntimeOp for ConvTranspose1dRuntimeOp {
     }
 
     fn grid(&self, output_shape: &[usize]) -> [u32; 3] {
-        let blocks = self.conv.c_out.div_ceil(BLOCK as usize);
-        [(output_shape[0] * blocks) as u32, 1, 1]
+        // Phases x frame tiles (over the input's length, plus one) x channel tiles.
+        let c = &self.conv;
+        let len_in = output_shape[0] / c.stride;
+        let tiles = c.stride * (len_in + 1).div_ceil(TILE_T as usize) * c.c_out.div_ceil(TILE_CO as usize);
+        [tiles as u32, 1, 1]
     }
 }
 
