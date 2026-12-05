@@ -31,10 +31,12 @@
 use std::path::PathBuf;
 
 use teeny_audio::speech::piper::decoder::{DecoderConfig, build_decoder};
+use teeny_audio::speech::piper::align::{durations, expand_prior};
+use teeny_audio::speech::piper::duration::{DurationConfig, build_duration};
 use teeny_audio::speech::piper::encoder::{EncoderConfig, build_encoder};
 use teeny_audio::speech::piper::flow::{FlowConfig, build_flow};
 use teeny_audio::speech::piper::kernels::{Conv1d, Conv1dOp, ConvTranspose1d, ConvTranspose1dOp, Pre};
-use teeny_audio::speech::piper::weights::{Prepared, Voice};
+use teeny_audio::speech::piper::weights::{Prepared, Voice, pack_conv};
 use teeny_core::graph::{CustomData, DtypeRepr, Graph, SymTensor};
 use teeny_core::model::LoweringMode;
 use teeny_kernels::graph::TritonLowering;
@@ -360,4 +362,44 @@ fn test_encoder_matches_onnx_runtime() {
         stats.extend_from_slice(&logs[ti * h..(ti + 1) * h]);
     }
     check("enc.stats", &got[1], &stats, 1e-4);
+}
+
+/// The encoder and the duration predictor as one graph: phoneme ids and the duration noise
+/// (`[T, 3]`: id, then two noise values) to log durations, checked with the noise at 0.
+#[test]
+fn test_durations_match_onnx_runtime() {
+    let Some((voice, dir)) = voice_and_reference() else { return };
+    let enc = EncoderConfig::from_voice(&voice).expect("encoder config");
+    let dp = DurationConfig::from_voice(&voice).expect("duration config");
+    let file = dir.join("sentence0.safetensors");
+    let ids = reference_ids(&file);
+    let input: Vec<f32> = ids.iter().flat_map(|&id| [id, 0.0, 0.0]).collect();
+
+    let (x, graph) = SymTensor::input(DtypeRepr::F32, vec![None, Some(3)]);
+    let (nodes, mut prepared) = build_encoder(&enc, &voice, &x).expect("building the encoder");
+    // The noise is columns 1 and 2 of the input.
+    prepared.insert("dp.noise.weight".into(), pack_conv(1, 3, 2, |_, ci, co| if ci == co + 1 { 1.0 } else { 0.0 }));
+    let noise = x
+        .record_custom(CustomData::new(Conv1dOp::<f32>::new(Conv1d::new(3, 2, 1, 1).no_bias())), &[], None)
+        .named("dp.noise".to_string());
+    let (logw, dp_prepared) = build_duration(&dp, &voice, &nodes.x, &noise).expect("building the duration predictor");
+    prepared.extend(dp_prepared);
+    let got = run_graph(&graph, &[&logw, &nodes.stats], &voice, &prepared, &input, ids.len(), "encoder + durations");
+    let (want, _, _) = reference(&file, "dp.logw");
+    check("dp.logw", &got[0], &want, 1e-4);
+
+    let ours = durations(&got[0], 1.0);
+    let (w_ceil, _, _) = reference(&file, "align.w_ceil");
+    let theirs: Vec<usize> = w_ceil.iter().map(|&v| v as usize).collect();
+    assert_eq!(durations(&want, 1.0), theirs, "durations from ONNX Runtime's logw");
+    let differ = ours.iter().zip(&theirs).filter(|(a, b)| a != b).count();
+    println!("  durations   {differ} of {} phonemes differ, {} frames", ours.len(), ours.iter().sum::<usize>());
+    assert!(differ <= 1, "{differ} durations differ: ours {ours:?}, theirs {theirs:?}");
+
+    // The prior over frames, from ONNX Runtime's statistics, with no noise.
+    let (m, t, h) = reference(&file, "enc.m_p");
+    let (logs, _, _) = reference(&file, "enc.logs_p");
+    let stats: Vec<f32> = (0..t).flat_map(|ti| m[ti * h..(ti + 1) * h].iter().chain(&logs[ti * h..(ti + 1) * h]).copied().collect::<Vec<_>>()).collect();
+    let z_p = expand_prior(&stats, h, &theirs, 0.0, || 0.0);
+    check("align.z_p", &z_p, &reference(&file, "align.z_p").0, 1e-6);
 }

@@ -23,7 +23,9 @@
 //! (`scripts/piper-reference.py`): the HiFi-GAN decoder ([`decoder`]), the reverse flow ([`flow`]) and the text encoder
 //! ([`encoder`]).
 
+pub mod align;
 pub mod decoder;
+pub mod duration;
 pub mod encoder;
 pub mod flow;
 pub mod kernels;

@@ -303,6 +303,7 @@ impl RuntimeOp for EmbedRuntimeOp {
         visitor.visit_ptr(params[0]);
         visitor.visit_ptr(output);
         visitor.visit_i32(self.channels as i32);
+        visitor.visit_i32(inputs[0].1[1] as i32);
         visitor.visit_f32(self.scale);
     }
     fn grid(&self, output_shape: &[usize]) -> [u32; 3] {
