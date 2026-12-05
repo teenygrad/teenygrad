@@ -2196,17 +2196,29 @@ impl Pager {
         }
         if !new.is_empty() {
             let store = lock(&self.host[layer])?;
-            // Safety: the pinned buffer holds STAGE >= top rows.
-            let pinned = unsafe { std::slice::from_raw_parts_mut(s.pinned, new.len() * row) };
-            for (d, &i) in pinned.chunks_mut(row).zip(&new) {
-                let p = picks[i] as usize;
-                d.copy_from_slice(&store[p * row..(p + 1) * row]);
-            }
+            // Sent as f16, half the bytes over GPU1's narrow link; the rows are
+            // widened back on the GPU. Safety: the pinned buffer holds STAGE >= top
+            // rows of f32, so twice that of f16.
+            let pinned = unsafe {
+                std::slice::from_raw_parts_mut(s.pinned.cast::<half::f16>(), new.len() * row)
+            };
+            // Hundreds of scattered rows a token: one thread alone takes ~100 us.
+            pinned
+                .par_chunks_mut(row * 32)
+                .zip(new.par_chunks(32))
+                .for_each(|(dst, idx)| {
+                    for (d, &i) in dst.chunks_mut(row).zip(idx) {
+                        let p = picks[i] as usize;
+                        for (d, &v) in d.iter_mut().zip(&store[p * row..(p + 1) * row]) {
+                            *d = half::f16::from_f32(v);
+                        }
+                    }
+                });
             let dst = s.psel + (top * 4) as Ptr;
             // Safety: at most `top` rows into `incoming`, and their slots after the
             // picks in psel, which holds CHUNK * top.
             unsafe {
-                mem::copy_h_to_d(s.incoming, s.pinned.cast_const(), new.len() * row)?;
+                mem::copy_h_to_d(s.incoming, pinned.as_ptr(), new.len() * row)?;
                 mem::copy_h_to_d(dst, slots.as_ptr(), slots.len())?;
             }
             run(

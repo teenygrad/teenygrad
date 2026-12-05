@@ -74,8 +74,27 @@ extern "C" __global__ void __launch_bounds__(128) gigachat4_gemv_q8(
     const float* sr = s + size_t(n) * (K / 32);
     if (T == 1) {
         // A decoded token: no per-token accumulators to carry.
+        // 16 quants a lane, so each warp load is 512 bytes and several are in flight:
+        // a 4-byte load at a time left the row's reads bound by their latency.
         float acc = 0.f;
-        for (int k0 = 0; k0 < K; k0 += 128) {
+        const int K512 = K & ~511;
+#pragma unroll 4
+        for (int k0 = 0; k0 < K512; k0 += 512) {
+            const int k = k0 + 16 * lane;
+            const int4 w = __ldg(reinterpret_cast<const int4*>(qr + k / 4));
+            const float d = __ldg(sr + k / 32);
+            const float4* xp = reinterpret_cast<const float4*>(x + k);
+            const int ws[4] = {w.x, w.y, w.z, w.w};
+            float a = 0.f;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float4 xv = xp[j];
+                a += float(int8_t(ws[j])) * xv.x + float(int8_t(ws[j] >> 8)) * xv.y +
+                     float(int8_t(ws[j] >> 16)) * xv.z + float(int8_t(ws[j] >> 24)) * xv.w;
+            }
+            acc += d * a;
+        }
+        for (int k0 = K512; k0 < K; k0 += 128) {
             const int k = k0 + 4 * lane;
             const int w = __ldg(qr + k / 4);
             const float4 xv = *reinterpret_cast<const float4*>(x + k);
@@ -1109,10 +1128,10 @@ extern "C" __global__ void __launch_bounds__(32 * 4 * IS_TOK) gigachat4_idx_scor
 // Rows src [n][CACHE_ROW] into the rows idx[i] of dst: a decoded token's newly picked
 // cache rows into the slots they take in a paged layer's resident rows. Grid n, 128
 // threads.
-extern "C" __global__ void __launch_bounds__(128) gigachat4_scatter_rows(const float* __restrict__ src,
+extern "C" __global__ void __launch_bounds__(128) gigachat4_scatter_rows(const __half* __restrict__ src,
                                                                          float* __restrict__ dst,
                                                                          const int* __restrict__ idx) {
-    const float4* s = reinterpret_cast<const float4*>(src + size_t(blockIdx.x) * CACHE_ROW);
-    float4* d = reinterpret_cast<float4*>(dst + size_t(idx[blockIdx.x]) * CACHE_ROW);
-    for (int i = threadIdx.x; i < CACHE_ROW / 4; i += 128) d[i] = s[i];
+    const __half2* s = reinterpret_cast<const __half2*>(src + size_t(blockIdx.x) * CACHE_ROW);
+    float2* d = reinterpret_cast<float2*>(dst + size_t(idx[blockIdx.x]) * CACHE_ROW);
+    for (int i = threadIdx.x; i < CACHE_ROW / 2; i += 128) d[i] = __half22float2(s[i]);
 }
