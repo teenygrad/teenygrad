@@ -20,7 +20,7 @@ use base64::Engine as _;
 use base64::prelude::BASE64_STANDARD;
 use serde::{Deserialize, Serialize};
 use teeny_audio::codec::AudioEncoding;
-use teeny_audio::speech::{SpeechRequest, SpeechUsage};
+use teeny_audio::speech::{SpeechRequest, SpeechStyle, SpeechUsage};
 
 use super::error::ApiError;
 
@@ -46,6 +46,14 @@ pub struct CreateSpeechRequest {
     pub speed: Option<f32>,
     #[serde(default)]
     pub stream_format: Option<String>,
+    /// Extensions for VITS-style voices (Piper): intonation and rhythm variation, and extra
+    /// silence after each word in seconds.
+    #[serde(default)]
+    pub noise_scale: Option<f32>,
+    #[serde(default)]
+    pub noise_w: Option<f32>,
+    #[serde(default)]
+    pub word_pause: Option<f32>,
 }
 
 /// How the audio is sent.
@@ -87,6 +95,17 @@ impl CreateSpeechRequest {
                 ));
             }
         };
+        for (name, value, hi) in [
+            ("noise_scale", self.noise_scale, 2.0),
+            ("noise_w", self.noise_w, 2.0),
+            ("word_pause", self.word_pause, 2.0),
+        ] {
+            if let Some(v) = value
+                && !(0.0..=hi).contains(&v)
+            {
+                return Err(ApiError::invalid_request(format!("{name} {v} is outside 0 to {hi}"), Some(name)));
+            }
+        }
         let voice = match self.voice {
             Voice::Name(v) | Voice::Custom { id: v } => v,
         };
@@ -99,6 +118,7 @@ impl CreateSpeechRequest {
                 format,
                 speed: self.speed.unwrap_or(1.0),
                 stream: stream == StreamFormat::Sse,
+                style: SpeechStyle { noise_scale: self.noise_scale, noise_w: self.noise_w, word_pause: self.word_pause },
             },
             stream,
         ))
@@ -186,5 +206,16 @@ mod tests {
             bad.unwrap_err().body.param.as_deref(),
             Some("response_format")
         );
+    }
+
+    #[test]
+    fn test_into_core_takes_the_style_extensions() {
+        let (r, _) = parse(serde_json::json!({
+            "model": "m", "input": "hi", "voice": "a", "noise_scale": 0.3, "word_pause": 0.1
+        }))
+        .unwrap();
+        assert_eq!(r.style, SpeechStyle { noise_scale: Some(0.3), noise_w: None, word_pause: Some(0.1) });
+        let bad = parse(serde_json::json!({"model": "m", "input": "hi", "voice": "a", "noise_w": 5.0}));
+        assert_eq!(bad.unwrap_err().body.param.as_deref(), Some("noise_w"));
     }
 }
