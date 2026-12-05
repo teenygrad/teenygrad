@@ -42,7 +42,10 @@
 //!
 //! With the `training` feature (on by default), a model compiled in
 //! `LoweringMode::Training` also trains, on every backend: `forward_train`, `backward`,
-//! `zero_grad` and `adamw_step` on [`model::RuntimeModel`].
+//! `zero_grad` and `adamw_step` on [`model::RuntimeModel`]. `capture_training_step` records
+//! all four as one step, and `run_training_step` replays it: one CUDA graph launch per step on
+//! CUDA, with the inputs, seed gradients and AdamW's per-step values written to device buffers
+//! before each replay.
 //!
 //! `teeny-riscv`'s `Device::launch` runs kernels natively when built for a `riscv64` host;
 //! elsewhere it runs them under `qemu-riscv64` with this crate's `qemu` feature, and panics
