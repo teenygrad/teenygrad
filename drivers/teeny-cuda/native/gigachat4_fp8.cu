@@ -67,8 +67,9 @@ __device__ __forceinline__ void fp8_idx_score(
     const float* __restrict__ q, const uint8_t* __restrict__ keys, const float* __restrict__ kscale,
     const float* __restrict__ w, float* __restrict__ score, int pos0, int sstride, int top, float wscale,
     int n) {
-    __shared__ __align__(16) uint8_t sk[IS_POS][IS_LD];
-    __shared__ float sks[IS_POS];
+    // Two tiles: the next one's keys load (cp.async) while this one's are scored.
+    __shared__ __align__(16) uint8_t sk2[2][IS_POS][IS_LD];
+    __shared__ float sks2[2][IS_POS];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int g = lane >> 2, c = lane & 3;
     const int tok = warp >> 2, pw = 16 * (warp & 3);
@@ -116,18 +117,32 @@ __device__ __forceinline__ void fp8_idx_score(
         }
     }
 
-    for (int p0 = span0; p0 < end; p0 += IS_POS) {
-        __syncthreads();  // the previous tile's keys are read
+    // Rows past `end` are fetched from a valid row (zero bytes would also do, but
+    // cp.async's zero fill needs the src-size form); their scores are never written.
+    auto fetch = [&](int buf, int p0) {
         for (int i = tid; i < IS_POS * IDX_DIM / 16; i += blockDim.x) {
             const int r = i / (IDX_DIM / 16), col = 16 * (i % (IDX_DIM / 16));
-            const int p = p0 + r;
-            uint4 v = make_uint4(0, 0, 0, 0);
-            if (p < end) v = *reinterpret_cast<const uint4*>(keys + size_t(p) * IDX_DIM + col);
-            *reinterpret_cast<uint4*>(&sk[r][col]) = v;
+            const int p = min(p0 + r, end - 1);
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(
+                             uint32_t(__cvta_generic_to_shared(&sk2[buf][r][col]))),
+                         "l"(keys + size_t(p) * IDX_DIM + col));
         }
-        if (tid < IS_POS) sks[tid] = p0 + tid < end ? kscale[p0 + tid] : 0.f;
+        if (tid < IS_POS) sks2[buf][tid] = p0 + tid < end ? kscale[p0 + tid] : 0.f;
+        asm volatile("cp.async.commit_group;\n" ::);
+    };
+    fetch(0, span0);
+    int buf = 0;
+    for (int p0 = span0; p0 < end; p0 += IS_POS, buf ^= 1) {
+        if (p0 + IS_POS < end) {
+            fetch(buf ^ 1, p0 + IS_POS);
+            asm volatile("cp.async.wait_group 1;\n" ::);
+        } else {
+            asm volatile("cp.async.wait_group 0;\n" ::);
+        }
         __syncthreads();
-        if (!live || p0 + pw >= seen) continue;
+        auto& sk = sk2[buf];
+        const float* sks = sks2[buf];
+        if (live && p0 + pw < seen) {
         uint32_t acc[IDX_HEADS / 8][2];
         #pragma unroll
         for (int j = 0; j < IDX_HEADS / 8; ++j) acc[j][0] = acc[j][1] = 0u;
@@ -168,6 +183,8 @@ __device__ __forceinline__ void fp8_idx_score(
             if (pa < seen) row[pa] = sks[pw + g] * s0;
             if (pb < seen) row[pb] = sks[pw + g + 8] * s1;
         }
+        }
+        __syncthreads();  // this tile is read before the next fetch overwrites it
     }
 }
 
