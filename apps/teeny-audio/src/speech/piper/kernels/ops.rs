@@ -65,6 +65,8 @@ pub enum Pre {
     LeakyRelu(f32),
     /// Exact GELU, `v * (1 + erf(v / sqrt(2))) / 2` (BERT's).
     Gelu,
+    /// SiLU, `v * sigmoid(v)`.
+    Silu,
 }
 
 impl Pre {
@@ -73,12 +75,13 @@ impl Pre {
             Pre::None => 0,
             Pre::LeakyRelu(_) => 1,
             Pre::Gelu => 2,
+            Pre::Silu => 3,
         }
     }
 
     fn slope(self) -> f32 {
         match self {
-            Pre::None | Pre::Gelu => 0.0,
+            Pre::None | Pre::Gelu | Pre::Silu => 0.0,
             Pre::LeakyRelu(s) => s,
         }
     }

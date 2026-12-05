@@ -181,3 +181,62 @@ fn test_bert_matches_onnx_runtime() {
     }
     println!("ruBert matches ONNX Runtime: worst {worst_all:.2e}");
 }
+
+/// `[1, C, T]` (as the reference stores stages) to `[T, C]`.
+fn time_major(v: &[f32], c: usize) -> Vec<f32> {
+    let t = v.len() / c;
+    (0..t).flat_map(|p| (0..c).map(move |d| v[d * t + p])).collect()
+}
+
+fn worst(got: &[f32], want: &[f32]) -> f32 {
+    assert_eq!(got.len(), want.len(), "length");
+    let scale = want.iter().fold(1e-6f32, |m, v| m.max(v.abs()));
+    got.iter().zip(want).fold(0.0f32, |m, (g, w)| m.max((g - w).abs())) / scale
+}
+
+/// The encoder and duration predictor on the GPU against ONNX Runtime, every sentence and speaker:
+/// the prior per phoneme, the durations before rounding, the rounded durations (exactly), and the
+/// prior expanded to frames.
+#[cfg(all(feature = "piper", any(feature = "cuda", feature = "x86", feature = "xpu")))]
+#[test]
+fn test_encoder_matches_onnx_runtime() {
+    use teeny_audio::speech::vosk::{VoskEncoder, expand};
+    use teeny_test::model::runtime;
+    let Some((_, manifest)) = setup() else { return };
+    let device = runtime::open().expect("opening the device");
+    let start = std::time::Instant::now();
+    let mut enc = VoskEncoder::open(&device, &models(), &name(), 512).expect("compiling the encoder");
+    println!("encoder: {:?}, compiled and loaded in {:.1}s", enc.cfg, start.elapsed().as_secs_f32());
+    let h = enc.cfg.hidden;
+    let (mut worst_mu, mut worst_raw) = (0.0f32, 0.0f32);
+    for entry in manifest["entries"].as_array().unwrap() {
+        let bytes = std::fs::read(reference_dir().join(entry["file"].as_str().unwrap())).unwrap();
+        let t = SafeTensors::deserialize(&bytes).unwrap();
+        let (ids, shape) = i64s(&t, "text.ids");
+        let len = shape[2];
+        let ids: Vec<[i64; 5]> = (0..len).map(|p| core::array::from_fn(|s| ids[s * len + p])).collect();
+        let words = time_major(&f32s(&t, "bert.words").0, 768);
+        let sid = entry["speaker"].as_u64().unwrap() as usize;
+        let start = std::time::Instant::now();
+        let got = enc.run(&device, &ids, &words, sid, 1.0).expect("running the encoder");
+        let ms = start.elapsed().as_secs_f32() * 1000.0;
+
+        let mu_err = worst(&got.mu, &time_major(&f32s(&t, "enc.out").0, h));
+        let raw_err = worst(&got.raw, &f32s(&t, "dp.raw").0);
+        let want_d: Vec<usize> = f32s(&t, "dp.durations").0.iter().map(|&d| d as usize).collect();
+        let near_half = got.raw.iter().zip(&want_d).filter(|(r, _)| (r.fract() - 0.5).abs() < 1e-3).count();
+        assert_eq!(got.durations, want_d, "{} speaker {sid}: durations (raw off by {raw_err:.1e})", entry["text"]);
+        let frames = expand(&got.mu, h, &got.durations);
+        let mu_frames_err = worst(&frames, &time_major(&f32s(&t, "align.mu").0, h));
+        println!(
+            "sentence {} speaker {sid}: {len} phonemes, {} frames; mu {mu_err:.1e}, raw durations {raw_err:.1e}, frames {mu_frames_err:.1e}{}; {ms:.1} ms",
+            entry["sentence"],
+            frames.len() / h,
+            if near_half > 0 { format!(", {near_half} near a rounding tie") } else { String::new() }
+        );
+        assert!(mu_err < 1e-4 && raw_err < 1e-4 && mu_frames_err < 1e-4, "{} speaker {sid}", entry["text"]);
+        worst_mu = worst_mu.max(mu_err.max(mu_frames_err));
+        worst_raw = worst_raw.max(raw_err);
+    }
+    println!("encoder matches ONNX Runtime: mu {worst_mu:.2e}, raw durations {worst_raw:.2e}, rounded durations exactly");
+}

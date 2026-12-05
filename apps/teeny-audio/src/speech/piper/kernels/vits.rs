@@ -195,3 +195,54 @@ pub fn embed_forward<T: Triton, D: Float, const BLOCK: i32>(
     let e = T::load(table_ptr.add_offsets(c + id * C), Some(m), Some(zeros), &[], None, None, None, false);
     T::store(y_ptr.add_offsets(c + t * C), e * T::full(&[BLOCK], D::from_f64(SCALE as f64)), Some(m), &[], None, None);
 }
+
+/// Rotary position embedding on the first `R` channels of each `q` and `k` head of a fused
+/// `[T, 3C]` projection (`C = HEADS * DH`, `DH <= BLOCK`); `v` and the other channels are copied.
+/// `cos` and `sin` are `[T_max, R]` tables (each frequency twice, as `cat(freqs, freqs)`).
+///
+/// ```text
+/// y[c] = x[c] * cos[t, c] + rot[c] * sin[t, c]    rot = (-x[R/2..R], x[0..R/2])
+/// ```
+#[allow(clippy::multiple_bound_locations, clippy::too_many_arguments)]
+#[kernel]
+pub fn rope_forward<T: Triton, D: Float, const BLOCK: i32>(
+    x_ptr: InPtr<T::Pointer<D>>,
+    cos_ptr: InPtr<T::Pointer<D>>,
+    sin_ptr: InPtr<T::Pointer<D>>,
+    y_ptr: OutPtr<T::Pointer<D>>,
+    HEADS: i32,
+    DH: i32,
+    R: i32,
+) where
+    T: Triton<I32Tensor = <T as Triton>::Tensor<i32>>,
+    T::I32Tensor: Tensor<i32, 1>,
+    T::I32Tensor: core::ops::Add<i32, Output = T::I32Tensor>,
+    T::I32Tensor: core::ops::Sub<i32, Output = T::I32Tensor>,
+    T::I32Tensor: Comparison<i32, BoolTensor = T::BoolTensor>,
+    T::Pointer<D>: AddOffsets<i32, 1, T::I32Tensor, Output = T::Tensor<T::Pointer<D>>>,
+{
+    let pid = T::program_id(Axis::X);
+    let t = pid / (3 * HEADS);
+    let part = (pid / HEADS) % 3;
+    let h = pid % HEADS;
+    let width = HEADS * DH;
+    let base = t * 3 * width + part * width + h * DH;
+    let c = T::arange(0, BLOCK);
+    let m = c.lt(DH);
+    let zeros = T::zeros::<D>(&[BLOCK]);
+    let x = T::load(x_ptr.add_offsets(c + base), Some(m), Some(zeros), &[], None, None, None, false);
+    let mut y = x;
+    if part < 2 {
+        let half = R / 2;
+        let lo = c.lt(half);
+        let hi = c.ge(half) & c.lt(R);
+        let a = T::load(x_ptr.add_offsets(c + (base + half)), Some(lo), Some(zeros), &[], None, None, None, false);
+        let b = T::load(x_ptr.add_offsets(c + base - half), Some(hi), Some(zeros), &[], None, None, None, false);
+        let in_r = c.lt(R);
+        let ones = T::full(&[BLOCK], D::from_f64(1.0));
+        let cos = T::load(cos_ptr.add_offsets(c + t * R), Some(in_r), Some(ones), &[], None, None, None, false);
+        let sin = T::load(sin_ptr.add_offsets(c + t * R), Some(in_r), Some(zeros), &[], None, None, None, false);
+        y = x * cos + (b - a) * sin;
+    }
+    T::store(y_ptr.add_offsets(c + base), y, Some(m), &[], None, None);
+}

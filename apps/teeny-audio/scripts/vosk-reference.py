@@ -20,6 +20,7 @@ Stages saved (tensor names in the safetensors files):
   bert.emb, bert.layer0..9  float [W', 768]  after the embeddings' LayerNorm and after each layer
   bert.words        float [1, 768, T] the vector of each phoneme's word (the model's `bert` input)
   enc.out           float             text encoder output, before expansion to frames
+  dp.raw            float [1, 1, T]   frames per phoneme before rounding (sum of sigmoids / speech rate)
   dp.durations      float [1, 1, T]   frames per phoneme (rounded and clipped)
   align.mu          float             encoder output expanded to frames
   dec.x0            float             the flow's starting point: unseeded noise times noise_level (0 here)
@@ -88,6 +89,7 @@ def find_stages(graph: onnx.GraphProto) -> dict[str, str]:
 
     stages = {
         "enc.out": out("/matcha/encoder/Add"),
+        "dp.raw": out("/matcha/Mul"),
         "dp.durations": out("/matcha/Clip"),
         "align.mu": out("/matcha/Transpose_3"),
         "dec.x0": out("/matcha/decoder/Mul"),

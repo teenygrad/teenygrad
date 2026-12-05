@@ -24,7 +24,7 @@
 //! y[t, co]     = bias[co] + sum(ci, k) w[k, ci, co] * pre(x[t + k * DIL - pad, ci])
 //!              (+ r[t, co])                      residual, if asked
 //! y            = tanh(y)                         if asked
-//! pre(v)       = v, leaky_relu(v, SLOPE), or gelu(v) (exact, with erf)
+//! pre(v)       = v, leaky_relu(v, SLOPE), gelu(v) (exact, with erf), or silu(v)
 //! ```
 //!
 //! [`conv_transpose1d_forward`] is HiFi-GAN's upsampling: stride `S`, width `K`, padding `P`,
@@ -115,6 +115,8 @@ pub fn conv1d_forward<
                 } else if PRE == 2 {
                     x = x * T::full(&[BLOCK], D::from_f64(0.5))
                         * (T::full(&[BLOCK], D::from_f64(1.0)) + T::erf(x * T::full(&[BLOCK], D::from_f64(0.7071067811865476))));
+                } else if PRE == 3 {
+                    x = x * T::sigmoid(x);
                 }
                 let w = T::load(
                     w_ptr.add_offsets(co + (k * C_IN + ci) * C_OUT),
@@ -227,6 +229,8 @@ pub fn conv1d_tiled_forward<
             } else if PRE == 2 {
                 xt = xt * T::full(&[BT, BCI], D::from_f64(0.5))
                     * (T::full(&[BT, BCI], D::from_f64(1.0)) + T::erf(xt * T::full(&[BT, BCI], D::from_f64(0.7071067811865476))));
+            } else if PRE == 3 {
+                xt = xt * T::sigmoid(xt);
             }
             let ci2 = T::broadcast_to(T::expand_dims(ci, 1), &[BCI, BCO]);
             let w_row = (ci2 + k * C_IN) * C_OUT;
@@ -332,6 +336,8 @@ pub fn conv_transpose1d_forward<
                 } else if PRE == 2 {
                     x = x * T::full(&[BLOCK], D::from_f64(0.5))
                         * (T::full(&[BLOCK], D::from_f64(1.0)) + T::erf(x * T::full(&[BLOCK], D::from_f64(0.7071067811865476))));
+                } else if PRE == 3 {
+                    x = x * T::sigmoid(x);
                 }
                 let w = T::load(
                     w_ptr.add_offsets(co + (k * C_IN + ci) * C_OUT),
@@ -411,6 +417,8 @@ pub fn conv_transpose1d_tiled_forward<
             } else if PRE == 2 {
                 xt = xt * T::full(&[BT, BCI], D::from_f64(0.5))
                     * (T::full(&[BT, BCI], D::from_f64(1.0)) + T::erf(xt * T::full(&[BT, BCI], D::from_f64(0.7071067811865476))));
+            } else if PRE == 3 {
+                xt = xt * T::sigmoid(xt);
             }
             let ci2 = T::broadcast_to(T::expand_dims(ci, 1), &[BCI, BCO]);
             let wt = T::load(
