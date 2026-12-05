@@ -2358,15 +2358,16 @@ impl<'a> RuntimeModel<'a> {
             };
             let Some(backward) = op.backward.as_ref() else {
                 // Dropping the gradient is right when nothing at or before this node trains,
-                // or when its output is a bool or an integer (a comparison, say), which no
-                // gradient flows through. Otherwise the parameters before it would silently
-                // stop training.
+                // when its output is a bool or an integer (a comparison, say), which no
+                // gradient flows through, or when the op is a step function whose gradient
+                // is zero (ceil, floor, sign). Otherwise the parameters before it would
+                // silently stop training.
                 let float = matches!(
                     node.dtype,
                     DtypeRepr::F16 | DtypeRepr::BF16 | DtypeRepr::F32 | DtypeRepr::F64
                 );
                 ensure!(
-                    !(trains[idx] && float),
+                    !(trains[idx] && float) || op.runtime_op.has_zero_gradient(),
                     "node {idx} ({}) has no backward kernel, so the parameters at or before \
                      it would get no gradient. Give its op a backward kernel in the lowering",
                     self.display_name(idx)
