@@ -17,6 +17,7 @@
 //! A converted Piper voice on disk: `<voice>.safetensors` (float32, PyTorch module names)
 //! and `<voice>.json` (Piper's config).
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
@@ -34,6 +35,9 @@ pub enum Layout {
     /// A transposed convolution `[C_in, C_out, K]`, given as `[K, C_in, C_out]`.
     ConvTranspose,
 }
+
+/// Parameters a builder rearranged (fused, sliced or permuted), by graph parameter name.
+pub type Prepared = HashMap<String, Vec<f32>>;
 
 /// An open voice.
 pub struct Voice {
@@ -106,4 +110,40 @@ impl Voice {
             }
         }
     }
+
+    /// A graph parameter (`{node}.{slot}`): from `prepared` if a builder made it, else the
+    /// checkpoint tensor of that name, convolution weights rearranged to `[K, C_in, C_out]`.
+    pub fn param(&self, name: &str, prepared: &Prepared) -> Result<Vec<f32>> {
+        if let Some(data) = prepared.get(name) {
+            return Ok(data.clone());
+        }
+        let layout = if !name.ends_with(".weight") || self.shape(name)?.len() != 3 {
+            Layout::AsIs
+        } else if name.starts_with("dec.ups.") {
+            Layout::ConvTranspose
+        } else {
+            Layout::Conv
+        };
+        self.tensor(name, layout)
+    }
+
+    /// A convolution weight as PyTorch stores it, `[C_out, C_in, K]`, with its shape.
+    pub fn conv_raw(&self, name: &str) -> Result<(Vec<f32>, [usize; 3])> {
+        let s = self.shape(name)?;
+        ensure!(s.len() == 3, "voice {}: {name} is {s:?}, not a 1-D conv weight", self.name);
+        Ok((self.tensor(name, Layout::AsIs)?, [s[0], s[1], s[2]]))
+    }
+}
+
+/// Builds a kernel weight `[K, C_in, C_out]` from `f(k, ci, co)`.
+pub fn pack_conv(k: usize, c_in: usize, c_out: usize, f: impl Fn(usize, usize, usize) -> f32) -> Vec<f32> {
+    let mut out = Vec::with_capacity(k * c_in * c_out);
+    for kk in 0..k {
+        for ci in 0..c_in {
+            for co in 0..c_out {
+                out.push(f(kk, ci, co));
+            }
+        }
+    }
+    out
 }

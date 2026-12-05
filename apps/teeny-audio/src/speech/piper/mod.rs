@@ -20,8 +20,11 @@
 //! `<voice>.safetensors` plus `<voice>.json`. Activations are time-major, `[T, C]`.
 //!
 //! The port goes stage by stage, each checked against ONNX Runtime's tensors
-//! (`scripts/piper-reference.py`): the HiFi-GAN decoder ([`decoder`]) first.
+//! (`scripts/piper-reference.py`): the HiFi-GAN decoder ([`decoder`]), the reverse flow ([`flow`]) and the text encoder
+//! ([`encoder`]).
 
 pub mod decoder;
+pub mod encoder;
+pub mod flow;
 pub mod kernels;
 pub mod weights;

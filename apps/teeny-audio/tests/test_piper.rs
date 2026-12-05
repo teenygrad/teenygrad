@@ -30,9 +30,11 @@
 
 use std::path::PathBuf;
 
-use teeny_audio::speech::piper::decoder::{DecoderConfig, build_decoder, layout};
+use teeny_audio::speech::piper::decoder::{DecoderConfig, build_decoder};
+use teeny_audio::speech::piper::encoder::{EncoderConfig, build_encoder};
+use teeny_audio::speech::piper::flow::{FlowConfig, build_flow};
 use teeny_audio::speech::piper::kernels::{Conv1d, Conv1dOp, ConvTranspose1d, ConvTranspose1dOp, Pre};
-use teeny_audio::speech::piper::weights::Voice;
+use teeny_audio::speech::piper::weights::{Prepared, Voice};
 use teeny_core::graph::{CustomData, DtypeRepr, Graph, SymTensor};
 use teeny_core::model::LoweringMode;
 use teeny_kernels::graph::TritonLowering;
@@ -248,7 +250,7 @@ fn test_decoder_matches_onnx_runtime() {
     println!("compiled in {:.1}s", started.elapsed().as_secs_f32());
     let slots: Vec<(String, usize, usize)> = model.param_info_named().collect();
     for (name, node, idx) in &slots {
-        let data = voice.tensor(name, layout(name)).expect("a decoder weight");
+        let data = voice.param(name, &Prepared::new()).expect("a decoder weight");
         model.load_param_f32(*node, *idx, &data).unwrap_or_else(|e| panic!("loading {name}: {e:#}"));
     }
 
@@ -277,4 +279,85 @@ fn test_decoder_matches_onnx_runtime() {
         println!("  {name:11} worst error {err:.2e} of its largest value");
         assert!(err < 1e-3, "{name}: worst relative error {err}");
     }
+}
+
+/// Phoneme ids from a reference (`[1, T]`, int64), as the floats the encoder takes.
+fn reference_ids(file: &std::path::Path) -> Vec<f32> {
+    let bytes = std::fs::read(file).expect("reading the reference");
+    let tensors = safetensors::SafeTensors::deserialize(&bytes).expect("parsing the reference");
+    let view = tensors.tensor("phoneme_ids").expect("reference has no phoneme_ids");
+    assert_eq!(view.dtype(), safetensors::Dtype::I64, "phoneme_ids dtype");
+    view.data().chunks_exact(8).map(|b| i64::from_le_bytes(b.try_into().unwrap()) as f32).collect()
+}
+
+/// Compiles the graph behind `outs`, loads every parameter (a builder's `prepared` first, then
+/// the checkpoint), runs `input` (`rows` rows) twice and returns the second run's outputs.
+fn run_graph(
+    graph: &std::rc::Rc<std::cell::RefCell<Graph>>,
+    outs: &[&SymTensor],
+    voice: &Voice,
+    prepared: &Prepared,
+    input: &[f32],
+    rows: usize,
+    what: &str,
+) -> Vec<Vec<f32>> {
+    let graph: &Graph = &graph.borrow();
+    let lowering = TritonLowering::new();
+    let (_, graph_to_dag) = lowering.lower_with_mapping(graph, LoweringMode::Inference).expect("lowering");
+    let device = runtime::open().expect("opening the device");
+    let target = runtime::default_target(&device).expect("the device's target");
+    let mut model = RuntimeModel::compile(&device, graph, &lowering, LoweringMode::Inference, &target, rows, false)
+        .unwrap_or_else(|e| panic!("compiling the {what}: {e:#}"));
+    let slots: Vec<(String, usize, usize)> = model.param_info_named().collect();
+    for (name, node, idx) in &slots {
+        let data = voice.param(name, prepared).unwrap_or_else(|e| panic!("{what} parameter {name}: {e:#}"));
+        model.load_param_f32(*node, *idx, &data).unwrap_or_else(|e| panic!("loading {name}: {e:#}"));
+    }
+    let ids: Vec<usize> = outs.iter().map(|n| graph_to_dag[n.node_id]).collect();
+    let _ = model.run(&device, &[input], &ids).expect("warm-up run");
+    let started = std::time::Instant::now();
+    let got = model.run(&device, &[input], &ids).unwrap_or_else(|e| panic!("running the {what}: {e:#}"));
+    println!("{what}: {rows} rows in {:.1} ms", started.elapsed().as_secs_f32() * 1e3);
+    got
+}
+
+fn check(name: &str, got: &[f32], want: &[f32], tol: f32) {
+    let err = worst(got, want);
+    println!("  {name:11} worst error {err:.2e} of its largest value");
+    assert!(err < tol, "{name}: worst relative error {err}");
+}
+
+/// The reverse flow, from the reference's `z_p` to the decoder's input.
+#[test]
+fn test_flow_matches_onnx_runtime() {
+    let Some((voice, dir)) = voice_and_reference() else { return };
+    let cfg = FlowConfig::from_voice(&voice).expect("flow config");
+    let file = dir.join("sentence0.safetensors");
+    let (z_p, frames, channels) = reference(&file, "align.z_p");
+    assert_eq!(channels, cfg.channels);
+    let (input, graph) = SymTensor::input(DtypeRepr::F32, vec![None, Some(cfg.channels)]);
+    let (z, prepared) = build_flow(&cfg, &voice, &input).expect("building the flow");
+    let got = run_graph(&graph, &[&z], &voice, &prepared, &z_p, frames, "flow");
+    check("flow.z", &got[0], &reference(&file, "flow.z").0, 1e-4);
+}
+
+/// The text encoder, from phoneme ids to its hidden states and the prior's statistics.
+#[test]
+fn test_encoder_matches_onnx_runtime() {
+    let Some((voice, dir)) = voice_and_reference() else { return };
+    let cfg = EncoderConfig::from_voice(&voice).expect("encoder config");
+    let file = dir.join("sentence0.safetensors");
+    let ids = reference_ids(&file);
+    let (input, graph) = SymTensor::input(DtypeRepr::F32, vec![None, Some(1)]);
+    let (nodes, prepared) = build_encoder(&cfg, &voice, &input).expect("building the encoder");
+    let got = run_graph(&graph, &[&nodes.x, &nodes.stats], &voice, &prepared, &ids, ids.len(), "encoder");
+    check("enc.x", &got[0], &reference(&file, "enc.x").0, 1e-4);
+    let (m, t, h) = reference(&file, "enc.m_p");
+    let (logs, _, _) = reference(&file, "enc.logs_p");
+    let mut stats = Vec::with_capacity(2 * t * h);
+    for ti in 0..t {
+        stats.extend_from_slice(&m[ti * h..(ti + 1) * h]);
+        stats.extend_from_slice(&logs[ti * h..(ti + 1) * h]);
+    }
+    check("enc.stats", &got[1], &stats, 1e-4);
 }

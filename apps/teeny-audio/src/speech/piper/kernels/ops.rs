@@ -34,6 +34,16 @@ const BLOCK: i32 = 32;
 /// Elements per program for elementwise kernels.
 const ELEMENTS: i32 = 1024;
 
+/// What a convolution adds after its bias.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Residual {
+    None,
+    /// The convolution's own input.
+    Input,
+    /// A second input.
+    Other,
+}
+
 /// What a convolution does to its input before multiplying.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Pre {
@@ -59,7 +69,7 @@ impl Pre {
 }
 
 /// A same-length 1-D convolution over `[T, C_in]` to `[T, C_out]`: weight `[K, C_in, C_out]`,
-/// optional bias `[C_out]`; with `residual`, the input itself is added (`C_in == C_out`).
+/// optional bias `[C_out]`, and an optional residual added after it ([`Residual`]).
 #[derive(Clone, Debug)]
 pub struct Conv1d {
     pub c_in: usize,
@@ -68,7 +78,7 @@ pub struct Conv1d {
     pub dilation: usize,
     pub pre: Pre,
     pub bias: bool,
-    pub residual: bool,
+    pub residual: Residual,
     pub tanh: bool,
 }
 
@@ -76,7 +86,7 @@ impl Conv1d {
     /// A plain convolution with bias.
     pub fn new(c_in: usize, c_out: usize, width: usize, dilation: usize) -> Self {
         assert!(width % 2 == 1, "conv1d: same-length padding needs an odd width, not {width}");
-        Self { c_in, c_out, width, dilation, pre: Pre::None, bias: true, residual: false, tanh: false }
+        Self { c_in, c_out, width, dilation, pre: Pre::None, bias: true, residual: Residual::None, tanh: false }
     }
 
     pub fn pre(mut self, pre: Pre) -> Self {
@@ -89,8 +99,15 @@ impl Conv1d {
         self
     }
 
+    /// Adds the input itself (`C_in == C_out`), as HiFi-GAN's resblocks do.
     pub fn residual(mut self) -> Self {
-        self.residual = true;
+        self.residual = Residual::Input;
+        self
+    }
+
+    /// Adds a second input `[T, C_out]`, recorded as the op's other input.
+    pub fn add(mut self) -> Self {
+        self.residual = Residual::Other;
         self
     }
 
@@ -101,7 +118,7 @@ impl Conv1d {
 
     fn post(&self) -> i32 {
         (if self.bias { POST_BIAS } else { 0 })
-            | (if self.residual { POST_RESIDUAL } else { 0 })
+            | (if self.residual != Residual::None { POST_RESIDUAL } else { 0 })
             | (if self.tanh { POST_TANH } else { 0 })
     }
 }
@@ -160,7 +177,7 @@ impl RuntimeOp for Conv1dRuntimeOp {
     }
 
     fn n_activation_inputs(&self) -> usize {
-        1
+        if self.conv.residual == Residual::Other { 2 } else { 1 }
     }
 
     fn param_shapes(&self, _input_shapes: &[&[usize]], _output_shape: &[usize]) -> Vec<Vec<usize>> {
@@ -191,11 +208,16 @@ impl RuntimeOp for Conv1dRuntimeOp {
         visitor.visit_ptr(params[0]);
         // Unused pointers are passed as any valid pointer, never read.
         visitor.visit_ptr(if c.bias { params[1] } else { params[0] });
-        visitor.visit_ptr(if c.residual {
-            assert_eq!(c.c_in, c.c_out, "conv1d: a residual needs C_in == C_out");
-            inputs[0].0
-        } else {
-            inputs[0].0
+        visitor.visit_ptr(match c.residual {
+            Residual::None => inputs[0].0,
+            Residual::Input => {
+                assert_eq!(c.c_in, c.c_out, "conv1d: a residual input needs C_in == C_out");
+                inputs[0].0
+            }
+            Residual::Other => {
+                assert_eq!(inputs[1].1, output_shape, "conv1d: residual shape");
+                inputs[1].0
+            }
         });
         visitor.visit_ptr(output);
         visitor.visit_i32(inputs[0].1[0] as i32);
