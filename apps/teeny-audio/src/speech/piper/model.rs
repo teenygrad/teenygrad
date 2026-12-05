@@ -19,8 +19,13 @@
 //! ```text
 //! front  [T, 3] (id, noise, noise)  ->  encoder, duration predictor  ->  logw [T, 1], stats [T, 384]
 //! host   durations, prior stretched over F frames, noise             ->  z_p [F, 192]
-//! back   [F, 192]                   ->  flow, decoder                ->  audio [F * 256, 1]
+//! flow   [F, 192]                   ->  flow                         ->  z [F, 192]
+//! dec    z in chunks, each padded by [`DECODER_PAD`] frames  ->  audio, 256 samples a frame
 //! ```
+//!
+//! The decoder runs in chunks so a sentence's first audio is ready before the rest is
+//! decoded: a short first chunk, then longer ones. Its receptive field is about 11 frames,
+//! so a chunk padded by 16 on each side gives the samples the whole sentence would.
 //!
 //! Each graph is compiled once for the longest sentence it takes ([`Limits`]) and runs any
 //! shorter one by changing its row count, so nothing recompiles per sentence.
@@ -43,6 +48,12 @@ use super::encoder::{EncoderConfig, build_encoder};
 use super::flow::{FlowConfig, build_flow};
 use super::kernels::{Conv1d, Conv1dOp};
 use super::weights::{Prepared, Voice, pack_conv};
+
+/// Frames of context on each side of a decoder chunk (its receptive field is about 11).
+pub const DECODER_PAD: usize = 16;
+/// The first chunk's frames (0.74 s at 22,050 Hz), then the rest's.
+const FIRST_CHUNK: usize = 64;
+const CHUNK: usize = 256;
 
 /// The longest sentence each graph is compiled for.
 #[derive(Clone, Copy, Debug)]
@@ -118,7 +129,8 @@ pub struct PiperVoice<'d> {
     hidden: usize,
     hop: usize,
     front: Compiled<'d>,
-    back: Compiled<'d>,
+    flow: Compiled<'d>,
+    decoder: Compiled<'d>,
 }
 
 impl<'d> PiperVoice<'d> {
@@ -142,11 +154,15 @@ impl<'d> PiperVoice<'d> {
         prepared.extend(dp_prepared);
         let front = compile(device, &graph, &[&logw, &nodes.stats], &voice, &prepared, limits.phonemes, "encoder")?;
 
-        // Back: the prior over frames to audio.
+        // Flow: the prior over frames to the decoder's latents.
         let (input, graph) = SymTensor::input(DtypeRepr::F32, vec![None, Some(flow.channels)]);
         let (z, prepared) = build_flow(&flow, &voice, &input)?;
-        let audio = build_decoder(&dec, &z).audio;
-        let back = compile(device, &graph, &[&audio], &voice, &prepared, limits.frames, "decoder")?;
+        let flow_graph = compile(device, &graph, &[&z], &voice, &prepared, limits.frames, "flow")?;
+
+        // Decoder: one padded chunk of latents to audio.
+        let (input, graph) = SymTensor::input(DtypeRepr::F32, vec![None, Some(flow.channels)]);
+        let audio = build_decoder(&dec, &input).audio;
+        let decoder = compile(device, &graph, &[&audio], &voice, &Prepared::default(), CHUNK + 2 * DECODER_PAD, "decoder")?;
 
         let cfg = &voice.config;
         let inference = &cfg["inference"];
@@ -175,7 +191,8 @@ impl<'d> PiperVoice<'d> {
             hidden: flow.channels,
             hop: dec.hop(),
             front,
-            back,
+            flow: flow_graph,
+            decoder,
             voice,
         })
     }
@@ -199,6 +216,23 @@ impl<'d> PiperVoice<'d> {
 
     /// Speaks one sentence's ids: mono samples in `[-1, 1]` at [`Self::sample_rate`].
     pub fn synthesize_ids(&mut self, device: &runtime::Device<'d>, ids: &[f32], s: &Synthesis) -> Result<Vec<f32>> {
+        let mut audio = Vec::new();
+        self.synthesize_ids_chunked(device, ids, s, |chunk| {
+            audio.extend_from_slice(chunk);
+            true
+        })?;
+        Ok(audio)
+    }
+
+    /// [`Self::synthesize_ids`], handing the audio to `sink` a chunk at a time as it is
+    /// decoded (the first after [`FIRST_CHUNK`] frames). `sink` returns false to stop.
+    pub fn synthesize_ids_chunked(
+        &mut self,
+        device: &runtime::Device<'d>,
+        ids: &[f32],
+        s: &Synthesis,
+        mut sink: impl FnMut(&[f32]) -> bool,
+    ) -> Result<()> {
         ensure!(!ids.is_empty(), "no phoneme ids");
         ensure!(
             ids.len() <= self.limits.phonemes,
@@ -222,9 +256,26 @@ impl<'d> PiperVoice<'d> {
             self.limits.frames
         );
         let z_p = expand_prior(stats, self.hidden, &frames_per_id, s.noise_scale, || rng.sample());
-        self.back.model.set_rows(frames)?;
-        let mut got = self.back.model.run(device, &[&z_p], &self.back.outputs)?;
-        Ok(got.remove(0))
+        self.flow.model.set_rows(frames)?;
+        let z = self.flow.model.run(device, &[&z_p], &self.flow.outputs)?.remove(0);
+
+        let c = self.hidden;
+        let mut start = 0;
+        while start < frames {
+            let len = (if start == 0 { FIRST_CHUNK } else { CHUNK }).min(frames - start);
+            // The chunk with up to DECODER_PAD frames of context each side (fewer at the
+            // sentence's ends, where the decoder pads with zeros as it would for the whole).
+            let lo = start.saturating_sub(DECODER_PAD);
+            let hi = (start + len + DECODER_PAD).min(frames);
+            self.decoder.model.set_rows(hi - lo)?;
+            let audio = self.decoder.model.run(device, &[&z[lo * c..hi * c]], &self.decoder.outputs)?.remove(0);
+            let skip = (start - lo) * self.hop;
+            if !sink(&audio[skip..skip + len * self.hop]) {
+                break;
+            }
+            start += len;
+        }
+        Ok(())
     }
 }
 

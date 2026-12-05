@@ -17,8 +17,8 @@
 //! [`PiperSpeech`]: Piper voices as a [`SpeechModel`].
 //!
 //! The device and the compiled graphs belong to one worker thread; requests reach it over
-//! a channel, and each sentence's samples come back as they are made, so a long reply starts
-//! playing after its first sentence.
+//! a channel, and each sentence's samples come back a decoded chunk at a time, so a reply
+//! starts playing after its first chunk (64 frames, 0.74 s of audio).
 //!
 //! Text becomes phonemes through a [`Phonemizer`]. Piper voices were trained on espeak-ng's
 //! IPA, clause by clause with the clause's punctuation kept, so a phonemizer must produce
@@ -112,17 +112,20 @@ impl PiperSpeech {
                 for (i, sentence) in job.sentences.iter().enumerate() {
                     let ids = voice.phoneme_ids(sentence);
                     s.seed = i as u64;
-                    let event = voice
-                        .synthesize_ids(&device, &ids, &s)
-                        .map(|audio| {
-                            phonemes += sentence.len() as u32;
-                            samples += audio.len() as u32;
-                            SpeechEvent::Samples(audio)
-                        })
-                        .map_err(|e| Error::Inference(format!("{e:#}")));
-                    let failed = event.is_err();
-                    if job.reply.unbounded_send(event).is_err() || failed {
-                        break; // the listener left, or the sentence failed
+                    // Each decoded chunk goes out as it is made.
+                    let mut listening = true;
+                    let done = voice.synthesize_ids_chunked(&device, &ids, &s, |audio| {
+                        samples += audio.len() as u32;
+                        listening = job.reply.unbounded_send(Ok(SpeechEvent::Samples(audio.to_vec()))).is_ok();
+                        listening
+                    });
+                    phonemes += sentence.len() as u32;
+                    if let Err(e) = done {
+                        let _ = job.reply.unbounded_send(Err(Error::Inference(format!("{e:#}"))));
+                        break;
+                    }
+                    if !listening {
+                        break; // the listener left
                     }
                 }
                 let _ = job.reply.unbounded_send(Ok(SpeechEvent::Done(SpeechUsage {
