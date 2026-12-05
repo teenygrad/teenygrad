@@ -24,6 +24,8 @@
 
 #[cfg(feature = "piper")]
 pub mod piper;
+#[cfg(feature = "vosk")]
+pub mod vosk;
 
 use std::pin::Pin;
 
