@@ -31,7 +31,7 @@ use futures::channel::mpsc as stream_mpsc;
 use futures::future::BoxFuture;
 
 use super::model::{Limits, PiperVoice};
-use crate::speech::{SpeechCapabilities, SpeechEvent, SpeechModel, SpeechRequest, SpeechStream, SpeechUsage};
+use crate::speech::{SpeechCapabilities, SpeechEvent, SpeechModel, SpeechRequest, SpeechStream, SpeechStyle, SpeechUsage};
 use crate::{Error, ModelInfo, Result};
 
 /// Text to phonemes, grouped by sentence: each phoneme one NFD codepoint, as Piper's
@@ -46,6 +46,7 @@ struct Job {
     voice: usize,
     sentences: Vec<Vec<String>>,
     speed: f32,
+    style: SpeechStyle,
     reply: stream_mpsc::UnboundedSender<Result<SpeechEvent>>,
 }
 
@@ -110,6 +111,10 @@ impl PiperSpeech {
                 s.length_scale /= job.speed;
                 // Slower speech also pauses between words: 0.1 s at 0.8, 0.25 s at 0.67.
                 s.word_pause = if job.speed < 1.0 { (1.0 / job.speed - 1.0) * 0.5 } else { 0.0 };
+                let style = job.style;
+                s.noise_scale = style.noise_scale.unwrap_or(s.noise_scale);
+                s.noise_w = style.noise_w.unwrap_or(s.noise_w);
+                s.word_pause = style.word_pause.unwrap_or(s.word_pause);
                 let (mut phonemes, mut samples) = (0u32, 0u32);
                 for (i, sentence) in job.sentences.iter().enumerate() {
                     let ids = voice.phoneme_ids(sentence);
@@ -179,7 +184,7 @@ impl SpeechModel for PiperSpeech {
             self.jobs
                 .lock()
                 .map_err(|_| Error::Inference("the piper worker's queue is poisoned".into()))?
-                .send(Job { voice, sentences, speed: request.speed, reply })
+                .send(Job { voice, sentences, speed: request.speed, style: request.style, reply })
                 .map_err(|_| Error::Inference("the piper worker has stopped".into()))?;
             let stream: SpeechStream = Box::pin(events);
             Ok(stream)
