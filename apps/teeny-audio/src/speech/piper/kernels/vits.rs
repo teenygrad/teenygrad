@@ -165,7 +165,7 @@ pub fn rel_attention_forward<T: Triton, D: Float, const BLOCK: i32, const W: i32
     T::store(y_ptr.add_offsets(c + (i * width + h * DH)), out, Some(m), &[], None, None);
 }
 
-/// An embedding lookup: `ids` `[T, 1]` (whole numbers, as floats) to `[T, C]`, scaled.
+/// An embedding lookup: `ids` in column 0 of `[T, STRIDE]` (whole numbers, as floats) to `[T, C]`, scaled.
 #[allow(clippy::multiple_bound_locations)]
 #[kernel]
 pub fn embed_forward<T: Triton, D: Float, const BLOCK: i32>(
@@ -173,6 +173,7 @@ pub fn embed_forward<T: Triton, D: Float, const BLOCK: i32>(
     table_ptr: InPtr<T::Pointer<D>>,
     y_ptr: OutPtr<T::Pointer<D>>,
     C: i32,
+    STRIDE: i32,
     SCALE: f32,
 ) where
     T: Triton<I32Tensor = <T as Triton>::Tensor<i32>>,
@@ -189,7 +190,7 @@ pub fn embed_forward<T: Triton, D: Float, const BLOCK: i32>(
     let c = T::arange(0, BLOCK) + (pid % blocks) * BLOCK;
     let m = c.lt(C);
     let zeros = T::zeros::<D>(&[BLOCK]);
-    let id = T::load(ids_ptr.add_offsets(T::arange(0, 1) + t), None, None, &[], None, None, None, false);
+    let id = T::load(ids_ptr.add_offsets(T::arange(0, 1) + t * STRIDE), None, None, &[], None, None, None, false);
     let id = T::broadcast_to(T::cast::<D, i32>(id, None, false), &[BLOCK]);
     let e = T::load(table_ptr.add_offsets(c + id * C), Some(m), Some(zeros), &[], None, None, None, false);
     T::store(y_ptr.add_offsets(c + t * C), e * T::full(&[BLOCK], D::from_f64(SCALE as f64)), Some(m), &[], None, None);

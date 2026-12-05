@@ -18,8 +18,11 @@
 
 pub mod conv;
 pub mod ops;
+pub mod sdp;
+pub mod sdp_ops;
 pub mod vits;
 pub mod vits_ops;
 
 pub use ops::{Conv1d, Conv1dOp, ConvTranspose1d, ConvTranspose1dOp, Mean3Op, Pre, Residual};
+pub use sdp_ops::{DwConvOp, NormGeluOp, SplineOp};
 pub use vits_ops::{EmbedOp, GateOp, RelAttentionOp, RowNormOp};
