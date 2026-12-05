@@ -26,6 +26,8 @@ piper = [
   "dep:teeny-test",
   "dep:teeny-triton",
 ]
+# Text to phonemes for Piper through libespeak-ng (`apt install libespeak-ng-dev`).
+espeak = ["piper", "dep:unicode-normalization"]
 # The backend Piper compiles and runs on. Pick one, with `piper`.
 cuda = ["teeny-test?/cuda", "teeny-kernels?/cuda"]
 x86 = ["teeny-test?/x86", "teeny-kernels?/x86"]
@@ -48,6 +50,7 @@ teeny-triton = { workspace = true, optional = true }
 teeny-kernels = { workspace = true, default-features = false, features = ["training"], optional = true }
 # Compiles and runs Piper's graphs (`RuntimeModel`), as teeny-llm's models do.
 teeny-test = { path = "../../testing/teeny-test", version = "0.3.2", optional = true }
+unicode-normalization = { version = "0.1.25", optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true }

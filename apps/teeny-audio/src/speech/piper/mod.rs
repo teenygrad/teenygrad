@@ -27,6 +27,8 @@ pub mod align;
 pub mod decoder;
 pub mod duration;
 pub mod encoder;
+#[cfg(feature = "espeak")]
+pub mod espeak;
 pub mod flow;
 pub mod kernels;
 pub mod model;
@@ -35,3 +37,5 @@ pub mod weights;
 
 pub use model::{Limits, PiperVoice, Synthesis};
 pub use speech::{Phonemizer, PiperSpeech};
+#[cfg(feature = "espeak")]
+pub use espeak::EspeakNg;
