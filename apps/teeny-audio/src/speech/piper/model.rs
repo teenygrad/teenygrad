@@ -60,13 +60,14 @@ const CHUNK: usize = 256;
 pub struct Limits {
     /// Phoneme ids per sentence (with Piper's padding, about 2 per phoneme).
     pub phonemes: usize,
-    /// Latent frames per sentence (256 samples each: 1024 is 11.9 s at 22,050 Hz).
+    /// Latent frames per sentence (256 samples each: 4096 is 47.6 s at 22,050 Hz). Only the flow
+    /// is compiled for this many; the decoder runs in chunks.
     pub frames: usize,
 }
 
 impl Default for Limits {
     fn default() -> Self {
-        Self { phonemes: 600, frames: 1024 }
+        Self { phonemes: 2048, frames: 4096 }
     }
 }
 
