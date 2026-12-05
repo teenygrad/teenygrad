@@ -24,7 +24,7 @@
 //! y[t, co]     = bias[co] + sum(ci, k) w[k, ci, co] * pre(x[t + k * DIL - pad, ci])
 //!              (+ r[t, co])                      residual, if asked
 //! y            = tanh(y)                         if asked
-//! pre(v)       = v, or leaky_relu(v, SLOPE)
+//! pre(v)       = v, leaky_relu(v, SLOPE), or gelu(v) (exact, with erf)
 //! ```
 //!
 //! [`conv_transpose1d_forward`] is HiFi-GAN's upsampling: stride `S`, width `K`, padding `P`,
@@ -112,6 +112,9 @@ pub fn conv1d_forward<
                 let mut x = T::broadcast_to(x1, &[BLOCK]);
                 if PRE == 1 {
                     x = T::maximum(x, x * T::full(&[BLOCK], D::from_f64(SLOPE as f64)));
+                } else if PRE == 2 {
+                    x = x * T::full(&[BLOCK], D::from_f64(0.5))
+                        * (T::full(&[BLOCK], D::from_f64(1.0)) + T::erf(x * T::full(&[BLOCK], D::from_f64(0.7071067811865476))));
                 }
                 let w = T::load(
                     w_ptr.add_offsets(co + (k * C_IN + ci) * C_OUT),
@@ -221,6 +224,9 @@ pub fn conv1d_tiled_forward<
             );
             if PRE == 1 {
                 xt = T::maximum(xt, xt * T::full(&[BT, BCI], D::from_f64(SLOPE as f64)));
+            } else if PRE == 2 {
+                xt = xt * T::full(&[BT, BCI], D::from_f64(0.5))
+                    * (T::full(&[BT, BCI], D::from_f64(1.0)) + T::erf(xt * T::full(&[BT, BCI], D::from_f64(0.7071067811865476))));
             }
             let ci2 = T::broadcast_to(T::expand_dims(ci, 1), &[BCI, BCO]);
             let w_row = (ci2 + k * C_IN) * C_OUT;
@@ -323,6 +329,9 @@ pub fn conv_transpose1d_forward<
                 let mut x = T::broadcast_to(x1, &[BLOCK]);
                 if PRE == 1 {
                     x = T::maximum(x, x * T::full(&[BLOCK], D::from_f64(SLOPE as f64)));
+                } else if PRE == 2 {
+                    x = x * T::full(&[BLOCK], D::from_f64(0.5))
+                        * (T::full(&[BLOCK], D::from_f64(1.0)) + T::erf(x * T::full(&[BLOCK], D::from_f64(0.7071067811865476))));
                 }
                 let w = T::load(
                     w_ptr.add_offsets(co + (k * C_IN + ci) * C_OUT),
@@ -399,6 +408,9 @@ pub fn conv_transpose1d_tiled_forward<
             let mut xt = T::load(x_ptr.add_offsets(src2 * C_IN + x_col), Some(x_ok), Some(x_zeros), &[], None, None, None, false);
             if PRE == 1 {
                 xt = T::maximum(xt, xt * T::full(&[BT, BCI], D::from_f64(SLOPE as f64)));
+            } else if PRE == 2 {
+                xt = xt * T::full(&[BT, BCI], D::from_f64(0.5))
+                    * (T::full(&[BT, BCI], D::from_f64(1.0)) + T::erf(xt * T::full(&[BT, BCI], D::from_f64(0.7071067811865476))));
             }
             let ci2 = T::broadcast_to(T::expand_dims(ci, 1), &[BCI, BCO]);
             let wt = T::load(
