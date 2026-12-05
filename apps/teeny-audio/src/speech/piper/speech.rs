@@ -30,7 +30,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use futures::channel::mpsc as stream_mpsc;
 use futures::future::BoxFuture;
 
-use super::model::{Limits, PiperVoice, Synthesis};
+use super::model::{Limits, PiperVoice};
 use crate::speech::{SpeechCapabilities, SpeechEvent, SpeechModel, SpeechRequest, SpeechStream, SpeechUsage};
 use crate::{Error, ModelInfo, Result};
 
