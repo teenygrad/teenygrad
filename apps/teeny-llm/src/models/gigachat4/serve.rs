@@ -78,7 +78,10 @@ pub(crate) fn load(model: Model, options: &LoadOptions) -> Result<LoadedModel> {
     std::thread::Builder::new()
         .name(format!("{model}"))
         .spawn(move || {
-            let engine = match Engine::load(g, context as usize) {
+            // The caches start small, where they fit on the GPUs beside the weights,
+            // and grow with the conversation up to `context`.
+            let first = (DEFAULT_CONTEXT as usize).min(context as usize);
+            let engine = match Engine::load(g, first) {
                 Ok(e) => e,
                 Err(e) => {
                     let _ = ready_tx.send(Err(Error::Inference(format!(
@@ -88,7 +91,9 @@ pub(crate) fn load(model: Model, options: &LoadOptions) -> Result<LoadedModel> {
                 }
             };
             let mut worker = Worker {
-                engine,
+                engine: Some(engine),
+                g,
+                max: context as usize,
                 tok: worker_tok,
                 template,
                 cached: Vec::new(),
@@ -416,8 +421,16 @@ fn dump(v: &Value, out: &mut String) {
     }
 }
 
+/// Room kept for the reply when a request sets no limit: what the context grows to
+/// hold, and what compaction leaves free.
+const REPLY_ROOM: usize = 16_384;
+
 struct Worker {
-    engine: Engine<'static>,
+    /// None only while it is being replaced by a larger one.
+    engine: Option<Engine<'static>>,
+    g: &'static Gguf,
+    /// The context the caches may grow to.
+    max: usize,
     tok: Arc<HfTokenizer>,
     template: Template,
     /// The tokens the engine's cache holds, in order.
@@ -435,7 +448,12 @@ impl Worker {
                 return;
             }
         };
+        let room = self.reply_room(&job);
         let _ = job.started.send(Ok(()));
+        if let Err(e) = self.grow(prompt.len() + room) {
+            send(Err(e));
+            return;
+        }
         match self.generate(&prompt, job.reasoning, job.max_tokens, &send) {
             Ok((reason, completion, reused)) => {
                 send(Ok(ChatEvent::Finish { index: 0, reason }));
@@ -454,26 +472,137 @@ impl Worker {
         }
     }
 
-    fn prompt(&self, job: &Job) -> Result<Vec<u32>> {
+    fn encode(&self, messages: &Value, job: &Job) -> Result<Vec<u32>> {
         let text = self
             .template
-            .render(&job.messages, &job.tools, job.reasoning)
+            .render(messages, &job.tools, job.reasoning)
             .map_err(|e| Error::InvalidRequest(format!("rendering the chat template: {e:#}")))?;
-        let ids = self
+        Ok(self
             .tok
             .inner()
             .encode(text, false)
             .map_err(|e| Error::Inference(format!("tokenizing the prompt: {e}")))?
             .get_ids()
-            .to_vec();
-        let context = self.engine.context();
-        if ids.len() >= context {
-            return Err(Error::InvalidRequest(format!(
-                "the prompt is {} tokens, and the context holds {context}",
-                ids.len()
-            )));
+            .to_vec())
+    }
+
+    /// The reply's room: the request's limit, or REPLY_ROOM.
+    fn reply_room(&self, job: &Job) -> usize {
+        job.max_tokens
+            .map_or(REPLY_ROOM, |m| m as usize)
+            .min(self.max / 4)
+    }
+
+    /// The prompt's tokens. A conversation too long for the largest context is
+    /// compacted: its oldest turns are dropped, a system note saying so, until it fits
+    /// with room for the reply.
+    fn prompt(&self, job: &Job) -> Result<Vec<u32>> {
+        let ids = self.encode(&job.messages, job)?;
+        let budget = self.max - self.reply_room(job);
+        if ids.len() <= budget {
+            return Ok(ids);
         }
-        Ok(ids)
+        let too_long = |n: usize| {
+            Error::InvalidRequest(format!(
+                "the prompt is {n} tokens, and the context holds {} with room for the reply",
+                budget
+            ))
+        };
+        let Some(all) = job.messages.as_array() else {
+            return Err(too_long(ids.len()));
+        };
+        let first = all
+            .iter()
+            .position(|m| m["role"] != "system")
+            .unwrap_or(all.len());
+        // Turns start at user messages, so a turn's tool calls and results go together.
+        let starts: Vec<usize> = (first..all.len())
+            .filter(|&i| all[i]["role"] == "user")
+            .collect();
+        // The last turn always stays.
+        let compacted = |drop: usize| -> Result<Vec<u32>> {
+            let cut = starts[drop];
+            let mut kept: Vec<Value> = all[..first].to_vec();
+            let note = format!(
+                "[{} earlier messages of this conversation were dropped to fit the context.]",
+                cut - first
+            );
+            match kept.last_mut().and_then(|m| m.get_mut("content")) {
+                Some(Value::String(text)) => {
+                    text.push_str("\n\n");
+                    text.push_str(&note);
+                }
+                _ => kept.push(serde_json::json!({ "role": "system", "content": note })),
+            }
+            kept.extend_from_slice(&all[cut..]);
+            self.encode(&Value::Array(kept), job)
+        };
+        if starts.len() < 2 {
+            return Err(too_long(ids.len()));
+        }
+        // The fewest turns dropped that fit: drop counts 1 ..= len - 1, searched by
+        // halves since each try renders and tokenizes the whole conversation.
+        let (mut lo, mut hi) = (1, starts.len() - 1);
+        let last = compacted(hi)?;
+        if last.len() > budget {
+            return Err(too_long(last.len()));
+        }
+        let mut best = last;
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            let ids = compacted(mid)?;
+            if ids.len() <= budget {
+                best = ids;
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        eprintln!(
+            "compacted a {}-token conversation to {} tokens, dropping its first {} turns",
+            ids.len(),
+            best.len(),
+            hi
+        );
+        Ok(best)
+    }
+
+    fn engine(&mut self) -> &mut Engine<'static> {
+        self.engine
+            .as_mut()
+            .expect("the engine is only None while grow replaces it")
+    }
+
+    /// Makes the context hold at least `need` positions (up to `max`), reloading the
+    /// engine with larger caches: the cached tokens are gone and must be read again.
+    fn grow(&mut self, need: usize) -> Result<()> {
+        let now = self.engine().context();
+        if need <= now || now >= self.max {
+            return Ok(());
+        }
+        let ctx = need.next_power_of_two().max(2 * now).min(self.max);
+        eprintln!("growing the context from {now} to {ctx}");
+        // The old caches go first: both rarely fit together.
+        self.engine = None;
+        self.cached.clear();
+        match Engine::load(self.g, ctx) {
+            Ok(e) => {
+                self.engine = Some(e);
+                Ok(())
+            }
+            Err(e) => {
+                // Back to the size that loaded before, so later requests still run.
+                let back = Engine::load(self.g, now).map_err(|b| {
+                    Error::Inference(format!(
+                        "growing the context to {ctx}: {e:#}; reloading at {now}: {b:#}"
+                    ))
+                })?;
+                self.engine = Some(back);
+                Err(Error::Inference(format!(
+                    "growing the context to {ctx}: {e:#}"
+                )))
+            }
+        }
     }
 
     /// Streams the reply to `prompt`; returns why it stopped, how many tokens it
@@ -491,14 +620,14 @@ impl Worker {
         let reused = if prompt.len() > self.cached.len() && prompt.starts_with(&self.cached) {
             self.cached.len()
         } else {
-            self.engine.reset().map_err(fail)?;
+            self.engine().reset().map_err(fail)?;
             self.cached.clear();
             0
         };
-        let mut logits = self.engine.forward(&prompt[reused..]).map_err(fail)?;
+        let mut logits = self.engine().forward(&prompt[reused..]).map_err(fail)?;
         self.cached.extend_from_slice(&prompt[reused..]);
 
-        let room = self.engine.context() - self.cached.len();
+        let room = self.max - self.cached.len();
         let limit = max_tokens.map_or(room, |m| (m as usize).min(room));
         let mut parser = Parser::new(reasoning);
         let mut out: Vec<u32> = Vec::new();
@@ -532,8 +661,17 @@ impl Worker {
                     ChatFinishReason::Length
                 };
             }
-            logits = self.engine.forward(&[next]).map_err(fail)?;
             self.cached.push(next);
+            if self.cached.len() > self.engine().context() {
+                // Out of room mid-reply: a larger context, which reads the
+                // conversation so far again.
+                let cached = std::mem::take(&mut self.cached);
+                self.grow(cached.len() + REPLY_ROOM)?;
+                logits = self.engine().forward(&cached).map_err(fail)?;
+                self.cached = cached;
+            } else {
+                logits = self.engine().forward(&[next]).map_err(fail)?;
+            }
         };
         Ok((reason, out.len(), reused))
     }
