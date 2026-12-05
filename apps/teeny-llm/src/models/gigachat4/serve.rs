@@ -125,6 +125,7 @@ pub(crate) fn load(model: Model, options: &LoadOptions) -> Result<LoadedModel> {
                 cached: Vec::new(),
                 cut: std::cell::Cell::new(None),
                 saved: None,
+                head: None,
             };
             let _ = ready_tx.send(Ok(()));
             // Runs until every handle is dropped, which closes the channel.
@@ -466,6 +467,8 @@ const REPLY_ROOM: usize = 16_384;
 const KEEP_ASIDE: usize = 4096;
 /// The fewest cache rows a set-aside conversation keeps; see [`Worker::switch`].
 const SAVE_ROWS: usize = 16_384;
+/// The shortest system prompt worth keeping the state after.
+const MIN_HEAD: usize = 1024;
 
 struct Worker {
     /// None only while it is being replaced by a larger one.
@@ -483,6 +486,10 @@ struct Worker {
     /// A longer conversation set aside while short unrelated requests (a client's
     /// titles, summaries or subagents) run: its tokens and the state they overwrite.
     saved: Option<(Vec<u32>, Snapshot)>,
+    /// The state after the last long system prompt (with its tools), read once and
+    /// put back for the next conversation that starts with it: a client's new
+    /// sessions, and prompts whose compaction moved.
+    head: Option<(Vec<u32>, Snapshot)>,
 }
 
 impl Worker {
@@ -503,6 +510,7 @@ impl Worker {
             }
         };
         let room = self.reply_room(&job);
+        let head = self.head_len(&job, &prompt);
         let _ = job.started.send(Ok(()));
         // With room for a full reply even when this request asks for less: growing
         // empties the cache, and the next turn of a conversation is longer still.
@@ -518,6 +526,7 @@ impl Worker {
         let think_cap = job.think_cap.filter(|_| job.reasoning);
         match self.generate(
             &prompt,
+            head,
             job.reasoning,
             think_cap,
             job.max_tokens,
@@ -563,6 +572,25 @@ impl Worker {
             .map_err(|e| Error::Inference(format!("tokenizing the prompt: {e}")))?
             .get_ids()
             .to_vec())
+    }
+
+    /// How many of the prompt's tokens are its system messages and tools: the length
+    /// it shares with the system messages rendered alone.
+    fn head_len(&self, job: &Job, prompt: &[u32]) -> usize {
+        let Some(all) = job.messages.as_array() else {
+            return 0;
+        };
+        let system: Vec<Value> = all
+            .iter()
+            .take_while(|m| m["role"] == "system")
+            .cloned()
+            .collect();
+        let Ok(ids) = self.encode(&Value::Array(system), job) else {
+            return 0;
+        };
+        // A token or two back, where the tokenizer may join the end with what follows.
+        let same = prompt.iter().zip(&ids).take_while(|(a, b)| a == b).count();
+        same.saturating_sub(2)
     }
 
     /// The reply's room: the request's limit, or REPLY_ROOM.
@@ -732,6 +760,7 @@ impl Worker {
         // The old caches go first: both rarely fit together.
         self.engine = None;
         self.saved = None;
+        self.head = None;
         self.cached.clear();
         match Engine::load(self.g, ctx) {
             Ok(e) => {
@@ -758,6 +787,7 @@ impl Worker {
     fn generate(
         &mut self,
         prompt: &[u32],
+        head: usize,
         reasoning: bool,
         think_cap: Option<usize>,
         max_tokens: Option<u32>,
@@ -784,13 +814,49 @@ impl Worker {
             }
             self.engine().reset().map_err(fail)?;
             self.cached.clear();
-            0
+            match self.head.take() {
+                Some((tokens, snap))
+                    if prompt.len() > tokens.len() && prompt.starts_with(&tokens) =>
+                {
+                    let restored = self.engine().restore(&snap);
+                    self.head = Some((tokens.clone(), snap));
+                    restored.map_err(fail)?;
+                    eprintln!("put back the {}-token system prompt", tokens.len());
+                    self.cached = tokens;
+                    self.cached.len()
+                }
+                other => {
+                    self.head = other;
+                    0
+                }
+            }
         };
         // The prompt in pieces, stopping when the client leaves (closes the stream or
         // presses stop). What was read stays cached, so a retry continues from there.
         let piece = self.engine().piece();
         let mut logits = Vec::new();
-        for part in prompt[reused..].chunks(piece) {
+        // A new system prompt is read up to its end first, and the state there kept.
+        let keep_head = head >= MIN_HEAD
+            && head < prompt.len()
+            && reused < head
+            && self
+                .head
+                .as_ref()
+                .is_none_or(|(t, _)| !prompt.starts_with(t));
+        let parts = if keep_head {
+            prompt[reused..head]
+                .chunks(piece)
+                .chain(prompt[head..].chunks(piece))
+        } else {
+            prompt[reused..]
+                .chunks(piece)
+                .chain(prompt[..0].chunks(piece))
+        };
+        for part in parts {
+            if keep_head && self.cached.len() == head {
+                let snap = self.engine().save(head).map_err(fail)?;
+                self.head = Some((self.cached.clone(), snap));
+            }
             if gone() {
                 eprintln!(
                     "stopped reading a prompt at {} of {} tokens: the client left",
