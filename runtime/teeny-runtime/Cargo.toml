@@ -17,8 +17,10 @@ categories = ["hardware-support", "science"]
 # Matches teeny-kernels' default -- the rest of the workspace already assumes a CUDA-capable
 # dev machine by default (`cargo check --workspace` would otherwise hard-fail here on the
 # compile_error! below with no features selected).
-default = ["cuda"]
+default = ["cuda", "training"]
 cuda = ["dep:teeny-cuda"]
+# Training a model: backward kernels, gradients and an AdamW step on `RuntimeModel`.
+training = ["teeny-core/training", "teeny-cuda?/training"]
 riscv = ["dep:teeny-riscv"]
 # On a non-RISC-V host, runs `riscv` kernels under `qemu-riscv64` instead of panicking (see
 # teeny-riscv's `qemu` feature). A riscv64 build runs them natively without it.

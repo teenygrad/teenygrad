@@ -44,3 +44,33 @@ impl Kernel for ExecKernel<'_> {
         self.0.forward_kernel_entry_point().to_string()
     }
 }
+
+/// Adapts a lowered [`ExecutableOp`]'s backward kernel to [`Kernel`], as [`ExecKernel`]
+/// does its forward one.
+#[cfg(feature = "training")]
+pub struct ExecBackwardKernel<'a>(pub &'a dyn ExecutableOp);
+
+#[cfg(feature = "training")]
+impl Kernel for ExecBackwardKernel<'_> {
+    type Args<'b> = ();
+
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+
+    fn source(&self) -> &str {
+        self.0.backward_kernel_source()
+    }
+
+    fn kernel_source(&self) -> &str {
+        self.0.backward_kernel_source()
+    }
+
+    fn entry_point_source(&self) -> &str {
+        ""
+    }
+
+    fn entry_point_name(&self) -> String {
+        self.0.backward_kernel_entry_point().to_string()
+    }
+}

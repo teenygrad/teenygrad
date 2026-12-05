@@ -42,6 +42,9 @@ fn check(status: cuda::CUresult, what: &str) -> Result<()> {
 pub struct CudaStream {
     stream: cuda::CUstream,
     capturing: bool,
+    /// The `dst += src` kernel behind `add_f32`, loaded on first use.
+    #[cfg(feature = "training")]
+    accumulate: std::cell::OnceCell<CudaProgram<'static, crate::device::program::ErasedKernel>>,
 }
 
 impl CudaStream {
@@ -123,6 +126,8 @@ impl<'a> teeny_core::device::stream::Stream<'a> for CudaStream {
         Ok(Self {
             stream,
             capturing: false,
+            #[cfg(feature = "training")]
+            accumulate: std::cell::OnceCell::new(),
         })
     }
 
@@ -191,6 +196,41 @@ impl<'a> teeny_core::device::stream::Stream<'a> for CudaStream {
             unsafe { cuda::cuMemcpy2DAsync_v2(&params, self.stream) },
             "cuMemcpy2DAsync",
         )
+    }
+
+    /// Launches a `dst += src` kernel: how a gradient that reaches a node along two paths
+    /// is summed.
+    #[cfg(feature = "training")]
+    fn add_f32(
+        &self,
+        dst: teeny_core::model::RawPtr,
+        src: teeny_core::model::RawPtr,
+        n: usize,
+    ) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        let program = match self.accumulate.get() {
+            Some(p) => p,
+            None => {
+                let p = CudaProgram::try_from_ptx(crate::model::GRAD_ACCUM_F32_PTX)?;
+                self.accumulate.get_or_init(|| p)
+            }
+        };
+        let threads = program.metadata.threads_per_block();
+        let cfg = CudaLaunchConfig {
+            grid: [n.div_ceil(threads as usize) as u32, 1, 1],
+            block: [threads, 1, 1],
+            cluster: [1, 1, 1],
+        };
+        let mut packer = CudaArgPacker::new();
+        packer.visit_ptr(dst);
+        packer.visit_ptr(src);
+        packer.visit_i32(n as i32);
+        // The kernel's trailing scratch parameters, unused.
+        packer.visit_ptr(std::ptr::null_mut());
+        packer.visit_ptr(std::ptr::null_mut());
+        CudaDevice::launch_on_stream_raw(program, &cfg, &mut packer, self.stream)
     }
 
     fn replay(&self, recording: &CudaGraphExec) -> Result<()> {
