@@ -240,3 +240,93 @@ fn test_encoder_matches_onnx_runtime() {
     }
     println!("encoder matches ONNX Runtime: mu {worst_mu:.2e}, raw durations {worst_raw:.2e}, rounded durations exactly");
 }
+
+/// The flow-matching decoder on the GPU against ONNX Runtime, every sentence and speaker, from the
+/// reference prior at noise 0: the first guided velocity, the Euler states after steps 1, 5 and 10,
+/// and the mel.
+#[cfg(all(feature = "piper", any(feature = "cuda", feature = "x86", feature = "xpu")))]
+#[test]
+fn test_decoder_matches_onnx_runtime() {
+    use teeny_audio::speech::vosk::VoskDecoder;
+    use teeny_test::model::runtime;
+    let Some((_, manifest)) = setup() else { return };
+    let device = runtime::open().expect("opening the device");
+    let start = std::time::Instant::now();
+    let mut dec = VoskDecoder::open(&device, &models(), &name(), 1024).expect("compiling the decoder");
+    println!("decoder: {} blocks, {} steps, compiled and loaded in {:.1}s", dec.cfg.blocks, dec.cfg.dt.len(), start.elapsed().as_secs_f32());
+    let (p, m) = (dec.cfg.prior, dec.cfg.mel);
+    let rate = manifest["sample_rate"].as_f64().unwrap() as f32;
+    let mut worst_all = 0.0f32;
+    for entry in manifest["entries"].as_array().unwrap() {
+        let bytes = std::fs::read(reference_dir().join(entry["file"].as_str().unwrap())).unwrap();
+        let t = SafeTensors::deserialize(&bytes).unwrap();
+        let mu = time_major(&f32s(&t, "align.mu").0, p);
+        let mel_ref = time_major(&f32s(&t, "mel").0, m);
+        let frames = mel_ref.len() / m;
+        let sid = entry["speaker"].as_u64().unwrap() as usize;
+        let start = std::time::Instant::now();
+        let got = dec.run(&device, &mu, frames, &vec![0.0; frames * m], sid).expect("running the decoder");
+        let secs = start.elapsed().as_secs_f32();
+        // The reference's decoder states are padded; compare the real frames.
+        let cut = |name: &str| time_major(&f32s(&t, name).0, m)[..frames * m].to_vec();
+        let mut line = String::new();
+        let mut checks = vec![("v0", worst(&got.v0, &cut("dec.v0")))];
+        for k in [0, 4, 9] {
+            checks.push((["step1", "step5", "step10"][[0, 4, 9].iter().position(|&x| x == k).unwrap()], worst(&got.states[k], &cut(&format!("dec.step{k}")))));
+        }
+        checks.push(("mel", worst(&got.mel, &mel_ref)));
+        for (what, err) in &checks {
+            line += &format!(" {what} {err:.1e}");
+            worst_all = worst_all.max(*err);
+        }
+        let audio = frames as f32 * 256.0 / rate;
+        println!(
+            "sentence {} speaker {sid}: {frames} frames ({audio:.2}s audio);{line}; {:.0} ms, {:.1}x realtime",
+            entry["sentence"],
+            secs * 1000.0,
+            audio / secs
+        );
+        assert!(checks.iter().all(|(_, e)| *e < 1e-3), "{} speaker {sid}:{line}", entry["text"]);
+    }
+    println!("decoder matches ONNX Runtime: worst {worst_all:.2e}");
+}
+
+/// Fewer Euler steps: how far the mel moves from the 10-step result, and how much faster it is.
+/// Informational (the listening test comes with the vocoder); asserts only that 10 equal steps
+/// computed from the formula reproduce the export's schedule.
+#[cfg(all(feature = "piper", any(feature = "cuda", feature = "x86", feature = "xpu")))]
+#[test]
+fn test_decoder_step_counts() {
+    use teeny_audio::speech::vosk::VoskDecoder;
+    use teeny_audio::speech::vosk::decoder::time_embedding;
+    use teeny_test::model::runtime;
+    let Some((_, manifest)) = setup() else { return };
+    let device = runtime::open().expect("opening the device");
+    let mut dec = VoskDecoder::open(&device, &models(), &name(), 1024).expect("compiling the decoder");
+    let (p, m) = (dec.cfg.prior, dec.cfg.mel);
+    // The formula against the export's constants.
+    let ck = teeny_audio::speech::vosk::Checkpoint::open(&models(), &name()).unwrap();
+    let temb = ck.tensor("matcha.decoder.time_emb").unwrap();
+    let dim = temb.len() / dec.cfg.dt.len();
+    for k in 0..dec.cfg.dt.len() {
+        let got = time_embedding(k as f32 / dec.cfg.dt.len() as f32, dim);
+        let err = got.iter().zip(&temb[k * dim..]).fold(0.0f32, |a, (g, w)| a.max((g - w).abs()));
+        assert!(err < 2e-4, "time embedding {k}: off by {err}");
+    }
+    let entry = manifest["entries"].as_array().unwrap().iter().find(|e| e["sentence"] == 1 && e["speaker"] == 0).unwrap();
+    let bytes = std::fs::read(reference_dir().join(entry["file"].as_str().unwrap())).unwrap();
+    let t = SafeTensors::deserialize(&bytes).unwrap();
+    let mu = time_major(&f32s(&t, "align.mu").0, p);
+    let mel_ref = time_major(&f32s(&t, "mel").0, m);
+    let frames = mel_ref.len() / m;
+    let x0 = vec![0.0; frames * m];
+    for steps in [10, 8, 6, 5, 4, 3, 2] {
+        dec.set_steps(steps).unwrap();
+        dec.run(&device, &mu, frames, &x0, 0).unwrap(); // warm
+        let start = std::time::Instant::now();
+        let got = dec.run(&device, &mu, frames, &x0, 0).unwrap();
+        let ms = start.elapsed().as_secs_f32() * 1000.0;
+        let rms = (got.mel.iter().zip(&mel_ref).map(|(a, b)| (a - b) * (a - b)).sum::<f32>() / mel_ref.len() as f32).sqrt();
+        println!("steps {steps:2}: mel rms off the 10-step reference {rms:.4} (worst rel {:.1e}); {ms:.0} ms for {:.2}s audio", worst(&got.mel, &mel_ref), frames as f32 * 256.0 / 22050.0);
+    }
+}

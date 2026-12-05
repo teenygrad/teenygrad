@@ -25,7 +25,7 @@ use teeny_core::dtype::FloatBytes;
 use teeny_core::graph::{CustomOp, Shape};
 use teeny_core::model::{RawPtr, RuntimeOp};
 
-use super::vits::{EmbedForward, GateForward, RelAttentionForward, RopeForward, RowNormForward};
+use super::vits::{AffineForward, EmbedForward, GateForward, RelAttentionForward, RopeForward, RowNormForward};
 
 /// Channels per program for the row-wise kernels.
 const BLOCK: i32 = 64;
@@ -383,5 +383,65 @@ impl RuntimeOp for RopeRuntimeOp {
     }
     fn grid(&self, output_shape: &[usize]) -> [u32; 3] {
         [(output_shape[0] * 3 * self.heads) as u32, 1, 1]
+    }
+}
+
+/// A per-channel affine map (FiLM) over `[T, C]`; parameters `scale` and `shift` (`[C]` each).
+pub struct AffineOp<D> {
+    pub channels: usize,
+    _phantom: PhantomData<D>,
+}
+
+impl<D: FloatBytes + Send + Sync + 'static> AffineOp<D> {
+    pub fn new(channels: usize) -> Self {
+        Self { channels, _phantom: PhantomData }
+    }
+    fn output_shape(&self, input: &Shape) -> Shape {
+        input.clone()
+    }
+    fn kernel(&self) -> (&'static str, String) {
+        ("affine_forward", AffineForward::<D>::new(BLOCK).source)
+    }
+    fn runtime(&self) -> AffineRuntimeOp {
+        AffineRuntimeOp { channels: self.channels }
+    }
+}
+custom_op!(AffineOp, "vosk.affine");
+
+pub struct AffineRuntimeOp {
+    channels: usize,
+}
+
+impl RuntimeOp for AffineRuntimeOp {
+    fn writes_whole_output(&self) -> bool {
+        true
+    }
+    fn n_activation_inputs(&self) -> usize {
+        1
+    }
+    fn param_shapes(&self, _: &[&[usize]], _: &[usize]) -> Vec<Vec<usize>> {
+        vec![vec![self.channels], vec![self.channels]]
+    }
+    fn param_names(&self) -> &'static [&'static str] {
+        &["scale", "shift"]
+    }
+    fn pack_args(
+        &self,
+        inputs: &[(RawPtr, &[usize])],
+        params: &[RawPtr],
+        output: RawPtr,
+        _output_shape: &[usize],
+        _output_row_stride: i32,
+        visitor: &mut dyn ArgVisitor,
+    ) {
+        assert_eq!(inputs[0].1[1], self.channels, "affine: channels");
+        visitor.visit_ptr(inputs[0].0);
+        visitor.visit_ptr(params[0]);
+        visitor.visit_ptr(params[1]);
+        visitor.visit_ptr(output);
+        visitor.visit_i32(self.channels as i32);
+    }
+    fn grid(&self, output_shape: &[usize]) -> [u32; 3] {
+        [(output_shape[0] * self.channels.div_ceil(BLOCK as usize)) as u32, 1, 1]
     }
 }

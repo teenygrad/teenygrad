@@ -14,6 +14,12 @@ those are named after the node that uses them (`/backbone/convnext.0/pwconv1/Mat
 `vocoder.backbone.convnext.0.pwconv1.weight`, stored as ONNX lays it out, [in, out]). The two
 constants that denormalize the mel (`/matcha/Mul_5`, `/matcha/Add`) become `matcha.mel.std` and
 `matcha.mel.mean`. Shape constants are dropped.
+
+The decoder's schedule is unrolled in the graph as constants; it is saved as tensors too:
+`matcha.decoder.time_emb` [steps, 256] (each Euler step's sinusoidal time embedding, the input of
+`time_mlp`), `matcha.decoder.dt` [steps] and `matcha.decoder.cfg` [1] (the classifier-free guidance
+weight: v = v_cond + cfg * (v_cond - v_uncond), the unconditional pass using `matcha.fake_speaker`
+and `matcha.fake_content`).
 """
 import json
 import re
@@ -85,6 +91,37 @@ def convert(graph: onnx.GraphProto) -> tuple[dict[str, np.ndarray], int]:
     return tensors, skipped
 
 
+def decoder_schedule(graph: onnx.GraphProto) -> dict[str, np.ndarray]:
+    """The decoder's unrolled Euler steps: time embeddings, step sizes, guidance weight."""
+    consts = {n.output[0]: numpy_helper.to_array(n.attribute[0].t) for n in graph.node if n.op_type == "Constant"}
+    consts.update({i.name: numpy_helper.to_array(i) for i in graph.initializer})
+    nodes = {n.name: n for n in graph.node}
+    times = [
+        consts[n.input[0]].reshape(-1)
+        for n in graph.node
+        if n.op_type == "Gemm" and n.name.startswith("/matcha/decoder/estimator/time_mlp/layer/layer.0")
+    ]
+    # Each step runs the estimator twice (conditional, unconditional) at the same time.
+    cond, uncond = times[0::2], times[1::2]
+    if len(cond) != len(uncond) or any(not np.array_equal(a, b) for a, b in zip(cond, uncond)):
+        raise SystemExit("decoder: the two passes of a step have different time embeddings")
+    dts, cfgs = [], []
+    for k in range(len(cond)):
+        sub = nodes["/matcha/decoder/Sub" if k == 0 else f"/matcha/decoder/Sub_{k}"]
+        users = [n for n in graph.node if sub.output[0] in n.input]
+        cfgs.append(float(next(consts[i] for i in users[0].input if i in consts)))
+        add = next(n for n in graph.node if users[0].output[0] in n.input)
+        mul = next(n for n in graph.node if add.output[0] in n.input and n.op_type == "Mul")
+        dts.append(float(next(consts[i] for i in mul.input if i in consts)))
+    if len(set(cfgs)) != 1:
+        raise SystemExit(f"decoder: guidance weights differ by step: {cfgs}")
+    return {
+        "matcha.decoder.time_emb": np.stack(cond).astype(np.float32),
+        "matcha.decoder.dt": np.array(dts, dtype=np.float32),
+        "matcha.decoder.cfg": np.array(cfgs[:1], dtype=np.float32),
+    }
+
+
 def main() -> None:
     if len(sys.argv) < 2:
         raise SystemExit(__doc__)
@@ -96,7 +133,11 @@ def main() -> None:
         ("speech", model_dir / "model.onnx", out_dir / f"{name}.safetensors"),
         ("bert", model_dir / "bert" / "model.onnx", out_dir / f"{name}.bert.safetensors"),
     ]:
-        tensors, skipped = convert(onnx.load(str(src)).graph)
+        graph = onnx.load(str(src)).graph
+        tensors, skipped = convert(graph)
+        if part == "speech":
+            tensors.update(decoder_schedule(graph))
+            print(f"  decoder: {len(tensors['matcha.decoder.dt'])} Euler steps, guidance {tensors['matcha.decoder.cfg'][0]}")
         save_file(tensors, str(dst), metadata={"source": f"{name}/{src.relative_to(model_dir).as_posix()}", "format": f"vosk-{part}"})
         params = sum(v.size for v in tensors.values() if v.dtype == np.float32)
         print(f"{part}: {len(tensors)} tensors, {params / 1e6:.1f}M float params, {skipped} constants dropped -> {dst}")
