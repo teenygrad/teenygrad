@@ -18,26 +18,20 @@ use dotenv::dotenv;
 use insta::assert_debug_snapshot;
 use teeny_core::device::program::Kernel;
 
-#[cfg(all(feature = "cuda", feature = "hardware", feature = "training"))]
-use teeny_cuda::compiler::target::Target;
-
 #[cfg(feature = "hardware")]
 use teeny_core::device::{Device, buffer::Buffer};
-#[cfg(all(feature = "cuda", feature = "hardware", feature = "training"))]
-use teeny_test::cuda as testing;
 
 #[cfg(feature = "hardware")]
 use teeny_test::load_fixture;
-#[cfg(all(feature = "cuda", feature = "hardware", feature = "training"))]
+#[cfg(all(feature = "hardware", feature = "training"))]
 use {
-    teeny_compiler::compiler::backend::llvm::compiler::LlvmCompiler,
     teeny_core::{
         graph::{DtypeRepr, SymTensor},
         model::LoweringMode,
         nn::{Layer, batchnorm::BatchNorm1d},
     },
-    teeny_cuda::{compiler::graph::CudaGraphCompiler, device::mem},
     teeny_kernels::graph::TritonLowering,
+    teeny_runtime::model::RuntimeModel,
 };
 
 #[cfg(feature = "hardware")]
@@ -487,40 +481,36 @@ fn test_batch_norm_2d_nchw_backward() -> anyhow::Result<()> {
     Ok(())
 }
 
-// ─── Graph-compiler training test ─────────────────────────────────────────────
+// ─── Training-mode graph test ─────────────────────────────────────────────────
 
 #[test]
-#[cfg(all(feature = "cuda", feature = "hardware", feature = "training"))]
+#[cfg(all(feature = "hardware", feature = "training"))]
 fn test_batch_norm_training_graph() -> anyhow::Result<()> {
     dotenv().ok();
-    let env = testing::setup_cuda_env()?;
-    let target = Target::new(env.capability);
+    let device = teeny_runtime::open()?;
+    let target = teeny_runtime::default_target(&device)?;
 
     let (input, graph) = SymTensor::input(DtypeRepr::F32, vec![None, Some(C)]);
-    let _output = Layer::call(
+    let output = Layer::call(
         &BatchNorm1d::<f32, SymTensor, SymTensor, 2>::new(C)
             .with_eps(EPS as f64)
             .with_momentum(MOMENTUM as f64),
         input,
-    );
+    )
+    .node_id;
     let graph = graph.borrow();
 
-    let teenyc_path = teeny_compiler::compiler::find_teenyc()?;
-    let cache_dir =
-        std::env::var("TEENYC_CACHE_DIR").unwrap_or_else(|_| "/tmp/teenyc_cache".to_string());
-    let compiler = LlvmCompiler::new(teenyc_path, cache_dir)?;
-    let graph_compiler = CudaGraphCompiler::new(compiler);
-    let lowering = TritonLowering::new();
-    let model =
-        graph_compiler.compile_model(&graph, &lowering, &target, LoweringMode::Training, false)?;
-
-    assert_eq!(
-        model.dag.len(),
-        3,
-        "expected Input + Stats + Normalize nodes"
-    );
-
-    let mut loaded = model.load(&env.device, N)?;
+    let mut model = RuntimeModel::compile(
+        &device,
+        &graph,
+        &TritonLowering::new(),
+        LoweringMode::Training,
+        &target,
+        N,
+        false,
+    )?;
+    assert_eq!(model.len(), 3, "expected Input + Stats + Normalize nodes");
+    let output = model.graph_to_dag()[output];
 
     let running_mean = load_fixture(env!("CARGO_MANIFEST_DIR"), "batchnorm/running_mean.bin");
     let running_var = load_fixture(env!("CARGO_MANIFEST_DIR"), "batchnorm/running_var.bin");
@@ -532,26 +522,16 @@ fn test_batch_norm_training_graph() -> anyhow::Result<()> {
         "batchnorm/expected_forward_training.bin",
     );
 
-    loaded.load_param_f32(1, 0, &running_mean)?;
-    loaded.load_param_f32(1, 1, &running_var)?;
-    loaded.load_param_f32(2, 0, &weight)?;
-    loaded.load_param_f32(2, 1, &bias)?;
+    model.load_param_f32(1, 0, &running_mean)?;
+    model.load_param_f32(1, 1, &running_var)?;
+    model.load_param_f32(2, 0, &weight)?;
+    model.load_param_f32(2, 1, &bias)?;
 
-    let x_ptr = mem::alloc(N * C * std::mem::size_of::<f32>())?;
-    unsafe { mem::copy_h_to_d(x_ptr, x.as_ptr(), N * C) }?;
-    let x_tensor = teeny_cuda::model::TensorRef::new(x_ptr, vec![N, C]);
-
-    let output = loaded.forward(&env.device, N, &[x_tensor])?;
-
-    let mut y_out = vec![0.0f32; N * C];
-    unsafe { mem::copy_d_to_h(y_out.as_mut_ptr(), output.ptr, N * C) }?;
-    mem::free(output.ptr)?;
-    mem::free(x_ptr)?;
-
+    let y_out = model.run(&device, &[&x], &[output])?.remove(0);
     for i in 0..N * C {
         assert!(
             (y_out[i] - expected[i]).abs() < TOL,
-            "graph training mismatch at i={i}: gpu={} expected={}",
+            "graph training mismatch at i={i}: got {} expected={}",
             y_out[i],
             expected[i]
         );

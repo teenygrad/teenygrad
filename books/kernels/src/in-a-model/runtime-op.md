@@ -195,9 +195,9 @@ inconsistent about it. The trait's documentation says "conventionally
 produces. Every `CustomOp` in vision-rs passes the bare literal
 `"entry_point"`.
 
-**It does not matter, because the value is never read.** `LoadedModel` resolves
-kernels with `CudaProgram::<ErasedKernel>::try_from_ptx(&ptx)`, an overload that
-takes no entry-point argument — it parses the symbol out of the compiled PTX's
+**It does not matter, because the value is never read.** `RuntimeModel` resolves
+kernels with `load_program`, which on CUDA is `CudaProgram::try_from_ptx(&ptx)`, an
+overload that takes no entry-point argument — it parses the symbol out of the compiled PTX's
 `.visible .entry` directive instead. The only remaining consumer of the field
 anywhere in the workspace is a `println!` in a test.
 

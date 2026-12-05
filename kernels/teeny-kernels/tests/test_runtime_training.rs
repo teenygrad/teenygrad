@@ -1,10 +1,11 @@
 // Training through `RuntimeModel`, on every backend (teenygrad#271).
 //
-// The checks teeny-vision's `autograd_debug` example makes of teeny-cuda's
-// `LoadedModel`, against gradients worked out by hand: a single Linear layer, then
-// Linear -> ReLU -> Linear. Then a node whose output reaches the loss along two paths,
-// whose gradients must be summed, and one AdamW step against the same update computed
-// on the host.
+// The checks teeny-vision's `autograd_debug` example makes, against gradients worked
+// out by hand: a single Linear layer, then Linear -> ReLU -> Linear. Then a node whose
+// output reaches the loss along two paths, whose gradients must be summed, and one
+// AdamW step against the same update computed on the host. Then gradients through a
+// Flatten and an average pool, and the refusal of an op with no backward kernel
+// (teenygrad#272).
 //
 //   cargo test -p teeny-kernels --features hardware --test test_runtime_training
 //   cargo test -p teeny-kernels --no-default-features --features x86,hardware,training \
@@ -355,4 +356,157 @@ fn test_backward_refuses_what_it_cannot_do() {
         .backward(&device, &[(l, &dy[..3])])
         .expect_err("short seed");
     assert!(err.to_string().contains("3 words"), "{err}");
+}
+
+/// Linear(4 -> 6) -> Flatten -> Linear(6 -> 2): the gradient reaches the first layer
+/// through the Flatten, whose backward copies it (teenygrad#272; the Flatten lowering had
+/// no backward kernel, so every layer before one got no gradient).
+#[test]
+fn test_gradients_chain_through_a_flatten() {
+    dotenv::dotenv().ok();
+    const B: usize = 2;
+    const K: usize = 4;
+    const H: usize = 6;
+    const N: usize = 2;
+    // Exact in TF32, which the tiled Linear multiplies in on CUDA.
+    let w1: Vec<f32> = (0..H * K).map(|i| (i % 5) as f32 * 0.25 - 0.5).collect();
+    let w2: Vec<f32> = (0..N * H).map(|i| (i % 3) as f32 * 0.5 - 0.5).collect();
+    let x = vec![1.0, 2.0, 3.0, 4.0, 5.0, -6.0, 7.0, -8.0];
+    let dy = vec![1.0, -0.5, 0.25, 2.0];
+
+    // Flatten of [B, H] at axis 1 is the identity on the elements.
+    let h = matmul(&x, &transpose(&w1, H, K), B, K, H);
+    let want_dw2 = matmul(&transpose(&dy, B, N), &h, N, B, H);
+    let dh = matmul(&dy, &w2, B, N, H);
+    let want_dw1 = matmul(&transpose(&dh, B, H), &x, H, B, K);
+
+    let mut g = Graph::new();
+    let input = g.add_node(Op::Input, vec![], DtypeRepr::F32, vec![Some(B), Some(K)]);
+    let l1 = linear(&mut g, input, B, K, H);
+    let f = g.add_node(
+        Op::Flatten { axis: 1 },
+        vec![l1],
+        DtypeRepr::F32,
+        vec![Some(B), Some(H)],
+    );
+    let l2 = linear(&mut g, f, B, H, N);
+    let (device, target) = device_and_target();
+    let mut model = compile(&device, &target, &g, B, LoweringMode::Training);
+    let (l1, l2) = (param_node(&model, l1), param_node(&model, l2));
+    model.load_param_f32(l1, 0, &w1).expect("load w1");
+    model.load_param_f32(l2, 0, &w2).expect("load w2");
+
+    model.zero_grad().expect("zero_grad");
+    model.forward_train(&device, &[&x], &[l2]).expect("forward");
+    model.backward(&device, &[(l2, &dy)]).expect("backward");
+
+    assert_close(
+        &model.read_param_grad_f32(l2, 0).expect("dW2"),
+        &want_dw2,
+        "dW2",
+    );
+    assert_close(
+        &model.read_param_grad_f32(l1, 0).expect("dW1"),
+        &want_dw1,
+        "dW1",
+    );
+}
+
+/// A gradient reaching a float op with no backward kernel, with a parameter before it,
+/// is refused rather than dropped: dropping it would leave that parameter untrained.
+#[test]
+fn test_backward_refuses_an_op_without_a_backward_kernel() {
+    dotenv::dotenv().ok();
+    const B: usize = 2;
+    const K: usize = 4;
+    const N: usize = 2;
+
+    let mut g = Graph::new();
+    let input = g.add_node(Op::Input, vec![], DtypeRepr::F32, vec![Some(B), Some(K)]);
+    let l = linear(&mut g, input, B, K, N);
+    let gelu = g.add_node(Op::GeluErf, vec![l], DtypeRepr::F32, vec![Some(B), Some(N)]);
+    let (device, target) = device_and_target();
+    let mut model = compile(&device, &target, &g, B, LoweringMode::Training);
+    let (l, gelu) = (param_node(&model, l), param_node(&model, gelu));
+    model.load_param_f32(l, 0, &[0.5; N * K]).expect("load w");
+
+    let x = vec![1.0f32; B * K];
+    model.zero_grad().expect("zero_grad");
+    model
+        .forward_train(&device, &[&x], &[gelu])
+        .expect("forward");
+    let err = model
+        .backward(&device, &[(gelu, &[1.0; B * N])])
+        .expect_err("a GeluErf has no backward kernel");
+    assert!(
+        err.to_string().contains("has no backward kernel"),
+        "unexpected error: {err}"
+    );
+}
+
+/// Linear(4 -> 16) -> Reshape [B, 1, 4, 4] -> AvgPool2d(2, stride 2) -> Flatten: the
+/// gradient reaches the Linear through the pool, which spreads each output's gradient
+/// evenly over its 2x2 window (teenygrad#272; the pool's backward was never lowered, so
+/// no convolution before one trained).
+#[test]
+fn test_gradients_chain_through_an_average_pool() {
+    dotenv::dotenv().ok();
+    const B: usize = 2;
+    const K: usize = 4;
+    const S: usize = 4; // pooled from S x S to S/2 x S/2
+    const P: usize = S / 2;
+    // Exact in TF32, which the tiled Linear multiplies in on CUDA.
+    let w: Vec<f32> = (0..S * S * K)
+        .map(|i| (i % 7) as f32 * 0.25 - 0.75)
+        .collect();
+    let x = vec![1.0, 2.0, 3.0, 4.0, 5.0, -6.0, 7.0, -8.0];
+    let dy: Vec<f32> = (0..B * P * P).map(|i| i as f32 - 3.0).collect();
+
+    // dh[b, h, w] = dy[b, h / 2, w / 2] / 4.
+    let dh: Vec<f32> = (0..B * S * S)
+        .map(|i| {
+            let (b, h, w) = (i / (S * S), i / S % S, i % S);
+            dy[b * P * P + h / 2 * P + w / 2] / 4.0
+        })
+        .collect();
+    let want = matmul(&transpose(&dh, B, S * S), &x, S * S, B, K);
+
+    let mut g = Graph::new();
+    let input = g.add_node(Op::Input, vec![], DtypeRepr::F32, vec![Some(B), Some(K)]);
+    let l = linear(&mut g, input, B, K, S * S);
+    let r = g.add_node(
+        Op::Reshape,
+        vec![l],
+        DtypeRepr::F32,
+        vec![Some(B), Some(1), Some(S), Some(S)],
+    );
+    let pool = g.add_node(
+        Op::AvgPool2d {
+            kernel_h: 2,
+            kernel_w: 2,
+            stride_h: 2,
+            stride_w: 2,
+            pad_h: 0,
+            pad_w: 0,
+            count_include_pad: false,
+        },
+        vec![r],
+        DtypeRepr::F32,
+        vec![Some(B), Some(1), Some(P), Some(P)],
+    );
+    let f = g.add_node(
+        Op::Flatten { axis: 1 },
+        vec![pool],
+        DtypeRepr::F32,
+        vec![Some(B), Some(P * P)],
+    );
+    let (device, target) = device_and_target();
+    let mut model = compile(&device, &target, &g, B, LoweringMode::Training);
+    let (l, f) = (param_node(&model, l), param_node(&model, f));
+    model.load_param_f32(l, 0, &w).expect("load w");
+
+    model.zero_grad().expect("zero_grad");
+    model.forward_train(&device, &[&x], &[f]).expect("forward");
+    model.backward(&device, &[(f, &dy)]).expect("backward");
+    assert_close(&model.read_param_grad_f32(l, 0).expect("dW"), &want, "dW");
 }

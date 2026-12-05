@@ -42,7 +42,5 @@ pub mod macros;
 pub mod model;
 /// Standard neural network layers.
 pub mod nn;
-/// Runtime execution traits.
-pub mod runtime;
 /// Miscellaneous utilities (e.g. the `Dag` type).
 pub mod utils;

@@ -20,10 +20,9 @@ use teeny_core::device::program::Kernel;
 use teeny_core::graph::Graph;
 use teeny_core::model::{Lowering, LoweringMode};
 
-use crate::compiler::graph::CudaGraphCompiler;
+use crate::compiler::graph::{CompiledKernel, CudaGraphCompiler};
 use crate::compiler::target::{Capability, Target};
 use crate::errors::Result;
-use crate::model::CudaModel;
 
 /// Highest SM version our Triton MLIR codegen has validated support for.
 ///
@@ -75,12 +74,13 @@ pub fn compile_kernel(
     with_pipeline_logging(debug, || compiler.compile(kernel, target, &options))
 }
 
-/// Compiles a lowered `graph` to a [`CudaModel`] via [`CudaGraphCompiler`], using the `teenyc`
-/// binary resolved by [`teeny_compiler::compiler::find_teenyc`] (only on a cache miss) and the
-/// default cache directory.
+/// Compiles every kernel a lowered `graph` references via [`CudaGraphCompiler`], using the
+/// `teenyc` binary resolved by [`teeny_compiler::compiler::find_teenyc`] (only on a cache miss)
+/// and the default cache directory, returning them in DAG order.
 ///
 /// This is the graph-level counterpart to [`compile_kernel`]: it handles `ExecutableOp` →
-/// `Kernel` adaptation internally so callers do not need an `ExecKernel`-style wrapper.
+/// `Kernel` adaptation internally so callers do not need an `ExecKernel`-style wrapper. It
+/// only compiles; `teeny_runtime::model::RuntimeModel` runs a graph.
 ///
 /// - `force`: recompile even if a cached artifact exists.
 /// - `debug`: when `true`, enable the same pipeline-stage logging as [`compile_kernel`].
@@ -91,11 +91,11 @@ pub fn compile_cuda_graph<'a, L: Lowering<'a>>(
     mode: LoweringMode,
     force: bool,
     debug: bool,
-) -> Result<CudaModel<'a>> {
+) -> Result<Vec<CompiledKernel>> {
     let compiler = make_llvm_compiler(target, debug)?;
     let graph_compiler = CudaGraphCompiler::new(compiler);
     with_pipeline_logging(debug, || {
-        graph_compiler.compile_model(graph, lowering, target, mode, force)
+        graph_compiler.compile_graph(graph, lowering, target, mode, force)
     })
 }
 

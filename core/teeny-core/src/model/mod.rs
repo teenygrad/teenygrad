@@ -82,7 +82,7 @@ pub trait RuntimeOp: Send + Sync {
     fn n_activation_inputs(&self) -> usize;
 
     /// Shapes of additional parameter buffers (weights, biases) needed by this
-    /// op. Called at `LoadedModel::load()` time to pre-allocate device buffers.
+    /// op. Called when a model is compiled, to allocate its parameter buffers.
     /// `input_shapes` / `output_shape` are concrete (batch dim resolved).
     fn param_shapes(&self, input_shapes: &[&[usize]], output_shape: &[usize]) -> Vec<Vec<usize>>;
 
@@ -496,15 +496,4 @@ pub trait Lowering<'a> {
     fn base_lowering(&self) -> Option<&dyn Lowering<'a>> {
         None
     }
-}
-
-/// A compiled, runnable model.
-pub trait Model<'a> {
-    /// This model's input type.
-    type Input;
-    /// This model's output type.
-    type Output;
-
-    /// Runs inference, producing `Output` from `input`.
-    fn forward(&self, input: Self::Input) -> Result<Self::Output>;
 }
