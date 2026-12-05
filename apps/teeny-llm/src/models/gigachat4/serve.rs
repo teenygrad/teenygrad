@@ -502,6 +502,10 @@ impl Worker {
         if ids.len() <= budget {
             return Ok(ids);
         }
+        // Compacted to half the budget, not just under it: the same turns then stay
+        // dropped for the next requests, whose prompts keep the cached prefix, until
+        // the conversation fills the other half.
+        let budget = budget / 2;
         let too_long = |n: usize| {
             Error::InvalidRequest(format!(
                 "the prompt is {n} tokens, and the context holds {} with room for the reply",
