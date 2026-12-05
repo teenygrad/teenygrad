@@ -71,7 +71,10 @@ def find_stages(graph: onnx.GraphProto) -> dict[str, str]:
 
     split = [n for n in nodes if n.name == "/enc_p/Split"]
     if not split:
-        raise SystemExit("no /enc_p/Split node: is this a Piper (VITS) voice?")
+        # Older exports name nodes `Split_2380`, not by module: only the audio can be found,
+        # which is what the end-to-end test needs.
+        print("no module-named nodes (an older export): saving the ids and audio only")
+        return {"audio": graph.output[0].name}
     stages = {
         "enc.x": last("/enc_p/encoder/", "Mul"),
         "enc.m_p": split[0].output[0],
@@ -159,7 +162,7 @@ def main() -> None:
                 "text": text,
                 "phonemes": "".join(phonemes),
                 "phoneme_count": len(ids),
-                "frames": int(tensors["align.y_mask"].shape[-1]),
+                "frames": int(tensors["align.y_mask"].shape[-1]) if "align.y_mask" in tensors else None,
                 "audio_samples": int(audio.size),
                 "shapes": {s: list(v.shape) for s, v in tensors.items()},
             }

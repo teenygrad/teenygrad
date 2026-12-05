@@ -46,6 +46,31 @@ def main() -> None:
         for slot, tensor in enumerate(node.input):
             consumers.setdefault(tensor, []).append((node.name, node.op_type, slot))
 
+    # Older exports name nodes `Conv_5288`; a weight left `onnx::Conv_8864` is then named after the
+    # bias its node also takes (`flow.flows.6.enc.in_layers.0.bias` -> `...in_layers.0`).
+    named_inputs = {node.name: list(node.input) for node in graph.node}
+
+    def sibling_module(node_name: str) -> str:
+        for tensor in named_inputs.get(node_name, []):
+            if tensor.endswith(".bias") and not tensor.startswith("onnx::"):
+                return tensor.removesuffix(".bias")
+        return ""
+
+    producer = {out: node for node in graph.node for out in node.output}
+
+    def affine_scale(name: str) -> str:
+        """`X.exp` when `name` multiplies the output of a node that subtracts `X.m`."""
+        for node in graph.node:
+            if node.op_type != "Mul" or name not in node.input:
+                continue
+            for other in node.input:
+                src = producer.get(other)
+                if src is not None and src.op_type == "Sub":
+                    for t in src.input:
+                        if t.endswith(".m") and not t.startswith("onnx::"):
+                            return f"{t.removesuffix('.m')}.exp"
+        return ""
+
     tensors: dict[str, np.ndarray] = {}
     skipped = 0
     for init in graph.initializer:
@@ -54,7 +79,8 @@ def main() -> None:
         if gathers and value.ndim == 2:
             # An embedding table, whatever the exporter named it (Piper's phoneme table is
             # `sid`): `/enc_p/emb/Gather` -> `enc_p.emb.weight`.
-            key = f"{module_name(gathers[0])}.weight"
+            # Older exports name nodes `Gather_6`, with no module path: the table is the encoder's.
+            key = f"{module_name(gathers[0]) or 'enc_p.emb'}.weight"
             if key in tensors:
                 raise SystemExit(f"two initializers map to {key}")
             tensors[key] = np.ascontiguousarray(value.astype(np.float32))
@@ -76,11 +102,19 @@ def main() -> None:
         else:
             uses = consumers.get(init.name, [])
             weighted = [(n, op, s) for n, op, s in uses if op in ("Conv", "ConvTranspose", "MatMul", "Gemm") and s in SLOT]
-            if not weighted:
+            # Older exports leave the duration flow's exp(logs) unnamed: `(x - flows.0.m) * it`.
+            affine = affine_scale(init.name)
+            if affine:
+                key = affine
+            elif not weighted:
                 skipped += 1  # a shape constant or scalar, not a parameter
                 continue
-            node, op, slot = weighted[0]
-            key = f"{module_name(node)}.{SLOT[slot]}" if op != "MatMul" else f"{module_name(node)}.weight"
+            else:
+                node, op, slot = weighted[0]
+                module = module_name(node) or sibling_module(node)
+                if not module:
+                    raise SystemExit(f"cannot name {init.name}: node {node} has no module path and no named bias")
+                key = f"{module}.{SLOT[slot]}" if op != "MatMul" else f"{module}.weight"
         if key in tensors:
             raise SystemExit(f"two initializers map to {key}")
         if value.dtype != np.float32 and value.dtype.kind == "f":

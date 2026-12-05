@@ -14,22 +14,25 @@
  * limitations under the License.
  */
 
-//! VITS's HiFi-GAN decoder (`dec`), as Piper's medium voices configure it: latent frames
-//! `[F, 192]` to audio `[F * 256, 1]`.
+//! VITS's HiFi-GAN decoder (`dec`), as Piper's medium and high voices configure it: latent
+//! frames `[F, 192]` to audio `[F * 256, 1]`.
 //!
 //! ```text
-//! x = conv_pre(z)                                       192 -> 256, width 7
-//! for each of 3 stages (upsample 8, 8, 4; 256 -> 128 -> 64 -> 32 channels):
+//! x = conv_pre(z)                                       192 -> 256 (high: 512), width 7
+//! for each stage (medium: upsample 8, 8, 4; high: 8, 8, 2, 2; channels halve each time):
 //!     x = ups(leaky_relu(x, 0.1))                       transposed conv, width 2 * rate
-//!     x = mean(resblock_j(x) for j in 0..3)             widths 3, 5, 7
-//! audio = tanh(conv_post(leaky_relu(x, 0.01)))          32 -> 1, width 7, no bias
+//!     x = mean(resblock_j(x) for j in 0..3)
+//! audio = tanh(conv_post(leaky_relu(x, 0.01)))          -> 1 channel, width 7, no bias
 //!
-//! resblock (ResBlock2), dilations [1, 2], [2, 6] or [3, 12]:
+//! medium, ResBlock2: widths 3, 5, 7 with dilations [1, 2], [2, 6], [3, 12]:
 //!     for d in dilations: x = x + conv_d(leaky_relu(x, 0.1))
+//! high, ResBlock1: widths 3, 7, 11, each with dilations [1, 3, 5]:
+//!     for d in dilations: x = x + conv2(leaky_relu(conv1_d(leaky_relu(x, 0.1)), 0.1))
 //! ```
 //!
 //! Every leaky ReLU runs inside the convolution that follows it, and every residual add
-//! inside the convolution before it, so a stage is 1 + 6 + 1 launches.
+//! inside the convolution before it: a medium stage is 1 + 6 + 1 launches, a high one 1 + 18 + 1.
+//! The receptive field is about 11 frames (medium) or 13.3 (high), inside `DECODER_PAD`.
 
 use anyhow::{Result, ensure};
 use teeny_core::graph::{CustomData, SymTensor};
@@ -53,17 +56,41 @@ pub struct DecoderConfig {
     pub initial_channels: usize,
     /// Each upsample's `(width, stride, c_in, c_out)`.
     pub ups: Vec<(usize, usize, usize, usize)>,
+    pub resblock: ResBlock,
 }
+
+/// Which HiFi-GAN resblock a voice's decoder uses.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ResBlock {
+    /// Medium voices: [`RESBLOCKS`], one convolution per dilation.
+    Two,
+    /// High voices: each width runs [`RESBLOCK1_DILATIONS`], a dilated convolution
+    /// (`convs1`) then an undilated one (`convs2`) per dilation.
+    One { widths: Vec<usize> },
+}
+
+/// ResBlock1's dilations, the same for every width (HiFi-GAN V1, as Piper trains it).
+pub const RESBLOCK1_DILATIONS: [usize; 3] = [1, 3, 5];
 
 impl DecoderConfig {
     /// Reads the shapes from `voice`, refusing a decoder this port does not implement.
     pub fn from_voice(voice: &Voice) -> Result<Self> {
         let pre = voice.shape("dec.conv_pre.weight")?;
-        ensure!(
-            !voice.has("dec.resblocks.0.convs1.0.weight"),
-            "voice {}: ResBlock1 decoders (high-quality voices) are not ported yet",
-            voice.name
-        );
+        let resblock = if voice.has("dec.resblocks.0.convs1.0.weight") {
+            let n = RESBLOCK1_DILATIONS.len();
+            ensure!(
+                voice.has(&format!("dec.resblocks.0.convs1.{}.weight", n - 1))
+                    && !voice.has(&format!("dec.resblocks.0.convs1.{n}.weight")),
+                "voice {}: a ResBlock1 without exactly {n} dilations",
+                voice.name
+            );
+            let widths = (0..3)
+                .map(|j| voice.shape(&format!("dec.resblocks.{j}.convs1.0.weight")).map(|s| s[2]))
+                .collect::<Result<Vec<_>>>()?;
+            ResBlock::One { widths }
+        } else {
+            ResBlock::Two
+        };
         let mut ups = Vec::new();
         while voice.has(&format!("dec.ups.{}.weight", ups.len())) {
             let s = voice.shape(&format!("dec.ups.{}.weight", ups.len()))?;
@@ -71,7 +98,7 @@ impl DecoderConfig {
             ups.push((s[2], s[2] / 2, s[0], s[1]));
         }
         ensure!(!ups.is_empty(), "voice {}: no decoder upsamples", voice.name);
-        Ok(Self { inter_channels: pre[1], initial_channels: pre[0], ups })
+        Ok(Self { inter_channels: pre[1], initial_channels: pre[0], ups, resblock })
     }
 
     /// Output samples per latent frame (256).
@@ -120,18 +147,36 @@ pub fn build_decoder(cfg: &DecoderConfig, z: &SymTensor) -> DecoderNodes {
         );
         ups.push(x.clone());
         let mut outs = Vec::new();
-        for (j, &(kernel, dilations)) in RESBLOCKS.iter().enumerate() {
-            let mut h = x.clone();
-            for (n, &d) in dilations.iter().enumerate() {
-                let conv = Conv1d::new(c_out, c_out, kernel, d).pre(Pre::LeakyRelu(SLOPE)).residual();
-                h = record(
-                    &h,
-                    CustomData::new(Conv1dOp::<f32>::new(conv)),
-                    &[],
-                    &format!("dec.resblocks.{}.convs.{n}", i * RESBLOCKS.len() + j),
-                );
+        match &cfg.resblock {
+            ResBlock::Two => {
+                for (j, &(kernel, dilations)) in RESBLOCKS.iter().enumerate() {
+                    let mut h = x.clone();
+                    for (n, &d) in dilations.iter().enumerate() {
+                        let conv = Conv1d::new(c_out, c_out, kernel, d).pre(Pre::LeakyRelu(SLOPE)).residual();
+                        h = record(
+                            &h,
+                            CustomData::new(Conv1dOp::<f32>::new(conv)),
+                            &[],
+                            &format!("dec.resblocks.{}.convs.{n}", i * RESBLOCKS.len() + j),
+                        );
+                    }
+                    outs.push(h);
+                }
             }
-            outs.push(h);
+            ResBlock::One { widths } => {
+                for (j, &kernel) in widths.iter().enumerate() {
+                    let block = format!("dec.resblocks.{}", i * widths.len() + j);
+                    let mut h = x.clone();
+                    for (n, &d) in RESBLOCK1_DILATIONS.iter().enumerate() {
+                        let c1 = Conv1d::new(c_out, c_out, kernel, d).pre(Pre::LeakyRelu(SLOPE));
+                        let t = record(&h, CustomData::new(Conv1dOp::<f32>::new(c1)), &[], &format!("{block}.convs1.{n}"));
+                        // conv2 on t, plus h: the residual is the block's running input.
+                        let c2 = Conv1d::new(c_out, c_out, kernel, 1).pre(Pre::LeakyRelu(SLOPE)).add();
+                        h = record(&t, CustomData::new(Conv1dOp::<f32>::new(c2)), &[&h], &format!("{block}.convs2.{n}"));
+                    }
+                    outs.push(h);
+                }
+            }
         }
         x = outs[0].record_custom(CustomData::new(Mean3Op::<f32>::default()), &[&outs[1], &outs[2]], None);
         stages.push(x.clone());
