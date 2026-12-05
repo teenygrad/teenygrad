@@ -114,6 +114,17 @@ pub trait RuntimeOp: Send + Sync {
         false
     }
 
+    /// Whether this op's gradient with respect to every input is zero everywhere it is
+    /// defined, as for a step function (`ceil`, `floor`, `sign`). Such an op needs no
+    /// backward kernel: a backward pass stops there, leaving its inputs no gradient from
+    /// it, which is the right answer. Default `false`, so that an op lacking a backward
+    /// kernel for any other reason is reported rather than silently stopping the
+    /// gradient.
+    #[cfg(feature = "training")]
+    fn has_zero_gradient(&self) -> bool {
+        false
+    }
+
     /// Natural (unpadded) length of one output row, in elements.
     ///
     /// Used with [`forward_output_row_stride`] to size the TMA padded buffer:
