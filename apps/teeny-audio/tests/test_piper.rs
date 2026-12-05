@@ -493,3 +493,102 @@ fn test_speech_model_streams_sentences() {
     }
     assert!(matches!(events[2], SpeechEvent::Done(_)));
 }
+
+/// espeak-ng's data: `PIPER_ESPEAK_DATA`, else Piper's copy in the voices directory if there
+/// is one, else the library's own.
+#[cfg(feature = "espeak")]
+fn espeak() -> teeny_audio::speech::piper::EspeakNg {
+    let dir = std::env::var("PIPER_ESPEAK_DATA").map(PathBuf::from).ok().or_else(|| {
+        let d = home().join("models/piper/espeak-ng-data");
+        d.exists().then_some(d)
+    });
+    println!("espeak-ng data: {}", dir.as_ref().map_or("the library's".into(), |d| d.display().to_string()));
+    teeny_audio::speech::piper::EspeakNg::new(dir.as_deref()).expect("initialising espeak-ng")
+}
+
+/// Text to phonemes, against Piper's own phonemizer (`reference/phonemes.json`).
+#[cfg(feature = "espeak")]
+#[test]
+fn test_espeak_matches_piper() {
+    let file = std::env::var("PIPER_REFERENCE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| home().join("models/piper/reference"))
+        .join("phonemes.json");
+    let Ok(json) = std::fs::read_to_string(&file) else {
+        println!("skipping: no {}", file.display());
+        return;
+    };
+    let cases: serde_json::Value = serde_json::from_str(&json).expect("parsing the cases");
+    let espeak = espeak();
+    // Piper links its own espeak-ng build; 1.52.0's library (with Piper's data) differs from it
+    // here only: "p.m." is `pˌiːˈɛm`, not `pˌiːʲˈɛm`.
+    const KNOWN: [&str; 1] = ["The meeting is at 3:45 p.m. on Dec. 4th; bring 2 laptops."];
+    let mut failed = 0;
+    for case in cases.as_array().unwrap() {
+        let (voice, text) = (case["voice"].as_str().unwrap(), case["text"].as_str().unwrap());
+        let want: Vec<Vec<String>> = serde_json::from_value(case["sentences"].clone()).unwrap();
+        let got = espeak.phonemize(voice, text).expect("phonemizing");
+        let same = got == want;
+        println!("{} {voice}: {text}", if same { "same" } else { "DIFF" });
+        if !same {
+            failed += usize::from(!KNOWN.contains(&text));
+            println!("   piper: {:?}\n   ours:  {:?}", want.iter().map(|s| s.concat()).collect::<Vec<_>>(), got.iter().map(|s| s.concat()).collect::<Vec<_>>());
+        }
+    }
+    assert_eq!(failed, 0, "{failed} texts phonemize differently");
+}
+
+/// Real text, through espeak-ng and the speech API, to WAV files under `PIPER_SAMPLES`
+/// (default `~/models/piper/samples`) to listen to; timed.
+#[cfg(feature = "espeak")]
+#[test]
+fn test_speaks_text() {
+    use futures::StreamExt;
+    use teeny_audio::speech::{SpeechEvent, SpeechModel, SpeechRequest};
+    if voice_and_reference().is_none() {
+        return;
+    }
+    let out = std::env::var("PIPER_SAMPLES").map(PathBuf::from).unwrap_or_else(|_| home().join("models/piper/samples"));
+    std::fs::create_dir_all(&out).unwrap();
+    let names = ["ru_RU-irina-medium", "en_US-lessac-medium"];
+    let speech = PiperSpeech::load(voices_dir(), names.iter().map(|s| s.to_string()).collect(), Limits::default(), std::sync::Arc::new(espeak()))
+        .expect("loading the voices");
+    let rate = speech.capabilities().sample_rate;
+    let texts = [
+        ("ru_RU-irina-medium", "Привет! Это синтез речи на teenygrad. Голос работает на ядрах Triton, без ONNX."),
+        ("en_US-lessac-medium", "Hello! This voice runs on teenygrad's own kernels. Each sentence streams as soon as it is ready."),
+    ];
+    for (voice, text) in texts {
+        let request = SpeechRequest { voice: voice.into(), input: text.into(), ..Default::default() };
+        let started = std::time::Instant::now();
+        let events: Vec<_> = futures::executor::block_on(async { speech.speak(request).await.expect("speaking").collect::<Vec<_>>().await });
+        let secs = started.elapsed().as_secs_f32();
+        let mut samples = Vec::new();
+        for e in events {
+            if let SpeechEvent::Samples(s) = e.expect("an event") {
+                samples.extend(s);
+            }
+        }
+        let audio = samples.len() as f32 / rate as f32;
+        println!("{voice}: {audio:.2}s of audio in {:.0} ms ({:.1}x realtime, phonemizing included)", secs * 1e3, audio / secs);
+        assert!(audio > 2.0);
+        let path = out.join(format!("teenygrad-{voice}.wav"));
+        let mut wav = Vec::new();
+        let data = (samples.len() * 2) as u32;
+        for (tag, v) in [(b"RIFF", 36 + data)] {
+            wav.extend(tag);
+            wav.extend(v.to_le_bytes());
+        }
+        wav.extend(b"WAVEfmt ");
+        for v in [16u32, 1 | (1 << 16), rate, rate * 2, 2 | (16 << 16)] {
+            wav.extend(v.to_le_bytes());
+        }
+        wav.extend(b"data");
+        wav.extend(data.to_le_bytes());
+        for s in samples {
+            wav.extend(((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes());
+        }
+        std::fs::write(&path, wav).unwrap();
+        println!("  wrote {}", path.display());
+    }
+}
