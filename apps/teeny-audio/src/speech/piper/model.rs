@@ -95,6 +95,8 @@ fn compile<'d>(
     let target = runtime::default_target(device)?;
     let mut model = RuntimeModel::compile(device, graph, &lowering, LoweringMode::Inference, &target, rows, false)
         .with_context(|| format!("compiling the {what}"))?;
+    // `PIPER_TRACE=1` prints each node's time as it runs.
+    model.set_trace(std::env::var_os("PIPER_TRACE").is_some_and(|v| v != "0"));
     let slots: Vec<(String, usize, usize)> = model.param_info_named().collect();
     for (name, node, idx) in &slots {
         let data = voice.param(name, prepared).with_context(|| format!("the {what}'s parameter {name}"))?;
