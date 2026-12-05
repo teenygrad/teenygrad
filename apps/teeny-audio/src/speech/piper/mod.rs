@@ -29,4 +29,9 @@ pub mod duration;
 pub mod encoder;
 pub mod flow;
 pub mod kernels;
+pub mod model;
+pub mod speech;
 pub mod weights;
+
+pub use model::{Limits, PiperVoice, Synthesis};
+pub use speech::{Phonemizer, PiperSpeech};

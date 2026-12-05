@@ -37,6 +37,7 @@ use teeny_audio::speech::piper::encoder::{EncoderConfig, build_encoder};
 use teeny_audio::speech::piper::flow::{FlowConfig, build_flow};
 use teeny_audio::speech::piper::kernels::{Conv1d, Conv1dOp, ConvTranspose1d, ConvTranspose1dOp, Pre};
 use teeny_audio::speech::piper::weights::{Prepared, Voice, pack_conv};
+use teeny_audio::speech::piper::{Limits, Phonemizer, PiperSpeech, PiperVoice, Synthesis};
 use teeny_core::graph::{CustomData, DtypeRepr, Graph, SymTensor};
 use teeny_core::model::LoweringMode;
 use teeny_kernels::graph::TritonLowering;
@@ -402,4 +403,93 @@ fn test_durations_match_onnx_runtime() {
     let stats: Vec<f32> = (0..t).flat_map(|ti| m[ti * h..(ti + 1) * h].iter().chain(&logs[ti * h..(ti + 1) * h]).copied().collect::<Vec<_>>()).collect();
     let z_p = expand_prior(&stats, h, &theirs, 0.0, || 0.0);
     check("align.z_p", &z_p, &reference(&file, "align.z_p").0, 1e-6);
+}
+
+fn voices_dir() -> PathBuf {
+    std::env::var("PIPER_VOICES").map(PathBuf::from).unwrap_or_else(|_| home().join("models/piper"))
+}
+
+/// The whole voice, ids to audio, on every reference sentence, with the noise at 0: the audio
+/// must match ONNX Runtime's, and each sentence is timed.
+#[test]
+fn test_voice_matches_onnx_runtime_end_to_end() {
+    let Some((voice, dir)) = voice_and_reference() else { return };
+    let device = runtime::open().expect("opening the device");
+    let started = std::time::Instant::now();
+    let mut piper = PiperVoice::open(&device, &voices_dir(), &voice.name, Limits::default()).expect("opening the voice");
+    println!("opened and compiled {} in {:.1}s", voice.name, started.elapsed().as_secs_f32());
+    let quiet = Synthesis { length_scale: 1.0, noise_scale: 0.0, noise_w: 0.0, seed: 0 };
+    let (mut audio_total, mut time_total) = (0.0f32, 0.0f32);
+    for k in 0.. {
+        let file = dir.join(format!("sentence{k}.safetensors"));
+        if !file.exists() {
+            break;
+        }
+        let ids = reference_ids(&file);
+        let _ = piper.synthesize_ids(&device, &ids, &quiet).expect("warm-up");
+        // Best of 5, as the ONNX Runtime comparison times it.
+        let mut secs = f32::MAX;
+        let mut got = Vec::new();
+        for _ in 0..5 {
+            let started = std::time::Instant::now();
+            got = piper.synthesize_ids(&device, &ids, &quiet).expect("speaking");
+            secs = secs.min(started.elapsed().as_secs_f32());
+        }
+        let audio_secs = got.len() as f32 / piper.sample_rate as f32;
+        println!(
+            "sentence{k}: {} ids, {audio_secs:.2}s of audio in {:.0} ms: {:.1}x realtime",
+            ids.len(),
+            secs * 1e3,
+            audio_secs / secs
+        );
+        audio_total += audio_secs;
+        time_total += secs;
+        check("audio", &got, &reference(&file, "audio").0, 1e-3);
+    }
+    println!("all sentences: {:.1}x realtime", audio_total / time_total);
+}
+
+/// Hands back one reference sentence's phonemes whatever the text, to drive the speech API.
+struct ReferencePhonemizer(Vec<String>);
+
+impl Phonemizer for ReferencePhonemizer {
+    fn phonemize(&self, _voice: &str, text: &str) -> anyhow::Result<Vec<Vec<String>>> {
+        Ok(text.split('|').map(|_| self.0.clone()).collect())
+    }
+}
+
+/// The speech API: one batch of samples per sentence, then the usage.
+#[test]
+fn test_speech_model_streams_sentences() {
+    use futures::StreamExt;
+    use teeny_audio::speech::{SpeechEvent, SpeechModel, SpeechRequest};
+    let Some((voice, dir)) = voice_and_reference() else { return };
+    // The sentence's phonemes, from its ids: drop `^`, `$` and the pads.
+    let ids = reference_ids(&dir.join("sentence0.safetensors"));
+    let by_id: std::collections::HashMap<u64, String> = voice.config["phoneme_id_map"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(k, v)| (v[0].as_u64().unwrap(), k.clone()))
+        .collect();
+    let phonemes: Vec<String> = ids
+        .iter()
+        .map(|&i| by_id[&(i as u64)].clone())
+        .filter(|p| !matches!(p.as_str(), "^" | "$" | "_"))
+        .collect();
+    let speech = PiperSpeech::load(voices_dir(), vec![voice.name.clone()], Limits::default(), std::sync::Arc::new(ReferencePhonemizer(phonemes)))
+        .expect("loading the speech model");
+    let request = SpeechRequest { voice: voice.name.clone(), input: "one|two".into(), ..Default::default() };
+    let events: Vec<_> = futures::executor::block_on(async {
+        speech.speak(request).await.expect("speaking").collect::<Vec<_>>().await
+    });
+    let events: Vec<SpeechEvent> = events.into_iter().map(|e| e.expect("an event")).collect();
+    assert_eq!(events.len(), 3, "two sentences, then the usage");
+    for e in &events[..2] {
+        let SpeechEvent::Samples(s) = e else { panic!("expected samples") };
+        let secs = s.len() as f32 / speech.capabilities().sample_rate as f32;
+        println!("sentence: {secs:.2}s, peak {:.2}", s.iter().fold(0.0f32, |m, v| m.max(v.abs())));
+        assert!((1.0..4.0).contains(&secs) && s.iter().all(|v| v.abs() <= 1.0));
+    }
+    assert!(matches!(events[2], SpeechEvent::Done(_)));
 }
