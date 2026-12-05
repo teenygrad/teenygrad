@@ -1,0 +1,280 @@
+/*
+ * Copyright (c) 2026 teenygrad (https://teenygrad.org).
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+//! Piper's kernels against host references of their formulas, and Piper's stages against
+//! ONNX Runtime's tensors (`scripts/piper-reference.py`).
+//!
+//! The stage tests need a converted voice and its reference tensors, and skip without them:
+//! - `PIPER_VOICES` (default `~/models/piper`): `<voice>.safetensors` and `<voice>.json`;
+//! - `PIPER_REFERENCE` (default `~/models/piper/reference`): `<voice>/sentence<k>.safetensors`;
+//! - `PIPER_VOICE` (default `ru_RU-irina-medium`).
+//!
+//! ```text
+//! cargo test -p teeny-audio --features piper,x86 --test test_piper -- --test-threads=1
+//! ```
+
+#![cfg(all(feature = "piper", any(feature = "cuda", feature = "x86", feature = "xpu")))]
+
+use std::path::PathBuf;
+
+use teeny_audio::speech::piper::decoder::{DecoderConfig, build_decoder, layout};
+use teeny_audio::speech::piper::kernels::{Conv1d, Conv1dOp, ConvTranspose1d, ConvTranspose1dOp, Pre};
+use teeny_audio::speech::piper::weights::Voice;
+use teeny_core::graph::{CustomData, DtypeRepr, Graph, SymTensor};
+use teeny_core::model::LoweringMode;
+use teeny_kernels::graph::TritonLowering;
+use teeny_test::model::{RuntimeModel, runtime};
+
+/// Deterministic values in `[-1, 1)`.
+fn values(n: usize, seed: u64) -> Vec<f32> {
+    let mut s = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    (0..n)
+        .map(|_| {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+        })
+        .collect()
+}
+
+/// The worst error of `got` against `want`, relative to `want`'s largest magnitude.
+fn worst(got: &[f32], want: &[f32]) -> f32 {
+    assert_eq!(got.len(), want.len(), "output length");
+    let scale = want.iter().fold(1e-6f32, |m, v| m.max(v.abs()));
+    got.iter().zip(want).fold(0.0f32, |m, (g, w)| m.max((g - w).abs())) / scale
+}
+
+fn leaky(v: f32, slope: f32) -> f32 {
+    if v > 0.0 { v } else { v * slope }
+}
+
+/// Compiles a graph whose single input is `[rows, c]`, loads `params` in slot order, runs.
+fn run_one(c_in: usize, rows: usize, op: CustomData, residual: bool, x: &[f32], params: &[&[f32]]) -> Vec<f32> {
+    let (input, graph) = SymTensor::input(DtypeRepr::F32, vec![None, Some(c_in)]);
+    let _ = residual;
+    let out = input.record_custom(op, &[], None).named("op".to_string());
+    let graph: &Graph = &graph.borrow();
+    let lowering = TritonLowering::new();
+    let (_, graph_to_dag) = lowering.lower_with_mapping(graph, LoweringMode::Inference).expect("lowering");
+    let device = runtime::open().expect("opening the device");
+    let target = runtime::default_target(&device).expect("the device's target");
+    let mut model =
+        RuntimeModel::compile(&device, graph, &lowering, LoweringMode::Inference, &target, rows, false)
+            .expect("compiling through teenyc");
+    let slots: Vec<(String, usize, usize)> = model.param_info_named().collect();
+    assert_eq!(slots.len(), params.len(), "parameter slots: {slots:?}");
+    for ((_, node, idx), data) in slots.iter().zip(params) {
+        model.load_param_f32(*node, *idx, data).expect("loading a parameter");
+    }
+    let mut got = model.run(&device, &[x], &[graph_to_dag[out.node_id]]).expect("running");
+    got.remove(0)
+}
+
+/// `conv1d` with dilation, a leaky ReLU before and the residual after, against the formula.
+#[test]
+fn test_conv1d_matches_a_host_convolution() {
+    let (t_len, c_in, c_out, k, dil, slope) = (37, 5, 40, 5, 3, 0.1f32);
+    let x = values(t_len * c_in, 1);
+    let w = values(k * c_in * c_out, 2); // [K, C_in, C_out]
+    let b = values(c_out, 3);
+    for (residual, tanh) in [(false, false), (false, true)] {
+        let mut conv = Conv1d::new(c_in, c_out, k, dil).pre(Pre::LeakyRelu(slope));
+        if tanh {
+            conv = conv.tanh();
+        }
+        let got = run_one(c_in, t_len, CustomData::new(Conv1dOp::<f32>::new(conv)), residual, &x, &[&w, &b]);
+        let pad = dil * (k - 1) / 2;
+        let mut want = vec![0.0f32; t_len * c_out];
+        for t in 0..t_len {
+            for co in 0..c_out {
+                let mut acc = b[co];
+                for kk in 0..k {
+                    let src = t as isize + (kk * dil) as isize - pad as isize;
+                    if src < 0 || src >= t_len as isize {
+                        continue;
+                    }
+                    for ci in 0..c_in {
+                        acc += w[(kk * c_in + ci) * c_out + co] * leaky(x[src as usize * c_in + ci], slope);
+                    }
+                }
+                want[t * c_out + co] = if tanh { acc.tanh() } else { acc };
+            }
+        }
+        let err = worst(&got, &want);
+        println!("conv1d tanh={tanh}: worst relative error {err:.2e}");
+        assert!(err < 1e-5, "conv1d tanh={tanh}: worst relative error {err}");
+    }
+}
+
+/// The residual form: `y = x + conv(leaky(x))`, as HiFi-GAN's resblocks use it.
+#[test]
+fn test_conv1d_residual_matches_a_host_convolution() {
+    let (t_len, c, k, dil, slope) = (29, 33, 3, 2, 0.1f32);
+    let x = values(t_len * c, 4);
+    let w = values(k * c * c, 5);
+    let b = values(c, 6);
+    let conv = Conv1d::new(c, c, k, dil).pre(Pre::LeakyRelu(slope)).residual();
+    let got = run_one(c, t_len, CustomData::new(Conv1dOp::<f32>::new(conv)), true, &x, &[&w, &b]);
+    let pad = dil * (k - 1) / 2;
+    let mut want = vec![0.0f32; t_len * c];
+    for t in 0..t_len {
+        for co in 0..c {
+            let mut acc = b[co] + x[t * c + co];
+            for kk in 0..k {
+                let src = t as isize + (kk * dil) as isize - pad as isize;
+                if (0..t_len as isize).contains(&src) {
+                    for ci in 0..c {
+                        acc += w[(kk * c + ci) * c + co] * leaky(x[src as usize * c + ci], slope);
+                    }
+                }
+            }
+            want[t * c + co] = acc;
+        }
+    }
+    let err = worst(&got, &want);
+    println!("conv1d residual: worst relative error {err:.2e}");
+    assert!(err < 1e-5, "conv1d residual: worst relative error {err}");
+}
+
+/// The transposed convolution against PyTorch's definition: every input frame scatters
+/// `K` taps starting `P` before `t * S`.
+#[test]
+fn test_conv_transpose1d_matches_a_host_convolution() {
+    for (k, s) in [(16usize, 8usize), (8, 4)] {
+        let (t_in, c_in, c_out, slope) = (11, 6, 35, 0.1f32);
+        let p = (k - s) / 2;
+        let x = values(t_in * c_in, 7);
+        let w = values(k * c_in * c_out, 8); // [K, C_in, C_out]
+        let b = values(c_out, 9);
+        let conv = ConvTranspose1d::new(c_in, c_out, k, s, Pre::LeakyRelu(slope));
+        let got = run_one(c_in, t_in, CustomData::new(ConvTranspose1dOp::<f32>::new(conv)), false, &x, &[&w, &b]);
+        let t_out = t_in * s;
+        let mut want: Vec<f32> = (0..t_out * c_out).map(|i| b[i % c_out]).collect();
+        for ti in 0..t_in {
+            for kk in 0..k {
+                let to = (ti * s + kk) as isize - p as isize;
+                if !(0..t_out as isize).contains(&to) {
+                    continue;
+                }
+                for ci in 0..c_in {
+                    let v = leaky(x[ti * c_in + ci], slope);
+                    for co in 0..c_out {
+                        want[to as usize * c_out + co] += v * w[(kk * c_in + ci) * c_out + co];
+                    }
+                }
+            }
+        }
+        let err = worst(&got, &want);
+        println!("conv_transpose1d K={k} S={s}: worst relative error {err:.2e}");
+        assert!(err < 1e-5, "conv_transpose1d K={k} S={s}: worst relative error {err}");
+    }
+}
+
+fn home() -> PathBuf {
+    PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into()))
+}
+
+/// The voice and its reference directory, or `None` (the test then skips).
+fn voice_and_reference() -> Option<(Voice, PathBuf)> {
+    let voices = std::env::var("PIPER_VOICES").map(PathBuf::from).unwrap_or_else(|_| home().join("models/piper"));
+    let reference = std::env::var("PIPER_REFERENCE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| home().join("models/piper/reference"));
+    let name = std::env::var("PIPER_VOICE").unwrap_or_else(|_| "ru_RU-irina-medium".into());
+    let dir = reference.join(&name);
+    match Voice::open(&voices, &name) {
+        Ok(voice) if dir.join("sentence0.safetensors").exists() => Some((voice, dir)),
+        Ok(_) => {
+            println!("skipping: no reference tensors in {} (run scripts/piper-reference.py)", dir.display());
+            None
+        }
+        Err(e) => {
+            println!("skipping: {e:#}");
+            None
+        }
+    }
+}
+
+/// A reference tensor `[1, C, T]` (or `[1, 1, 1, S]`), returned time-major `[T, C]`.
+fn reference(file: &std::path::Path, name: &str) -> (Vec<f32>, usize, usize) {
+    let bytes = std::fs::read(file).expect("reading the reference");
+    let tensors = safetensors::SafeTensors::deserialize(&bytes).expect("parsing the reference");
+    let view = tensors.tensor(name).unwrap_or_else(|_| panic!("reference has no {name}"));
+    let data: Vec<f32> =
+        view.data().chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+    let shape = view.shape();
+    let (c, t) = if shape.len() == 4 { (1, shape[3]) } else { (shape[1], shape[2]) };
+    let mut out = vec![0.0f32; data.len()];
+    for ci in 0..c {
+        for ti in 0..t {
+            out[ti * c + ci] = data[ci * t + ti];
+        }
+    }
+    (out, t, c)
+}
+
+/// The decoder, from the reference's `dec.in` to its audio, every stage checked on the way.
+#[test]
+fn test_decoder_matches_onnx_runtime() {
+    let Some((voice, dir)) = voice_and_reference() else { return };
+    let cfg = DecoderConfig::from_voice(&voice).expect("decoder config");
+    let file = dir.join("sentence0.safetensors");
+    let (z, frames, channels) = reference(&file, "dec.in");
+    assert_eq!(channels, cfg.inter_channels);
+
+    let (input, graph) = SymTensor::input(DtypeRepr::F32, vec![None, Some(cfg.inter_channels)]);
+    let nodes = build_decoder(&cfg, &input);
+    let graph: &Graph = &graph.borrow();
+    let lowering = TritonLowering::new();
+    let (_, graph_to_dag) = lowering.lower_with_mapping(graph, LoweringMode::Inference).expect("lowering");
+    let device = runtime::open().expect("opening the device");
+    let target = runtime::default_target(&device).expect("the device's target");
+    let started = std::time::Instant::now();
+    let mut model =
+        RuntimeModel::compile(&device, graph, &lowering, LoweringMode::Inference, &target, frames, false)
+            .expect("compiling the decoder");
+    println!("compiled in {:.1}s", started.elapsed().as_secs_f32());
+    let slots: Vec<(String, usize, usize)> = model.param_info_named().collect();
+    for (name, node, idx) in &slots {
+        let data = voice.tensor(name, layout(name)).expect("a decoder weight");
+        model.load_param_f32(*node, *idx, &data).unwrap_or_else(|e| panic!("loading {name}: {e:#}"));
+    }
+
+    let mut outs: Vec<(String, &SymTensor)> = Vec::new();
+    for (i, n) in nodes.ups.iter().enumerate() {
+        outs.push((format!("dec.up{i}"), n));
+    }
+    for (i, n) in nodes.stages.iter().enumerate() {
+        outs.push((format!("dec.stage{i}"), n));
+    }
+    outs.push(("audio".into(), &nodes.audio));
+    let ids: Vec<usize> = outs.iter().map(|(_, n)| graph_to_dag[n.node_id]).collect();
+    let _ = model.run(&device, &[&z], &ids).expect("warm-up run");
+    let started = std::time::Instant::now();
+    let got = model.run(&device, &[&z], &ids).expect("running the decoder");
+    let secs = started.elapsed().as_secs_f32();
+    let audio_secs = (frames * cfg.hop()) as f32 / 22050.0;
+    println!(
+        "decoded {frames} frames ({audio_secs:.2}s of audio) in {:.0} ms: {:.1}x realtime",
+        secs * 1e3,
+        audio_secs / secs
+    );
+    for ((name, _), got) in outs.iter().zip(&got) {
+        let (want, _, _) = reference(&file, name);
+        let err = worst(got, &want);
+        println!("  {name:11} worst error {err:.2e} of its largest value");
+        assert!(err < 1e-3, "{name}: worst relative error {err}");
+    }
+}

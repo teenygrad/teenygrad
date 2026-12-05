@@ -22,6 +22,9 @@
 //! repeats it; [`validate`] refuses what the model cannot do first.
 //! [`EchoSpeechModel`](crate::testing::EchoSpeechModel) is the reference implementation.
 
+#[cfg(feature = "piper")]
+pub mod piper;
+
 use std::pin::Pin;
 
 use futures::future::BoxFuture;
