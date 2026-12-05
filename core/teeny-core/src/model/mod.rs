@@ -82,7 +82,7 @@ pub trait RuntimeOp: Send + Sync {
     fn n_activation_inputs(&self) -> usize;
 
     /// Shapes of additional parameter buffers (weights, biases) needed by this
-    /// op. Called at `LoadedModel::load()` time to pre-allocate device buffers.
+    /// op. Called when a model is compiled, to allocate its parameter buffers.
     /// `input_shapes` / `output_shape` are concrete (batch dim resolved).
     fn param_shapes(&self, input_shapes: &[&[usize]], output_shape: &[usize]) -> Vec<Vec<usize>>;
 
@@ -111,6 +111,17 @@ pub trait RuntimeOp: Send + Sync {
     /// (`teeny_runtime::model::RuntimeModel::capture`) then skips the clear, which
     /// otherwise costs a memset per node on every replay.
     fn overwrites_output(&self) -> bool {
+        false
+    }
+
+    /// Whether this op's gradient with respect to every input is zero everywhere it is
+    /// defined, as for a step function (`ceil`, `floor`, `sign`). Such an op needs no
+    /// backward kernel: a backward pass stops there, leaving its inputs no gradient from
+    /// it, which is the right answer. Default `false`, so that an op lacking a backward
+    /// kernel for any other reason is reported rather than silently stopping the
+    /// gradient.
+    #[cfg(feature = "training")]
+    fn has_zero_gradient(&self) -> bool {
         false
     }
 
@@ -496,15 +507,4 @@ pub trait Lowering<'a> {
     fn base_lowering(&self) -> Option<&dyn Lowering<'a>> {
         None
     }
-}
-
-/// A compiled, runnable model.
-pub trait Model<'a> {
-    /// This model's input type.
-    type Input;
-    /// This model's output type.
-    type Output;
-
-    /// Runs inference, producing `Output` from `input`.
-    fn forward(&self, input: Self::Input) -> Result<Self::Output>;
 }

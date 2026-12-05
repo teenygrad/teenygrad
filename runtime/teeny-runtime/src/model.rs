@@ -221,7 +221,25 @@ fn concrete_dag_shapes(
 /// How many `f32` words `n_elems` elements of `dtype` occupy. Storage is always words,
 /// since kernels only ever see the raw pointer.
 fn buffer_words(n_elems: usize, dtype: DtypeRepr) -> usize {
-    (n_elems * dtype_bytes(dtype)).div_ceil(4).max(1)
+    data_words(n_elems, dtype).max(1)
+}
+
+/// `f32` words that `n_elems` elements of `dtype` fill: what a feed, a seed or an output
+/// holds. [`buffer_words`], what a buffer for them holds, is never less than one, since a
+/// device refuses an allocation of nothing.
+fn data_words(n_elems: usize, dtype: DtypeRepr) -> usize {
+    (n_elems * dtype_bytes(dtype)).div_ceil(4)
+}
+
+/// Copies the first `words` words of `buffer` to the host. An empty tensor's buffer still
+/// holds a word, and none of it is data.
+fn read_words(buffer: &Buffer<'_, f32>, words: usize) -> Result<Vec<f32>> {
+    if words == 0 {
+        return Ok(Vec::new());
+    }
+    let mut out = vec![0.0f32; words];
+    buffer.to_host(&mut out)?;
+    Ok(out)
 }
 
 /// Operand input to the slots it fills, and every slot that holds an operand's value,
@@ -1083,9 +1101,9 @@ impl<'a> RuntimeModel<'a> {
         self.trace = trace;
     }
 
-    /// Every named parameter slot as `(safetensors key, node_idx, param_idx)` -- same naming as
-    /// `teeny_cuda::model::LoadedModel::param_info_named`. A node with no name (ONNX node
-    /// names are optional) is keyed by its index, as `#7.weight`.
+    /// Every named parameter slot as `(safetensors key, node_idx, param_idx)`, keyed
+    /// `<node name>.<slot name>`. A node with no name (ONNX node names are optional) is
+    /// keyed by its index, as `#7.weight`.
     pub fn param_info_named(&self) -> impl Iterator<Item = (String, usize, usize)> + '_ {
         self.nodes
             .iter()
@@ -1253,9 +1271,7 @@ impl<'a> RuntimeModel<'a> {
         // dtype: a bool output of `n` elements holds `n / 4` words and an I64 one `2n`,
         // so reading `n` would overrun the first and truncate the second.
         let n: usize = node.output_shape.iter().product();
-        let mut out = vec![0.0f32; buffer_words(n, node.dtype)];
-        self.buffer(idx)?.to_host(&mut out)?;
-        Ok(out)
+        read_words(self.buffer(idx)?, data_words(n, node.dtype))
     }
 
     /// Reads a node's output as raw bytes.
@@ -1804,7 +1820,7 @@ impl<'a> RuntimeModel<'a> {
             .iter()
             .map(|&idx| {
                 let node = &self.nodes[idx];
-                vec![0.0; buffer_words(node.output_shape.iter().product(), node.dtype)]
+                vec![0.0; data_words(node.output_shape.iter().product(), node.dtype)]
             })
             .collect();
         let feeds: Vec<Feed<'_>> = words.iter().map(|w| Feed::Copy(w)).collect();
@@ -1992,9 +2008,7 @@ impl<'a> RuntimeModel<'a> {
                 Some(b) => {
                     let node = &self.nodes[idx];
                     let n: usize = node.output_shape.iter().product();
-                    let mut out = vec![0.0f32; buffer_words(n, node.dtype)];
-                    capture.buffers[*b].to_host(&mut out)?;
-                    Ok(out)
+                    read_words(&capture.buffers[*b], data_words(n, node.dtype))
                 }
                 None => self.read_output_f32(idx),
             })
@@ -2225,9 +2239,9 @@ impl<'a> RuntimeModel<'a> {
         self.run_inner(device, &feeds, outputs, true)
     }
 
-    /// Clears every parameter gradient. Call it before each [`Self::backward`], as
-    /// with teeny-cuda's `LoadedModel`: whether a backward kernel adds into its slot
-    /// or overwrites it is the kernel's to decide.
+    /// Clears every parameter gradient. Call it before each [`Self::backward`]:
+    /// whether a backward kernel adds into its slot or overwrites it is the kernel's
+    /// to decide.
     pub fn zero_grad(&mut self) -> Result<()> {
         self.ensure_trainable("zero_grad")?;
         for node in &mut self.nodes {
@@ -2266,9 +2280,7 @@ impl<'a> RuntimeModel<'a> {
                     param_idx + 1
                 )
             })?;
-        let mut out = vec![0.0f32; buffer_words(shape.iter().product(), node.dtype)];
-        grad.to_host(&mut out)?;
-        Ok(out)
+        read_words(grad, data_words(shape.iter().product(), node.dtype))
     }
 
     /// Propagates gradients back from `seeds`, each an output node and the gradient
@@ -2292,7 +2304,7 @@ impl<'a> RuntimeModel<'a> {
                 .get(idx)
                 .ok_or_else(|| anyhow!("seed node {idx} is not in this model"))?;
             let elems: usize = node.output_shape.iter().product();
-            let words = buffer_words(elems, node.dtype);
+            let words = data_words(elems, node.dtype);
             ensure!(
                 data.len() == words,
                 "the seed gradient for node {idx} ({}) has {} words, but its output holds \
@@ -2303,7 +2315,9 @@ impl<'a> RuntimeModel<'a> {
             );
             ensure!(grads[idx].is_none(), "node {idx} is seeded twice");
             let mut buffer = zeroed_buffer(device, elems, node.dtype)?;
-            buffer.to_device(data)?;
+            if !data.is_empty() {
+                buffer.to_device(data)?;
+            }
             grads[idx] = Some(buffer);
         }
 
@@ -2323,6 +2337,17 @@ impl<'a> RuntimeModel<'a> {
         stream: &crate::capture::Stream,
         grads: &mut [Option<Buffer<'a, f32>>],
     ) -> Result<()> {
+        // Whether a node has parameters, or reaches one through its inputs: a gradient
+        // arriving at such a node must go on through its backward kernel.
+        let mut trains = vec![false; self.nodes.len()];
+        for &idx in &self.topo {
+            let own = self.nodes[idx]
+                .op
+                .as_ref()
+                .is_some_and(|op| !op.params.is_empty());
+            trains[idx] = own || self.parents[idx].iter().any(|&p| trains[p]);
+        }
+
         for &idx in self.topo.iter().rev() {
             let Some(grad_ptr) = grads[idx].as_ref().map(ptr) else {
                 continue;
@@ -2332,6 +2357,21 @@ impl<'a> RuntimeModel<'a> {
                 continue;
             };
             let Some(backward) = op.backward.as_ref() else {
+                // Dropping the gradient is right when nothing at or before this node trains,
+                // when its output is a bool or an integer (a comparison, say), which no
+                // gradient flows through, or when the op is a step function whose gradient
+                // is zero (ceil, floor, sign). Otherwise the parameters before it would
+                // silently stop training.
+                let float = matches!(
+                    node.dtype,
+                    DtypeRepr::F16 | DtypeRepr::BF16 | DtypeRepr::F32 | DtypeRepr::F64
+                );
+                ensure!(
+                    !(trains[idx] && float) || op.runtime_op.has_zero_gradient(),
+                    "node {idx} ({}) has no backward kernel, so the parameters at or before \
+                     it would get no gradient. Give its op a backward kernel in the lowering",
+                    self.display_name(idx)
+                );
                 continue;
             };
             let output_shape = node.output_shape.as_slice();

@@ -14,31 +14,40 @@
  * limitations under the License.
  */
 
-use std::collections::HashMap;
-
 use teeny_compiler::compiler::backend::llvm::compiler::LlvmCompiler;
 use teeny_core::{
-    compiler::{Compiler, CompilerOptions, Target},
+    compiler::{Compiler, CompilerOptions, Target as _},
     device::program::Kernel,
-    graph::{Graph, compiler::GraphCompiler},
-    model::{ExecutableOp, Lowering, LoweringMode, Model},
-    utils::dag::Dag,
+    graph::Graph,
+    model::{ExecutableOp, Lowering, LoweringMode},
 };
 
-use crate::{
-    errors::Result,
-    model::{CompiledNode, CudaModel},
-};
+use crate::compiler::target::Target;
+use crate::errors::Result;
 
-/// Adapts a `&dyn ExecutableOp` to the `Kernel` trait so that `LlvmCompiler`
-/// can compile the forward kernel without knowing the concrete argument types.
-struct ForwardKernelAdapter<'a>(&'a dyn ExecutableOp);
+/// Which of an op's kernels a [`KernelAdapter`] compiles.
+#[derive(Clone, Copy)]
+enum Pass {
+    Forward,
+    #[cfg(feature = "training")]
+    Backward,
+}
 
-/// Adapts a `&dyn ExecutableOp` backward kernel source to the `Kernel` trait.
-#[cfg(feature = "training")]
-struct BackwardKernelAdapter<'a>(&'a dyn ExecutableOp);
+/// Adapts one of a `&dyn ExecutableOp`'s kernels to the `Kernel` trait, so that
+/// `LlvmCompiler` can compile it without knowing the concrete argument types.
+struct KernelAdapter<'a>(&'a dyn ExecutableOp, Pass);
 
-impl<'a> Kernel for ForwardKernelAdapter<'a> {
+impl KernelAdapter<'_> {
+    fn kernel(&self) -> &str {
+        match self.1 {
+            Pass::Forward => self.0.forward_kernel_source(),
+            #[cfg(feature = "training")]
+            Pass::Backward => self.0.backward_kernel_source(),
+        }
+    }
+}
+
+impl Kernel for KernelAdapter<'_> {
     /// Argument types are not needed at compile time; `()` satisfies the bound.
     type Args<'b> = ();
 
@@ -47,11 +56,11 @@ impl<'a> Kernel for ForwardKernelAdapter<'a> {
     }
 
     fn source(&self) -> &str {
-        self.0.forward_kernel_source()
+        self.kernel()
     }
 
     fn kernel_source(&self) -> &str {
-        self.0.forward_kernel_source()
+        self.kernel()
     }
 
     fn entry_point_source(&self) -> &str {
@@ -59,28 +68,26 @@ impl<'a> Kernel for ForwardKernelAdapter<'a> {
     }
 }
 
-#[cfg(feature = "training")]
-impl<'a> Kernel for BackwardKernelAdapter<'a> {
-    type Args<'b> = ();
-
-    fn name(&self) -> &str {
-        self.0.name()
-    }
-
-    fn source(&self) -> &str {
-        self.0.backward_kernel_source()
-    }
-
-    fn kernel_source(&self) -> &str {
-        self.0.backward_kernel_source()
-    }
-
-    fn entry_point_source(&self) -> &str {
-        ""
-    }
+/// An op's kernels, compiled by [`CudaGraphCompiler::compile_graph`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompiledKernel {
+    /// The op's kernel name.
+    pub name: String,
+    /// The forward kernel's entry point.
+    pub entry_point: String,
+    /// Path of the forward kernel's PTX in the cache directory.
+    pub ptx_path: String,
+    /// The backward kernel's entry point and PTX path. Compiled only in
+    /// [`LoweringMode::Training`], and only for an op that has a backward kernel.
+    #[cfg(feature = "training")]
+    pub backward: Option<(String, String)>,
 }
 
-/// Compiles a `teeny-core` [`Graph`] into a runnable CUDA model.
+/// Compiles every kernel a `teeny-core` [`Graph`] references for a CUDA [`Target`].
+///
+/// This doesn't assemble a runnable model; it only populates the kernel cache, as
+/// `teeny_elf::compiler::graph::GraphCompiler` does for the CPU drivers. To run a graph,
+/// compile it with `teeny_runtime::model::RuntimeModel::compile`.
 #[derive(Debug, Clone)]
 pub struct CudaGraphCompiler {
     compiler: LlvmCompiler,
@@ -92,113 +99,63 @@ impl CudaGraphCompiler {
         Self { compiler }
     }
 
-    /// Compile a graph to a `CudaModel`, returning the concrete type directly.
-    /// Use this when you need access to the compiled DAG (e.g. in tests).
-    pub fn compile_model<'a, L: Lowering<'a>, T: Target>(
+    /// Lowers `graph` and compiles each non-input op's forward kernel for `target`, and in
+    /// [`LoweringMode::Training`] its backward kernel too, returning them in DAG order.
+    pub fn compile_graph<'a, L: Lowering<'a>>(
         &self,
         graph: &Graph,
         lowering: &L,
-        target: &T,
+        target: &Target,
         mode: LoweringMode,
         force: bool,
-    ) -> Result<CudaModel<'a>> {
-        self.compile_inner(graph, lowering, target, mode, force)
-    }
-
-    fn compile_inner<'a, L: Lowering<'a>, T: Target>(
-        &self,
-        graph: &Graph,
-        lowering: &L,
-        target: &T,
-        mode: LoweringMode,
-        force: bool,
-    ) -> Result<CudaModel<'a>> {
-        let (op_dag, graph_to_dag) = lowering.lower_with_mapping(graph, mode)?;
+    ) -> Result<Vec<CompiledKernel>> {
+        let (op_dag, _graph_to_dag) = lowering.lower_with_mapping(graph, mode)?;
 
         let compiler = match target.target_cpu() {
             Some(cpu) => self.compiler.clone().with_target_cpu(cpu),
             None => self.compiler.clone(),
         };
-        let options = CompilerOptions::default().with_force(force);
+        // Emit both outputs, matching `driver::compile_kernel`: the cache only counts as warm
+        // for an output that was requested, so a runtime compile asking for the assembly too
+        // would otherwise recompile every kernel compiled here.
+        let options = CompilerOptions {
+            force,
+            emit_asm: true,
+            emit_bin: true,
+        };
 
-        let mut compiled_dag: Dag<CompiledNode> = Dag::new();
-
+        let mut compiled = Vec::new();
         for i in 0..op_dag.len() {
             let op = op_dag.node(i).value.as_ref();
-            let ptx_path = if op.is_input() {
-                String::new()
-            } else if op.forward_kernel_source().is_empty() {
+            if op.is_input() {
+                continue;
+            }
+            if op.forward_kernel_source().is_empty() {
                 return Err(anyhow::anyhow!(
                     "no forward kernel source for op {}",
                     op.name()
                 ));
-            } else {
-                let adapter = ForwardKernelAdapter(op);
-                compiler.compile(&adapter, target, &options)?
-            };
+            }
+            let ptx_path = compiler.compile(&KernelAdapter(op, Pass::Forward), target, &options)?;
 
             #[cfg(feature = "training")]
-            let backward_ptx_path = if op.is_input() || op.backward_kernel_source().is_empty() {
-                None
-            } else {
-                let adapter = BackwardKernelAdapter(op);
-                Some(compiler.compile(&adapter, target, &options)?)
-            };
+            let backward =
+                if mode == LoweringMode::Training && !op.backward_kernel_source().is_empty() {
+                    let path =
+                        compiler.compile(&KernelAdapter(op, Pass::Backward), target, &options)?;
+                    Some((op.backward_kernel_entry_point().to_string(), path))
+                } else {
+                    None
+                };
 
-            compiled_dag.add_node(CompiledNode {
-                ptx_path,
+            compiled.push(CompiledKernel {
+                name: op.name().to_string(),
                 entry_point: op.forward_kernel_entry_point().to_string(),
-                output_shape: op.output_shape().clone(),
-                output_dtype: op.output_dtype(),
-                runtime_op: op.runtime_op(),
+                ptx_path,
                 #[cfg(feature = "training")]
-                backward_ptx_path,
-                #[cfg(feature = "training")]
-                backward_entry_point: op.backward_kernel_entry_point().to_string(),
+                backward,
             });
         }
-
-        // Rebuild edges using parent lists (not children) to preserve the insertion
-        // order that the lowering recorded. If we iterated children (add_edge(i, child)
-        // for each i in 0..N), parents with smaller DAG indices would be appended first,
-        // destroying the logical input ordering required by ops like ChannelCat.
-        for i in 0..op_dag.len() {
-            for &parent in &op_dag.node(i).parents {
-                compiled_dag.add_edge(parent, i);
-            }
-        }
-
-        // Propagate graph-level node names (see `Graph::names`) into the
-        // compiled DAG using the graph_node → dag_node index mapping.
-        let mut dag_names: HashMap<usize, String> = graph
-            .names
-            .iter()
-            .filter_map(|(&graph_idx, name)| {
-                let dag_idx = *graph_to_dag.get(graph_idx)?;
-                Some((dag_idx, name.clone()))
-            })
-            .collect();
-
-        // Lowerings that split one graph node into multiple DAG nodes (e.g.
-        // Conv2d-with-bias → Conv2d + NchwBiasAdd) expose the extra mappings
-        // here so that every DAG node with parameters can resolve its name.
-        for (dag_idx, name) in lowering.extra_dag_names(graph, &graph_to_dag) {
-            dag_names.entry(dag_idx).or_insert(name);
-        }
-
-        CudaModel::with_names(compiled_dag, dag_names)
-    }
-}
-
-impl GraphCompiler for CudaGraphCompiler {
-    fn compile<'a, L: Lowering<'a>, T: Target>(
-        &self,
-        graph: &Graph,
-        lowering: &L,
-        target: &T,
-        mode: LoweringMode,
-        force: bool,
-    ) -> Result<impl Model<'a>> {
-        self.compile_inner(graph, lowering, target, mode, force)
+        Ok(compiled)
     }
 }

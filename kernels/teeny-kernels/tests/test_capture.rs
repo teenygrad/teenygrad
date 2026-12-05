@@ -373,19 +373,18 @@ fn test_a_capture_belongs_to_its_model() {
     assert!(err.to_string().contains("another model"), "{err}");
 }
 
-/// Replaying a capture against teeny-cuda's `CudaGraphModel`, which it replaces, on a
-/// chain long enough for launch overhead to dominate. Prints both, and fails if the
-/// capture is clearly slower.
+/// Replaying a capture against an ordinary run, on a chain long enough for launch
+/// overhead to dominate. Prints both, and fails if the replay is not clearly faster.
+/// (Against teeny-cuda's `CudaGraphModel`, which the capture replaced, a replay took
+/// 65.0 us to its 64.3 us on this graph.)
 ///
 ///   cargo test -p teeny-kernels --features hardware --test test_capture \
-///       -- --ignored --nocapture test_capture_is_no_slower_than_cuda_graph_model
+///       -- --ignored --nocapture test_a_replay_is_faster_than_a_run
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "a timing comparison; run it on a quiet GPU"]
-fn test_capture_is_no_slower_than_cuda_graph_model() {
+fn test_a_replay_is_faster_than_a_run() {
     use std::time::Instant;
-    use teeny_compiler::compiler::backend::llvm::compiler::LlvmCompiler;
-    use teeny_cuda::compiler::graph::CudaGraphCompiler;
 
     dotenv::dotenv().ok();
     const BATCH: usize = 4;
@@ -414,27 +413,9 @@ fn test_capture_is_no_slower_than_cuda_graph_model() {
     let mut model = compile(&device, &target, &g, BATCH);
     let end = model.graph_to_dag()[last];
     let capture = model.capture(&device, &[end]).expect("capture");
-    let ours = model.run_captured(&device, &capture, &[&x]).expect("warm");
-
-    let teenyc = teeny_compiler::compiler::find_teenyc().expect("teenyc");
-    let cache = teeny_test::teenyc_cache_dir();
-    let compiler = LlvmCompiler::new(teenyc, cache).expect("compiler");
-    let compiled = CudaGraphCompiler::new(compiler)
-        .compile_model(
-            &g,
-            &TritonLowering::new(),
-            &target,
-            LoweringMode::Inference,
-            false,
-        )
-        .expect("compile for teeny-cuda");
-    let loaded = compiled.load(&device, BATCH).expect("load");
-    let terminals = loaded.terminal_node_indices_sorted_by_size();
-    let theirs_model = loaded
-        .capture_graph(&device, BATCH, &[vec![BATCH, FEATURES]], &terminals)
-        .expect("capture_graph");
-    let theirs = theirs_model.run(&[&x]).expect("warm");
-    assert_eq!(ours[0], theirs[0], "the two captures disagree");
+    let replayed = model.run_captured(&device, &capture, &[&x]).expect("warm");
+    let ran = model.run(&device, &[&x], &[end]).expect("run");
+    assert_eq!(replayed[0], ran[0], "a replay and a run disagree");
 
     let time = |f: &mut dyn FnMut()| {
         let mut best = f64::MAX;
@@ -447,20 +428,19 @@ fn test_capture_is_no_slower_than_cuda_graph_model() {
         }
         best
     };
-    let ours_us = time(&mut || {
+    let replay_us = time(&mut || {
         model
             .run_captured(&device, &capture, &[&x])
             .expect("replay");
     });
-    let theirs_us = time(&mut || {
-        theirs_model.run(&[&x]).expect("replay");
+    let run_us = time(&mut || {
+        model.run(&device, &[&x], &[end]).expect("run");
     });
     println!(
-        "{DEPTH} relus on [{BATCH}, {FEATURES}]: RuntimeModel capture {ours_us:.1} us, \
-         CudaGraphModel {theirs_us:.1} us per replay"
+        "{DEPTH} relus on [{BATCH}, {FEATURES}]: replay {replay_us:.1} us, run {run_us:.1} us"
     );
     assert!(
-        ours_us <= theirs_us * 1.10,
-        "capture replays in {ours_us:.1} us, CudaGraphModel in {theirs_us:.1} us"
+        replay_us < run_us * 0.75,
+        "a replay takes {replay_us:.1} us, a run {run_us:.1} us"
     );
 }

@@ -58,51 +58,31 @@ fn test_mnist_graph_compiles() -> anyhow::Result<()> {
 
     // ── Compile ───────────────────────────────────────────────────────────────
     let lowering = TritonLowering::new();
-    let model =
-        graph_compiler.compile_model(&graph, &lowering, &target, LoweringMode::Inference, false)?;
+    let kernels =
+        graph_compiler.compile_graph(&graph, &lowering, &target, LoweringMode::Inference, false)?;
     println!("[3/3] compiled all kernels");
 
-    // ── Verify compiled DAG ───────────────────────────────────────────────────
-    // Every node except the Input placeholder must have a non-empty ptx_path
-    // pointing to a file that actually exists on disk.
+    // ── Verify compiled kernels ───────────────────────────────────────────────
+    // Every op except the Input placeholder has a kernel, whose PTX exists on disk.
     //
     // In LoweringMode::Inference, TritonLowering lowers each biased Conv2d to a
     // single fused conv2d_bias_forward kernel (spinorml-ia5) rather than
     // splitting it into a bias-free Conv2dForward kernel plus a separate
-    // NchwBiasAddRuntimeOp node, so the DAG has the same node count as the
-    // traced graph — no extra splitting nodes.
-    let dag = &model.dag;
-    assert_eq!(
-        dag.len(),
-        graph.nodes.len(),
-        "compiled DAG should have no extra nodes: inference-mode Conv2d+bias fuses into one kernel"
-    );
-
-    let topo = dag.topological_sort();
-    let mut compiled_count = 0;
-
-    for &idx in &topo {
-        let node = dag.node(idx);
-        let cn = &node.value;
-
-        if cn.ptx_path.is_empty() {
-            // Input placeholder — expected to have no kernel.
-            println!("  node {idx}: Input (no kernel)");
-        } else {
-            assert!(
-                std::path::Path::new(&cn.ptx_path).exists(),
-                "PTX file not found for node {idx}: {}",
-                cn.ptx_path,
-            );
-            println!("  node {idx}: {} → {}", cn.entry_point, cn.ptx_path,);
-            compiled_count += 1;
-        }
+    // NchwBiasAddRuntimeOp node, so there is one kernel per traced op.
+    for kernel in &kernels {
+        assert!(
+            std::path::Path::new(&kernel.ptx_path).exists(),
+            "PTX file not found for {}: {}",
+            kernel.entry_point,
+            kernel.ptx_path,
+        );
+        println!("  {} → {}", kernel.entry_point, kernel.ptx_path);
     }
-
     assert_eq!(
-        compiled_count,
+        kernels.len(),
         graph.nodes.len() - 1,
-        "expected one compiled kernel per traced op (all nodes except Input)"
+        "expected one compiled kernel per traced op (all nodes except Input): \
+         inference-mode Conv2d+bias fuses into one kernel"
     );
 
     Ok(())

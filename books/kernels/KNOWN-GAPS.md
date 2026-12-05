@@ -35,13 +35,14 @@ Separately, `KernelMetadata` parses the real entry name out of the PTX's
 (`drivers/teeny-cuda/src/compiler/options.rs:94`).
 
 **Resolved: the value is never read.** Traced on a machine with a device.
-`LoadedModel` resolves kernels with
-`CudaProgram::<ErasedKernel>::try_from_ptx(&ptx)`
-(`drivers/teeny-cuda/src/model/mod.rs:288`), and *that* overload takes no
-entry-point argument at all — it calls `KernelMetadata::parse`, which reads the
-symbol out of the PTX's `.visible .entry` directive. The only remaining consumer
-of `CompiledNode.entry_point` anywhere in the workspace is a `println!` in
-`models/teeny-vision/tests/test_mnist_compile.rs`.
+teeny-runtime's `RuntimeModel` resolves kernels with `load_program`, which on CUDA
+is `CudaProgram::try_from_ptx(&ptx)` (`runtime/teeny-runtime/src/lib.rs`), and
+*that* overload takes no entry-point argument at all — it calls
+`KernelMetadata::parse`, which reads the symbol out of the PTX's `.visible .entry`
+directive. (teeny-cuda's own executor, `LoadedModel`, did the same until it was
+removed in teenygrad#272.) The only remaining consumer of the entry point anywhere in
+the workspace is `CompiledKernel.entry_point`, which teeny-cuda's kernel-only graph
+compiler reports and `models/teeny-vision/tests/test_mnist_compile.rs` prints.
 
 So both spellings "work", because neither is used. There is a second
 `CudaProgram` in `drivers/teeny-cuda/src/program.rs` whose `try_from_ptx` *does*
