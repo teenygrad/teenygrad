@@ -442,6 +442,15 @@ fn test_voice_matches_onnx_runtime_end_to_end() {
             secs * 1e3,
             audio_secs / secs
         );
+        let started = std::time::Instant::now();
+        let mut first = None;
+        piper
+            .synthesize_ids_chunked(&device, &ids, &quiet, |_| {
+                first.get_or_insert(started.elapsed());
+                true
+            })
+            .expect("speaking in chunks");
+        println!("  first audio after {:.0} ms", first.unwrap().as_secs_f32() * 1e3);
         audio_total += audio_secs;
         time_total += secs;
         check("audio", &got, &reference(&file, "audio").0, 1e-3);
@@ -458,7 +467,7 @@ impl Phonemizer for ReferencePhonemizer {
     }
 }
 
-/// The speech API: one batch of samples per sentence, then the usage.
+/// The speech API: each sentence in chunks (64 frames first), then the usage.
 #[test]
 fn test_speech_model_streams_sentences() {
     use futures::StreamExt;
@@ -484,14 +493,16 @@ fn test_speech_model_streams_sentences() {
         speech.speak(request).await.expect("speaking").collect::<Vec<_>>().await
     });
     let events: Vec<SpeechEvent> = events.into_iter().map(|e| e.expect("an event")).collect();
-    assert_eq!(events.len(), 3, "two sentences, then the usage");
-    for e in &events[..2] {
-        let SpeechEvent::Samples(s) = e else { panic!("expected samples") };
-        let secs = s.len() as f32 / speech.capabilities().sample_rate as f32;
-        println!("sentence: {secs:.2}s, peak {:.2}", s.iter().fold(0.0f32, |m, v| m.max(v.abs())));
-        assert!((1.0..4.0).contains(&secs) && s.iter().all(|v| v.abs() <= 1.0));
-    }
-    assert!(matches!(events[2], SpeechEvent::Done(_)));
+    let rate = speech.capabilities().sample_rate as f32;
+    let (last, chunks) = events.split_last().expect("events");
+    assert!(matches!(last, SpeechEvent::Done(_)));
+    let chunks: Vec<&Vec<f32>> = chunks.iter().map(|e| match e { SpeechEvent::Samples(s) => s, _ => panic!("expected samples") }).collect();
+    // Two sentences of 1-4 s each (their noise differs), each in at least two chunks.
+    assert!(chunks.len() >= 4, "{} chunks", chunks.len());
+    assert_eq!(chunks[0].len(), 64 * 256, "the first chunk is 64 frames");
+    let secs = chunks.iter().map(|c| c.len()).sum::<usize>() as f32 / rate;
+    println!("two sentences: {secs:.2}s in {} chunks", chunks.len());
+    assert!((2.0..8.0).contains(&secs) && chunks.iter().all(|c| c.iter().all(|v| v.abs() <= 1.0)));
 }
 
 /// espeak-ng's data: `PIPER_ESPEAK_DATA`, else Piper's copy in the voices directory if there
