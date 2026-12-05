@@ -15,7 +15,9 @@
  */
 
 //! The compiled-in backend's [`teeny_core::device::stream::Stream`], which
-//! [`crate::model::RuntimeModel::capture`] records a pass on.
+//! [`crate::model::RuntimeModel::capture`] records a pass on, and
+//! [`crate::model::RuntimeModel::capture_training_step`] a training step. An uncaptured
+//! `backward` issues its work on a stream too, without recording it.
 //!
 //! The streams themselves are the drivers': teeny-cuda's records a CUDA graph and replays it
 //! with one graph launch; the CPU drivers' (teeny-elf's `HostStream`) records nothing, runs
