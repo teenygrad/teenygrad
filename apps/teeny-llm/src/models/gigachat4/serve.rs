@@ -575,14 +575,10 @@ impl Worker {
         if ids.len() <= budget {
             return Ok(ids);
         }
-        // Compacted to half the budget, not just under it: the same turns then stay
-        // dropped for the next requests, whose prompts keep the cached prefix, until
-        // the conversation fills the other half.
-        let budget = budget / 2;
         let too_long = |n: usize| {
             Error::InvalidRequest(format!(
-                "the prompt is {n} tokens, and the context holds {} with room for the reply",
-                budget
+                "the prompt is {n} tokens even compacted, and the context holds {budget} \
+                 with room for the reply"
             ))
         };
         let Some(all) = job.messages.as_array() else {
@@ -592,54 +588,74 @@ impl Worker {
             .iter()
             .position(|m| m["role"] != "system")
             .unwrap_or(all.len());
-        // Turns start at user messages, so a turn's tool calls and results go together.
-        let starts: Vec<usize> = (first..all.len())
-            .filter(|&i| all[i]["role"] == "user")
+        // Cuts go before a user or an assistant message, so tool results stay with the
+        // calls before them; the last message always stays. An agent's long task is
+        // one user message and many calls, so cuts fall inside turns too.
+        let cuts: Vec<usize> = (first + 1..all.len())
+            .filter(|&i| matches!(all[i]["role"].as_str(), Some("user" | "assistant")))
             .collect();
-        // The last turn always stays.
-        let compacted = |drop: usize| -> Result<Vec<u32>> {
-            let cut = starts[drop];
+        let compacted = |cut: usize| -> Result<Vec<u32>> {
             let mut kept: Vec<Value> = all[..first].to_vec();
+            // The user message the kept part answers (an agent's task) stays too.
+            let task = (first..cut).rev().find(|&i| all[i]["role"] == "user");
+            let dropped = cut - first - usize::from(task.is_some());
             let note = format!(
-                "[{} earlier messages of this conversation were dropped to fit the context.]",
-                cut - first
+                "[{dropped} earlier messages of this conversation were dropped to fit the context.]"
             );
             match kept.last_mut().and_then(|m| m.get_mut("content")) {
                 Some(Value::String(text)) => {
                     text.push_str("\n\n");
                     text.push_str(&note);
                 }
-                _ => kept.push(serde_json::json!({ "role": "system", "content": note })),
+                _ => kept.push(json!({ "role": "system", "content": note })),
+            }
+            if let Some(t) = task.filter(|_| all[cut]["role"] != "user") {
+                kept.push(all[t].clone());
             }
             kept.extend_from_slice(&all[cut..]);
             self.encode(&Value::Array(kept), job)
         };
-        if starts.len() < 2 {
-            return Err(too_long(ids.len()));
-        }
-        // The fewest turns dropped that fit: drop counts 1 ..= len - 1, searched by
-        // halves since each try renders and tokenizes the whole conversation.
-        let (mut lo, mut hi) = (1, starts.len() - 1);
-        let last = compacted(hi)?;
-        if last.len() > budget {
-            return Err(too_long(last.len()));
-        }
-        let mut best = last;
-        while lo < hi {
-            let mid = (lo + hi) / 2;
-            let ids = compacted(mid)?;
-            if ids.len() <= budget {
-                best = ids;
-                hi = mid;
-            } else {
-                lo = mid + 1;
+        // The earliest cut that fits `target`, searched by halves since each try
+        // renders and tokenizes the whole conversation.
+        let earliest = |target: usize| -> Result<Option<(usize, Vec<u32>)>> {
+            let Some(&last) = cuts.last() else {
+                return Ok(None);
+            };
+            let shortest = compacted(last)?;
+            if shortest.len() > target {
+                return Ok(None);
             }
-        }
+            let (mut lo, mut hi, mut best) = (0, cuts.len() - 1, shortest);
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                let ids = compacted(cuts[mid])?;
+                if ids.len() <= target {
+                    best = ids;
+                    hi = mid;
+                } else {
+                    lo = mid + 1;
+                }
+            }
+            Ok(Some((cuts[hi], best)))
+        };
+        // Compacted to half the budget where it can be, not just under it: the same
+        // messages then stay dropped for the next requests, whose prompts keep the
+        // cached prefix, until the conversation fills the other half.
+        let found = match earliest(budget / 2)? {
+            Some(f) => Some(f),
+            None => earliest(budget)?,
+        };
+        let Some((cut, best)) = found else {
+            let shortest = match cuts.last() {
+                Some(&last) => compacted(last)?.len(),
+                None => ids.len(),
+            };
+            return Err(too_long(shortest));
+        };
         eprintln!(
-            "compacted a {}-token conversation to {} tokens, dropping its first {} turns",
+            "compacted a {}-token conversation to {} tokens, dropping messages {first}..{cut}",
             ids.len(),
             best.len(),
-            hi
         );
         Ok(best)
     }
