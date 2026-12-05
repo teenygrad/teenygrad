@@ -123,6 +123,7 @@ pub(crate) fn load(model: Model, options: &LoadOptions) -> Result<LoadedModel> {
                 tok: worker_tok,
                 template,
                 cached: Vec::new(),
+                cut: std::cell::Cell::new(None),
                 saved: None,
             };
             let _ = ready_tx.send(Ok(()));
@@ -476,6 +477,9 @@ struct Worker {
     template: Template,
     /// The tokens the engine's cache holds, in order.
     cached: Vec<u32>,
+    /// Where the last compaction cut its conversation, reused while it still fits so
+    /// the compacted prompt keeps its start and the cache stays valid.
+    cut: std::cell::Cell<Option<usize>>,
     /// A longer conversation set aside while short unrelated requests (a client's
     /// titles, summaries or subagents) run: its tokens and the state they overwrite.
     saved: Option<(Vec<u32>, Snapshot)>,
@@ -638,6 +642,14 @@ impl Worker {
             }
             Ok(Some((cuts[hi], best)))
         };
+        // The previous cut, while the conversation still fits after it: moving the cut
+        // every turn changes the prompt's start and costs a full re-read.
+        if let Some(prev) = self.cut.get().filter(|c| cuts.contains(c)) {
+            let ids = compacted(prev)?;
+            if ids.len() <= budget {
+                return Ok(ids);
+            }
+        }
         // Compacted to half the budget where it can be, not just under it: the same
         // messages then stay dropped for the next requests, whose prompts keep the
         // cached prefix, until the conversation fills the other half.
@@ -652,6 +664,7 @@ impl Worker {
             };
             return Err(too_long(shortest));
         };
+        self.cut.set(Some(cut));
         eprintln!(
             "compacted a {}-token conversation to {} tokens, dropping messages {first}..{cut}",
             ids.len(),
