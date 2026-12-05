@@ -36,7 +36,7 @@ use minijinja::{Environment, ErrorKind, context};
 use serde_json::{Value, json};
 
 use super::gguf::Gguf;
-use super::gpu::Engine;
+use super::gpu::{Engine, Snapshot};
 use crate::chat::{
     Capabilities, ChatEvent, ChatFinishReason, ChatModel, ChatRequest, ChatStream, ChatUsage,
     ContentPart, Delta, Message, ReasoningEffort, ToolCallDelta, ToolCallKind, ToolChoice,
@@ -97,6 +97,7 @@ pub(crate) fn load(model: Model, options: &LoadOptions) -> Result<LoadedModel> {
                 tok: worker_tok,
                 template,
                 cached: Vec::new(),
+                saved: None,
             };
             let _ = ready_tx.send(Ok(()));
             // Runs until every handle is dropped, which closes the channel.
@@ -425,6 +426,11 @@ fn dump(v: &Value, out: &mut String) {
 /// hold, and what compaction leaves free.
 const REPLY_ROOM: usize = 16_384;
 
+/// Conversations at least this long are set aside for short unrelated requests.
+const KEEP_ASIDE: usize = 4096;
+/// The fewest cache rows a set-aside conversation keeps; see [`Worker::switch`].
+const SAVE_ROWS: usize = 16_384;
+
 struct Worker {
     /// None only while it is being replaced by a larger one.
     engine: Option<Engine<'static>>,
@@ -435,6 +441,9 @@ struct Worker {
     template: Template,
     /// The tokens the engine's cache holds, in order.
     cached: Vec<u32>,
+    /// A longer conversation set aside while short unrelated requests (a client's
+    /// titles, summaries or subagents) run: its tokens and the state they overwrite.
+    saved: Option<(Vec<u32>, Snapshot)>,
 }
 
 impl Worker {
@@ -454,6 +463,11 @@ impl Worker {
             send(Err(e));
             return;
         }
+        if let Err(e) = self.switch(&prompt, room) {
+            // Only the set-aside conversation is lost; this request runs from scratch.
+            eprintln!("keeping the conversation aside failed: {e}");
+            self.saved = None;
+        }
         match self.generate(&prompt, job.reasoning, job.max_tokens, &send) {
             Ok((reason, completion, reused)) => {
                 send(Ok(ChatEvent::Finish { index: 0, reason }));
@@ -467,8 +481,18 @@ impl Worker {
             Err(e) => {
                 // The cache may hold part of a step; start the next request afresh.
                 self.cached.clear();
+                eprintln!("request failed: {e}");
                 send(Err(e));
             }
+        }
+        // A conversation set aside is only whole while nothing ran past its snapshot.
+        if self
+            .saved
+            .as_ref()
+            .is_some_and(|(_, snap)| self.cached.len() > snap.rows())
+        {
+            eprintln!("a request outgrew the conversation set aside; it is dropped");
+            self.saved = None;
         }
     }
 
@@ -571,6 +595,45 @@ impl Worker {
         Ok(best)
     }
 
+    /// Before a request whose prompt does not continue the cached conversation: puts
+    /// back the conversation set aside when the prompt continues that one, or sets the
+    /// cached one aside when it is long and the request (`room` for its reply) short.
+    fn switch(&mut self, prompt: &[u32], room: usize) -> Result<()> {
+        let extends = |t: &[u32]| prompt.len() > t.len() && prompt.starts_with(t);
+        if extends(&self.cached) {
+            return Ok(());
+        }
+        let fail = |e: anyhow::Error| Error::Inference(format!("{e:#}"));
+        if let Some((tokens, snap)) = self.saved.take() {
+            if extends(&tokens) {
+                self.engine().restore(&snap).map_err(fail)?;
+                eprintln!("restored the {}-token conversation", tokens.len());
+                self.cached = tokens;
+                return Ok(());
+            }
+            // Another short request: it may run where the last one did.
+            if prompt.len() + room <= snap.rows() {
+                self.saved = Some((tokens, snap));
+            }
+            return Ok(());
+        }
+        let need = prompt.len() + room;
+        // Only for requests well short of it: a long one may be a new conversation.
+        if self.cached.len() >= KEEP_ASIDE && 2 * need <= self.cached.len() {
+            // At least SAVE_ROWS, so that a few side requests of varying sizes in a row
+            // (a title, then a subagent) all fit under one snapshot.
+            let rows = need.max(SAVE_ROWS).min(self.cached.len());
+            let snap = self.engine().save(rows).map_err(fail)?;
+            eprintln!(
+                "set the {}-token conversation aside for a {}-token request",
+                self.cached.len(),
+                prompt.len()
+            );
+            self.saved = Some((std::mem::take(&mut self.cached), snap));
+        }
+        Ok(())
+    }
+
     fn engine(&mut self) -> &mut Engine<'static> {
         self.engine
             .as_mut()
@@ -588,6 +651,7 @@ impl Worker {
         eprintln!("growing the context from {now} to {ctx}");
         // The old caches go first: both rarely fit together.
         self.engine = None;
+        self.saved = None;
         self.cached.clear();
         match Engine::load(self.g, ctx) {
             Ok(e) => {

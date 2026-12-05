@@ -489,6 +489,24 @@ pub struct Engine<'g> {
     _cuda: Cuda<'static>,
 }
 
+/// An engine's conversation state, from [`Engine::save`].
+pub struct Snapshot {
+    /// The cache rows kept.
+    n: usize,
+    pos: usize,
+    parity: usize,
+    last: usize,
+    bufs: Vec<Vec<u8>>,
+    host: Vec<Vec<f32>>,
+}
+
+impl Snapshot {
+    /// The most tokens a conversation may reach before restoring would be wrong.
+    pub fn rows(&self) -> usize {
+        self.n
+    }
+}
+
 /// Q8_0 of `rows` rows of `k` f32: int8 quants and one scale per 32.
 fn quantize_q8(v: &[f32], k: usize) -> (Vec<i8>, Vec<f32>) {
     let blocks = v.len() / 32;
@@ -948,6 +966,98 @@ impl<'g> Engine<'g> {
     /// The most tokens the cache holds.
     pub fn context(&self) -> usize {
         self.ctx
+    }
+
+    /// The state a conversation of `n` or fewer tokens overwrites: the recurrent
+    /// layers' states and the first `n` rows of the attention and indexer caches. A
+    /// short unrelated request can then run, and [`Self::restore`] put back the
+    /// longer conversation the caches held before, without reading it again.
+    pub fn save(&self, n: usize) -> anyhow::Result<Snapshot> {
+        let n = n.min(self.pos);
+        for gpu in &self.gpus {
+            gpu.dev.make_current()?;
+            synchronize()?;
+        }
+        let mut bufs = Vec::new();
+        for (gpu, dev, len) in self.regions(n) {
+            self.gpus[gpu].dev.make_current()?;
+            let mut b = vec![0u8; len];
+            // Safety: regions() gives spans inside the buffers' allocations.
+            unsafe { mem::copy_d_to_h(b.as_mut_ptr(), dev, len)? };
+            bufs.push(b);
+        }
+        let row = self.cfg.kv_lora + self.cfg.rope_dims;
+        let mut host = Vec::new();
+        if let Some(p) = &self.paged {
+            for h in &p.host {
+                host.push(lock(h)?[..n * row].to_vec());
+            }
+        }
+        Ok(Snapshot {
+            n,
+            pos: self.pos,
+            parity: self.parity,
+            last: self.last,
+            bufs,
+            host,
+        })
+    }
+
+    /// Puts back what [`Self::save`] saved. The caller makes sure that since then no
+    /// conversation went past the snapshot's `n` tokens, nor did the engine reload.
+    pub fn restore(&mut self, snap: &Snapshot) -> anyhow::Result<()> {
+        for ((gpu, dev, len), b) in self.regions(snap.n).into_iter().zip(&snap.bufs) {
+            self.gpus[gpu].dev.make_current()?;
+            anyhow::ensure!(b.len() == len, "a snapshot of another engine");
+            // Safety: as in save().
+            unsafe { mem::copy_h_to_d(dev, b.as_ptr(), len)? };
+        }
+        let row = self.cfg.kv_lora + self.cfg.rope_dims;
+        if let Some(p) = &self.paged {
+            for (h, b) in p.host.iter().zip(&snap.host) {
+                lock(h)?[..snap.n * row].copy_from_slice(b);
+            }
+            p.invalidate();
+        }
+        for gpu in &self.gpus {
+            gpu.dev.make_current()?;
+            synchronize()?;
+        }
+        self.pos = snap.pos;
+        self.parity = snap.parity;
+        self.last = snap.last;
+        Ok(())
+    }
+
+    /// The GPU spans save() keeps, in a fixed order: (GPU, address, bytes).
+    fn regions(&self, n: usize) -> Vec<(usize, Ptr, usize)> {
+        let c = &self.cfg;
+        let conv_dim = 2 * c.ssm_k_heads * c.ssm_state + c.ssm_v_heads * c.ssm_state;
+        let row = c.kv_lora + c.rope_dims;
+        let mut out = Vec::new();
+        for l in &self.layers {
+            let g = l.gpu;
+            match &l.mixer {
+                Mixer::Gdn { ring, state, .. } => {
+                    out.push((g, *ring, 4 * 2 * (c.conv_kernel - 1) * conv_dim));
+                    out.push((g, *state, 4 * c.ssm_v_heads * c.ssm_state * c.ssm_state));
+                }
+                Mixer::Mla {
+                    cache, idx_cache, ..
+                } => {
+                    if *cache != 0 {
+                        out.push((g, *cache, 4 * n * row));
+                    }
+                    if self.gpus[g].k.fp8.is_some() {
+                        out.push((g, *idx_cache, n * c.idx_dim));
+                        out.push((g, *idx_cache + (self.ctx * c.idx_dim) as Ptr, 4 * n));
+                    } else {
+                        out.push((g, *idx_cache, 2 * n * c.idx_dim));
+                    }
+                }
+            }
+        }
+        out
     }
 
     pub fn position(&self) -> usize {
