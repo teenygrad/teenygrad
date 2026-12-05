@@ -29,8 +29,10 @@ use super::vits::{EmbedForward, GateForward, RelAttentionForward, RowNormForward
 
 /// Channels per program for the row-wise kernels.
 const BLOCK: i32 = 64;
-/// A whole row, for layer norm (VITS's encoders are 192 wide).
+/// A whole row, for layer norm: at least this wide (VITS's encoders are 192 wide, BERT's 768).
 const ROW: i32 = 256;
+/// The widest row layer norm takes in one program.
+const MAX_ROW: usize = 4096;
 /// A whole attention head (96 for Piper).
 const HEAD: i32 = 128;
 
@@ -122,14 +124,15 @@ pub struct RowNormOp<D> {
 
 impl<D: FloatBytes + Send + Sync + 'static> RowNormOp<D> {
     pub fn new(channels: usize, eps: f32) -> Self {
-        assert!(channels <= ROW as usize, "layer norm: {channels} channels is past one block");
+        assert!(channels <= MAX_ROW, "layer norm: {channels} channels is past one block");
         Self { channels, eps, _phantom: PhantomData }
     }
     fn output_shape(&self, input: &Shape) -> Shape {
         input.clone()
     }
     fn kernel(&self) -> (&'static str, String) {
-        ("row_norm_forward", RowNormForward::<D>::new(ROW).source)
+        let row = (ROW as usize).max(self.channels.next_power_of_two());
+        ("row_norm_forward", RowNormForward::<D>::new(row as i32).source)
     }
     fn runtime(&self) -> RowNormRuntimeOp {
         RowNormRuntimeOp { channels: self.channels, eps: self.eps }

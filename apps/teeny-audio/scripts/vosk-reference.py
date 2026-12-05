@@ -16,7 +16,8 @@ Stages saved (tensor names in the safetensors files):
   text.ids          int64 [1, 5, T]   phoneme, its punctuation, in-quote, last punctuation,
                                       last sentence punctuation (vosk-tts `g2p_multistream`)
   bert.input_ids    int64 [1, W']     WordPiece ids, attention mask all ones
-  bert.out          float [W', 768]   ruBert's last hidden state, every token
+  bert.out          float [W', 768]   ruBert's output (`logits`: the last layer's hidden state), every token
+  bert.emb, bert.layer0..9  float [W', 768]  after the embeddings' LayerNorm and after each layer
   bert.words        float [1, 768, T] the vector of each phoneme's word (the model's `bert` input)
   enc.out           float             text encoder output, before expansion to frames
   dp.durations      float [1, 1, T]   frames per phoneme (rounded and clipped)
@@ -129,7 +130,16 @@ def main() -> None:
             graph.graph.output.append(onnx.helper.make_empty_tensor_value_info(tensor))
             known.add(tensor)
     tts = session(graph)
-    bert_sess = vosk.bert_onnx
+    # ruBert with each layer's output too (this export keeps 10 of its 12 layers).
+    bert_graph = onnx.load(str(model_dir / "bert" / "model.onnx"))
+    bert_stages = {"bert.emb": "/embeddings/LayerNorm/LayerNormalization_output_0"}
+    layer = 0
+    while any(n.name == f"/encoder/layer.{layer}/output/LayerNorm/LayerNormalization" for n in bert_graph.graph.node):
+        bert_stages[f"bert.layer{layer}"] = f"/encoder/layer.{layer}/output/LayerNorm/LayerNormalization_output_0"
+        layer += 1
+    for tensor in bert_stages.values():
+        bert_graph.graph.output.append(onnx.helper.make_empty_tensor_value_info(tensor))
+    bert_sess = session(bert_graph)
 
     out_dir = out_root / name
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -139,20 +149,22 @@ def main() -> None:
         "sample_rate": rate,
         "scales": {"noise_level": 0.0, "speech_rate": 1.0, "duration_noise_level": 0.0},
         "stages": stages,
+        "bert_stages": bert_stages,
         "entries": [],
     }
     for k, text in enumerate(SENTENCES):
         # The front end exactly as vosk-tts runs it (synth_audio, multistream_v1).
         text = text.strip().replace("—", "-")
         tokens = vosk.tokenizer.encode(text.replace("+", ""))
-        bert_out = bert_sess.run(
-            None,
-            {
-                "input_ids": [tokens.ids],
-                "attention_mask": [tokens.attention_mask],
-                "token_type_ids": [tokens.type_ids],
-            },
-        )[0]
+        bert_feeds = {
+            "input_ids": np.array([tokens.ids], dtype=np.int64),
+            "attention_mask": np.array([tokens.attention_mask], dtype=np.int64),
+            "token_type_ids": np.array([tokens.type_ids], dtype=np.int64),
+        }
+        bert_names = list(bert_stages)
+        bert_all = bert_sess.run(["logits"] + [bert_stages[s] for s in bert_names], bert_feeds)
+        bert_out = bert_all[0]
+        bert_layers = {s: np.ascontiguousarray(np.asarray(v, dtype=np.float32).reshape(-1, 768)) for s, v in zip(bert_names, bert_all[1:])}
         words = synth.get_word_bert(text, nopunc=True)
         phoneme_ids, word_vectors = synth.g2p_multistream(text, words)
         # Contiguous: safetensors writes an array's memory, and a transpose is only a view.
@@ -176,6 +188,7 @@ def main() -> None:
                 "bert.input_ids": np.array([tokens.ids], dtype=np.int64),
                 "bert.out": np.ascontiguousarray(np.asarray(bert_out, dtype=np.float32).reshape(-1, 768)),
                 "bert.words": bert_words,
+                **bert_layers,
             }
             tensors.update({s: np.ascontiguousarray(v) for s, v in zip(names, results)})
             file = f"sentence{k}_speaker{sid}.safetensors"
