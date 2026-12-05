@@ -504,7 +504,9 @@ impl Worker {
         };
         let room = self.reply_room(&job);
         let _ = job.started.send(Ok(()));
-        if let Err(e) = self.grow(prompt.len() + room) {
+        // With room for a full reply even when this request asks for less: growing
+        // empties the cache, and the next turn of a conversation is longer still.
+        if let Err(e) = self.grow(prompt.len() + room.max(REPLY_ROOM)) {
             send(Err(e));
             return;
         }
@@ -768,6 +770,18 @@ impl Worker {
         let reused = if prompt.len() > self.cached.len() && prompt.starts_with(&self.cached) {
             self.cached.len()
         } else {
+            if !self.cached.is_empty() {
+                let same = prompt
+                    .iter()
+                    .zip(&self.cached)
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                eprintln!(
+                    "the cache missed: the prompt ({} tokens) shares {same} of {} cached tokens",
+                    prompt.len(),
+                    self.cached.len()
+                );
+            }
             self.engine().reset().map_err(fail)?;
             self.cached.clear();
             0
