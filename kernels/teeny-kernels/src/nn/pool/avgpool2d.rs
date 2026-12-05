@@ -183,11 +183,11 @@ pub fn avgpool2d_forward<
 /// **Constraints**: `dx` must be zero-initialised before launch.
 ///
 /// This pass takes no padding and no `COUNT_INCLUDE_PAD`, so it does not match a
-/// forward pass that uses either: the gradient would be spread over the wrong window
-/// and divided by the wrong denominator. Graph lowering never builds it, since
-/// `Op::AvgPool2d` lowers to the forward kernel alone, so nothing can pair them
-/// today. Wiring a training path for padded average pooling means adding both here
-/// first.
+/// forward pass that uses padding: the gradient would be spread over the wrong window
+/// and divided by the wrong denominator. Graph lowering pairs it only with an
+/// unpadded `Op::AvgPool2d`, where `COUNT_INCLUDE_PAD` makes no difference; a padded
+/// one lowers to the forward kernel alone. Wiring a training path for padded average
+/// pooling means adding both here first.
 #[kernel]
 pub fn avgpool2d_backward<
     T: Triton,
@@ -302,6 +302,38 @@ impl<D: Num + Send + Sync + 'static> teeny_core::model::RuntimeOp for Avgpool2dF
             1,
             1,
         ]
+    }
+
+    /// [`avgpool2d_backward`]'s args: dy, dx, B, C, H, W, OH, OW. Lowering pairs the two
+    /// only for an unpadded pool, and builds the backward with this op's block size.
+    #[cfg(feature = "training")]
+    fn pack_backward_args(
+        &self,
+        inputs: &[(teeny_core::model::RawPtr, &[usize])],
+        _params: &[teeny_core::model::RawPtr],
+        _output: teeny_core::model::RawPtr,
+        output_shape: &[usize],
+        grad_output: teeny_core::model::RawPtr,
+        _grad_output_row_stride: i32,
+        grad_inputs: &[teeny_core::model::RawPtr],
+        _grad_params: &[teeny_core::model::RawPtr],
+        visitor: &mut dyn teeny_core::device::program::ArgVisitor,
+    ) {
+        let in_shape = inputs[0].1; // [B, C, H, W]
+        visitor.visit_ptr(grad_output); // dy_ptr
+        visitor.visit_ptr(grad_inputs[0]); // dx_ptr, zeroed by the executor
+        visitor.visit_i32(in_shape[0] as i32); // B
+        visitor.visit_i32(in_shape[1] as i32); // C
+        visitor.visit_i32(in_shape[2] as i32); // H
+        visitor.visit_i32(in_shape[3] as i32); // W
+        visitor.visit_i32(output_shape[2] as i32); // OH
+        visitor.visit_i32(output_shape[3] as i32); // OW
+    }
+
+    /// Over output positions, as the forward grid.
+    #[cfg(feature = "training")]
+    fn backward_grid(&self, _input_shapes: &[&[usize]], output_shape: &[usize]) -> [u32; 3] {
+        self.grid(output_shape)
     }
 }
 

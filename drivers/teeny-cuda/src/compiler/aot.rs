@@ -18,20 +18,17 @@ use teeny_compiler::compiler::backend::llvm::compiler::LlvmCompiler;
 use teeny_core::graph::Graph;
 use teeny_core::model::{Lowering, LoweringMode};
 
-use crate::compiler::graph::CudaGraphCompiler;
+use crate::compiler::graph::{CompiledKernel, CudaGraphCompiler};
 use crate::compiler::options::Options;
 use crate::compiler::target::Target;
 use crate::errors::Result;
-use crate::model::CudaModel;
 
 /// Ahead-of-time compile an already-traced `graph` to PTX files on disk,
 /// driven by an already-parsed [`Options`] (see [`Options::parse`]).
 ///
-/// This is the same `LlvmCompiler` + `CudaGraphCompiler` sequence used for
-/// JIT compilation at runtime (e.g. in `models/teeny-vision/examples/mnist.rs`),
-/// just parameterized by CLI-driven `options`/`cache_dir` instead of hardcoded
-/// values. No live CUDA device/context is required — only `.load()` on the
-/// returned `CudaModel` needs one.
+/// Kernels are keyed by kernel id and target, so a later
+/// `teeny_runtime::model::RuntimeModel::compile` of the same graph, lowering and
+/// mode finds them in the cache. No live CUDA device/context is required.
 ///
 /// `cache_dir` is where compiled PTX is written/read. Passing the same
 /// directory a later run resolves via `TEENYC_CACHE_DIR` pre-warms that
@@ -44,7 +41,7 @@ pub fn compile_graph<'a, L: Lowering<'a>>(
     options: &Options,
     cache_dir: &str,
     force: bool,
-) -> Result<CudaModel<'a>> {
+) -> Result<Vec<CompiledKernel>> {
     let teenyc_path = teeny_compiler::compiler::find_teenyc()?;
 
     let mut compiler = LlvmCompiler::new(teenyc_path, cache_dir.to_string())?;
@@ -57,5 +54,5 @@ pub fn compile_graph<'a, L: Lowering<'a>>(
     let graph_compiler = CudaGraphCompiler::new(compiler);
     let target = Target::new(options.gpu_name);
 
-    graph_compiler.compile_model(graph, lowering, &target, mode, force)
+    graph_compiler.compile_graph(graph, lowering, &target, mode, force)
 }

@@ -14,32 +14,28 @@
  * limitations under the License.
  */
 
-//! An MNIST training step through teeny-runtime's `RuntimeModel` matches the same step
-//! through teeny-cuda's `LoadedModel` (teenygrad#271): LeNet-5's logits, every
-//! parameter's gradient, and the logits after two AdamW steps.
+//! MNIST LeNet-5 trains through teeny-runtime's `RuntimeModel` (teenygrad#271, #272):
+//! every parameter slot gets a gradient, and a few AdamW steps on one batch lower its
+//! loss. Run for both LeNet-5 variants: the bias-free one the `mnist` example trains, and
+//! the one with biased convolutions, which Training mode lowers to a convolution and a
+//! separate bias add so that both have a backward kernel.
 //!
 //!   cargo test -p teeny-vision --test test_runtime_training
 
 use dotenv::dotenv;
-use teeny_compiler::compiler::backend::llvm::compiler::LlvmCompiler;
 use teeny_core::{
-    graph::{DtypeRepr, SymTensor},
+    graph::{DtypeRepr, Op, SymTensor},
     model::LoweringMode,
     nn::Layer,
 };
-use teeny_cuda::{
-    compiler::{compile_kernel, graph::CudaGraphCompiler, target::Target},
-    device::mem,
-    model::{AdamwKernel, TensorRef},
-};
 use teeny_kernels::{graph::TritonLowering, nn::optim::adam::AdamwStep};
 use teeny_runtime::model::{AdamW, AdamwProgram, RuntimeModel};
-use teeny_vision::mnist::mnist_lenet5;
+use teeny_vision::mnist::{mnist, mnist_lenet5};
 
-const BATCH: usize = 4;
+const BATCH: usize = 8;
 const CLASSES: usize = 10;
 const ADAMW_BLOCK: i32 = 1024;
-const STEPS: usize = 2;
+const STEPS: usize = 10;
 
 /// Deterministic values in `[-scale, scale]`.
 fn values(n: usize, seed: u64, scale: f32) -> Vec<f32> {
@@ -56,151 +52,134 @@ fn values(n: usize, seed: u64, scale: f32) -> Vec<f32> {
         .collect()
 }
 
-/// The largest difference, relative to the larger of 1 and the reference's largest
-/// magnitude.
-fn relative_error(got: &[f32], want: &[f32]) -> f32 {
-    assert_eq!(got.len(), want.len());
-    let scale = want.iter().fold(1.0f32, |m, v| m.max(v.abs()));
-    got.iter()
-        .zip(want)
-        .map(|(g, w)| (g - w).abs())
-        .fold(0.0f32, f32::max)
-        / scale
+/// Every parameter slot as `(node, slot, shape)`.
+fn slots(model: &RuntimeModel<'_>) -> Vec<(usize, usize, Vec<usize>)> {
+    (0..model.len())
+        .flat_map(|node| {
+            (0..).map_while(move |slot| Some((node, slot, model.param_shape(node, slot)?.to_vec())))
+        })
+        .collect()
 }
 
-#[test]
-fn test_an_mnist_step_matches_loaded_model() -> anyhow::Result<()> {
+/// Half the squared distance from `y` to the one-hot `labels`, averaged over the batch,
+/// and its gradient with respect to `y`.
+fn loss_and_grad(y: &[f32], labels: &[usize]) -> (f32, Vec<f32>) {
+    let mut loss = 0.0;
+    let mut dy = vec![0.0; y.len()];
+    for (row, &label) in labels.iter().enumerate() {
+        for c in 0..CLASSES {
+            let i = row * CLASSES + c;
+            let d = y[i] - if c == label { 1.0 } else { 0.0 };
+            loss += 0.5 * d * d;
+            dy[i] = d / labels.len() as f32;
+        }
+    }
+    (loss / labels.len() as f32, dy)
+}
+
+/// Which node's output the loss is taken on.
+enum Loss {
+    /// The model's output.
+    OnOutput,
+    /// The input of the model's final Softmax: the logits, as cross-entropy takes them.
+    BeforeSoftmax,
+}
+
+/// Compiles `layer` for training, gives every slot `slots_expected` deterministic
+/// Kaiming-scaled weights, and runs `STEPS` steps of zero_grad → forward_train →
+/// backward → AdamW on one fixed batch.
+fn trains(
+    layer: impl Fn(SymTensor) -> SymTensor,
+    loss_on: Loss,
+    slots_expected: usize,
+) -> anyhow::Result<()> {
     dotenv().ok();
-    let env = teeny_test::cuda::setup_cuda_env()?;
-    let device = env.device;
-    let target = Target::new(env.capability);
+    let device = teeny_runtime::open()?;
+    let target = teeny_runtime::default_target(&device)?;
 
     let (input, graph) = SymTensor::input(DtypeRepr::F32, vec![None, Some(1), Some(28), Some(28)]);
-    let _logits = Layer::call(&mnist_lenet5::<f32>(), input);
+    let output = Layer::call(&layer, input).node_id;
     let graph = graph.borrow();
-    let lowering = TritonLowering::new();
-
-    // teeny-cuda's executor.
-    let compiler = LlvmCompiler::new(
-        teeny_compiler::compiler::find_teenyc()?,
-        teeny_test::teenyc_cache_dir(),
-    )?;
-    let mut loaded = CudaGraphCompiler::new(compiler)
-        .compile_model(&graph, &lowering, &target, LoweringMode::Training, false)?
-        .load(&device, BATCH)?;
-    let adamw_ptx = std::fs::read(compile_kernel(
-        &AdamwStep::new(ADAMW_BLOCK),
-        &target,
-        false,
-        false,
-    )?)?;
-    let loaded_adamw = AdamwKernel::from_ptx(&adamw_ptx)?;
-
-    // teeny-runtime's.
+    let logits = match loss_on {
+        Loss::OnOutput => output,
+        Loss::BeforeSoftmax => {
+            let softmax = &graph.nodes[output];
+            assert!(
+                matches!(softmax.op, Op::Softmax { .. }),
+                "the output is {:?}",
+                softmax.op
+            );
+            softmax.inputs[0]
+        }
+    };
     let mut model = RuntimeModel::compile(
         &device,
         &graph,
-        &lowering,
+        &TritonLowering::new(),
         LoweringMode::Training,
         &target,
         BATCH,
         false,
     )?;
+    let logits = model.graph_to_dag()[logits];
     let adamw = AdamwProgram::load(
         &teeny_runtime::compile_kernel(&AdamwStep::new(ADAMW_BLOCK), &target, false, false)?,
         ADAMW_BLOCK as usize,
     )?;
     let hyper = AdamW {
-        lr: 1e-2,
+        lr: 1e-3,
         ..AdamW::default()
     };
 
-    // The same weights in both, slot by slot. `LoadedModel::param_info` lists every
-    // slot, named or not; each must have the same shape in `RuntimeModel`.
-    let slots: Vec<(usize, usize, usize)> = loaded
-        .param_info()
-        .flat_map(|(node, shapes)| {
-            shapes
-                .iter()
-                .enumerate()
-                .map(move |(param, shape)| (node, param, shape.clone()))
-        })
-        .map(|(node, param, shape)| {
-            assert_eq!(
-                model.param_shape(node, param),
-                Some(shape.as_slice()),
-                "node {node} slot {param}"
-            );
-            (node, param, shape.iter().product())
-        })
-        .collect();
-    assert_eq!(
-        slots.len(),
-        5,
-        "LeNet-5 has two convolutions and three Linears"
-    );
-    for (k, &(node, param, n)) in slots.iter().enumerate() {
-        let w = values(n, 100 + k as u64, 0.2);
-        model.load_param_f32(node, param, &w)?;
-        loaded.load_param_f32(node, param, &w)?;
+    let slots = slots(&model);
+    assert_eq!(slots.len(), slots_expected, "slots: {slots:?}");
+    for (k, (node, slot, shape)) in slots.iter().enumerate() {
+        let fan_in: usize = shape[1..].iter().product::<usize>().max(1);
+        let n = shape.iter().product();
+        let w = values(n, 100 + k as u64, (6.0 / fan_in as f32).sqrt());
+        model.load_param_f32(*node, *slot, &w)?;
     }
 
-    let logits = *loaded
-        .terminal_node_indices()
-        .first()
-        .expect("a terminal node");
+    let x = values(BATCH * 28 * 28, 7, 1.0);
+    let labels: Vec<usize> = (0..BATCH).map(|i| i % CLASSES).collect();
+    let mut losses = Vec::new();
     for step in 0..STEPS {
-        let x = values(BATCH * 28 * 28, 7 + step as u64, 1.0);
-        let dy = values(BATCH * CLASSES, 11 + step as u64, 1.0 / BATCH as f32);
-
-        // LoadedModel.
-        loaded.zero_grad();
-        let x_ref = TensorRef::from_host_f32(&x, vec![BATCH, 1, 28, 28])?;
-        let (out, cache) = loaded.forward_train(&device, BATCH, &[x_ref])?;
-        let want_logits = out.to_host_f32()?;
-        let dy_ref = TensorRef::from_host_f32(&dy, vec![BATCH, CLASSES])?;
-        loaded.backward(&device, BATCH, dy_ref.clone(), &cache)?;
-        drop(cache);
-        mem::free(dy_ref.ptr)?;
-
-        // RuntimeModel.
         model.zero_grad()?;
-        let got_logits = model.forward_train(&device, &[&x], &[logits])?.remove(0);
+        let y = model.forward_train(&device, &[&x], &[logits])?.remove(0);
+        let (loss, dy) = loss_and_grad(&y, &labels);
+        assert!(loss.is_finite(), "step {step}: loss {loss}");
+        losses.push(loss);
         model.backward(&device, &[(logits, &dy)])?;
 
-        let err = relative_error(&got_logits, &want_logits);
-        assert!(err < 1e-5, "step {step}: logits differ by {err}");
-        for &(node, param, _) in &slots {
-            let got = model.read_param_grad_f32(node, param)?;
-            let want = loaded.read_param_grad_f32(node, param)?;
-            let err = relative_error(&got, &want);
+        // A node without a backward kernel stops the gradient there and before it.
+        for (node, slot, _) in &slots {
+            let grad = model.read_param_grad_f32(*node, *slot)?;
             assert!(
-                err < 1e-4,
-                "step {step}: node {node} slot {param} gradient differs by {err}"
+                grad.iter().all(|g| g.is_finite()) && grad.iter().any(|&g| g != 0.0),
+                "step {step}: node {node} slot {slot} has no gradient"
             );
         }
-
-        loaded.adamw_step(
-            &device,
-            &loaded_adamw,
-            hyper.lr,
-            hyper.beta1,
-            hyper.beta2,
-            hyper.eps,
-            hyper.weight_decay,
-        )?;
         model.adamw_step(&device, &adamw, &hyper)?;
     }
 
-    // The updated weights agree: both give the same logits.
-    let x = values(BATCH * 28 * 28, 99, 1.0);
-    let x_ref = TensorRef::from_host_f32(&x, vec![BATCH, 1, 28, 28])?;
-    let out = loaded.forward(&device, BATCH, std::slice::from_ref(&x_ref))?;
-    let want = out.to_host_f32()?;
-    mem::free(out.ptr)?;
-    mem::free(x_ref.ptr)?;
-    let got = model.run(&device, &[&x], &[logits])?.remove(0);
-    let err = relative_error(&got, &want);
-    assert!(err < 1e-4, "after {STEPS} steps: logits differ by {err}");
+    let (first, last) = (losses[0], losses[STEPS - 1]);
+    assert!(
+        last < first * 0.9,
+        "loss went from {first} to {last} over {STEPS} steps: {losses:?}"
+    );
     Ok(())
+}
+
+#[test]
+fn test_lenet5_trains() -> anyhow::Result<()> {
+    // Two convolutions and three Linears, none biased.
+    trains(mnist_lenet5::<f32>(), Loss::OnOutput, 5)
+}
+
+#[test]
+fn test_lenet5_with_biased_convolutions_trains() -> anyhow::Result<()> {
+    // Each convolution has its weight on one node and its bias on the bias add after
+    // it; each Linear has a weight and a bias. It ends in a Softmax, which has no
+    // backward kernel, so the loss is on its input.
+    trains(mnist::<f32>(), Loss::BeforeSoftmax, 10)
 }

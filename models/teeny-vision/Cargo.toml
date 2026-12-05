@@ -26,7 +26,7 @@ indicatif.workspace = true
 dotenv.workspace = true
 rand.workspace = true
 teeny-kernels = { path = "../../kernels/teeny-kernels" }
-teeny-cuda = { path = "../../drivers/teeny-cuda" }
 teeny-runtime = { path = "../../runtime/teeny-runtime", features = ["cuda", "training"] }
 teeny-compiler = { path = "../../compiler/teeny-compiler" }
+teeny-cuda = { path = "../../drivers/teeny-cuda" }
 teeny-test = { workspace = true, features = ["cuda"] }

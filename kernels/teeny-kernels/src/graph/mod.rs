@@ -83,7 +83,7 @@ use crate::nn::{
     },
     pool::{
         avgpool1d::Avgpool1dForward,
-        avgpool2d::Avgpool2dForward,
+        avgpool2d::{Avgpool2dBackward, Avgpool2dForward},
         avgpool3d::Avgpool3dForward,
         lppool1d::Lppool1dForward,
         lppool2d::Lppool2dForward,
@@ -409,7 +409,7 @@ impl ExecutableOp for KernelExecutable {
 // ---------------------------------------------------------------------------
 // Stub RuntimeOp impls for kernels not yet fully supported at runtime.
 // These satisfy the Arc<dyn RuntimeOp> bound in the dispatch macros but
-// panic if ever called through a LoadedModel.
+// panic if a model ever runs them.
 // ---------------------------------------------------------------------------
 
 macro_rules! impl_stub_runtime_op_num {
@@ -2977,8 +2977,11 @@ impl TritonLowering {
                 }
                 // A contiguous tensor flattens to the same elements in the same order, so this
                 // is the element copy Reshape and Identity are (the 2-D tiled FlattenForward
-                // miscopies its u8 instantiation, which bool masks take).
-                Op::Flatten { .. } => make_num_kernel!(ElemwiseCopyForward(1024), node),
+                // miscopies its u8 instantiation, which bool masks take). Its backward is the
+                // same copy of the gradient, as Reshape's is.
+                Op::Flatten { .. } => {
+                    make_num_kernel!(ElemwiseCopyForward(1024), ElemwiseCopyBackward(1024), node)
+                }
 
                 // --- Normalisation ---
                 Op::BatchNorm1d { .. } | Op::BatchNorm3d { .. } => {
@@ -3239,6 +3242,38 @@ impl TritonLowering {
                 // --- Pooling ---
                 Op::AvgPool1d { kernel_l, stride } => {
                     make_num_kernel!(Avgpool1dForward(*kernel_l as i32, *stride as i32, 32), node)
+                }
+                // Unpadded, the backward kernel matches: it spreads each gradient evenly
+                // over its window, and with no padding every window is whole.
+                Op::AvgPool2d {
+                    kernel_h,
+                    kernel_w,
+                    stride_h,
+                    stride_w,
+                    pad_h: 0,
+                    pad_w: 0,
+                    count_include_pad,
+                } => {
+                    make_num_kernel!(
+                        Avgpool2dForward(
+                            *kernel_h as i32,
+                            *kernel_w as i32,
+                            *stride_h as i32,
+                            *stride_w as i32,
+                            0,
+                            0,
+                            i32::from(*count_include_pad),
+                            16
+                        ),
+                        Avgpool2dBackward(
+                            *kernel_h as i32,
+                            *kernel_w as i32,
+                            *stride_h as i32,
+                            *stride_w as i32,
+                            16
+                        ),
+                        node
+                    )
                 }
                 Op::AvgPool2d {
                     kernel_h,

@@ -29,7 +29,7 @@ use teeny_kernels::graph::{Anduin, GraphOptimizer, PointwiseFuse};
 use dotenv::dotenv;
 #[cfg(feature = "cuda")]
 use insta::assert_debug_snapshot;
-#[cfg(all(feature = "cuda", feature = "hardware"))]
+#[cfg(all(feature = "cuda", feature = "hardware", feature = "training"))]
 use std::mem::size_of;
 #[cfg(feature = "cuda")]
 use std::path::PathBuf;
@@ -45,14 +45,14 @@ use teeny_cuda::compiler::compile_kernel;
 use teeny_cuda::compiler::target::{Capability, Target};
 #[cfg(all(feature = "cuda", feature = "hardware", feature = "training"))]
 use teeny_cuda::device::CudaArgPacker;
-#[cfg(all(feature = "cuda", feature = "hardware"))]
+#[cfg(all(feature = "cuda", feature = "hardware", feature = "training"))]
 use teeny_cuda::device::mem;
 #[cfg(all(feature = "cuda", feature = "hardware", feature = "training"))]
 use teeny_cuda::device::program::ErasedKernel;
 #[cfg(feature = "cuda")]
 use teeny_cuda::errors::Result;
 #[cfg(all(feature = "cuda", feature = "hardware"))]
-use teeny_cuda::model::TensorRef;
+use teeny_runtime::model::RuntimeModel;
 #[cfg(all(feature = "cuda", feature = "hardware"))]
 use teeny_test::cuda as testing;
 #[cfg(all(feature = "cuda", feature = "hardware"))]
@@ -399,7 +399,7 @@ impl Kernel for SourceKernel {
     }
 }
 
-// Compiles the fused graph via `compile_cuda_graph(..., debug=true)` so teenyc's
+// Compiles the fused graph's kernels via `compile_cuda_graph(..., debug=true)` so teenyc's
 // ttir/ttgpuir/llir/llvmir/ptx pipeline stages are logged to stderr. Run with
 // `--nocapture` (and redirect stderr) to capture them, e.g.:
 //
@@ -414,7 +414,7 @@ fn test_anduin_pointwise_relu_sigmoid_asm() -> Result<()> {
     let lowering = TritonLowering::new().with_optimizer(Anduin);
     let target = Target::new(Capability::Sm89);
     // force=true so teenyc actually runs (a cache hit would emit no pipeline logs).
-    let model = compile_cuda_graph(
+    let kernels = compile_cuda_graph(
         &graph,
         &lowering,
         &target,
@@ -423,15 +423,16 @@ fn test_anduin_pointwise_relu_sigmoid_asm() -> Result<()> {
         true,
     )?;
 
-    assert_eq!(model.dag.len(), 2);
-    let node = &model.dag.node(1).value;
+    // The input has no kernel; the chain fuses into one.
+    assert_eq!(kernels.len(), 1);
+    let kernel = &kernels[0];
     assert!(
-        node.entry_point.starts_with("pointwise_fuse_"),
+        kernel.entry_point.starts_with("pointwise_fuse_"),
         "got {}",
-        node.entry_point
+        kernel.entry_point
     );
 
-    let asm = teeny_test::read_compiled_asm(PathBuf::from(&node.ptx_path));
+    let asm = teeny_test::read_compiled_asm(PathBuf::from(&kernel.ptx_path));
     assert_debug_snapshot!("anduin_pointwise_relu_sigmoid_asm", asm);
     Ok(())
 }
@@ -445,17 +446,17 @@ fn test_anduin_pointwise_relu_sigmoid_matches_pytorch() -> Result<()> {
 
     let graph = build_relu_sigmoid_graph();
     let lowering = TritonLowering::new().with_optimizer(Anduin);
-    let model = compile_cuda_graph(
+    let mut model = RuntimeModel::compile(
+        &env.device,
         &graph,
         &lowering,
-        &target,
         LoweringMode::Inference,
-        false,
+        &target,
+        1,
         false,
     )?;
 
-    assert_eq!(model.dag.len(), 2);
-    let loaded = model.load(&env.device, 1)?;
+    assert_eq!(model.len(), 2);
 
     let x = load_fixture(
         env!("CARGO_MANIFEST_DIR"),
@@ -466,16 +467,10 @@ fn test_anduin_pointwise_relu_sigmoid_matches_pytorch() -> Result<()> {
         "anduin_pointwise_relu_sigmoid/expected_forward.bin",
     );
 
-    let x_ptr = mem::alloc(N * size_of::<f32>())?;
-    unsafe { mem::copy_h_to_d(x_ptr, x.as_ptr(), N) }?;
-    // Batch dim dynamic in graph shape `[None, N]` → concrete `[1, N]`.
-    let x_tensor = TensorRef::new(x_ptr, vec![1, N]);
-
-    let output = loaded.forward(&env.device, 1, &[x_tensor])?;
-    let mut y_out = vec![0.0f32; N];
-    unsafe { mem::copy_d_to_h(y_out.as_mut_ptr(), output.ptr, N) }?;
-    mem::free(output.ptr)?;
-    mem::free(x_ptr)?;
+    // The batch dim of the graph's `[None, N]` is the model's 1 row. Anduin rewrites the
+    // graph before lowering, so the output is the model's one terminal node.
+    let output = model.terminal_node_indices_sorted_by_size()[0];
+    let y_out = model.run(&env.device, &[&x], &[output])?.remove(0);
 
     for i in 0..N {
         assert!(
@@ -499,17 +494,17 @@ fn test_anduin_pointwise_abs_neg_sign_matches_pytorch() -> Result<()> {
 
     let graph = build_abs_neg_sign_graph();
     let lowering = TritonLowering::new().with_optimizer(Anduin);
-    let model = compile_cuda_graph(
+    let mut model = RuntimeModel::compile(
+        &env.device,
         &graph,
         &lowering,
-        &target,
         LoweringMode::Inference,
-        false,
+        &target,
+        1,
         false,
     )?;
 
-    assert_eq!(model.dag.len(), 2);
-    let loaded = model.load(&env.device, 1)?;
+    assert_eq!(model.len(), 2);
 
     let x = load_fixture(
         env!("CARGO_MANIFEST_DIR"),
@@ -520,15 +515,10 @@ fn test_anduin_pointwise_abs_neg_sign_matches_pytorch() -> Result<()> {
         "anduin_pointwise_abs_neg_sign/expected_forward.bin",
     );
 
-    let x_ptr = mem::alloc(N * size_of::<f32>())?;
-    unsafe { mem::copy_h_to_d(x_ptr, x.as_ptr(), N) }?;
-    let x_tensor = TensorRef::new(x_ptr, vec![1, N]);
-
-    let output = loaded.forward(&env.device, 1, &[x_tensor])?;
-    let mut y_out = vec![0.0f32; N];
-    unsafe { mem::copy_d_to_h(y_out.as_mut_ptr(), output.ptr, N) }?;
-    mem::free(output.ptr)?;
-    mem::free(x_ptr)?;
+    // The batch dim of the graph's `[None, N]` is the model's 1 row. Anduin rewrites the
+    // graph before lowering, so the output is the model's one terminal node.
+    let output = model.terminal_node_indices_sorted_by_size()[0];
+    let y_out = model.run(&env.device, &[&x], &[output])?.remove(0);
 
     for i in 0..N {
         assert!(
@@ -550,7 +540,18 @@ fn test_anduin_pointwise_relu_sigmoid_tanh_matches_pytorch() -> Result<()> {
 
     let graph = build_relu_sigmoid_tanh_graph();
     let lowering = TritonLowering::new().with_optimizer(Anduin);
-    let model = compile_cuda_graph(
+    let mut model = RuntimeModel::compile(
+        &env.device,
+        &graph,
+        &lowering,
+        LoweringMode::Inference,
+        &target,
+        1,
+        false,
+    )?;
+
+    assert_eq!(model.len(), 2);
+    let kernels = compile_cuda_graph(
         &graph,
         &lowering,
         &target,
@@ -558,18 +559,12 @@ fn test_anduin_pointwise_relu_sigmoid_tanh_matches_pytorch() -> Result<()> {
         false,
         false,
     )?;
-
-    assert_eq!(model.dag.len(), 2);
-    let node = &model.dag.node(1).value;
+    let entry = &kernels[0].entry_point;
     assert!(
-        node.entry_point.contains("relu")
-            && node.entry_point.contains("sigmoid")
-            && node.entry_point.contains("tanh"),
-        "unexpected fused entry {}",
-        node.entry_point
+        entry.contains("relu") && entry.contains("sigmoid") && entry.contains("tanh"),
+        "unexpected fused entry {entry}"
     );
 
-    let loaded = model.load(&env.device, 1)?;
     let x = load_fixture(
         env!("CARGO_MANIFEST_DIR"),
         "anduin_pointwise_relu_sigmoid_tanh/x.bin",
@@ -579,15 +574,10 @@ fn test_anduin_pointwise_relu_sigmoid_tanh_matches_pytorch() -> Result<()> {
         "anduin_pointwise_relu_sigmoid_tanh/expected_forward.bin",
     );
 
-    let x_ptr = mem::alloc(N * size_of::<f32>())?;
-    unsafe { mem::copy_h_to_d(x_ptr, x.as_ptr(), N) }?;
-    let x_tensor = TensorRef::new(x_ptr, vec![1, N]);
-
-    let output = loaded.forward(&env.device, 1, &[x_tensor])?;
-    let mut y_out = vec![0.0f32; N];
-    unsafe { mem::copy_d_to_h(y_out.as_mut_ptr(), output.ptr, N) }?;
-    mem::free(output.ptr)?;
-    mem::free(x_ptr)?;
+    // The batch dim of the graph's `[None, N]` is the model's 1 row. Anduin rewrites the
+    // graph before lowering, so the output is the model's one terminal node.
+    let output = model.terminal_node_indices_sorted_by_size()[0];
+    let y_out = model.run(&env.device, &[&x], &[output])?.remove(0);
 
     for i in 0..N {
         assert!(
@@ -614,7 +604,7 @@ fn test_anduin_pointwise_relu_sigmoid_backward_matches_pytorch() -> Result<()> {
 
     // Training compile must attach a backward PTX for the fused custom op.
     let lowering = TritonLowering::new().with_optimizer(Anduin);
-    let model = compile_cuda_graph(
+    let kernels = compile_cuda_graph(
         &graph,
         &lowering,
         &target,
@@ -622,13 +612,12 @@ fn test_anduin_pointwise_relu_sigmoid_backward_matches_pytorch() -> Result<()> {
         false,
         false,
     )?;
-    let node = &model.dag.node(1).value;
-    assert!(
-        node.backward_ptx_path.is_some(),
-        "expected fused backward PTX"
-    );
+    let (backward_entry, _) = kernels[0]
+        .backward
+        .as_ref()
+        .expect("expected fused backward PTX");
     assert_eq!(
-        node.backward_entry_point,
+        backward_entry,
         "pointwise_fuse_relu_sigmoid_backward_entry_point"
     );
 
