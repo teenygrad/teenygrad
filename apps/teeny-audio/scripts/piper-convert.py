@@ -50,8 +50,17 @@ def main() -> None:
     skipped = 0
     for init in graph.initializer:
         value = numpy_helper.to_array(init)
+        gathers = [n for n, op, s in consumers.get(init.name, []) if op == "Gather" and s == 0]
+        if gathers and value.ndim == 2:
+            # An embedding table, whatever the exporter named it (Piper's phoneme table is
+            # `sid`): `/enc_p/emb/Gather` -> `enc_p.emb.weight`.
+            key = f"{module_name(gathers[0])}.weight"
+            if key in tensors:
+                raise SystemExit(f"two initializers map to {key}")
+            tensors[key] = np.ascontiguousarray(value.astype(np.float32))
+            continue
         if init.name == "sid" or init.name.isdigit():
-            skipped += 1  # an unused speaker table in single-speaker voices, or a shape
+            skipped += 1  # a shape constant
             continue
         if init.name.startswith("/"):
             # A value the exporter folded and named after its node. Only float tensors with

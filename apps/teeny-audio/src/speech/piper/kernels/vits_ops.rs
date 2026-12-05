@@ -1,0 +1,311 @@
+/*
+ * Copyright (c) 2026 teenygrad (https://teenygrad.org).
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+//! Graph ops over [`super::vits`]'s kernels.
+
+use core::marker::PhantomData;
+use std::any::Any;
+use std::sync::Arc;
+
+use teeny_core::device::program::ArgVisitor;
+use teeny_core::dtype::FloatBytes;
+use teeny_core::graph::{CustomOp, Shape};
+use teeny_core::model::{RawPtr, RuntimeOp};
+
+use super::vits::{EmbedForward, GateForward, RelAttentionForward, RowNormForward};
+
+/// Channels per program for the row-wise kernels.
+const BLOCK: i32 = 64;
+/// A whole row, for layer norm (VITS's encoders are 192 wide).
+const ROW: i32 = 256;
+/// A whole attention head (96 for Piper).
+const HEAD: i32 = 128;
+
+/// Declares a parameter-free or parametrised op's boilerplate: `CustomOp` plus its `RuntimeOp`.
+macro_rules! custom_op {
+    ($op:ident, $name:literal) => {
+        impl<D: FloatBytes + Send + Sync + 'static> CustomOp for $op<D> {
+            fn name(&self) -> &str {
+                $name
+            }
+
+            fn infer_output_shape(&self, input_shapes: &[&Shape]) -> Shape {
+                self.output_shape(input_shapes[0])
+            }
+
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+
+            fn lower(&self) -> Option<(String, String, String, Arc<dyn RuntimeOp>)> {
+                let (kernel, source) = self.kernel();
+                Some((kernel.to_string(), source, "entry_point".to_string(), Arc::new(self.runtime())))
+            }
+        }
+    };
+}
+
+/// WaveNet's gate: `[T, 2H]` to `[T, H]`, `tanh(first half) * sigmoid(second half)`.
+pub struct GateOp<D> {
+    pub hidden: usize,
+    _phantom: PhantomData<D>,
+}
+
+impl<D: FloatBytes + Send + Sync + 'static> GateOp<D> {
+    pub fn new(hidden: usize) -> Self {
+        Self { hidden, _phantom: PhantomData }
+    }
+    fn output_shape(&self, input: &Shape) -> Shape {
+        vec![input[0], Some(self.hidden)]
+    }
+    fn kernel(&self) -> (&'static str, String) {
+        ("gate_forward", GateForward::<D>::new(BLOCK).source)
+    }
+    fn runtime(&self) -> GateRuntimeOp {
+        GateRuntimeOp { hidden: self.hidden }
+    }
+}
+custom_op!(GateOp, "piper.gate");
+
+pub struct GateRuntimeOp {
+    hidden: usize,
+}
+
+impl RuntimeOp for GateRuntimeOp {
+    fn writes_whole_output(&self) -> bool {
+        true
+    }
+    fn n_activation_inputs(&self) -> usize {
+        1
+    }
+    fn param_shapes(&self, _: &[&[usize]], _: &[usize]) -> Vec<Vec<usize>> {
+        vec![]
+    }
+    fn pack_args(
+        &self,
+        inputs: &[(RawPtr, &[usize])],
+        _params: &[RawPtr],
+        output: RawPtr,
+        _output_shape: &[usize],
+        _output_row_stride: i32,
+        visitor: &mut dyn ArgVisitor,
+    ) {
+        assert_eq!(inputs[0].1[1], 2 * self.hidden, "gate: input channels");
+        visitor.visit_ptr(inputs[0].0);
+        visitor.visit_ptr(output);
+        visitor.visit_i32(self.hidden as i32);
+    }
+    fn grid(&self, output_shape: &[usize]) -> [u32; 3] {
+        [(output_shape[0] * self.hidden.div_ceil(BLOCK as usize)) as u32, 1, 1]
+    }
+}
+
+/// Layer norm over channels, parameters `gamma` and `beta` (`[C]` each).
+pub struct RowNormOp<D> {
+    pub channels: usize,
+    pub eps: f32,
+    _phantom: PhantomData<D>,
+}
+
+impl<D: FloatBytes + Send + Sync + 'static> RowNormOp<D> {
+    pub fn new(channels: usize, eps: f32) -> Self {
+        assert!(channels <= ROW as usize, "layer norm: {channels} channels is past one block");
+        Self { channels, eps, _phantom: PhantomData }
+    }
+    fn output_shape(&self, input: &Shape) -> Shape {
+        input.clone()
+    }
+    fn kernel(&self) -> (&'static str, String) {
+        ("row_norm_forward", RowNormForward::<D>::new(ROW).source)
+    }
+    fn runtime(&self) -> RowNormRuntimeOp {
+        RowNormRuntimeOp { channels: self.channels, eps: self.eps }
+    }
+}
+custom_op!(RowNormOp, "piper.layer_norm");
+
+pub struct RowNormRuntimeOp {
+    channels: usize,
+    eps: f32,
+}
+
+impl RuntimeOp for RowNormRuntimeOp {
+    fn writes_whole_output(&self) -> bool {
+        true
+    }
+    fn n_activation_inputs(&self) -> usize {
+        1
+    }
+    fn param_shapes(&self, _: &[&[usize]], _: &[usize]) -> Vec<Vec<usize>> {
+        vec![vec![self.channels], vec![self.channels]]
+    }
+    fn param_names(&self) -> &'static [&'static str] {
+        &["gamma", "beta"]
+    }
+    fn pack_args(
+        &self,
+        inputs: &[(RawPtr, &[usize])],
+        params: &[RawPtr],
+        output: RawPtr,
+        _output_shape: &[usize],
+        _output_row_stride: i32,
+        visitor: &mut dyn ArgVisitor,
+    ) {
+        assert_eq!(inputs[0].1[1], self.channels, "layer norm: channels");
+        visitor.visit_ptr(inputs[0].0);
+        visitor.visit_ptr(params[0]);
+        visitor.visit_ptr(params[1]);
+        visitor.visit_ptr(output);
+        visitor.visit_i32(self.channels as i32);
+        visitor.visit_f32(self.eps);
+    }
+    fn grid(&self, output_shape: &[usize]) -> [u32; 3] {
+        [output_shape[0] as u32, 1, 1]
+    }
+}
+
+/// VITS's relative-position self-attention over a fused `[T, 3C]` projection, to `[T, C]`;
+/// parameters `emb_rel_k` and `emb_rel_v` (`[2W + 1, d]`, shared by the heads).
+pub struct RelAttentionOp<D> {
+    pub heads: usize,
+    pub head_dim: usize,
+    pub window: usize,
+    _phantom: PhantomData<D>,
+}
+
+impl<D: FloatBytes + Send + Sync + 'static> RelAttentionOp<D> {
+    pub fn new(heads: usize, head_dim: usize, window: usize) -> Self {
+        assert!(head_dim <= HEAD as usize, "attention: head width {head_dim} is past one block");
+        Self { heads, head_dim, window, _phantom: PhantomData }
+    }
+    fn output_shape(&self, input: &Shape) -> Shape {
+        vec![input[0], Some(self.heads * self.head_dim)]
+    }
+    fn kernel(&self) -> (&'static str, String) {
+        ("rel_attention_forward", RelAttentionForward::<D>::new(HEAD, self.window as i32).source)
+    }
+    fn runtime(&self) -> RelAttentionRuntimeOp {
+        RelAttentionRuntimeOp { heads: self.heads, head_dim: self.head_dim, window: self.window }
+    }
+}
+custom_op!(RelAttentionOp, "piper.rel_attention");
+
+pub struct RelAttentionRuntimeOp {
+    heads: usize,
+    head_dim: usize,
+    window: usize,
+}
+
+impl RuntimeOp for RelAttentionRuntimeOp {
+    fn writes_whole_output(&self) -> bool {
+        true
+    }
+    fn n_activation_inputs(&self) -> usize {
+        1
+    }
+    fn param_shapes(&self, _: &[&[usize]], _: &[usize]) -> Vec<Vec<usize>> {
+        let rel = vec![2 * self.window + 1, self.head_dim];
+        vec![rel.clone(), rel]
+    }
+    fn param_names(&self) -> &'static [&'static str] {
+        &["emb_rel_k", "emb_rel_v"]
+    }
+    fn pack_args(
+        &self,
+        inputs: &[(RawPtr, &[usize])],
+        params: &[RawPtr],
+        output: RawPtr,
+        _output_shape: &[usize],
+        _output_row_stride: i32,
+        visitor: &mut dyn ArgVisitor,
+    ) {
+        assert_eq!(inputs[0].1[1], 3 * self.heads * self.head_dim, "attention: fused q, k, v");
+        visitor.visit_ptr(inputs[0].0);
+        visitor.visit_ptr(params[0]);
+        visitor.visit_ptr(params[1]);
+        visitor.visit_ptr(output);
+        visitor.visit_i32(inputs[0].1[0] as i32);
+        visitor.visit_i32(self.heads as i32);
+        visitor.visit_i32(self.head_dim as i32);
+        visitor.visit_f32(1.0 / (self.head_dim as f32).sqrt());
+    }
+    fn grid(&self, output_shape: &[usize]) -> [u32; 3] {
+        [(output_shape[0] * self.heads) as u32, 1, 1]
+    }
+}
+
+/// An embedding lookup, `[T, 1]` ids to `[T, C]` times `scale`; parameter `weight` `[vocab, C]`.
+pub struct EmbedOp<D> {
+    pub vocab: usize,
+    pub channels: usize,
+    pub scale: f32,
+    _phantom: PhantomData<D>,
+}
+
+impl<D: FloatBytes + Send + Sync + 'static> EmbedOp<D> {
+    pub fn new(vocab: usize, channels: usize, scale: f32) -> Self {
+        Self { vocab, channels, scale, _phantom: PhantomData }
+    }
+    fn output_shape(&self, input: &Shape) -> Shape {
+        vec![input[0], Some(self.channels)]
+    }
+    fn kernel(&self) -> (&'static str, String) {
+        ("embed_forward", EmbedForward::<D>::new(BLOCK).source)
+    }
+    fn runtime(&self) -> EmbedRuntimeOp {
+        EmbedRuntimeOp { vocab: self.vocab, channels: self.channels, scale: self.scale }
+    }
+}
+custom_op!(EmbedOp, "piper.embed");
+
+pub struct EmbedRuntimeOp {
+    vocab: usize,
+    channels: usize,
+    scale: f32,
+}
+
+impl RuntimeOp for EmbedRuntimeOp {
+    fn writes_whole_output(&self) -> bool {
+        true
+    }
+    fn n_activation_inputs(&self) -> usize {
+        1
+    }
+    fn param_shapes(&self, _: &[&[usize]], _: &[usize]) -> Vec<Vec<usize>> {
+        vec![vec![self.vocab, self.channels]]
+    }
+    fn param_names(&self) -> &'static [&'static str] {
+        &["weight"]
+    }
+    fn pack_args(
+        &self,
+        inputs: &[(RawPtr, &[usize])],
+        params: &[RawPtr],
+        output: RawPtr,
+        _output_shape: &[usize],
+        _output_row_stride: i32,
+        visitor: &mut dyn ArgVisitor,
+    ) {
+        visitor.visit_ptr(inputs[0].0);
+        visitor.visit_ptr(params[0]);
+        visitor.visit_ptr(output);
+        visitor.visit_i32(self.channels as i32);
+        visitor.visit_f32(self.scale);
+    }
+    fn grid(&self, output_shape: &[usize]) -> [u32; 3] {
+        [(output_shape[0] * self.channels.div_ceil(BLOCK as usize)) as u32, 1, 1]
+    }
+}
