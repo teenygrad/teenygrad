@@ -418,7 +418,7 @@ fn test_voice_matches_onnx_runtime_end_to_end() {
     let started = std::time::Instant::now();
     let mut piper = PiperVoice::open(&device, &voices_dir(), &voice.name, Limits::default()).expect("opening the voice");
     println!("opened and compiled {} in {:.1}s", voice.name, started.elapsed().as_secs_f32());
-    let quiet = Synthesis { length_scale: 1.0, noise_scale: 0.0, noise_w: 0.0, seed: 0 };
+    let quiet = Synthesis { length_scale: 1.0, noise_scale: 0.0, noise_w: 0.0, seed: 0, word_pause: 0.0 };
     let (mut audio_total, mut time_total) = (0.0f32, 0.0f32);
     for k in 0.. {
         let file = dir.join(format!("sentence{k}.safetensors"));
