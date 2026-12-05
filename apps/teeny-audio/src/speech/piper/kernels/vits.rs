@@ -274,3 +274,33 @@ pub fn affine_forward<T: Triton, D: Float, const BLOCK: i32>(
     let b = T::load(b_ptr.add_offsets(c), Some(m), Some(zeros), &[], None, None, None, false);
     T::store(y_ptr.add_offsets(c + t * C), x * s + b, Some(m), &[], None, None);
 }
+
+/// Vocos's head, from `[T, 2N]` (log magnitude, then phase) to the complex spectrum `[T, 2N]`
+/// (real, then imaginary): `mag = min(exp(x[j]), MAX)`, `re = mag cos(x[j + N])`, `im = mag sin(x[j + N])`.
+#[allow(clippy::multiple_bound_locations)]
+#[kernel]
+pub fn spectrum_forward<T: Triton, D: Float, const BLOCK: i32>(
+    x_ptr: InPtr<T::Pointer<D>>,
+    y_ptr: OutPtr<T::Pointer<D>>,
+    N: i32,
+    MAX: f32,
+) where
+    T: Triton<I32Tensor = <T as Triton>::Tensor<i32>>,
+    T::I32Tensor: Tensor<i32, 1>,
+    T::I32Tensor: core::ops::Add<i32, Output = T::I32Tensor>,
+    T::I32Tensor: Comparison<i32, BoolTensor = T::BoolTensor>,
+    T::Pointer<D>: AddOffsets<i32, 1, T::I32Tensor, Output = T::Tensor<T::Pointer<D>>>,
+{
+    let pid = T::program_id(Axis::X);
+    let blocks = T::cdiv(N, BLOCK);
+    let t = pid / blocks;
+    let j = T::arange(0, BLOCK) + (pid % blocks) * BLOCK;
+    let m = j.lt(N);
+    let zeros = T::zeros::<D>(&[BLOCK]);
+    let row = t * 2 * N;
+    let logmag = T::load(x_ptr.add_offsets(j + row), Some(m), Some(zeros), &[], None, None, None, false);
+    let phase = T::load(x_ptr.add_offsets(j + (row + N)), Some(m), Some(zeros), &[], None, None, None, false);
+    let mag = T::minimum(T::exp(logmag), T::full(&[BLOCK], D::from_f64(MAX as f64)));
+    T::store(y_ptr.add_offsets(j + row), mag * T::cos(phase), Some(m), &[], None, None);
+    T::store(y_ptr.add_offsets(j + (row + N)), mag * T::sin(phase), Some(m), &[], None, None);
+}

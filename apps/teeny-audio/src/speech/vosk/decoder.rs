@@ -269,14 +269,14 @@ fn film_schedule(cfg: &DecoderConfig, ck: &Checkpoint, temb: &[f32], steps: usiz
 }
 
 /// A compiled graph, its output node, and its parameter slots by name.
-struct Compiled<'d> {
+pub(crate) struct Compiled<'d> {
     model: RuntimeModel<'d>,
     output: usize,
     slots: HashMap<String, (usize, usize)>,
 }
 
 impl<'d> Compiled<'d> {
-    fn new(
+    pub(crate) fn new(
         device: &runtime::Device<'d>,
         graph: &Rc<RefCell<Graph>>,
         out: &SymTensor,
@@ -304,12 +304,12 @@ impl<'d> Compiled<'d> {
         Ok(Self { model, output: graph_to_dag[out.node_id], slots })
     }
 
-    fn load(&mut self, name: &str, data: &[f32]) -> Result<()> {
+    pub(crate) fn load(&mut self, name: &str, data: &[f32]) -> Result<()> {
         let &(node, idx) = self.slots.get(name).with_context(|| format!("no parameter slot {name}"))?;
         self.model.load_param_f32(node, idx, data).with_context(|| format!("loading {name}"))
     }
 
-    fn run(&mut self, device: &runtime::Device<'d>, rows: usize, input: &[f32]) -> Result<Vec<f32>> {
+    pub(crate) fn run(&mut self, device: &runtime::Device<'d>, rows: usize, input: &[f32]) -> Result<Vec<f32>> {
         self.model.set_rows(rows)?;
         Ok(self.model.run(device, &[input], &[self.output])?.remove(0))
     }

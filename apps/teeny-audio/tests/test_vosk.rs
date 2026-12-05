@@ -330,3 +330,113 @@ fn test_decoder_step_counts() {
         println!("steps {steps:2}: mel rms off the 10-step reference {rms:.4} (worst rel {:.1e}); {ms:.0} ms for {:.2}s audio", worst(&got.mel, &mel_ref), frames as f32 * 256.0 / 22050.0);
     }
 }
+
+/// Vocos on the GPU against ONNX Runtime: the reference mel to audio, every sentence and speaker.
+#[cfg(all(feature = "piper", any(feature = "cuda", feature = "x86", feature = "xpu")))]
+#[test]
+fn test_vocoder_matches_onnx_runtime() {
+    use teeny_audio::speech::vosk::VoskVocoder;
+    use teeny_test::model::runtime;
+    let Some((_, manifest)) = setup() else { return };
+    let device = runtime::open().expect("opening the device");
+    let start = std::time::Instant::now();
+    let mut voc = VoskVocoder::open(&device, &models(), &name(), 1024).expect("compiling the vocoder");
+    println!("vocoder: compiled and loaded in {:.1}s", start.elapsed().as_secs_f32());
+    let mut worst_all = 0.0f32;
+    for entry in manifest["entries"].as_array().unwrap() {
+        let bytes = std::fs::read(reference_dir().join(entry["file"].as_str().unwrap())).unwrap();
+        let t = SafeTensors::deserialize(&bytes).unwrap();
+        let mel = time_major(&f32s(&t, "mel").0, voc.mel);
+        let (want, _) = f32s(&t, "audio");
+        let start = std::time::Instant::now();
+        let got = voc.run(&device, &mel).expect("running the vocoder");
+        let ms = start.elapsed().as_secs_f32() * 1000.0;
+        let err = worst(&got, &want);
+        // Error power against signal power: the phase is an angle, so a 1e-6 relative error in a
+        // large one moves a sample by more; what matters is that it is far below hearing.
+        let noise: f64 = got.iter().zip(&want).map(|(g, w)| ((g - w) as f64).powi(2)).sum();
+        let signal: f64 = want.iter().map(|w| (*w as f64).powi(2)).sum();
+        let snr = 10.0 * (signal / noise.max(1e-30)).log10();
+        println!(
+            "sentence {} speaker {}: {} samples; worst {err:.1e} of peak, SNR {snr:.0} dB; {ms:.0} ms",
+            entry["sentence"], entry["speaker"], got.len()
+        );
+        assert!(err < 5e-3 && snr > 70.0, "{} speaker {}: worst {err:.2e}, SNR {snr:.0} dB", entry["text"], entry["speaker"]);
+        worst_all = worst_all.max(err);
+    }
+    println!("vocoder matches ONNX Runtime: worst {worst_all:.2e}");
+}
+
+/// The whole voice from text, against ONNX Runtime's audio at noise 0, every sentence and speaker;
+/// then each speaker at the default noise to WAV files for listening (in `VOSK_SAMPLES`, if set).
+#[cfg(all(feature = "piper", any(feature = "cuda", feature = "x86", feature = "xpu")))]
+#[test]
+fn test_voice_end_to_end() {
+    use teeny_audio::speech::vosk::{VoskLimits, VoskSynthesis, VoskVoice};
+    use teeny_audio::speech::vosk::normalize::normalize;
+    use teeny_test::model::runtime;
+    let Some((_, manifest)) = setup() else { return };
+    let device = runtime::open().expect("opening the device");
+    let start = std::time::Instant::now();
+    let mut voice = VoskVoice::open(&device, &models(), &name(), VoskLimits::default()).expect("opening the voice");
+    println!("voice: opened in {:.1}s", start.elapsed().as_secs_f32());
+    for entry in manifest["entries"].as_array().unwrap() {
+        let bytes = std::fs::read(reference_dir().join(entry["file"].as_str().unwrap())).unwrap();
+        let t = SafeTensors::deserialize(&bytes).unwrap();
+        let (want, _) = f32s(&t, "audio");
+        let s = VoskSynthesis { speaker: entry["speaker"].as_u64().unwrap() as usize, noise_level: 0.0, ..Default::default() };
+        let start = std::time::Instant::now();
+        let got = voice.synthesize(&device, entry["text"].as_str().unwrap(), &s).expect("synthesizing");
+        let secs = start.elapsed().as_secs_f32();
+        assert_eq!(got.len(), want.len(), "{}: samples", entry["text"]);
+        let noise: f64 = got.iter().zip(&want).map(|(g, w)| ((g - w) as f64).powi(2)).sum();
+        let signal: f64 = want.iter().map(|w| (*w as f64).powi(2)).sum();
+        let snr = 10.0 * (signal / noise.max(1e-30)).log10();
+        let audio = got.len() as f32 / voice.sample_rate as f32;
+        println!(
+            "sentence {} speaker {}: {audio:.2}s audio, SNR {snr:.0} dB against ONNX Runtime; {:.0} ms, {:.1}x realtime",
+            entry["sentence"], entry["speaker"], secs * 1000.0, audio / secs
+        );
+        // Each stage matches to 1e-5 or better; through all five the error compounds to 55-95 dB.
+        assert!(snr > 50.0, "{} speaker {}: SNR {snr:.0} dB", entry["text"], entry["speaker"]);
+    }
+    let Some(dir) = std::env::var_os("VOSK_SAMPLES").map(PathBuf::from) else { return };
+    std::fs::create_dir_all(&dir).unwrap();
+    let text = normalize("Нашёл кое-что интересное. По свежим подборкам этого года выделяют альбомы Канье Уэста, новую пластинку Би-Ти-Эс, а ещё много хорошего в инди-сцене. Сервер слушает порт 8880, версия 1.5.");
+    for speaker in 0..voice.speakers() {
+        let mut all = Vec::new();
+        let start = std::time::Instant::now();
+        for (i, sentence) in teeny_audio::speech::vosk::normalize::sentences(&text, 220).iter().enumerate() {
+            let s = VoskSynthesis { speaker, seed: i as u64 + 1, ..Default::default() };
+            all.extend(voice.synthesize(&device, sentence, &s).expect("synthesizing"));
+            all.extend(std::iter::repeat_n(0.0, voice.sample_rate as usize / 4));
+        }
+        let secs = start.elapsed().as_secs_f32();
+        let pcm: Vec<u8> = all.iter().flat_map(|v| ((v.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes()).collect();
+        let mut wav = Vec::new();
+        let rate = voice.sample_rate;
+        for (tag, v) in [(b"RIFF", 36 + pcm.len() as u32)] {
+            wav.extend_from_slice(tag);
+            wav.extend_from_slice(&v.to_le_bytes());
+        }
+        wav.extend_from_slice(b"WAVEfmt ");
+        for v in [16u32] {
+            wav.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [1u16, 1] {
+            wav.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [rate, rate * 2] {
+            wav.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [2u16, 16] {
+            wav.extend_from_slice(&v.to_le_bytes());
+        }
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&pcm);
+        let path = dir.join(format!("vosk-teenygrad-speaker{speaker}.wav"));
+        std::fs::write(&path, wav).unwrap();
+        println!("speaker {speaker}: {:.1}s audio in {secs:.2}s -> {}", all.len() as f32 / rate as f32, path.display());
+    }
+}

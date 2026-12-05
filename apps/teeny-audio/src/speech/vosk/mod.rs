@@ -15,10 +15,11 @@
  */
 
 //! Vosk TTS (vosk-model-tts-ru-0.9-multi): Russian speech from a dictionary and rules front end,
-//! ruBert prosody vectors, a Matcha flow-matching decoder and a Vocos vocoder. Being ported to
-//! teenygrad in phases (`vosk-teenygrad-plan.md`); so far the text front end and, with `piper` and a
-//! backend, ruBert, the encoder with its durations and the
-//! flow-matching decoder.
+//! ruBert prosody vectors, a Matcha flow-matching decoder and a Vocos vocoder, on teenygrad.
+//!
+//! The text front end and [`normalize`] need no backend (feature `vosk`); the model needs `piper`
+//! (whose kernels it shares) and a backend: [`VoskVoice`] runs one sentence, [`VoskSpeech`] serves
+//! the speech API.
 
 #[cfg(feature = "piper")]
 pub mod bert;
@@ -26,7 +27,14 @@ pub mod bert;
 pub mod decoder;
 #[cfg(feature = "piper")]
 pub mod encoder;
+#[cfg(feature = "piper")]
+pub mod vocoder;
+pub mod normalize;
+#[cfg(feature = "piper")]
+pub mod speech;
 pub mod text;
+#[cfg(feature = "piper")]
+pub mod voice;
 
 #[cfg(feature = "piper")]
 pub use bert::{Bert, BertWeights};
@@ -34,5 +42,11 @@ pub use bert::{Bert, BertWeights};
 pub use decoder::{Decoded, VoskDecoder};
 #[cfg(feature = "piper")]
 pub use encoder::{Checkpoint, VoskEncoder, expand};
+#[cfg(feature = "piper")]
+pub use speech::VoskSpeech;
+#[cfg(feature = "piper")]
+pub use vocoder::VoskVocoder;
+#[cfg(feature = "piper")]
+pub use voice::{VoskLimits, VoskSynthesis, VoskVoice};
 
 pub use text::{Dictionary, Encoded, TextFrontEnd, WordPiece};
