@@ -24,7 +24,9 @@ Stages saved (tensor names in the safetensors files):
   dp.durations      float [1, 1, T]   frames per phoneme (rounded and clipped)
   align.mu          float             encoder output expanded to frames
   dec.x0            float             the flow's starting point: unseeded noise times noise_level (0 here)
-  dec.step0, dec.step9, dec.step19    the Euler states after steps 1, 10 and 20
+  dec.v0            float             the first step's guided velocity
+  dec.step0, dec.step4, dec.step9     the Euler states after steps 1, 5 and 10 (of 10; each step
+                                      runs the estimator twice, for classifier-free guidance)
   mel               float             the decoder's output after denormalizing (the vocoder's input)
   audio             float [S]         the waveform
 """
@@ -75,7 +77,7 @@ FRONT_END_SENTENCES = [
     "Абракадабрыч бздынь шмяк.",
 ]
 SPEAKERS = range(5)
-STEPS_SAVED = (0, 9, 19)
+STEPS_SAVED = (0, 4, 9)
 
 
 def find_stages(graph: onnx.GraphProto) -> dict[str, str]:
@@ -96,8 +98,10 @@ def find_stages(graph: onnx.GraphProto) -> dict[str, str]:
         "mel": out("/matcha/Add"),
         "audio": graph.output[0].name,
     }
+    # Per step k: Add_{2k} is the guided velocity, Add_{2k+1} the Euler update.
+    stages["dec.v0"] = out("/matcha/decoder/Add")
     for k in STEPS_SAVED:
-        stages[f"dec.step{k}"] = out("/matcha/decoder/Add" if k == 0 else f"/matcha/decoder/Add_{k}")
+        stages[f"dec.step{k}"] = out(f"/matcha/decoder/Add_{2 * k + 1}")
     return stages
 
 

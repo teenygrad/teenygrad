@@ -25,4 +25,4 @@ pub mod vits_ops;
 
 pub use ops::{Conv1d, Conv1dOp, ConvTranspose1d, ConvTranspose1dOp, Mean3Op, Pre, Residual};
 pub use sdp_ops::{DwConvOp, NormGeluOp, SplineOp};
-pub use vits_ops::{EmbedOp, GateOp, RelAttentionOp, RopeOp, RowNormOp};
+pub use vits_ops::{AffineOp, EmbedOp, GateOp, RelAttentionOp, RopeOp, RowNormOp};

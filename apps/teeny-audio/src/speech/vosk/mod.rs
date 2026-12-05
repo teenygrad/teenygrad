@@ -17,16 +17,21 @@
 //! Vosk TTS (vosk-model-tts-ru-0.9-multi): Russian speech from a dictionary and rules front end,
 //! ruBert prosody vectors, a Matcha flow-matching decoder and a Vocos vocoder. Being ported to
 //! teenygrad in phases (`vosk-teenygrad-plan.md`); so far the text front end and, with `piper` and a
-//! backend, ruBert and the encoder with its durations.
+//! backend, ruBert, the encoder with its durations and the
+//! flow-matching decoder.
 
 #[cfg(feature = "piper")]
 pub mod bert;
+#[cfg(feature = "piper")]
+pub mod decoder;
 #[cfg(feature = "piper")]
 pub mod encoder;
 pub mod text;
 
 #[cfg(feature = "piper")]
 pub use bert::{Bert, BertWeights};
+#[cfg(feature = "piper")]
+pub use decoder::{Decoded, VoskDecoder};
 #[cfg(feature = "piper")]
 pub use encoder::{Checkpoint, VoskEncoder, expand};
 

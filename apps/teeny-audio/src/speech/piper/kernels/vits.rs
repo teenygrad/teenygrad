@@ -246,3 +246,31 @@ pub fn rope_forward<T: Triton, D: Float, const BLOCK: i32>(
     }
     T::store(y_ptr.add_offsets(c + base), y, Some(m), &[], None, None);
 }
+
+/// A per-channel affine map (FiLM): `y[t, c] = x[t, c] * scale[c] + shift[c]` over `[T, C]`.
+#[allow(clippy::multiple_bound_locations)]
+#[kernel]
+pub fn affine_forward<T: Triton, D: Float, const BLOCK: i32>(
+    x_ptr: InPtr<T::Pointer<D>>,
+    s_ptr: InPtr<T::Pointer<D>>,
+    b_ptr: InPtr<T::Pointer<D>>,
+    y_ptr: OutPtr<T::Pointer<D>>,
+    C: i32,
+) where
+    T: Triton<I32Tensor = <T as Triton>::Tensor<i32>>,
+    T::I32Tensor: Tensor<i32, 1>,
+    T::I32Tensor: core::ops::Add<i32, Output = T::I32Tensor>,
+    T::I32Tensor: Comparison<i32, BoolTensor = T::BoolTensor>,
+    T::Pointer<D>: AddOffsets<i32, 1, T::I32Tensor, Output = T::Tensor<T::Pointer<D>>>,
+{
+    let pid = T::program_id(Axis::X);
+    let blocks = T::cdiv(C, BLOCK);
+    let t = pid / blocks;
+    let c = T::arange(0, BLOCK) + (pid % blocks) * BLOCK;
+    let m = c.lt(C);
+    let zeros = T::zeros::<D>(&[BLOCK]);
+    let x = T::load(x_ptr.add_offsets(c + t * C), Some(m), Some(zeros), &[], None, None, None, false);
+    let s = T::load(s_ptr.add_offsets(c), Some(m), Some(zeros), &[], None, None, None, false);
+    let b = T::load(b_ptr.add_offsets(c), Some(m), Some(zeros), &[], None, None, None, false);
+    T::store(y_ptr.add_offsets(c + t * C), x * s + b, Some(m), &[], None, None);
+}

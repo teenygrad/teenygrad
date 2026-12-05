@@ -182,18 +182,7 @@ pub fn build_encoder(
     prepared.insert("matcha.encoder.mu.bias".to_string(), ck.tensor("matcha.encoder.bert_proj.bias")?);
     let mu = conv(input, Conv1d::new(BERT + h, h, 1, 1), &[], "matcha.encoder.mu");
 
-    // RoPE tables: angle = t * base^(-2i / R), as float32 the way ONNX computes it.
-    let mut cos = Vec::with_capacity(max_len * ROTARY);
-    let mut sin = Vec::with_capacity(max_len * ROTARY);
-    for t in 0..max_len {
-        for c in 0..ROTARY {
-            let i = c % (ROTARY / 2);
-            let inv = (1.0 / ROPE_BASE.powf(2.0 * i as f64 / ROTARY as f64)) as f32;
-            let angle = t as f32 * inv;
-            cos.push(angle.cos());
-            sin.push(angle.sin());
-        }
-    }
+    let (cos, sin) = rope_tables(max_len, ROTARY);
 
     let mut x = mu.clone();
     for b in 0..cfg.blocks {
@@ -237,35 +226,74 @@ pub fn speaker_params(cfg: &EncoderConfig, ck: &Checkpoint, sid: usize) -> Resul
     let h = cfg.hidden;
     let spk = ck.tensor("matcha.dur_spk_emb.weight")?;
     let c = &spk[sid * 128..(sid + 1) * 128];
-    let linear = |w: &[f32], b: &[f32], x: &[f32]| -> Vec<f32> {
-        let n_in = x.len();
-        b.iter()
-            .enumerate()
-            .map(|(o, &bo)| (bo as f64 + (0..n_in).map(|i| w[o * n_in + i] as f64 * x[i] as f64).sum::<f64>()) as f32)
-            .collect()
-    };
     let mut out = HashMap::new();
     for b in 0..cfg.blocks {
         let p = format!("{P}.{b}");
-        let a = format!("{p}.adaLN_modulation");
-        let hid = linear(&ck.tensor(&format!("{a}.0.weight"))?, &ck.tensor(&format!("{a}.0.bias"))?, c);
-        let hid: Vec<f32> = hid.iter().map(|&v| v / (1.0 + (-v).exp())).collect();
-        let m = linear(&ck.tensor(&format!("{a}.2.weight"))?, &ck.tensor(&format!("{a}.2.bias"))?, &hid);
-        let chunk = |k: usize| &m[k * h..(k + 1) * h];
-        let (shift_msa, scale_msa, gate_msa) = (chunk(0), chunk(1), chunk(2));
-        let (shift_mlp, scale_mlp, gate_mlp) = (chunk(3), chunk(4), chunk(5));
-        out.insert(format!("{p}.norm1.gamma"), scale_msa.iter().map(|s| 1.0 + s).collect());
-        out.insert(format!("{p}.norm1.beta"), shift_msa.to_vec());
-        out.insert(format!("{p}.norm2.gamma"), scale_mlp.iter().map(|s| 1.0 + s).collect());
-        out.insert(format!("{p}.norm2.beta"), shift_mlp.to_vec());
-        for (conv_name, gate) in [("attn.conv_o", gate_msa), ("mlp.conv_2", gate_mlp)] {
-            let w = format!("{p}.{conv_name}");
-            out.insert(format!("{w}.weight"), ck.conv(&format!("{w}.weight"), Some(gate))?);
-            let bias = ck.tensor(&format!("{w}.bias"))?;
-            out.insert(format!("{w}.bias"), bias.iter().zip(gate).map(|(b, g)| b * g).collect());
-        }
+        let m = ada_ln(ck, &format!("{p}.adaLN_modulation"), c)?;
+        modulated_params(ck, &p, &m, h, &mut out)?;
     }
     Ok(out)
+}
+
+/// `y = W x + b` with `W` `[out, in]` (PyTorch's layout), accumulated in f64.
+pub(crate) fn linear(w: &[f32], b: &[f32], x: &[f32]) -> Vec<f32> {
+    let n_in = x.len();
+    b.iter()
+        .enumerate()
+        .map(|(o, &bo)| (bo as f64 + (0..n_in).map(|i| w[o * n_in + i] as f64 * x[i] as f64).sum::<f64>()) as f32)
+        .collect()
+}
+
+pub(crate) fn silu(v: &[f32]) -> Vec<f32> {
+    v.iter().map(|&v| v / (1.0 + (-v).exp())).collect()
+}
+
+/// A DiT block's adaLN modulation for condition `c`: `Linear(SiLU(Linear(c)))`, six chunks of the
+/// block's width: shift, scale, gate for the attention, then for the MLP.
+pub(crate) fn ada_ln(ck: &Checkpoint, prefix: &str, c: &[f32]) -> Result<Vec<f32>> {
+    let hid = linear(&ck.tensor(&format!("{prefix}.0.weight"))?, &ck.tensor(&format!("{prefix}.0.bias"))?, c);
+    Ok(linear(&ck.tensor(&format!("{prefix}.2.weight"))?, &ck.tensor(&format!("{prefix}.2.bias"))?, &silu(&hid)))
+}
+
+/// The parameters a DiT block's modulation sets, under `p`: its layer norms' gamma and beta
+/// (`norm1`, `norm2`) and its output convolutions (`conv_o`, `conv_2`) scaled by the gates.
+pub(crate) fn modulated_params(
+    ck: &Checkpoint,
+    p: &str,
+    m: &[f32],
+    h: usize,
+    out: &mut HashMap<String, Vec<f32>>,
+) -> Result<()> {
+    let chunk = |k: usize| &m[k * h..(k + 1) * h];
+    let (shift_msa, scale_msa, gate_msa) = (chunk(0), chunk(1), chunk(2));
+    let (shift_mlp, scale_mlp, gate_mlp) = (chunk(3), chunk(4), chunk(5));
+    out.insert(format!("{p}.norm1.gamma"), scale_msa.iter().map(|s| 1.0 + s).collect());
+    out.insert(format!("{p}.norm1.beta"), shift_msa.to_vec());
+    out.insert(format!("{p}.norm2.gamma"), scale_mlp.iter().map(|s| 1.0 + s).collect());
+    out.insert(format!("{p}.norm2.beta"), shift_mlp.to_vec());
+    for (conv_name, gate) in [("attn.conv_o", gate_msa), ("mlp.conv_2", gate_mlp)] {
+        let w = format!("{p}.{conv_name}");
+        out.insert(format!("{w}.weight"), ck.conv(&format!("{w}.weight"), Some(gate))?);
+        let bias = ck.tensor(&format!("{w}.bias"))?;
+        out.insert(format!("{w}.bias"), bias.iter().zip(gate).map(|(b, g)| b * g).collect());
+    }
+    Ok(())
+}
+
+/// RoPE tables `[max_len, rotary]`: angle = t * base^(-2i / rotary), float32 as ONNX computes it.
+pub(crate) fn rope_tables(max_len: usize, rotary: usize) -> (Vec<f32>, Vec<f32>) {
+    let mut cos = Vec::with_capacity(max_len * rotary);
+    let mut sin = Vec::with_capacity(max_len * rotary);
+    for t in 0..max_len {
+        for c in 0..rotary {
+            let i = c % (rotary / 2);
+            let inv = (1.0 / ROPE_BASE.powf(2.0 * i as f64 / rotary as f64)) as f32;
+            let angle = t as f32 * inv;
+            cos.push(angle.cos());
+            sin.push(angle.sin());
+        }
+    }
+    (cos, sin)
 }
 
 /// The encoder's result for one sentence.
