@@ -51,6 +51,18 @@ use crate::{Error, ModelInfo, Result};
 pub const DEFAULT_CONTEXT: u32 = 32_768;
 
 const THINK_END: &str = "</think>";
+
+/// The reasoning's length for a `reasoning_effort`: the template has only on and off,
+/// so the levels cap how long the model thinks before it must answer. Unset or high
+/// leaves it to the model.
+fn think_cap(effort: Option<ReasoningEffort>) -> Option<usize> {
+    match effort? {
+        ReasoningEffort::Minimal => Some(256),
+        ReasoningEffort::Low => Some(1024),
+        ReasoningEffort::Medium => Some(4096),
+        ReasoningEffort::None | ReasoningEffort::High => None,
+    }
+}
 const TOOLS_START: &str = "<｜GCML｜tool_calls>";
 const TOOLS_END: &str = "</｜GCML｜tool_calls>";
 const MESSAGE_SEP: &str = "<|message_sep|>";
@@ -159,6 +171,8 @@ struct Job {
     messages: Value,
     tools: Value,
     reasoning: bool,
+    /// The most tokens the reasoning may take; see [`think_cap`].
+    think_cap: Option<usize>,
     max_tokens: Option<u32>,
     started: oneshot::Sender<Result<()>>,
     events: async_mpsc::UnboundedSender<Result<ChatEvent>>,
@@ -183,6 +197,7 @@ impl ChatModel for GigaChat4Chat {
                     messages,
                     tools: template_tools(&request),
                     reasoning: request.reasoning_effort != Some(ReasoningEffort::None),
+                    think_cap: think_cap(request.reasoning_effort),
                     max_tokens: request.max_completion_tokens,
                     started,
                     events,
@@ -474,7 +489,15 @@ impl Worker {
             eprintln!("keeping the conversation aside failed: {e}");
             self.saved = None;
         }
-        match self.generate(&prompt, job.reasoning, job.max_tokens, &send, &gone) {
+        let think_cap = job.think_cap.filter(|_| job.reasoning);
+        match self.generate(
+            &prompt,
+            job.reasoning,
+            think_cap,
+            job.max_tokens,
+            &send,
+            &gone,
+        ) {
             Ok((reason, completion, reused)) => {
                 send(Ok(ChatEvent::Finish { index: 0, reason }));
                 send(Ok(ChatEvent::Usage(ChatUsage {
@@ -685,6 +708,7 @@ impl Worker {
         &mut self,
         prompt: &[u32],
         reasoning: bool,
+        think_cap: Option<usize>,
         max_tokens: Option<u32>,
         send: &dyn Fn(Result<ChatEvent>) -> bool,
         gone: &dyn Fn() -> bool,
@@ -720,6 +744,17 @@ impl Worker {
         let limit = max_tokens.map_or(room, |m| (m as usize).min(room));
         let mut parser = Parser::new(reasoning);
         let mut out: Vec<u32> = Vec::new();
+        // What closes the reasoning when it reaches think_cap, as the model writes it.
+        let close: Vec<u32> = match think_cap {
+            Some(_) => self
+                .tok
+                .inner()
+                .encode(format!("\n{THINK_END}\n\n"), false)
+                .map_err(|e| Error::Inference(format!("tokenizing {THINK_END}: {e}")))?
+                .get_ids()
+                .to_vec(),
+            None => Vec::new(),
+        };
         let reason = loop {
             let next = argmax(&logits);
             let stopped = self.template.stop.contains(&next);
@@ -751,7 +786,14 @@ impl Worker {
                     ChatFinishReason::Length
                 };
             }
-            self.cached.push(next);
+            let mut feed = vec![next];
+            if think_cap.is_some_and(|cap| parser.thinking() && out.len() >= cap) {
+                // Thought long enough: the reasoning is closed for the model, which
+                // then answers; the parser sees the close in the next decode.
+                feed.extend_from_slice(&close);
+                out.extend_from_slice(&close);
+            }
+            self.cached.extend_from_slice(&feed);
             if self.cached.len() > self.engine().context() {
                 // Out of room mid-reply: a larger context, which reads the
                 // conversation so far again.
@@ -760,7 +802,7 @@ impl Worker {
                 logits = self.engine().forward(&cached).map_err(fail)?;
                 self.cached = cached;
             } else {
-                logits = self.engine().forward(&[next]).map_err(fail)?;
+                logits = self.engine().forward(&feed).map_err(fail)?;
             }
         };
         Ok((reason, out.len(), reused))
@@ -810,6 +852,11 @@ impl Parser {
             answering: false,
             calls: 0,
         }
+    }
+
+    /// Whether the reply is still in its reasoning.
+    fn thinking(&self) -> bool {
+        self.phase == Phase::Think
     }
 
     /// The deltas `text` (the whole reply so far) adds; `done` when it is complete.
