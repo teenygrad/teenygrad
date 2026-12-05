@@ -276,6 +276,64 @@ extern "C" __global__ void __launch_bounds__(256) gigachat4_gated_norm(
     }
 }
 
+// gigachat4_gated_norm for a few rows, spread over many blocks: one block alone is
+// bound by its own memory latency on the 2 * GATE_RANK * dim weights. Block (g, t) of
+// gigachat4_gated_norm_gate leaves silu(up[g] . rms(x_t) w) in act[t][g];
+// gigachat4_gated_norm_apply's block (c, t) then writes columns 256 c .. of row t.
+// Both recompute the row's rms, a read of dim floats.
+__device__ __forceinline__ float gn_rms(const float* x, int dim, float eps, float* red) {
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    float ss = 0.f;
+    for (int i = tid; i < dim; i += 256) ss += x[i] * x[i];
+    ss = warp_sum(ss);
+    if (lane == 0) red[warp] = ss;
+    __syncthreads();
+    float tot = 0.f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) tot += red[i];
+    return rsqrtf(tot / float(dim) + eps);
+}
+
+extern "C" __global__ void __launch_bounds__(256) gigachat4_gated_norm_gate(
+    const float* __restrict__ x, const float* __restrict__ w, const float* __restrict__ up,
+    float* __restrict__ act, int dim, float eps, int in_stride) {
+    __shared__ float red[8];
+    const int g = blockIdx.x, t = blockIdx.y, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    x += size_t(t) * in_stride;
+    const float r = gn_rms(x, dim, eps, red);
+    const float* ur = up + size_t(g) * dim;
+    float d = 0.f;
+    for (int i = tid; i < dim; i += 256) d += ur[i] * x[i] * r * w[i];
+    d = warp_sum(d);
+    __syncthreads();
+    if (lane == 0) red[warp] = d;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) tot += red[i];
+        act[t * GATE_RANK + g] = silu(tot);
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256) gigachat4_gated_norm_apply(
+    const float* __restrict__ x, const float* __restrict__ w, const float* __restrict__ down,
+    const float* __restrict__ act, float* __restrict__ out, float* __restrict__ residual, int dim,
+    float eps, float mult, int in_stride, int out_stride) {
+    __shared__ float red[8];
+    const int t = blockIdx.y, i = blockIdx.x * 256 + threadIdx.x;
+    x += size_t(t) * in_stride;
+    const float r = gn_rms(x, dim, eps, red);
+    if (i >= dim) return;
+    const float* a = act + t * GATE_RANK;
+    float g = 0.f;
+#pragma unroll
+    for (int j = 0; j < GATE_RANK; ++j) g += down[i * GATE_RANK + j] * a[j];
+    const float v = x[i] * r * w[i] * 2.f * sigmoid(g) * mult;
+    if (residual) residual[size_t(t) * out_stride + i] += v;
+    else out[size_t(t) * out_stride + i] = v;
+}
+
 // Sigmoid routing (build_moe_ffn) of token blockIdx.x: the `top` experts by
 // sigmoid(logit) + bias, then their unbiased probabilities, normalised when `norm`,
 // times `scale`. A block of 256 threads per token, experts <= 256. ids as floats, the

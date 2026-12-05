@@ -119,6 +119,9 @@ fn zeros(floats: usize) -> anyhow::Result<Ptr> {
     Ok(p)
 }
 
+/// Up to this many rows, the gated norm is spread over many blocks.
+const NORM_SPLIT_ROWS: usize = 4;
+
 /// The kernels, resolved in one GPU's context.
 struct Kernels {
     _modules: Vec<Module>,
@@ -126,6 +129,11 @@ struct Kernels {
     gemm_q8: Function,
     gemv_f32: Function,
     gated_norm: Function,
+    /// The gated norm of a few rows over many blocks, and its gate activations
+    /// [NORM_SPLIT_ROWS][16].
+    gated_norm_gate: Function,
+    gated_norm_apply: Function,
+    norm_act: Ptr,
     route: Function,
     swiglu: Function,
     moe_combine: Function,
@@ -185,6 +193,9 @@ impl Kernels {
             gemm_q8: f("gemm_q8")?,
             gemv_f32: f("gemv_f32")?,
             gated_norm: f("gated_norm")?,
+            gated_norm_gate: f("gated_norm_gate")?,
+            gated_norm_apply: f("gated_norm_apply")?,
+            norm_act: zeros(NORM_SPLIT_ROWS * 16)?,
             route: f("route")?,
             swiglu: f("swiglu")?,
             moe_combine: f("moe_combine")?,
@@ -980,6 +991,40 @@ impl<'g> Engine<'g> {
         sin: usize,
         sout: usize,
     ) -> anyhow::Result<()> {
+        if t <= NORM_SPLIT_ROWS {
+            run(
+                k.gated_norm_gate,
+                [16, t as u32, 1],
+                256,
+                &[
+                    A::P(x),
+                    A::P(n.w),
+                    A::P(n.up),
+                    A::P(k.norm_act),
+                    A::I(n.dim as i32),
+                    A::F(eps),
+                    A::I(sin as i32),
+                ],
+            )?;
+            return run(
+                k.gated_norm_apply,
+                [n.dim.div_ceil(256) as u32, t as u32, 1],
+                256,
+                &[
+                    A::P(x),
+                    A::P(n.w),
+                    A::P(n.down),
+                    A::P(k.norm_act),
+                    A::P(out),
+                    A::P(residual),
+                    A::I(n.dim as i32),
+                    A::F(eps),
+                    A::F(mult),
+                    A::I(sin as i32),
+                    A::I(sout as i32),
+                ],
+            );
+        }
         run(
             k.gated_norm,
             [t as u32, 1, 1],
