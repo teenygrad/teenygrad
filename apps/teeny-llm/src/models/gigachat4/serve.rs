@@ -52,6 +52,20 @@ pub const DEFAULT_CONTEXT: u32 = 32_768;
 
 const THINK_END: &str = "</think>";
 
+/// Set to `off` to have requests that set no `reasoning_effort` answer without
+/// thinking (quicker replies); a request asking for an effort still thinks.
+const THINKING_VAR: &str = "TEENY_GIGACHAT4_THINKING";
+
+fn think_by_default() -> Result<bool> {
+    match std::env::var(THINKING_VAR).as_deref() {
+        Err(_) | Ok("on") => Ok(true),
+        Ok("off") => Ok(false),
+        Ok(other) => Err(Error::Weights(format!(
+            "{THINKING_VAR} is {other:?}; it takes on or off"
+        ))),
+    }
+}
+
 /// The reasoning's length for a `reasoning_effort`: the template has only on and off,
 /// so the levels cap how long the model thinks before it must answer. Unset or high
 /// leaves it to the model.
@@ -135,6 +149,7 @@ pub(crate) fn load(model: Model, options: &LoadOptions) -> Result<LoadedModel> {
         },
         capabilities: capabilities(context),
         jobs,
+        think_by_default: think_by_default()?,
     });
     let tokenizer: Arc<dyn Tokenizer> = tokenizer;
     Ok(LoadedModel::from_chat(chat)
@@ -165,6 +180,8 @@ pub struct GigaChat4Chat {
     info: ModelInfo,
     capabilities: Capabilities,
     jobs: mpsc::Sender<Job>,
+    /// Whether a request that sets no `reasoning_effort` thinks; see [`THINKING_VAR`].
+    think_by_default: bool,
 }
 
 struct Job {
@@ -196,7 +213,10 @@ impl ChatModel for GigaChat4Chat {
                 .send(Job {
                     messages,
                     tools: template_tools(&request),
-                    reasoning: request.reasoning_effort != Some(ReasoningEffort::None),
+                    reasoning: match request.reasoning_effort {
+                        None => self.think_by_default,
+                        Some(e) => e != ReasoningEffort::None,
+                    },
                     think_cap: think_cap(request.reasoning_effort),
                     max_tokens: request.max_completion_tokens,
                     started,
