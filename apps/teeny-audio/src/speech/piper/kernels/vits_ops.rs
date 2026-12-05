@@ -25,7 +25,7 @@ use teeny_core::dtype::FloatBytes;
 use teeny_core::graph::{CustomOp, Shape};
 use teeny_core::model::{RawPtr, RuntimeOp};
 
-use super::vits::{EmbedForward, GateForward, RelAttentionForward, RowNormForward};
+use super::vits::{EmbedForward, GateForward, RelAttentionForward, RopeForward, RowNormForward};
 
 /// Channels per program for the row-wise kernels.
 const BLOCK: i32 = 64;
@@ -311,5 +311,77 @@ impl RuntimeOp for EmbedRuntimeOp {
     }
     fn grid(&self, output_shape: &[usize]) -> [u32; 3] {
         [(output_shape[0] * self.channels.div_ceil(BLOCK as usize)) as u32, 1, 1]
+    }
+}
+
+/// Rotary position embedding on a fused `[T, 3C]` q/k/v projection (see [`super::vits`]'s
+/// `rope_forward`); parameters `cos` and `sin`, `[max_len, rotary]` each.
+pub struct RopeOp<D> {
+    pub heads: usize,
+    pub head_dim: usize,
+    pub rotary: usize,
+    pub max_len: usize,
+    _phantom: PhantomData<D>,
+}
+
+impl<D: FloatBytes + Send + Sync + 'static> RopeOp<D> {
+    pub fn new(heads: usize, head_dim: usize, rotary: usize, max_len: usize) -> Self {
+        assert!(head_dim <= BLOCK as usize, "rope: head width {head_dim} is past one block");
+        assert!(rotary <= head_dim && rotary % 2 == 0, "rope: {rotary} rotary channels of {head_dim}");
+        Self { heads, head_dim, rotary, max_len, _phantom: PhantomData }
+    }
+    fn output_shape(&self, input: &Shape) -> Shape {
+        input.clone()
+    }
+    fn kernel(&self) -> (&'static str, String) {
+        ("rope_forward", RopeForward::<D>::new(BLOCK).source)
+    }
+    fn runtime(&self) -> RopeRuntimeOp {
+        RopeRuntimeOp { heads: self.heads, head_dim: self.head_dim, rotary: self.rotary, max_len: self.max_len }
+    }
+}
+custom_op!(RopeOp, "vosk.rope");
+
+pub struct RopeRuntimeOp {
+    heads: usize,
+    head_dim: usize,
+    rotary: usize,
+    max_len: usize,
+}
+
+impl RuntimeOp for RopeRuntimeOp {
+    fn writes_whole_output(&self) -> bool {
+        true
+    }
+    fn n_activation_inputs(&self) -> usize {
+        1
+    }
+    fn param_shapes(&self, _: &[&[usize]], _: &[usize]) -> Vec<Vec<usize>> {
+        vec![vec![self.max_len, self.rotary], vec![self.max_len, self.rotary]]
+    }
+    fn param_names(&self) -> &'static [&'static str] {
+        &["cos", "sin"]
+    }
+    fn pack_args(
+        &self,
+        inputs: &[(RawPtr, &[usize])],
+        params: &[RawPtr],
+        output: RawPtr,
+        _output_shape: &[usize],
+        _output_row_stride: i32,
+        visitor: &mut dyn ArgVisitor,
+    ) {
+        assert_eq!(inputs[0].1[1], 3 * self.heads * self.head_dim, "rope: fused q, k, v");
+        assert!(inputs[0].1[0] <= self.max_len, "rope: {} rows past the table's {}", inputs[0].1[0], self.max_len);
+        visitor.visit_ptr(inputs[0].0);
+        visitor.visit_ptr(params[0]);
+        visitor.visit_ptr(params[1]);
+        visitor.visit_ptr(output);
+        visitor.visit_i32(self.heads as i32);
+        visitor.visit_i32(self.head_dim as i32);
+        visitor.visit_i32(self.rotary as i32);
+    }
+    fn grid(&self, output_shape: &[usize]) -> [u32; 3] {
+        [(output_shape[0] * 3 * self.heads) as u32, 1, 1]
     }
 }
