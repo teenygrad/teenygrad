@@ -81,6 +81,8 @@ pub struct Synthesis {
     /// The duration predictor's noise (`noise_w`, 0.8).
     pub noise_w: f32,
     pub seed: u64,
+    /// Extra silence after each word, in seconds: the word boundary (` `) is held this much longer.
+    pub word_pause: f32,
 }
 
 /// A compiled graph and the nodes it returns.
@@ -127,6 +129,8 @@ pub struct PiperVoice<'d> {
     pub espeak_voice: String,
     pub limits: Limits,
     id_map: HashMap<String, Vec<f32>>,
+    /// The word boundary's id, if the voice has one.
+    space: Option<f32>,
     hidden: usize,
     hop: usize,
     front: Compiled<'d>,
@@ -173,8 +177,9 @@ impl<'d> PiperVoice<'d> {
             noise_scale: num(&inference["noise_scale"], 0.667),
             noise_w: num(&inference["noise_w"], 0.8),
             seed: 0,
+            word_pause: 0.0,
         };
-        let id_map = cfg["phoneme_id_map"]
+        let id_map: HashMap<String, Vec<f32>> = cfg["phoneme_id_map"]
             .as_object()
             .context("the config has no phoneme_id_map")?
             .iter()
@@ -188,6 +193,7 @@ impl<'d> PiperVoice<'d> {
             espeak_voice: cfg["espeak"]["voice"].as_str().unwrap_or("en-us").to_string(),
             defaults,
             limits,
+            space: id_map.get(" ").and_then(|ids: &Vec<f32>| ids.first().copied()),
             id_map,
             hidden: flow.channels,
             hop: dec.hop(),
@@ -248,7 +254,15 @@ impl<'d> PiperVoice<'d> {
         let got = self.front.model.run(device, &[&input], &self.front.outputs)?;
         let (logw, stats) = (&got[0], &got[1]);
 
-        let frames_per_id = durations(logw, s.length_scale);
+        let mut frames_per_id = durations(logw, s.length_scale);
+        if let Some(space) = self.space.filter(|_| s.word_pause > 0.0) {
+            let extra = (s.word_pause * self.sample_rate as f32 / self.hop as f32).round() as usize;
+            for (n, &id) in frames_per_id.iter_mut().zip(ids) {
+                if id == space {
+                    *n += extra;
+                }
+            }
+        }
         let frames = frames_per_id.iter().sum::<usize>().max(1);
         ensure!(
             frames <= self.limits.frames,

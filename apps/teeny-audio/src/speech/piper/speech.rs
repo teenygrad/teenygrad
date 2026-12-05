@@ -108,6 +108,8 @@ impl PiperSpeech {
                 let voice = &mut voices[job.voice];
                 let mut s = voice.defaults;
                 s.length_scale /= job.speed;
+                // Slower speech also pauses between words: 0.1 s at 0.8, 0.25 s at 0.67.
+                s.word_pause = if job.speed < 1.0 { (1.0 / job.speed - 1.0) * 0.5 } else { 0.0 };
                 let (mut phonemes, mut samples) = (0u32, 0u32);
                 for (i, sentence) in job.sentences.iter().enumerate() {
                     let ids = voice.phoneme_ids(sentence);
