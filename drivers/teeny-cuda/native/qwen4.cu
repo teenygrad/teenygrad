@@ -1112,8 +1112,9 @@ extern "C" __global__ void __launch_bounds__(TOPK_THREADS) qwen4_idx_topk(const 
 }
 
 // The K and V rows qwen4_attn_sparse reads at `near` and after (in host memory) copied
-// to kfar/vfar (row near first): each selected block's and the tail's, once, where the
-// attention's 16 heads would each read them over PCIe. Grid (IDX_TOP + 1, T), 128 threads.
+// to kfar/vfar, packed by token and selection slot (the tail last): row
+// (t (IDX_TOP + 1) + slot) KPOOL + its place in the block. Once, where the attention's
+// 16 heads would each read them over PCIe. Grid (IDX_TOP + 1, T), 128 threads.
 extern "C" __global__ void __launch_bounds__(128) qwen4_kv_gather(
     const __half* __restrict__ kc, const __half* __restrict__ vc, const int* __restrict__ sel, int pos0,
     int near, __half* __restrict__ kfar, __half* __restrict__ vfar) {
@@ -1132,14 +1133,15 @@ extern "C" __global__ void __launch_bounds__(128) qwen4_kv_gather(
     for (int p = max(p0, near); p < p1; ++p)
         for (int j = threadIdx.x; j < 2 * ROW; j += 128) {
             const bool v = j >= ROW;
-            const size_t at = size_t(p) * ROW + (v ? j - ROW : j), to = size_t(p - near) * ROW + (v ? j - ROW : j);
+            const size_t slot = (size_t(t) * (IDX_TOP + 1) + i) * KPOOL + (p - p0);
+            const size_t at = size_t(p) * ROW + (v ? j - ROW : j), to = slot * ROW + (v ? j - ROW : j);
             reinterpret_cast<uint4*>(v ? vfar : kfar)[to] = reinterpret_cast<const uint4*>(v ? vc : kc)[at];
         }
 }
 
 // Attention over each token's selected blocks and tail: as qwen4_attn_split, the keys
 // being the IDX_TOP blocks of sel (-1: none) then the last (pos + 1) % KPOOL positions.
-// Rows at `near` and after are read from kfar/vfar (row near first; qwen4_kv_gather).
+// Rows at `near` and after are read from kfar/vfar, packed by qwen4_kv_gather.
 // Grid (HEADS, T, splits), 256 threads; `per` keys a split, of IDX_TOP KPOOL + KPOOL.
 extern "C" __global__ void __launch_bounds__(256) qwen4_attn_sparse(
     const float* __restrict__ q, const __half* __restrict__ kc, const __half* __restrict__ vc,
@@ -1169,8 +1171,10 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_attn_sparse(
             p = tail0 + (e - IDX_TOP * KPOOL);
             if (p > pos) continue;
         }
+        // e is the key's packed place among this token's: (slot) KPOOL + its place.
         const bool far = p >= near;
-        const size_t row = size_t(far ? p - near : p) * KV_HEADS * D + kvh * D + 8 * lane;
+        const size_t at = far ? size_t(t) * (IDX_TOP + 1) * KPOOL + e : size_t(p);
+        const size_t row = at * KV_HEADS * D + kvh * D + 8 * lane;
         const __half* kr = (far ? kfar : kc) + row;
         const uint4 kraw = *reinterpret_cast<const uint4*>(kr);
         const __half2* k2 = reinterpret_cast<const __half2*>(&kraw);
@@ -1218,8 +1222,9 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_attn_sparse(
 // double-buffered with cp.async. mask (null: every earlier key): per token, `words`
 // words holding a bit per KPOOL-key block it may see (QSA's selection, qwen4_sel_mask);
 // its unfinished block is always seen. Each of `splits` blocks along z takes an equal
-// share of the key tiles and writes its split of qwen4_attn_combine's part. Keys at
-// `near` and after come from kfar/vfar (row near first) instead of kc/vc.
+// share of the key tiles in [lo, hi) (multiples of KT) and writes split zbase + z of the
+// zall in qwen4_attn_combine's part: a launch per key window adds its splits to one
+// part. Keys at `near` and after come from kfar/vfar (row near first) instead of kc/vc.
 // Grid (KV_HEADS, ceil(T / 16), splits), 256 threads.
 namespace fa2 {
 constexpr int QT = 16, KT = 16;  // 4 K/V tiles of 16 keys fit the 48 KB static limit
@@ -1247,7 +1252,8 @@ __device__ __forceinline__ void cp16(void* dst, const void* src) {
 extern "C" __global__ void __launch_bounds__(256, 1) qwen4_attn_fa(
     const __half* __restrict__ q, const __half* __restrict__ kc, const __half* __restrict__ vc,
     const uint32_t* __restrict__ mask, int words, float* __restrict__ part, int pos0, int T,
-    float scale, int splits, int near, const __half* __restrict__ kfar, const __half* __restrict__ vfar) {
+    float scale, int zall, int zbase, int lo, int hi, int near, const __half* __restrict__ kfar,
+    const __half* __restrict__ vfar) {
     using namespace fa2;
     __shared__ __align__(16) __half sk[2][KT][LD];
     __shared__ __align__(16) __half sv[2][KT][LD];
@@ -1291,8 +1297,10 @@ extern "C" __global__ void __launch_bounds__(256, 1) qwen4_attn_fa(
         __syncthreads();
     }
     // This split's share of the key tiles: [first, tiles).
-    const int all = last / KT + 1, share = (all + splits - 1) / splits;
-    const int first = min(all, int(blockIdx.z) * share), tiles = min(all, first + share);
+    const int splits = gridDim.z;
+    const int t_lo = lo / KT, t_hi = min(last / KT + 1, hi / KT);
+    const int share = (max(0, t_hi - t_lo) + splits - 1) / splits;
+    const int first = min(t_hi, t_lo + int(blockIdx.z) * share), tiles = min(t_hi, first + share);
     constexpr uint32_t TILE_BITS = (1u << (KT / KPOOL)) - 1;
     auto needed = [&](int j) {
         const int b = j * (KT / KPOOL);
@@ -1423,7 +1431,7 @@ extern "C" __global__ void __launch_bounds__(256, 1) qwen4_attn_fa(
         l[i] += __shfl_xor_sync(0xffffffff, l[i], 1);
         l[i] += __shfl_xor_sync(0xffffffff, l[i], 2);
         if (r[i] >= T) continue;
-        float* out = part + ((size_t(r[i]) * HEADS + h) * splits + blockIdx.z) * (2 + D);
+        float* out = part + ((size_t(r[i]) * HEADS + h) * zall + zbase + blockIdx.z) * (2 + D);
 #pragma unroll
         for (int n = 0; n < D / 8; ++n) {
             out[2 + 8 * n + 2 * c] = o[n][2 * i];

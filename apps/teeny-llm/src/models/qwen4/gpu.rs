@@ -1137,9 +1137,10 @@ struct Gpu {
     /// Prompt uploads alternate between these (see [`Engine::upload`]).
     staging: [Staging; 2],
     /// When this GPU's attention layers keep their KV rows past [`Engine::near`] in
-    /// host memory: device buffers (K, V) a prompt chunk copies those rows into, so
-    /// qwen4_attn_fa reads them from the GPU instead of each block reading them over
-    /// PCIe.
+    /// host memory: device buffers (K, V) of [`Engine::window`] rows that a prompt
+    /// chunk copies those rows into a window at a time, and a decoded step packs its
+    /// selected ones into, so the kernels read them from the GPU instead of each block
+    /// or head reading them over PCIe.
     stage: Option<(Ptr, Ptr)>,
     staged: std::cell::Cell<usize>,
     /// Last, so it drops last: its context's destruction would leave the graphs,
@@ -1221,6 +1222,21 @@ struct Idx {
 /// many over the cache's blocks.
 const SCORE_WORDS: usize = 16 << 20;
 const KPOOL: usize = 4;
+/// The fewest rows of a spilling GPU's stage (see [`window`]): above a decoded step's
+/// packed rows ((TC_FROM - 1) tokens of IDX_TOP + 1 blocks).
+const MIN_WINDOW: usize = 32_768;
+
+/// The rows of a spilling GPU's stage when it keeps `near` of `rows` KV rows: a prompt
+/// chunk copies the rest in a window at a time, each window a launch with a split of
+/// its own, so at most 7 windows leave a 1024-token chunk's 8 splits one for the rows
+/// on the GPU.
+fn window(near: usize, rows: usize) -> usize {
+    ((rows - near).div_ceil(SPLIT_ROWS / CHUNK - 1))
+        .next_multiple_of(NEAR_STEP)
+        .max(MIN_WINDOW)
+        .min(rows - near)
+}
+
 /// [`RESERVE`] on the GPUs other than the output head's when caches spill to host
 /// memory.
 const QUIET_RESERVE: usize = 128 << 20;
@@ -1382,6 +1398,8 @@ pub struct Engine<'g> {
     /// KV rows the attention layers on a GPU with a [`Gpu::stage`] keep on it; the
     /// rest of their rows are in host memory. `ctx` and more when nothing is.
     near: usize,
+    /// Rows of each [`Gpu::stage`].
+    window: usize,
     /// The host-backed KV caches, held only to be freed with the engine.
     _spills: Vec<mem::Spilled>,
     /// Every token fed so far, for the n-gram hashes.
@@ -1618,7 +1636,7 @@ impl<'g> Engine<'g> {
                             0
                         };
                     if cut && !staged[gpu] {
-                        need += kv_row * (rows - near);
+                        need += kv_row * window(near, rows);
                     }
                     if need <= left[gpu] {
                         left[gpu] -= need;
@@ -1687,7 +1705,7 @@ impl<'g> Engine<'g> {
                     .any(|(l, &p)| p == i && !c.is_recurrent(l))
             {
                 gpu.enter()?;
-                let words = (rows - near) * kv_row / 2 / 4;
+                let words = window(near, rows) * kv_row / 2 / 4;
                 gpu.stage = Some((zeros(words)?, zeros(words)?));
             }
         }
@@ -1800,6 +1818,11 @@ impl<'g> Engine<'g> {
             groups: [None, None],
             ctx,
             near,
+            window: if near < ctx + KV_PAD {
+                window(near, ctx + KV_PAD)
+            } else {
+                0
+            },
             _spills: spills,
             tokens: Vec::new(),
             parity: 0,
@@ -4182,49 +4205,86 @@ impl<'g> Engine<'g> {
             // Long contexts split each block's keys: a 1024-token chunk is only 128 blocks
             // of the kernel, each walking every key alone.
             let splits = (n / FA_SPLIT_KEYS).clamp(1, SPLIT_ROWS / t);
-            // Rows past `near` in host memory: copied to the GPU once for this chunk (up
-            // to the last tile's end), as every block of the kernel reads them.
-            let (near, kfar, vfar) = match self.gpus[gpu].stage {
-                Some((sk, sv)) if n > self.near => {
-                    let row = c.kv_heads * c.head_dim * 2;
-                    let len =
-                        (n.next_multiple_of(16) - self.near).min(self.ctx + KV_PAD - self.near);
-                    let at = (self.near * row) as Ptr;
-                    // Safety: the caches hold ctx + KV_PAD rows, the stages the rows
-                    // past near.
-                    unsafe {
-                        mem::copy_d_to_d::<u8>(sk, g.st.kc + at, len * row)?;
-                        mem::copy_d_to_d::<u8>(sv, g.st.vc + at, len * row)?;
-                    }
-                    (self.near, sk, sv)
-                }
-                _ => (i32::MAX as usize, g.st.kc, g.st.vc),
+            let fa = |splits: usize,
+                      zall: usize,
+                      zbase: usize,
+                      keys: (usize, usize),
+                      far: (usize, Ptr, Ptr)| {
+                run(
+                    k.attn_fa,
+                    [c.kv_heads as u32, t.div_ceil(16) as u32, splits as u32],
+                    256,
+                    &[
+                        A::P(s.half),
+                        A::P(g.st.kc),
+                        A::P(g.st.vc),
+                        A::P(if sparse { s.score } else { 0 }),
+                        A::I(words as i32),
+                        A::P(s.part),
+                        A::I(pos0 as i32),
+                        A::I(t as i32),
+                        A::F(scale),
+                        A::I(zall as i32),
+                        A::I(zbase as i32),
+                        A::I(keys.0 as i32),
+                        A::I(keys.1 as i32),
+                        A::I(far.0 as i32),
+                        A::P(far.1),
+                        A::P(far.2),
+                    ],
+                )
             };
-            run(
-                k.attn_fa,
-                [c.kv_heads as u32, t.div_ceil(16) as u32, splits as u32],
-                256,
-                &[
-                    A::P(s.half),
-                    A::P(g.st.kc),
-                    A::P(g.st.vc),
-                    A::P(if sparse { s.score } else { 0 }),
-                    A::I(words as i32),
-                    A::P(s.part),
-                    A::I(pos0 as i32),
-                    A::I(t as i32),
-                    A::F(scale),
-                    A::I(splits as i32),
-                    A::I(near as i32),
-                    A::P(kfar),
-                    A::P(vfar),
-                ],
-            )?;
+            let all = (0, i32::MAX as usize);
+            let zall = match self.gpus[gpu].stage {
+                // Rows past `near` in host memory: copied to the GPU a window at a time,
+                // as every block of the kernel reads them, each window a launch adding
+                // one split.
+                Some((sk, sv)) if n > self.near => {
+                    let w = self.window;
+                    let wins = (n - self.near).div_ceil(w);
+                    let zmax = SPLIT_ROWS / t;
+                    anyhow::ensure!(wins < zmax, "{wins} key windows for {t} tokens");
+                    let first = (self.near / FA_SPLIT_KEYS).clamp(1, zmax - wins);
+                    fa(
+                        first,
+                        first + wins,
+                        0,
+                        (0, self.near),
+                        (i32::MAX as usize, g.st.kc, g.st.vc),
+                    )?;
+                    let row = c.kv_heads * c.head_dim * 2;
+                    for i in 0..wins {
+                        let w0 = self.near + i * w;
+                        // To the last tile's end, within the window and the cache.
+                        let len = (n.next_multiple_of(16) - w0)
+                            .min(w)
+                            .min(self.ctx + KV_PAD - w0);
+                        let at = (w0 * row) as Ptr;
+                        // Safety: the caches hold ctx + KV_PAD rows, the stages w.
+                        unsafe {
+                            mem::copy_d_to_d::<u8>(sk, g.st.kc + at, len * row)?;
+                            mem::copy_d_to_d::<u8>(sv, g.st.vc + at, len * row)?;
+                        }
+                        fa(1, first + wins, first + i, (w0, w0 + w), (w0, sk, sv))?;
+                    }
+                    first + wins
+                }
+                _ => {
+                    fa(
+                        splits,
+                        splits,
+                        0,
+                        all,
+                        (i32::MAX as usize, g.st.kc, g.st.vc),
+                    )?;
+                    splits
+                }
+            };
             return run(
                 k.attn_combine,
                 [c.heads as u32, t as u32, 1],
                 c.head_dim as u32,
-                &[A::P(s.part), A::P(sag), A::P(so), A::I(splits as i32)],
+                &[A::P(s.part), A::P(sag), A::P(so), A::I(zall as i32)],
             );
         }
         let (f, splits, per, keys) = if sparse {
@@ -4255,6 +4315,10 @@ impl<'g> Engine<'g> {
             // Selected rows in host memory, gathered to the GPU once for all 16 heads.
             let (near, kfar, vfar) = match self.gpus[gpu].stage {
                 Some((sk, sv)) if n > self.near => {
+                    anyhow::ensure!(
+                        t * (IDX_TOP + 1) * KPOOL <= self.window,
+                        "{t} tokens' selections outgrow the stage"
+                    );
                     run(
                         k.kv_gather,
                         [IDX_TOP as u32 + 1, t as u32, 1],
