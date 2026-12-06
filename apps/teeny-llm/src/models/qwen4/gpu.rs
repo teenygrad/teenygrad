@@ -1221,6 +1221,10 @@ struct Idx {
 /// many over the cache's blocks.
 const SCORE_WORDS: usize = 16 << 20;
 const KPOOL: usize = 4;
+/// [`RESERVE`] on the GPUs other than the output head's when caches spill to host
+/// memory.
+const QUIET_RESERVE: usize = 128 << 20;
+
 /// The longest context: qwen4_attn_fa's selection bitmap (FA_WORDS) covers 262144
 /// positions.
 pub const MAX_CONTEXT: usize = 262_144;
@@ -1596,8 +1600,8 @@ impl<'g> Engine<'g> {
         let rows = ctx + KV_PAD;
         // Each block's GPU when attention layers on the GPUs in `spill` keep `near` of
         // their KV rows (the rest in host memory, staged for prompts), or None.
-        let place = |near: usize, spill: &[bool]| -> Option<Vec<usize>> {
-            let mut left = free.clone();
+        let place = |near: usize, spill: &[bool], free: &[usize]| -> Option<Vec<usize>> {
+            let mut left = free.to_vec();
             left[order[0]] = left[order[0]].saturating_sub(out_bytes);
             let mut staged = vec![false; left.len()];
             let mut at = 0;
@@ -1628,7 +1632,7 @@ impl<'g> Engine<'g> {
             Some(out)
         };
         let none = vec![false; gpus.len()];
-        let (plan, near, spill) = match place(rows, &none) {
+        let (plan, near, spill) = match place(rows, &none, &free) {
             Some(plan) => (plan, rows, none),
             None => {
                 // The caches do not fit: the GPUs with a fast link keep their first rows
@@ -1642,7 +1646,14 @@ impl<'g> Engine<'g> {
                     gpu.enter()?;
                     spill.push(host_link_rate()? >= SPILL_LINK);
                 }
-                let fits = |near: usize| place(near, &spill);
+                // GPUs other than the output head's allocate nearly nothing after
+                // loading (a 105k prompt and an image: 2 MiB), so their reserve goes to
+                // caches here; the optional second output head then has no room.
+                let mut roomier = free.clone();
+                for &i in &order[1..] {
+                    roomier[i] += RESERVE - QUIET_RESERVE;
+                }
+                let fits = |near: usize| place(near, &spill, &roomier);
                 let (mut lo, mut hi) = (MIN_NEAR / NEAR_STEP, (rows - 1) / NEAR_STEP);
                 anyhow::ensure!(
                     spill.contains(&true) && lo <= hi && fits(lo * NEAR_STEP).is_some(),
