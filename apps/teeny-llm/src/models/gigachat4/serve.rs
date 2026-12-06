@@ -1106,43 +1106,14 @@ impl<E: ServeEngine> Worker<E> {
         Ok(best)
     }
 
-    /// Before a request whose prompt does not continue the cached conversation: puts
-    /// back the conversation set aside when the prompt continues that one, or sets the
-    /// cached one aside when it is long and the request (`room` for its reply) short.
+    /// See [`switch`].
     fn switch(&mut self, prompt: &[u32], room: usize) -> Result<()> {
-        let extends = |t: &[u32]| prompt.len() > t.len() && prompt.starts_with(t);
-        if extends(&self.cached) {
-            return Ok(());
-        }
-        let fail = |e: anyhow::Error| Error::Inference(format!("{e:#}"));
-        if let Some((tokens, snap)) = self.saved.take() {
-            if extends(&tokens) {
-                self.engine().restore(&snap).map_err(fail)?;
-                eprintln!("restored the {}-token conversation", tokens.len());
-                self.cached = tokens;
-                return Ok(());
-            }
-            // Another short request: it may run where the last one did.
-            if prompt.len() + room <= snap.rows() {
-                self.saved = Some((tokens, snap));
-            }
-            return Ok(());
-        }
-        let need = prompt.len() + room;
-        // Only for requests well short of it: a long one may be a new conversation.
-        if self.cached.len() >= KEEP_ASIDE && 2 * need <= self.cached.len() {
-            // At least SAVE_ROWS, so that a few side requests of varying sizes in a row
-            // (a title, then a subagent) all fit under one snapshot.
-            let rows = need.max(SAVE_ROWS).min(self.cached.len());
-            let snap = self.engine().save(rows).map_err(fail)?;
-            eprintln!(
-                "set the {}-token conversation aside for a {}-token request",
-                self.cached.len(),
-                prompt.len()
-            );
-            self.saved = Some((std::mem::take(&mut self.cached), snap));
-        }
-        Ok(())
+        let engine = self
+            .engine
+            .as_mut()
+            .expect("the engine is only None while grow replaces it");
+        switch(engine, &mut self.cached, &mut self.saved, prompt, room)
+            .map_err(|e| Error::Inference(format!("{e:#}")))
     }
 
     fn engine(&mut self) -> &mut E {
@@ -1672,9 +1643,130 @@ fn parse_qwen_calls(
     calls
 }
 
+/// Before a request whose prompt does not continue the cached conversation: puts
+/// back the conversation set aside when the prompt continues that one, or sets the
+/// cached one aside when it is long and the request (`room` for its reply) short.
+/// `cached` stays the tokens `engine` holds.
+fn switch<E: ServeEngine>(
+    engine: &mut E,
+    cached: &mut Vec<u32>,
+    saved: &mut Option<(Vec<u32>, E::Snapshot)>,
+    prompt: &[u32],
+    room: usize,
+) -> anyhow::Result<()> {
+    let extends = |t: &[u32]| prompt.len() > t.len() && prompt.starts_with(t);
+    if extends(cached) {
+        return Ok(());
+    }
+    if let Some((tokens, snap)) = saved.take() {
+        if extends(&tokens) {
+            engine.restore(&snap)?;
+            eprintln!("restored the {}-token conversation", tokens.len());
+            *cached = tokens;
+            return Ok(());
+        }
+        // Another short request: it may run where the last one did.
+        if prompt.len() + room <= snap.rows() {
+            *saved = Some((tokens, snap));
+        }
+        return Ok(());
+    }
+    let need = prompt.len() + room;
+    // Only for requests well short of it: a long one may be a new conversation.
+    if cached.len() >= KEEP_ASIDE && 2 * need <= cached.len() {
+        // At least SAVE_ROWS, so that a few side requests of varying sizes in a row
+        // (a title, then a subagent) all fit under one snapshot.
+        let rows = need.max(SAVE_ROWS).min(cached.len());
+        let snap = engine.save(rows)?;
+        // The request runs from the start, over the rows the snapshot keeps. Without
+        // this the engine would still hold the conversation while `cached` is empty,
+        // and the request would read on after it, past the context when it is long.
+        engine.reset()?;
+        eprintln!(
+            "set the {}-token conversation aside for a {}-token request",
+            cached.len(),
+            prompt.len()
+        );
+        *saved = Some((std::mem::take(cached), snap));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Holds token ids in place of caches, so tests can see what a request reads after.
+    #[derive(Default)]
+    struct FakeEngine {
+        held: Vec<u32>,
+    }
+
+    struct FakeSnap {
+        rows: usize,
+        held: Vec<u32>,
+    }
+
+    impl Snap for FakeSnap {
+        fn rows(&self) -> usize {
+            self.rows
+        }
+    }
+
+    impl ServeEngine for FakeEngine {
+        type Snapshot = FakeSnap;
+        fn load(_: &'static Gguf, _: usize) -> anyhow::Result<Self> {
+            anyhow::bail!("a fake engine loads nothing")
+        }
+        fn forward(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<f32>> {
+            anyhow::ensure!(
+                self.held.len() + tokens.len() <= self.context(),
+                "past the context"
+            );
+            self.held.extend_from_slice(tokens);
+            Ok(Vec::new())
+        }
+        fn reset(&mut self) -> anyhow::Result<()> {
+            self.held.clear();
+            Ok(())
+        }
+        fn context(&self) -> usize {
+            65_536
+        }
+        fn piece(&self) -> usize {
+            512
+        }
+        fn save(&self, n: usize) -> anyhow::Result<FakeSnap> {
+            Ok(FakeSnap {
+                rows: n,
+                held: self.held.clone(),
+            })
+        }
+        fn restore(&mut self, snap: &FakeSnap) -> anyhow::Result<()> {
+            self.held.clone_from(&snap.held);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_short_request_after_a_long_conversation_runs_from_the_start_and_puts_it_back() {
+        let conversation: Vec<u32> = (0..61_637).collect();
+        let mut engine = FakeEngine::default();
+        engine.forward(&conversation).unwrap();
+        let (mut cached, mut saved) = (conversation.clone(), None);
+        let side: Vec<u32> = (1_000_000..1_005_707).collect();
+        switch(&mut engine, &mut cached, &mut saved, &side, 256).unwrap();
+        assert!(saved.is_some(), "the long conversation is set aside");
+        assert_eq!(engine.held, cached, "the engine holds what `cached` says");
+        // The request then reads its whole prompt after the cached tokens.
+        engine.forward(&side[cached.len()..]).unwrap();
+        cached = side.clone();
+        let mut next = conversation.clone();
+        next.push(7);
+        switch(&mut engine, &mut cached, &mut saved, &next, 256).unwrap();
+        assert_eq!(cached, conversation);
+        assert_eq!(engine.held, conversation, "the conversation is put back");
+    }
 
     #[test]
     fn base64_decodes_standard_and_url_safe_with_or_without_padding() {
