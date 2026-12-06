@@ -68,10 +68,20 @@ impl ServeEngine for Engine<'static> {
     fn batch_slots() -> usize {
         slots()
     }
-    /// 128k: what one slot's caches fit beside the weights on a 16 GB and an 8 GB GPU.
-    /// Where they do not, the server starts smaller and grows.
+    /// The attention kernels' limit, 256k. Past what fits the GPUs the engine keeps
+    /// later KV rows in host memory (see [`Self::start_context`]).
     fn default_context() -> u32 {
-        131_072
+        super::gpu::MAX_CONTEXT as u32
+    }
+    /// 128k, which one slot's caches fit beside the weights on a 16 GB and an 8 GB GPU:
+    /// a conversation grows past it into caches partly in host memory, a little slower
+    /// (3% decode, 5% prompt reading at 64k), so shorter ones never pay for that.
+    fn start_context(context: usize) -> usize {
+        context.min(131_072)
+    }
+    /// Its snapshots hold rows by position, the same for any context.
+    fn snapshots_carry_over() -> bool {
+        true
     }
     fn load_slots(g: &'static Gguf, ctx: usize, slots: usize) -> anyhow::Result<Self> {
         Engine::load_slots(g, ctx, slots)

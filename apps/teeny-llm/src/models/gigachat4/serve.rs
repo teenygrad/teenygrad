@@ -94,6 +94,16 @@ pub(crate) trait ServeEngine: Sized + 'static {
     fn default_context() -> u32 {
         DEFAULT_CONTEXT
     }
+    /// The context a single-sequence server first tries to load, of the `context` it
+    /// may grow to.
+    fn start_context(context: usize) -> usize {
+        context
+    }
+    /// Whether a snapshot restores into an engine loaded with another context, so a
+    /// growing conversation need not be read again.
+    fn snapshots_carry_over() -> bool {
+        false
+    }
     /// An engine with caches for `slots` sequences of `ctx` positions each.
     fn load_slots(g: &'static Gguf, ctx: usize, slots: usize) -> anyhow::Result<Self> {
         anyhow::ensure!(slots == 1, "this engine holds one sequence");
@@ -329,7 +339,7 @@ pub(crate) fn load_gguf<E: ServeEngine>(
             let loaded = if slots > 1 {
                 E::load_slots(g, context as usize, slots)
             } else {
-                load_start(context as usize, |ctx| E::load(g, ctx))
+                load_start(E::start_context(context as usize), |ctx| E::load(g, ctx))
             };
             let mut engine = match loaded {
                 Ok(e) => e,
@@ -352,6 +362,7 @@ pub(crate) fn load_gguf<E: ServeEngine>(
                 dialect,
                 g,
                 max: context as usize,
+                vision: vision.then(|| vision_dir.clone()),
                 tok: worker_tok,
                 template,
                 cached: Vec::new(),
@@ -815,6 +826,8 @@ struct Worker<E: ServeEngine> {
     g: &'static Gguf,
     /// The context the caches may grow to.
     max: usize,
+    /// The vision tower's folder when it loaded, for a grown engine to load it again.
+    vision: Option<std::path::PathBuf>,
     tok: Arc<HfTokenizer>,
     template: Template,
     /// The tokens the engine's cache holds, in order.
@@ -1127,8 +1140,19 @@ impl<E: ServeEngine> Worker<E> {
             .expect("the engine is only None while grow replaces it")
     }
 
+    /// Loads the vision tower onto a reloaded engine, as the first one had it.
+    fn load_vision(&mut self, e: &mut E) {
+        if let Some(dir) = &self.vision
+            && let Err(err) = e.load_vision(dir)
+        {
+            eprintln!("no vision after growing: loading the vision tower failed: {err:#}");
+            self.vision = None;
+        }
+    }
+
     /// Makes the context hold at least `need` positions (up to `max`), reloading the
-    /// engine with larger caches: the cached tokens are gone and must be read again.
+    /// engine with larger caches. The cached conversation goes over in a snapshot, so a
+    /// long one is not read again (a 128k one took 30 s); without one it is gone.
     fn grow(&mut self, need: usize) -> Result<()> {
         let now = self.engine().context();
         if need <= now || now >= self.max {
@@ -1136,23 +1160,46 @@ impl<E: ServeEngine> Worker<E> {
         }
         let ctx = need.next_power_of_two().max(2 * now).min(self.max);
         eprintln!("growing the context from {now} to {ctx}");
+        let carried = if self.cached.is_empty() || !E::snapshots_carry_over() {
+            None
+        } else {
+            let n = self.cached.len();
+            match self.engine().save(n) {
+                Ok(snap) => Some(snap),
+                Err(e) => {
+                    eprintln!("growing reads the conversation again: saving it failed: {e:#}");
+                    None
+                }
+            }
+        };
         // The old caches go first: both rarely fit together.
         self.engine = None;
         self.saved = None;
         self.head = None;
-        self.cached.clear();
         match E::load(self.g, ctx) {
-            Ok(e) => {
+            Ok(mut e) => {
+                match carried.map(|snap| e.restore(&snap)) {
+                    Some(Ok(())) => eprintln!("carried {} tokens over", self.cached.len()),
+                    Some(Err(err)) => {
+                        eprintln!("growing reads the conversation again: {err:#}");
+                        self.cached.clear();
+                        e.reset().map_err(|r| Error::Inference(format!("{r:#}")))?;
+                    }
+                    None => self.cached.clear(),
+                }
+                self.load_vision(&mut e);
                 self.engine = Some(e);
                 Ok(())
             }
             Err(e) => {
+                self.cached.clear();
                 // Back to the size that loaded before, so later requests still run.
-                let back = E::load(self.g, now).map_err(|b| {
+                let mut back = E::load(self.g, now).map_err(|b| {
                     Error::Inference(format!(
                         "growing the context to {ctx}: {e:#}; reloading at {now}: {b:#}"
                     ))
                 })?;
+                self.load_vision(&mut back);
                 self.engine = Some(back);
                 Err(Error::Inference(format!(
                     "growing the context to {ctx}: {e:#}"

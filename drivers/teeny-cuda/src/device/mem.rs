@@ -269,3 +269,135 @@ pub fn copy_rows_d_to_d(
     }
     Ok(())
 }
+
+/// One virtual range whose first part is device memory and the rest pinned host
+/// memory, for a cache that outgrows the GPU: kernels address it as a single buffer,
+/// and accesses past the device part go over PCIe. Unmapped and freed on drop.
+pub struct Spilled {
+    base: DevicePtr,
+    size: usize,
+    handles: Vec<cuda::CUmemGenericAllocationHandle>,
+}
+
+impl Spilled {
+    /// The range's start.
+    pub fn ptr(&self) -> DevicePtr {
+        self.base
+    }
+}
+
+/// The allocation granularity [`alloc_spilled`]'s parts round up to.
+pub fn spill_granularity() -> Result<usize> {
+    let prop = spill_prop(
+        cuda::CUmemLocationType_enum_CU_MEM_LOCATION_TYPE_DEVICE,
+        current_device()?,
+    );
+    let mut g = 0usize;
+    check(unsafe {
+        cuda::cuMemGetAllocationGranularity(
+            &mut g,
+            &prop,
+            cuda::CUmemAllocationGranularity_flags_enum_CU_MEM_ALLOC_GRANULARITY_MINIMUM,
+        )
+    })?;
+    Ok(g)
+}
+
+/// A [`Spilled`] range of `device_bytes` on the current context's device then
+/// `host_bytes` in host memory, each a multiple of [`spill_granularity`]. The device
+/// may read and write all of it.
+pub fn alloc_spilled(device_bytes: usize, host_bytes: usize) -> Result<Spilled> {
+    let dev = current_device()?;
+    let size = device_bytes + host_bytes;
+    let mut s = Spilled {
+        base: 0,
+        size: 0,
+        handles: Vec::new(),
+    };
+    check(unsafe { cuda::cuMemAddressReserve(&mut s.base, size, 0, 0, 0) })?;
+    s.size = size;
+    let mut numa = 0i32;
+    // Without a NUMA id (one node) the host part goes to node 0.
+    let _ = unsafe {
+        cuda::cuDeviceGetAttribute(
+            &mut numa,
+            cuda::CUdevice_attribute_enum_CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID,
+            dev,
+        )
+    };
+    let parts = [
+        (
+            0,
+            device_bytes,
+            spill_prop(
+                cuda::CUmemLocationType_enum_CU_MEM_LOCATION_TYPE_DEVICE,
+                dev,
+            ),
+        ),
+        (
+            device_bytes,
+            host_bytes,
+            spill_prop(
+                cuda::CUmemLocationType_enum_CU_MEM_LOCATION_TYPE_HOST_NUMA,
+                numa.max(0),
+            ),
+        ),
+    ];
+    for (off, len, prop) in parts {
+        if len == 0 {
+            continue;
+        }
+        let mut h: cuda::CUmemGenericAllocationHandle = 0;
+        check(unsafe { cuda::cuMemCreate(&mut h, len, &prop, 0) })?;
+        s.handles.push(h);
+        check(unsafe { cuda::cuMemMap(s.base + off as DevicePtr, len, 0, h, 0) })?;
+    }
+    let access = cuda::CUmemAccessDesc {
+        location: cuda::CUmemLocation {
+            type_: cuda::CUmemLocationType_enum_CU_MEM_LOCATION_TYPE_DEVICE,
+            id: dev,
+        },
+        flags: cuda::CUmemAccess_flags_enum_CU_MEM_ACCESS_FLAGS_PROT_READWRITE,
+    };
+    check(unsafe { cuda::cuMemSetAccess(s.base, size, &access, 1) })?;
+    Ok(s)
+}
+
+impl Drop for Spilled {
+    fn drop(&mut self) {
+        // Safety: the range and handles are this value's own; the caller has
+        // finished the work that used them.
+        unsafe {
+            if self.size > 0 {
+                let _ = cuda::cuMemUnmap(self.base, self.size);
+            }
+            for &h in &self.handles {
+                let _ = cuda::cuMemRelease(h);
+            }
+            if self.size > 0 {
+                let _ = cuda::cuMemAddressFree(self.base, self.size);
+            }
+        }
+    }
+}
+
+fn spill_prop(kind: cuda::CUmemLocationType, id: i32) -> cuda::CUmemAllocationProp {
+    let mut prop: cuda::CUmemAllocationProp = unsafe { std::mem::zeroed() };
+    prop.type_ = cuda::CUmemAllocationType_enum_CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location.type_ = kind;
+    prop.location.id = id;
+    prop
+}
+
+fn current_device() -> Result<i32> {
+    let mut dev = 0;
+    check(unsafe { cuda::cuCtxGetDevice(&mut dev) })?;
+    Ok(dev)
+}
+
+fn check(status: cuda::CUresult) -> Result<()> {
+    if status != cuda::cudaError_enum_CUDA_SUCCESS {
+        return Err(Error::from_cuda_error(status).into());
+    }
+    Ok(())
+}

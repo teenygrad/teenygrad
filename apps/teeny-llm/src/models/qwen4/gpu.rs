@@ -172,6 +172,44 @@ fn zeros(words: usize) -> anyhow::Result<Ptr> {
     Ok(p)
 }
 
+/// A zeroed KV cache of `bytes`, its first `near` bytes on the current GPU and the rest
+/// in host memory when that is less than all (the allocation kept in `spills`).
+fn kv_buf(bytes: usize, near: usize, spills: &mut Vec<mem::Spilled>) -> anyhow::Result<Ptr> {
+    if near >= bytes {
+        return zeros(bytes / 4);
+    }
+    let gran = mem::spill_granularity()?;
+    anyhow::ensure!(
+        near.is_multiple_of(gran),
+        "{near} device bytes of a spilled cache"
+    );
+    let host = (bytes - near).next_multiple_of(gran);
+    let s = mem::alloc_spilled(near, host)?;
+    let p = s.ptr();
+    // Safety: the range holds near + host bytes.
+    unsafe { mem::zero_words(p, (near + host) / 4)? };
+    spills.push(s);
+    Ok(p)
+}
+
+/// The current GPU's host-to-device copy rate, in bytes a second.
+fn host_link_rate() -> anyhow::Result<f64> {
+    const BYTES: usize = 64 << 20;
+    let host = mem::alloc_host::<u8>(BYTES)?;
+    let dev = mem::alloc(BYTES)?;
+    // Safety: both hold BYTES; the first copy wakes the link from its idle speed.
+    let rate = unsafe {
+        mem::copy_h_to_d(dev, host, BYTES)?;
+        let t = std::time::Instant::now();
+        mem::copy_h_to_d(dev, host, BYTES)?;
+        BYTES as f64 / t.elapsed().as_secs_f64()
+    };
+    mem::free(dev)?;
+    // Safety: from alloc_host above.
+    unsafe { mem::free_host(host)? };
+    Ok(rate)
+}
+
 fn put<T: Copy>(dst: Ptr, v: &[T]) -> anyhow::Result<()> {
     // Safety: the callers' buffers hold at least `v`.
     unsafe { mem::copy_h_to_d(dst, v.as_ptr(), v.len()) }
@@ -278,6 +316,7 @@ struct Kernels {
     attn_split: Function,
     attn_combine: Function,
     attn_sparse: Function,
+    kv_gather: Function,
     attn_fa: Function,
     sel_mask: Function,
     idx_prep: Function,
@@ -355,6 +394,7 @@ impl Kernels {
             attn_split: q("attn_split")?,
             attn_combine: q("attn_combine")?,
             attn_sparse: q("attn_sparse")?,
+            kv_gather: q("kv_gather")?,
             attn_fa: q("attn_fa")?,
             sel_mask: q("sel_mask")?,
             idx_prep: q("idx_prep")?,
@@ -1096,6 +1136,11 @@ struct Gpu {
     sent: Event,
     /// Prompt uploads alternate between these (see [`Engine::upload`]).
     staging: [Staging; 2],
+    /// When this GPU's attention layers keep their KV rows past [`Engine::near`] in
+    /// host memory: device buffers (K, V) a prompt chunk copies those rows into, so
+    /// qwen4_attn_fa reads them from the GPU instead of each block reading them over
+    /// PCIe.
+    stage: Option<(Ptr, Ptr)>,
     staged: std::cell::Cell<usize>,
     /// Last, so it drops last: its context's destruction would leave the graphs,
     /// events and modules above to destroy handles of a dead context.
@@ -1176,6 +1221,20 @@ struct Idx {
 /// many over the cache's blocks.
 const SCORE_WORDS: usize = 16 << 20;
 const KPOOL: usize = 4;
+/// The longest context: qwen4_attn_fa's selection bitmap (FA_WORDS) covers 262144
+/// positions.
+pub const MAX_CONTEXT: usize = 262_144;
+/// KV rows kept on a GPU when the rest goes to host memory come in steps of this many,
+/// so the device part is whole 2 MiB pages (a K or V row is 1 KiB) and a multiple of
+/// qwen4_attn_fa's 16-key tiles.
+const NEAR_STEP: usize = 2048;
+/// The fewest KV rows a GPU keeps when the rest goes to host memory: below this,
+/// every step would go over PCIe.
+const MIN_NEAR: usize = 32_768;
+/// A GPU whose host-to-device copies run slower than this (bytes a second) keeps all
+/// its caches: the 8 GB card here sits on a PCIe 3.0 x2 link, 1.6 GB/s.
+const SPILL_LINK: f64 = 8e9;
+
 /// Rows of the raw indexer-key ring (`RAW_RING` in qwen4.cu): only the pooling reads
 /// raw keys, so older ones need no room.
 const RAW_RING: usize = 2048;
@@ -1316,6 +1375,11 @@ pub struct Engine<'g> {
     /// The two-group pipeline's groups in flight (see [`Self::group_feed`]).
     groups: [Option<Group>; 2],
     ctx: usize,
+    /// KV rows the attention layers on a GPU with a [`Gpu::stage`] keep on it; the
+    /// rest of their rows are in host memory. `ctx` and more when nothing is.
+    near: usize,
+    /// The host-backed KV caches, held only to be freed with the engine.
+    _spills: Vec<mem::Spilled>,
     /// Every token fed so far, for the n-gram hashes.
     tokens: Vec<u32>,
     parity: usize,
@@ -1497,6 +1561,7 @@ impl<'g> Engine<'g> {
                 sent: Event::new()?,
                 staging: [Staging::new(stage_words)?, Staging::new(stage_words)?],
                 staged: std::cell::Cell::new(0),
+                stage: None,
             });
         }
         let mut order: Vec<usize> = (0..gpus.len()).collect();
@@ -1504,49 +1569,138 @@ impl<'g> Engine<'g> {
         let out_bytes = Proj::bytes(g, "output.weight")?;
         // The output head on the GPU with the most room, the fastest here: it is the
         // largest single read of a decoded token.
-        let mut left = free.clone();
-        left[order[0]] = left[order[0]].saturating_sub(out_bytes);
-        let mut at = 0;
-        let mut layers = Vec::with_capacity(c.layers);
-        for l in 0..c.layers {
-            let need =
-                Self::layer_bytes(g, &c, l, ctx)? + (slots - 1) * Self::state_bytes(&c, l, ctx);
-            while need > left[order[at]] {
-                at += 1;
-                anyhow::ensure!(
-                    at < order.len(),
-                    "the model does not fit the GPUs (layer {l})"
-                );
-            }
-            let gpu = order[at];
-            left[gpu] -= need;
-            gpus[gpu].enter()?;
-            layers.push(Self::load_layer(g, &c, l, gpu, ctx)?);
-            eprint!("\rloaded layer {}/{} on GPU {gpu}", l + 1, c.layers);
-        }
-        let mtp_layer = if c.nextn > 0 && std::env::var("TEENY_QWEN4_MTP").as_deref() != Ok("0") {
+        let mtp_on = c.nextn > 0 && std::env::var("TEENY_QWEN4_MTP").as_deref() != Ok("0");
+        let blocks = c.layers + usize::from(mtp_on);
+        if mtp_on {
             let l = c.layers;
             anyhow::ensure!(
                 !c.is_recurrent(l) && c.compress.get(l).is_some_and(|&r| r > 0),
                 "the MTP block should be a sparse attention layer"
             );
-            let need = Self::layer_bytes(g, &c, l, ctx)?
-                + (slots - 1) * Self::state_bytes(&c, l, ctx)
-                + 4 * ((CHUNK + 2) * c.hc_dim() * slots + MTP_ROWS * c.hc * 2 * c.embd);
-            let gpu = order[at..]
-                .iter()
-                .copied()
-                .find(|&i| need <= left[i])
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "the model does not fit the GPUs (MTP: {} MiB, the GPUs have {:?} MiB)",
-                        need >> 20,
-                        left.iter().map(|b| b >> 20).collect::<Vec<_>>()
-                    )
-                })?;
+        }
+        anyhow::ensure!(
+            ctx <= MAX_CONTEXT,
+            "a context of {ctx}: the attention kernels take at most {MAX_CONTEXT} positions"
+        );
+        // Each block's bytes apart from its KV rows, and a KV row's bytes (K and V).
+        let kv_row = 2 * c.kv_heads * c.head_dim * 2;
+        let mut fixed = Vec::with_capacity(blocks);
+        for l in 0..blocks {
+            let mut b =
+                Self::layer_bytes(g, &c, l, ctx, 0)? + (slots - 1) * Self::state_bytes(&c, l, ctx);
+            if l == c.layers {
+                b += 4 * ((CHUNK + 2) * c.hc_dim() * slots + MTP_ROWS * c.hc * 2 * c.embd);
+            }
+            fixed.push(b);
+        }
+        let rows = ctx + KV_PAD;
+        // Each block's GPU when attention layers on the GPUs in `spill` keep `near` of
+        // their KV rows (the rest in host memory, staged for prompts), or None.
+        let place = |near: usize, spill: &[bool]| -> Option<Vec<usize>> {
+            let mut left = free.clone();
+            left[order[0]] = left[order[0]].saturating_sub(out_bytes);
+            let mut staged = vec![false; left.len()];
+            let mut at = 0;
+            let mut out = Vec::with_capacity(blocks);
+            for (l, &base) in fixed.iter().enumerate() {
+                loop {
+                    let gpu = *order.get(at)?;
+                    let attn = !c.is_recurrent(l);
+                    let cut = attn && spill[gpu] && near < rows;
+                    let mut need = base
+                        + if attn {
+                            kv_row * if cut { near } else { rows }
+                        } else {
+                            0
+                        };
+                    if cut && !staged[gpu] {
+                        need += kv_row * (rows - near);
+                    }
+                    if need <= left[gpu] {
+                        left[gpu] -= need;
+                        staged[gpu] |= cut;
+                        out.push(gpu);
+                        break;
+                    }
+                    at += 1;
+                }
+            }
+            Some(out)
+        };
+        let none = vec![false; gpus.len()];
+        let (plan, near, spill) = match place(rows, &none) {
+            Some(plan) => (plan, rows, none),
+            None => {
+                // The caches do not fit: the GPUs with a fast link keep their first rows
+                // and put the rest in host memory, as many rows kept as fit.
+                anyhow::ensure!(
+                    slots == 1,
+                    "the model does not fit the GPUs ({slots} slots of {ctx})"
+                );
+                let mut spill = Vec::with_capacity(gpus.len());
+                for gpu in &gpus {
+                    gpu.enter()?;
+                    spill.push(host_link_rate()? >= SPILL_LINK);
+                }
+                let fits = |near: usize| place(near, &spill);
+                let (mut lo, mut hi) = (MIN_NEAR / NEAR_STEP, (rows - 1) / NEAR_STEP);
+                anyhow::ensure!(
+                    spill.contains(&true) && lo <= hi && fits(lo * NEAR_STEP).is_some(),
+                    "the model does not fit the GPUs ({ctx} positions, even with KV rows past \
+                     {MIN_NEAR} in host memory on the GPUs with a fast link: {spill:?})"
+                );
+                while lo < hi {
+                    let mid = (lo + hi).div_ceil(2);
+                    if fits(mid * NEAR_STEP).is_some() {
+                        lo = mid;
+                    } else {
+                        hi = mid - 1;
+                    }
+                }
+                let near = lo * NEAR_STEP;
+                eprintln!(
+                    "the caches for {ctx} positions do not fit the GPUs: attention keeps {near} \
+                     rows on GPUs {:?} and the rest in host memory",
+                    (0..spill.len()).filter(|&i| spill[i]).collect::<Vec<_>>()
+                );
+                (fits(near).expect("checked above"), near, spill)
+            }
+        };
+        let mut spills = Vec::new();
+        for (i, gpu) in gpus.iter_mut().enumerate() {
+            if spill[i]
+                && near < rows
+                && plan
+                    .iter()
+                    .enumerate()
+                    .any(|(l, &p)| p == i && !c.is_recurrent(l))
+            {
+                gpu.enter()?;
+                let words = (rows - near) * kv_row / 2 / 4;
+                gpu.stage = Some((zeros(words)?, zeros(words)?));
+            }
+        }
+        let near_on = |gpu: usize| if spill[gpu] { near } else { rows };
+        let mut layers = Vec::with_capacity(c.layers);
+        for (l, &gpu) in plan.iter().enumerate().take(c.layers) {
+            gpus[gpu].enter()?;
+            layers.push(Self::load_layer(
+                g,
+                &c,
+                l,
+                gpu,
+                ctx,
+                near_on(gpu),
+                &mut spills,
+            )?);
+            eprint!("\rloaded layer {}/{} on GPU {gpu}", l + 1, c.layers);
+        }
+        let mtp_layer = if mtp_on {
+            let l = c.layers;
+            let gpu = plan[l];
             gpus[gpu].enter()?;
             let p = |n: &str| format!("blk.{l}.nextn.{n}");
-            let layer = Self::load_layer(g, &c, l, gpu, ctx)?;
+            let layer = Self::load_layer(g, &c, l, gpu, ctx, near_on(gpu), &mut spills)?;
             eprint!(" and the MTP block on GPU {gpu}");
             Some((
                 layer,
@@ -1634,6 +1788,8 @@ impl<'g> Engine<'g> {
             side,
             groups: [None, None],
             ctx,
+            near,
+            _spills: spills,
             tokens: Vec::new(),
             parity: 0,
             graphing: false,
@@ -1866,7 +2022,14 @@ impl<'g> Engine<'g> {
         Ok(())
     }
 
-    fn layer_bytes(g: &Gguf, c: &Config, l: usize, ctx: usize) -> anyhow::Result<usize> {
+    /// A layer's bytes on its GPU with `kv_rows` of its KV rows there.
+    fn layer_bytes(
+        g: &Gguf,
+        c: &Config,
+        l: usize,
+        ctx: usize,
+        kv_rows: usize,
+    ) -> anyhow::Result<usize> {
         let mut total = 0;
         let prefix = format!("blk.{l}.");
         for (name, info) in &g.tensors {
@@ -1884,7 +2047,7 @@ impl<'g> Engine<'g> {
                 * MAX_DRAFTS
                 * (c.ssm_v_heads * c.ssm_state * c.ssm_state + (c.conv_kernel - 1) * c.conv_dim());
         } else {
-            total += 2 * (ctx + KV_PAD) * c.kv_heads * c.head_dim * 2;
+            total += 2 * kv_rows * c.kv_heads * c.head_dim * 2;
             if c.compress[l] > 0 {
                 // f32 indexer weights over their Q8 estimate, and the indexer caches.
                 total += 3 * c.embd * (c.idx_heads + 1) * c.idx_dim
@@ -1902,7 +2065,17 @@ impl<'g> Engine<'g> {
         })
     }
 
-    fn load_layer(g: &Gguf, c: &Config, l: usize, gpu: usize, ctx: usize) -> anyhow::Result<Layer> {
+    /// Layer `l` on `gpu` (current), its first `near` KV rows on the GPU and the rest
+    /// in host memory (kept in `spills`) when that is fewer than all.
+    fn load_layer(
+        g: &Gguf,
+        c: &Config,
+        l: usize,
+        gpu: usize,
+        ctx: usize,
+        near: usize,
+        spills: &mut Vec<mem::Spilled>,
+    ) -> anyhow::Result<Layer> {
         let p = |n: &str| format!("blk.{l}.{n}");
         let mixer = if c.is_recurrent(l) {
             Mixer::Gdn {
@@ -1934,8 +2107,8 @@ impl<'g> Engine<'g> {
                 q_norm: f32s(g, &p("attn_q_norm.weight"))?,
                 k_norm: f32s(g, &p("attn_k_norm.weight"))?,
                 out: Proj::load(g, &p("attn_output.weight"))?,
-                kc: zeros(kv / 2)?,
-                vc: zeros(kv / 2)?,
+                kc: kv_buf(kv * 2, near * c.kv_heads * c.head_dim * 2, spills)?,
+                vc: kv_buf(kv * 2, near * c.kv_heads * c.head_dim * 2, spills)?,
                 idx: if c.compress[l] > 0 {
                     anyhow::ensure!(
                         c.compress[l] == KPOOL
@@ -3912,6 +4085,7 @@ impl<'g> Engine<'g> {
                         *q_norm,
                         *k_norm,
                         idx.as_ref(),
+                        layer.gpu,
                     )?;
                 }
                 out.apply(k, s, s.o, s.y, t)?;
@@ -3934,6 +4108,7 @@ impl<'g> Engine<'g> {
         q_norm: Ptr,
         k_norm: Ptr,
         idx: Option<&Idx>,
+        gpu: usize,
     ) -> anyhow::Result<()> {
         let c = &self.cfg;
         let off = |p: Ptr, width: usize| p + (g.row * width * 4) as Ptr;
@@ -3996,6 +4171,24 @@ impl<'g> Engine<'g> {
             // Long contexts split each block's keys: a 1024-token chunk is only 128 blocks
             // of the kernel, each walking every key alone.
             let splits = (n / FA_SPLIT_KEYS).clamp(1, SPLIT_ROWS / t);
+            // Rows past `near` in host memory: copied to the GPU once for this chunk (up
+            // to the last tile's end), as every block of the kernel reads them.
+            let (near, kfar, vfar) = match self.gpus[gpu].stage {
+                Some((sk, sv)) if n > self.near => {
+                    let row = c.kv_heads * c.head_dim * 2;
+                    let len =
+                        (n.next_multiple_of(16) - self.near).min(self.ctx + KV_PAD - self.near);
+                    let at = (self.near * row) as Ptr;
+                    // Safety: the caches hold ctx + KV_PAD rows, the stages the rows
+                    // past near.
+                    unsafe {
+                        mem::copy_d_to_d::<u8>(sk, g.st.kc + at, len * row)?;
+                        mem::copy_d_to_d::<u8>(sv, g.st.vc + at, len * row)?;
+                    }
+                    (self.near, sk, sv)
+                }
+                _ => (i32::MAX as usize, g.st.kc, g.st.vc),
+            };
             run(
                 k.attn_fa,
                 [c.kv_heads as u32, t.div_ceil(16) as u32, splits as u32],
@@ -4011,6 +4204,9 @@ impl<'g> Engine<'g> {
                     A::I(t as i32),
                     A::F(scale),
                     A::I(splits as i32),
+                    A::I(near as i32),
+                    A::P(kfar),
+                    A::P(vfar),
                 ],
             )?;
             return run(
@@ -4044,6 +4240,30 @@ impl<'g> Engine<'g> {
             A::I(per as i32),
             A::F(scale),
         ]);
+        if sparse {
+            // Selected rows in host memory, gathered to the GPU once for all 16 heads.
+            let (near, kfar, vfar) = match self.gpus[gpu].stage {
+                Some((sk, sv)) if n > self.near => {
+                    run(
+                        k.kv_gather,
+                        [IDX_TOP as u32 + 1, t as u32, 1],
+                        128,
+                        &[
+                            A::P(g.st.kc),
+                            A::P(g.st.vc),
+                            A::P(s.sel),
+                            A::I(pos0 as i32),
+                            A::I(self.near as i32),
+                            A::P(sk),
+                            A::P(sv),
+                        ],
+                    )?;
+                    (self.near, sk, sv)
+                }
+                _ => (i32::MAX as usize, g.st.kc, g.st.vc),
+            };
+            args.extend([A::I(near as i32), A::P(kfar), A::P(vfar)]);
+        }
         run(f, [c.heads as u32, t as u32, splits as u32], 256, &args)?;
         run(
             k.attn_combine,

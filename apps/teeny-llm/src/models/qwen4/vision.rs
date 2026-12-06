@@ -202,9 +202,12 @@ struct Kernels {
 /// The tower, on one GPU.
 pub(super) struct Vision {
     k: Kernels,
-    /// Pinned host bf16 weights: each layer's matrices, then the merger's.
+    /// Host bf16 weights: each layer's matrices, then the merger's. Pinned, unless
+    /// pinning failed (with little free RAM the driver refuses large pinned buffers):
+    /// then in `pageable`, and each upload waits for its copy.
     host: *mut u16,
     host_len: usize,
+    pageable: Option<Vec<u16>>,
     layers: Vec<Layer>,
     merger: Span,
     mm0_b: Ptr,
@@ -227,9 +230,11 @@ unsafe impl Send for Vision {}
 
 impl Drop for Vision {
     fn drop(&mut self) {
-        // Safety: `host` came from alloc_host; the GPU's context is current while the
-        // engine drops (see Gpu's drop), and nothing reads it any more.
-        let _ = unsafe { mem::free_host(self.host) };
+        if self.pageable.is_none() {
+            // Safety: `host` came from alloc_host; the GPU's context is current while
+            // the engine drops (see Gpu's drop), and nothing reads it any more.
+            let _ = unsafe { mem::free_host(self.host) };
+        }
     }
 }
 
@@ -401,13 +406,24 @@ impl Vision {
             .chain([merger.len])
             .max()
             .unwrap_or(0);
-        let host = mem::alloc_host::<u16>(host_vec.len())?;
-        // Safety: `host` holds host_vec.len() elements.
-        unsafe { std::ptr::copy_nonoverlapping(host_vec.as_ptr(), host, host_vec.len()) };
+        let host_len = host_vec.len();
+        let (host, pageable) = match mem::alloc_host::<u16>(host_len) {
+            Ok(host) => {
+                // Safety: `host` holds host_len elements.
+                unsafe { std::ptr::copy_nonoverlapping(host_vec.as_ptr(), host, host_len) };
+                (host, None)
+            }
+            Err(e) => {
+                eprintln!("the vision weights stay in pageable memory: pinning them failed: {e:#}");
+                let mut v = host_vec;
+                (v.as_mut_ptr(), Some(v))
+            }
+        };
         Ok(Self {
             k,
             host,
-            host_len: host_vec.len(),
+            host_len,
+            pageable,
             layers,
             merger,
             mm0_b: f32s_padded(g, "mm.0.bias", merged)?,
