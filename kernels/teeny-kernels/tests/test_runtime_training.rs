@@ -425,20 +425,26 @@ fn test_backward_refuses_an_op_without_a_backward_kernel() {
     let mut g = Graph::new();
     let input = g.add_node(Op::Input, vec![], DtypeRepr::F32, vec![Some(B), Some(K)]);
     let l = linear(&mut g, input, B, K, N);
-    let gelu = g.add_node(Op::GeluErf, vec![l], DtypeRepr::F32, vec![Some(B), Some(N)]);
+    // Softmax is lowered with no backward kernel.
+    let softmax = g.add_node(
+        Op::Softmax { dim: -1 },
+        vec![l],
+        DtypeRepr::F32,
+        vec![Some(B), Some(N)],
+    );
     let (device, target) = device_and_target();
     let mut model = compile(&device, &target, &g, B, LoweringMode::Training);
-    let (l, gelu) = (param_node(&model, l), param_node(&model, gelu));
+    let (l, softmax) = (param_node(&model, l), param_node(&model, softmax));
     model.load_param_f32(l, 0, &[0.5; N * K]).expect("load w");
 
     let x = vec![1.0f32; B * K];
     model.zero_grad().expect("zero_grad");
     model
-        .forward_train(&device, &[&x], &[gelu])
+        .forward_train(&device, &[&x], &[softmax])
         .expect("forward");
     let err = model
-        .backward(&device, &[(gelu, &[1.0; B * N])])
-        .expect_err("a GeluErf has no backward kernel");
+        .backward(&device, &[(softmax, &[1.0; B * N])])
+        .expect_err("a Softmax has no backward kernel");
     assert!(
         err.to_string().contains("has no backward kernel"),
         "unexpected error: {err}"

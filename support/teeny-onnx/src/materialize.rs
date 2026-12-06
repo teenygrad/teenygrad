@@ -1914,8 +1914,7 @@ fn infer_static_shape(
         | Op::LeakyRelu { .. }
         | Op::Elu { .. }
         | Op::Selu
-        | Op::Gelu
-        | Op::GeluErf
+        | Op::Gelu { .. }
         | Op::Mish
         | Op::Silu
         | Op::Swish

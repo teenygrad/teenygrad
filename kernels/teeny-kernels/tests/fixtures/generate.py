@@ -1132,4 +1132,22 @@ y_ans = torch.sign(torch.neg(torch.abs(x_ans)))
 save(f"{d}/x.bin", x_ans)
 save(f"{d}/expected_forward.bin", y_ans)
 
+# ── GELU (exact, erf) ─────────────────────────────────────────────────────────
+# Its own generator, so adding it changed none of the fixtures above (teenygrad#157).
+print("gelu_erf")
+d = os.path.join(BASE, "gelu_erf")
+os.makedirs(d, exist_ok=True)
+gen = torch.Generator().manual_seed(157)
+# Multiples of 1/64, exact in TF32: the model test feeds x through a Linear, which
+# multiplies in TF32 on CUDA.
+x_ge = torch.round(torch.empty(N_ACT).uniform_(-5, 5, generator=gen) * 64) / 64
+dy_ge = torch.empty(N_ACT).uniform_(-2, 2, generator=gen)
+x_ge_r = x_ge.clone().requires_grad_(True)
+y_ge = F.gelu(x_ge_r, approximate='none')
+y_ge.backward(dy_ge)
+save(f"{d}/x.bin", x_ge)
+save(f"{d}/dy.bin", dy_ge)
+save(f"{d}/expected_forward.bin", y_ge.detach())
+save(f"{d}/expected_backward.bin", x_ge_r.grad)
+
 print("\nDone — all fixtures generated.")

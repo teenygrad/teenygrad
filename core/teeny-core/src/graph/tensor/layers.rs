@@ -572,7 +572,9 @@ impl<D: Float, const RANK: usize> Layer<SymTensor> for Celu<D, SymTensor, RANK> 
 impl<D: Float, const RANK: usize> Layer<SymTensor> for Gelu<D, SymTensor, RANK> {
     type Output = SymTensor;
     fn call(&self, input: SymTensor) -> SymTensor {
-        input.record(Op::Gelu)
+        input.record(Op::Gelu {
+            approximate: self.approximate,
+        })
     }
 }
 
@@ -709,5 +711,38 @@ impl<D: Float, const RANK: usize> Layer<SymTensor> for Softmax<D, SymTensor, RAN
         input.record(Op::Softmax {
             dim: self.dim as i64,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec;
+
+    use super::*;
+    use crate::graph::{DtypeRepr, GeluApproximate};
+    use crate::nn::activation::gelu::Gelu;
+
+    /// The op the `Gelu` layer records on a fresh input.
+    fn recorded(layer: &Gelu<f32, SymTensor, 2>) -> GeluApproximate {
+        let (x, graph) = SymTensor::input(DtypeRepr::F32, vec![Some(2), Some(3)]);
+        let _ = layer.call(x);
+        match graph.borrow().nodes.last().map(|n| &n.op) {
+            Some(Op::Gelu { approximate }) => *approximate,
+            other => panic!("the Gelu layer recorded {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_a_gelu_layer_is_exact_by_default() {
+        assert_eq!(recorded(&Gelu::new()), GeluApproximate::None);
+        assert_eq!(recorded(&Gelu::default()), GeluApproximate::None);
+    }
+
+    #[test]
+    fn test_a_tanh_gelu_layer_records_the_tanh_form() {
+        assert_eq!(
+            recorded(&Gelu::with_approximate(GeluApproximate::Tanh)),
+            GeluApproximate::Tanh
+        );
     }
 }
