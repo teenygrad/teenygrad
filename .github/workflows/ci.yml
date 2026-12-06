@@ -1,5 +1,26 @@
 name: Rust CI
 
+# Jobs, all side by side so a PR goes green in about the time of the slowest one:
+#
+#   lint        Build, clippy, docs: fmt, workspace build and clippy, every per-feature clippy
+#               command, and the doc build. Needs the CUDA toolkit and Node.
+#   test        Tests (workspace, CUDA and RISC-V compile-only): the workspace tests, teeny-kernels'
+#               cuda and riscv snapshot tests, teeny-api, teeny-bench and teeny-llm on riscv.
+#               Needs the CUDA toolkit and Node.
+#   x86-kernels teeny-kernels on x86, which runs its kernels natively here, split into shards
+#               by cargo-nextest. Neither CUDA nor Node.
+#   x86-apps    teeny-llm on x86, and the host backend. Neither CUDA nor Node.
+#   webapp-ui   The teeny-webapp UI's npm checks. Node only.
+#   riscv-qemu  RISC-V kernels under QEMU.
+#   book-includes
+#
+# `Build, test, clippy` is the check the main and release rulesets require. It runs after lint,
+# test, x86-kernels, x86-apps and webapp-ui (what used to be that one job) and fails unless all
+# of them passed, so the rulesets don't name every job.
+#
+# Rust build caches are saved only on pushes to main and release/**: a PR restores its base
+# branch's, which keeps the repository under its cache quota.
+
 on:
   push:
     branches:
@@ -10,6 +31,12 @@ on:
       - main
       - 'release/**'
 
+# A new push to a PR cancels that PR's run still in progress. Pushes to main and release/** run
+# to completion, each on its own commit.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -19,8 +46,8 @@ jobs:
   #   - teeny-torch: PyO3 cdylib extension module, not part of the crates.io
   #     publish set (publish = false) — excluded to keep this job focused on
   #     the publishable Rust SDK; Python packaging is a separate concern.
-  build-test-clippy:
-    name: Build, test, clippy
+  lint:
+    name: Build, clippy, docs
     # Pinned to match the ubuntu2404 CUDA apt repository installed below, so a
     # change to what ubuntu-latest points at cannot break the toolkit install.
     runs-on: ubuntu-24.04
@@ -37,6 +64,9 @@ jobs:
         with:
           components: clippy, rustfmt
 
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
       # teeny-webapp's build script builds its Vue UI with npm.
       - name: Install Node
         uses: actions/setup-node@v4
@@ -51,6 +81,7 @@ jobs:
           # Keyed on the image so artifacts built against one Ubuntu's glibc are
           # never restored onto another; change it along with runs-on.
           key: ubuntu-24.04
+          save-if: ${{ github.event_name == 'push' }}
 
       # teeny-cuda's build.rs unconditionally runs bindgen against the CUDA
       # toolkit headers (no feature gate to skip it); teeny-kernels' default
@@ -59,20 +90,11 @@ jobs:
       # no GPU to run anything on, just needs the headers to compile. Same
       # recipe as release-plz.yml.
       - name: Install CUDA toolkit
-        run: |
-          wget https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb -O /tmp/cuda-keyring.deb
-          sudo dpkg -i /tmp/cuda-keyring.deb
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            cuda-nvcc-13-4 cuda-cudart-dev-13-4 cuda-nvrtc-dev-13-4 cuda-driver-dev-13-4 cuda-profiler-api-13-4
-          echo "/usr/local/cuda/bin" >> "$GITHUB_PATH"
+        run: ./.github/scripts/install-cuda-toolkit.sh
 
-      # test_compile (compiler/teeny-compiler) shells out to the teenyc compiler
-      # (rustc's `-Zcodegen-backend=mlir`) to actually compile a kernel to PTX —
-      # it's a pure codegen test, no live GPU needed (see find_teenyc() /
-      # compile_kernel). cargo-teeny downloads a prebuilt teenyc release from
-      # the spinorml CDN and links it as a named rustup toolchain (see
-      # https://github.com/spinorml/cargo-teeny) — no from-source rustc build.
+      # cargo-teeny downloads a prebuilt teenyc release from the spinorml CDN and links it as a
+      # named rustup toolchain (see https://github.com/spinorml/cargo-teeny) — no from-source
+      # rustc build.
       - name: Install teenyc toolchain
         run: |
           cargo install cargo-teeny
@@ -84,47 +106,9 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --exclude teeny-torch -- -D warnings
 
-      - name: Test
-        # teeny-cuda, teeny-triton, and teeny-vision all have tests that open a
-        # real CUDA device (teeny_cuda::testing::setup_cuda_env) to compile and
-        # run kernels on — this runner has the toolkit to *compile* against
-        # (installed above) but no GPU to run anything on, so those crates stay
-        # excluded here even though Build/Clippy above now cover them.
-        #
-        # teeny-kernels instead gates any test that needs a real device behind
-        # its own `hardware` feature (orthogonal to `cuda`/`riscv`, which only
-        # mean "compile for this target"), so it's run explicitly below for
-        # both backends with `hardware` off — this exercises every
-        # compile-only snapshot test against both `Sm89` (cuda) and
-        # `GenericRvv1_0` (riscv) with no GPU or RISC-V hardware needed. `riscv`
-        # is combined with `training` since the library itself isn't yet clean
-        # under `riscv` alone (see teeny-kernels/src/graph/mod.rs's training-
-        # gated imports) — that combination was never a supported target and is
-        # left as a follow-up.
-        run: >
-          cargo test --workspace
-          --exclude teeny-cuda
-          --exclude teeny-kernels
-          --exclude teeny-llm
-          --exclude teeny-torch
-          --exclude teeny-triton --exclude teeny-vision
-
-      - name: Test teeny-kernels (cuda)
-        run: cargo test -p teeny-kernels --features cuda
-
-      - name: Test teeny-kernels (riscv)
-        run: cargo test -p teeny-kernels --no-default-features --features riscv,training
-      # The x86 backend runs kernels natively on this x86_64 runner, so unlike cuda and riscv
-      # its execution tests (`hardware`) run here too, alongside the x86 snapshots. Tests that
-      # need AVX-512 or AMX skip themselves on a runner without them.
-      - name: Test teeny-kernels (x86)
-        run: cargo test -p teeny-kernels --no-default-features --features x86,hardware,training
-
-      # teeny-llm defaults to FunctionGemma on CUDA, so its test binaries link libcuda,
-      # which this driverless runner lacks: it is excluded from the workspace Test step and
-      # tested here with riscv instead. There the kernel tests (cuda or qemu only) compile out,
-      # and the model tests need the gated weights and are ignored. Clippy covers both
-      # backends with every target.
+      # teeny-llm defaults to FunctionGemma on CUDA, so its test binaries link libcuda, which
+      # this driverless runner lacks: the test job tests it with riscv, and x86-apps with x86.
+      # Clippy covers every backend with every target.
       - name: Clippy teeny-llm models (cuda, riscv, x86)
         run: |
           cargo clippy -p teeny-llm --all-targets -- -D warnings
@@ -151,23 +135,213 @@ jobs:
           cargo clippy -p teeny-kernels --all-targets --no-default-features --features host,hardware,training -- -D warnings
           cargo clippy -p teeny-llm --all-targets --no-default-features --features inkling2,host -- -D warnings
 
-      # teeny-api's domains are features (llm by default, audio, image): the workspace Test
-      # step covers the default, and this the rest, with and without each.
-      - name: Clippy and test teeny-api domains
+      # teeny-api's domains are features (llm by default, audio, image): clippy here covers each
+      # on its own, and the test job tests them together.
+      - name: Clippy teeny-api domains
         run: |
           cargo clippy -p teeny-api --all-targets --no-default-features -- -D warnings
           cargo clippy -p teeny-api --all-targets --no-default-features --features audio -- -D warnings
           cargo clippy -p teeny-api --all-targets --no-default-features --features image -- -D warnings
-          cargo test -p teeny-api --features audio,image
 
-      - name: Clippy and test teeny-bench
+      - name: Clippy teeny-bench
         run: |
           cargo clippy -p teeny-bench --all-targets -- -D warnings
           cargo clippy -p teeny-bench --all-targets --features functiongemma3,cuda -- -D warnings
           cargo clippy -p teeny-bench --all-targets --no-default-features --features inkling2,riscv -- -D warnings
           cargo clippy -p teeny-bench --all-targets --no-default-features --features inkling2,x86 -- -D warnings
+
+      - name: Doc build
+        run: cargo doc --workspace --no-deps --exclude teeny-torch
+
+  test:
+    name: Tests (workspace, CUDA and RISC-V compile-only)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      # teeny-webapp's build script builds its Vue UI with npm, and the workspace tests build it.
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/teeny-webapp/ui/package-lock.json
+
+      - name: Cache cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ubuntu-24.04
+          save-if: ${{ github.event_name == 'push' }}
+
+      - name: Install CUDA toolkit
+        run: ./.github/scripts/install-cuda-toolkit.sh
+
+      # test_compile (compiler/teeny-compiler) shells out to the teenyc compiler
+      # (rustc's `-Zcodegen-backend=mlir`) to actually compile a kernel to PTX —
+      # it's a pure codegen test, no live GPU needed (see find_teenyc() /
+      # compile_kernel).
+      - name: Install teenyc toolchain
+        run: |
+          cargo install cargo-teeny
+          cargo teeny install-toolchain
+
+      - name: Test
+        # teeny-cuda, teeny-triton, and teeny-vision all have tests that open a
+        # real CUDA device (teeny_cuda::testing::setup_cuda_env) to compile and
+        # run kernels on — this runner has the toolkit to *compile* against
+        # (installed above) but no GPU to run anything on, so those crates stay
+        # excluded here even though the lint job's Build/Clippy cover them.
+        #
+        # teeny-kernels instead gates any test that needs a real device behind
+        # its own `hardware` feature (orthogonal to `cuda`/`riscv`, which only
+        # mean "compile for this target"), so it's run explicitly below for
+        # both backends with `hardware` off — this exercises every
+        # compile-only snapshot test against both `Sm89` (cuda) and
+        # `GenericRvv1_0` (riscv) with no GPU or RISC-V hardware needed. `riscv`
+        # is combined with `training` since the library itself isn't yet clean
+        # under `riscv` alone (see teeny-kernels/src/graph/mod.rs's training-
+        # gated imports) — that combination was never a supported target and is
+        # left as a follow-up.
+        run: >
+          cargo test --workspace
+          --exclude teeny-cuda
+          --exclude teeny-kernels
+          --exclude teeny-llm
+          --exclude teeny-torch
+          --exclude teeny-triton --exclude teeny-vision
+
+      - name: Test teeny-kernels (cuda)
+        run: cargo test -p teeny-kernels --features cuda
+
+      - name: Test teeny-kernels (riscv)
+        run: cargo test -p teeny-kernels --no-default-features --features riscv,training
+
+      # The workspace Test step covers teeny-api's default domain (llm); this the others.
+      - name: Test teeny-api domains
+        run: cargo test -p teeny-api --features audio,image
+
+      - name: Test teeny-bench
+        run: |
           cargo test -p teeny-bench
           cargo test -p teeny-bench --no-default-features --features inkling2,riscv
+
+      # The tests that launch RISC-V kernels run in the riscv-qemu job. Inkling-2's lib,
+      # config and weights tests run here.
+      - name: Test teeny-llm (riscv)
+        run: |
+          cargo test -p teeny-llm --no-default-features --features functiongemma3,riscv
+          cargo test -p teeny-llm --no-default-features --features inkling2,riscv
+
+  # The x86 backend runs kernels natively on this x86_64 runner, so unlike cuda and riscv its
+  # execution tests (`hardware`) run here too, alongside the x86 snapshots. Tests that need
+  # AVX-512 or AMX skip themselves on a runner without them.
+  #
+  # These are most of CI's test time, so cargo-nextest splits the tests into shards, one job
+  # each, and runs a shard's tests in parallel, each in its own process. Processes share the
+  # kernel cache safely: the compiler locks each kernel's files and writes through temp files
+  # named by process ID.
+  x86-kernels:
+    name: x86 kernels (shard ${{ matrix.shard }}/3)
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      # The shards build the same thing, so they share one cache, and only the first saves it.
+      - name: Cache cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ubuntu-24.04-x86-kernels
+          save-if: ${{ github.event_name == 'push' && matrix.shard == 1 }}
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+
+      - name: Install teenyc toolchain
+        run: |
+          cargo install cargo-teeny
+          cargo teeny install-toolchain
+
+      - name: Test teeny-kernels (x86)
+        run: >
+          cargo nextest run -p teeny-kernels --no-default-features
+          --features x86,hardware,training
+          --partition hash:${{ matrix.shard }}/3 --no-fail-fast
+
+      # nextest doesn't run doctests.
+      - name: Doctests teeny-kernels (x86)
+        if: matrix.shard == 1
+        run: cargo test -p teeny-kernels --no-default-features --features x86,hardware,training --doc
+
+  x86-apps:
+    name: x86 and host backend (teeny-llm, teeny-runtime, teeny-cli)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ubuntu-24.04
+          save-if: ${{ github.event_name == 'push' }}
+
+      - name: Install teenyc toolchain
+        run: |
+          cargo install cargo-teeny
+          cargo teeny install-toolchain
+
+      # On x86 the LLM kernel tests, and Inkling-2's kernel and model tests, run natively;
+      # the model tests that need the gated weights stay ignored.
+      - name: Test teeny-llm (x86)
+        run: |
+          cargo test -p teeny-llm --no-default-features --features functiongemma3,x86
+          cargo test -p teeny-llm --no-default-features --features inkling2,x86
+
+      # `host` opens the device only on a CPU it supports (AVX2 and FMA here); the test checks
+      # that against the runner's own CPU either way.
+      - name: Test the host backend
+        run: |
+          cargo test -p teeny-runtime --no-default-features --features host
+          cargo test -p teeny-cli --features host
+          cargo test -p teeny-llm --no-default-features --features functiongemma3,host
+          cargo test -p teeny-llm --no-default-features --features inkling2,host
+
+  webapp-ui:
+    name: teeny-webapp UI
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/teeny-webapp/ui/package-lock.json
 
       - name: Check the teeny-webapp UI
         working-directory: apps/teeny-webapp/ui
@@ -178,32 +352,25 @@ jobs:
           npm run format:check
           npm test
 
-      # The tests that launch RISC-V kernels run in the riscv-qemu job. Inkling-2's lib,
-      # config and weights tests run here.
-      - name: Test teeny-llm (riscv)
+  # The check the main and release rulesets require: green only when every job that replaced
+  # the old single job is.
+  build-test-clippy:
+    name: Build, test, clippy
+    if: always()
+    needs: [lint, test, x86-kernels, x86-apps, webapp-ui]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check every job passed
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
         run: |
-          cargo test -p teeny-llm --no-default-features --features functiongemma3,riscv
-          cargo test -p teeny-llm --no-default-features --features inkling2,riscv
-      # On x86 the LLM kernel tests, and Inkling-2's kernel and model tests, run natively;
-      # the model tests that need the gated weights stay ignored.
-      - name: Test teeny-llm (x86)
-        run: |
-          cargo test -p teeny-llm --no-default-features --features functiongemma3,x86
-          cargo test -p teeny-llm --no-default-features --features inkling2,x86
-      # `host` opens the device only on a CPU it supports (AVX2 and FMA here); the test checks
-      # that against the runner's own CPU either way.
-      - name: Test the host backend
-        run: |
-          cargo test -p teeny-runtime --no-default-features --features host
-          cargo test -p teeny-cli --features host
-          cargo test -p teeny-llm --no-default-features --features functiongemma3,host
-          cargo test -p teeny-llm --no-default-features --features inkling2,host
-
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-
-      - name: Doc build
-        run: cargo doc --workspace --no-deps --exclude teeny-torch
+          echo "lint, test, x86-kernels, x86-apps, webapp-ui: $RESULTS"
+          for result in $RESULTS; do
+            if [ "$result" != success ]; then
+              echo "a job did not succeed ($result)"
+              exit 1
+            fi
+          done
 
   # Runs RISC-V kernels under QEMU's user-mode emulation. A job of its own, so that it runs
   # beside the main one.
@@ -224,6 +391,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           key: ubuntu-24.04
+          save-if: ${{ github.event_name == 'push' }}
 
       - name: Install QEMU and the RISC-V cross compiler
         run: |

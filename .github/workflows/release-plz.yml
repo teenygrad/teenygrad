@@ -30,17 +30,11 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
       # teeny-cuda's build.rs unconditionally runs bindgen against real CUDA
       # headers -- without this, publishing teeny-cuda (and packaging it as
-      # part of verifying any crate that depends on it) fails. Same recipe
-      # as ci.yml: only the -dev packages actually linked against, no
+      # part of verifying any crate that depends on it) fails. The script
+      # ci.yml uses too: only the -dev packages actually linked against, no
       # driver/dkms, nvcc explicitly put on PATH.
       - name: Install CUDA toolkit
-        run: |
-          wget https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb -O /tmp/cuda-keyring.deb
-          sudo dpkg -i /tmp/cuda-keyring.deb
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            cuda-nvcc-13-4 cuda-cudart-dev-13-4 cuda-nvrtc-dev-13-4 cuda-driver-dev-13-4 cuda-profiler-api-13-4
-          echo "/usr/local/cuda/bin" >> "$GITHUB_PATH"
+        run: ./.github/scripts/install-cuda-toolkit.sh
       - name: Run release-plz
         uses: release-plz/action@v0.5
         with:
@@ -79,16 +73,10 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
       # teeny-cuda's build.rs unconditionally runs bindgen against real CUDA
-      # headers -- semver_check needs to compile it too. Same recipe as
-      # ci.yml.
+      # headers -- semver_check needs to compile it too. The script ci.yml
+      # uses too.
       - name: Install CUDA toolkit
-        run: |
-          wget https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb -O /tmp/cuda-keyring.deb
-          sudo dpkg -i /tmp/cuda-keyring.deb
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            cuda-nvcc-13-4 cuda-cudart-dev-13-4 cuda-nvrtc-dev-13-4 cuda-driver-dev-13-4 cuda-profiler-api-13-4
-          echo "/usr/local/cuda/bin" >> "$GITHUB_PATH"
+        run: ./.github/scripts/install-cuda-toolkit.sh
       - name: Run release-plz
         uses: release-plz/action@v0.5
         with:
