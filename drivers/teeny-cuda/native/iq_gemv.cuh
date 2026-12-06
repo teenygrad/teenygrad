@@ -348,7 +348,8 @@ __device__ __forceinline__ void expert_gemm_tc(const float* __restrict__ x, cons
 
 // Per format, the build's `<file stem>_native` for a decoded token,
 // `<file stem>_native_grouped` and `<file stem>_native_tc` (tensor cores) for a chunk
-// of prompt, and `<file stem>_native_dense2` for a dense projection of two tokens.
+// of prompt, and `<file stem>_native_dense2` / `_dense3` for a dense projection of two
+// or three tokens.
 #define IQ_EXPERT_GEMV(NAME, FORMAT)                                                                         \
     extern "C" __global__ void __launch_bounds__(iq::THREADS)                                                \
         NAME(const float* __restrict__ x, const uint8_t* __restrict__ w, const float* __restrict__ ids,       \
@@ -373,4 +374,9 @@ __device__ __forceinline__ void expert_gemm_tc(const float* __restrict__ x, cons
         NAME##_dense2(const float* __restrict__ x, const uint8_t* __restrict__ w, float* __restrict__ y,      \
                       int N, int K) {                                                                        \
         iq::dense_gemv<FORMAT, 2>(x, w, y, N, K);                                                            \
+    }                                                                                                        \
+    extern "C" __global__ void __launch_bounds__(iq::THREADS)                                                \
+        NAME##_dense3(const float* __restrict__ x, const uint8_t* __restrict__ w, float* __restrict__ y,      \
+                      int N, int K) {                                                                        \
+        iq::dense_gemv<FORMAT, 3>(x, w, y, N, K);                                                            \
     }

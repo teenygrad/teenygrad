@@ -269,20 +269,21 @@ extern "C" __global__ void __launch_bounds__(32) qwen4_gdn_cols(
         }
         out += __shfl_xor_sync(0xFFFFFFFFu, out, 1);
         if ((lane & 1) == 0) raw[size_t(t) * VALUE_DIM + h * SV + j] = out * scale;
-        if (snap != nullptr && t == 0) {
-            // The state and ring after the first token, for a rejected draft's rollback:
-            // [V_HEADS][SV][SV] then [CONV_K - 1][CONV_DIM], as state and ring_out.
-            float* ms = snap + size_t(h) * SV * SV + j;
+        if (snap != nullptr && t < T - 1) {
+            // The state and ring after token t, for rolling back rejected drafts: per
+            // token [V_HEADS][SV][SV] then [CONV_K - 1][CONV_DIM], as state and ring_out.
+            float* base = snap + size_t(t) * (size_t(V_HEADS) * SV * SV + (CONV_K - 1) * CONV_DIM);
+            float* ms = base + size_t(h) * SV * SV + j;
 #pragma unroll
             for (int i = 0; i < SV / 2; ++i) ms[(i0 + i) * SV] = s[i];
-            float* ring1 = snap + size_t(V_HEADS) * SV * SV;
+            float* ring1 = base + size_t(V_HEADS) * SV * SV;
 #pragma unroll
             for (int i = 0; i < CONV_K - 1; ++i) {
-                ring1[i * CONV_DIM + vch] = input(1 - (CONV_K - 1) + i, vch);
+                ring1[i * CONV_DIM + vch] = input(t + 1 - (CONV_K - 1) + i, vch);
 #pragma unroll
                 for (int p = 0; p < PER; ++p) {
-                    ring1[i * CONV_DIM + qch[p]] = input(1 - (CONV_K - 1) + i, qch[p]);
-                    ring1[i * CONV_DIM + kch[p]] = input(1 - (CONV_K - 1) + i, kch[p]);
+                    ring1[i * CONV_DIM + qch[p]] = input(t + 1 - (CONV_K - 1) + i, qch[p]);
+                    ring1[i * CONV_DIM + kch[p]] = input(t + 1 - (CONV_K - 1) + i, kch[p]);
                 }
             }
         }
@@ -551,11 +552,13 @@ extern "C" __global__ void qwen4_ple_conv(float* __restrict__ r, const float* __
     }
     float keep[PLE_HIST];
     if (snap != nullptr) {
-        // The history after the first token, for a rejected draft's rollback.
+        // The history after each token but the last, for rolling back rejected drafts.
+        for (int t = 0; t < T - 1; ++t) {
 #pragma unroll
-        for (int i = 0; i < PLE_HIST; ++i) keep[i] = at(1 - PLE_HIST + i);
+            for (int i = 0; i < PLE_HIST; ++i) keep[i] = at(t + 1 - PLE_HIST + i);
 #pragma unroll
-        for (int i = 0; i < PLE_HIST; ++i) snap[i * HCD + ch] = keep[i];
+            for (int i = 0; i < PLE_HIST; ++i) snap[(size_t(t) * PLE_HIST + i) * HCD + ch] = keep[i];
+        }
     }
 #pragma unroll
     for (int i = 0; i < PLE_HIST; ++i) keep[i] = at(T - PLE_HIST + i);

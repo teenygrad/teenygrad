@@ -17,7 +17,7 @@
 //! Runs Qwen4 on the GPUs: checks a prompt token by token, and as one chunk, against
 //! the CPU reference's top tokens, then times decoding.
 //!
-//! `cargo run --release --example qwen4_gpu --features qwen4-cuda -- <model.gguf> <id,id,...|@ids-file> [--ctx N] [--decode N] [--prompt N] [--no-ref] [--spec]`
+//! `cargo run --release --example qwen4_gpu --features qwen4-cuda -- <model.gguf> <id,id,...|@ids-file> [--ctx N] [--decode N] [--prompt N] [--no-ref] [--spec [--drafts 1|2]]`
 //!
 //! `--spec` then decodes again with the MTP block's drafts (greedy, so the ids should
 //! match), and reports how many drafts were taken.
@@ -185,9 +185,10 @@ fn main() -> anyhow::Result<()> {
     println!("ids {:?}", &out[..out.len().min(24)]);
 
     if args.iter().any(|a| a == "--spec") {
-        // A verify against two lone decodes, and a rollback against never having read
-        // the wrong draft. The prompt goes in token by token: a chunk's split-K sums
-        // vary from run to run.
+        let k = opt("--drafts", 1)?;
+        // Verifies against lone decodes, and rollbacks against never having read the
+        // wrong drafts. The prompt goes in token by token: a chunk's split-K sums vary
+        // from run to run.
         let prime = |gpu: &mut Engine| -> anyhow::Result<Vec<f32>> {
             let mut l = Vec::new();
             for &t in &tokens {
@@ -200,29 +201,37 @@ fn main() -> anyhow::Result<()> {
         let l1 = gpu.forward(&[a])?;
         let b = argmax(&l1);
         let l2 = gpu.forward(&[b])?;
+        let c = argmax(&l2);
+        let l3 = gpu.forward(&[c])?;
         // The same again, which should match exactly.
         gpu.reset()?;
         prime(&mut gpu)?;
         let n1 = gpu.forward(&[a])?;
-        let n2 = gpu.forward(&[b])?;
+        let again = max_diff(&l1, &n1);
+        let mut worst = [0f32; 3];
+        for (i, toks) in [vec![a, b], vec![a, b, c]].iter().enumerate() {
+            gpu.reset()?;
+            prime(&mut gpu)?;
+            let v = gpu.verify(toks)?;
+            let d = v.iter().zip([&l1, &l2, &l3]).map(|(x, y)| max_diff(x, y));
+            worst[i] = d.fold(0f32, f32::max);
+        }
+        // Take back the last one, then the last two, and read the right tokens.
         gpu.reset()?;
         prime(&mut gpu)?;
-        let [v1, v2] = gpu.verify([a, b])?;
+        gpu.verify(&[a, b, c ^ 1])?;
+        gpu.rollback(1)?;
+        let r1 = max_diff(&l3, &gpu.forward(&[c])?);
         gpu.reset()?;
         prime(&mut gpu)?;
-        gpu.verify([a, b ^ 1])?;
-        gpu.rollback()?;
-        let r2 = gpu.forward(&[b])?;
+        gpu.verify(&[a, b ^ 1, c])?;
+        gpu.rollback(2)?;
+        let r2 = max_diff(&l2, &gpu.forward(&[b])?);
+        gpu.forward(&[c])?;
+        worst[2] = r1.max(r2);
         println!(
-            "decode vs decode again: max |logit diff| {:.4}, {:.4}",
-            max_diff(&l1, &n1),
-            max_diff(&l2, &n2)
-        );
-        println!(
-            "verify vs decode: max |logit diff| {:.4}, {:.4}; after a rollback {:.4}",
-            max_diff(&l1, &v1),
-            max_diff(&l2, &v2),
-            max_diff(&l2, &r2)
+            "max |logit diff|: decode again {again:.4}, 2-token verify {:.4}, 3-token verify {:.4}, after rollbacks {:.4}",
+            worst[0], worst[1], worst[2]
         );
         // Plain greedy from the same exact prompt state, for the ids to match.
         gpu.reset()?;
@@ -238,26 +247,32 @@ fn main() -> anyhow::Result<()> {
         prime(&mut gpu)?;
         let mut next = first;
         let start = Instant::now();
-        let (mut spec, mut steps, mut taken) = (Vec::new(), 0, 0);
+        let (mut spec, mut steps) = (Vec::new(), 0);
+        let mut taken = vec![0usize; k];
         let (mut t_draft, mut t_verify) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
         while spec.len() < decode {
             let t0 = Instant::now();
-            let d = gpu.draft_pick(next)?;
+            let drafts = gpu.draft_picks(next, k)?;
             let t1 = Instant::now();
-            let [y, after] = gpu.verify_picks([next, d])?;
+            let mut feed = vec![next];
+            feed.extend_from_slice(&drafts);
+            let picks = gpu.verify_picks(&feed)?;
             t_draft += t1 - t0;
             t_verify += t1.elapsed();
             steps += 1;
-            if y == d {
-                taken += 1;
-                spec.push(y);
-                next = after;
-                spec.push(next);
-            } else {
-                gpu.rollback()?;
-                next = y;
-                spec.push(next);
+            let right = drafts
+                .iter()
+                .zip(&picks)
+                .take_while(|(d, p)| d == p)
+                .count();
+            for n in taken.iter_mut().take(right) {
+                *n += 1;
             }
+            if right < k {
+                gpu.rollback(k - right)?;
+            }
+            spec.extend_from_slice(&picks[..=right]);
+            next = picks[right];
         }
         let s = start.elapsed().as_secs_f32();
         spec.truncate(decode);
@@ -270,7 +285,7 @@ fn main() -> anyhow::Result<()> {
             );
         }
         println!(
-            "speculative: {decode} tokens in {s:.2} s: {:.1} tokens/s, {taken}/{steps} drafts taken, first {same} ids match",
+            "speculative, {k} drafts: {decode} tokens in {s:.2} s: {:.1} tokens/s, {steps} steps, drafts taken by place {taken:?}, first {same} ids match",
             decode as f32 / s
         );
         println!(
@@ -278,7 +293,6 @@ fn main() -> anyhow::Result<()> {
             t_draft.as_secs_f64() * 1e3 / steps as f64,
             t_verify.as_secs_f64() * 1e3 / steps as f64
         );
-        println!("ids {:?}", &spec[..spec.len().min(24)]);
     }
     Ok(())
 }

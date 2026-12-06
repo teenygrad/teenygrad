@@ -49,18 +49,31 @@ impl ServeEngine for Engine<'static> {
     fn restore(&mut self, snap: &Snapshot) -> anyhow::Result<()> {
         Engine::restore(self, snap)
     }
-    fn draft(&mut self, next: u32) -> anyhow::Result<Option<u32>> {
-        if !self.can_draft() {
-            return Ok(None);
+    fn draft(&mut self, next: u32, room: usize) -> anyhow::Result<Vec<u32>> {
+        let k = drafts().min(room);
+        if !self.can_draft() || k == 0 {
+            return Ok(Vec::new());
         }
-        Ok(Some(Engine::draft_pick(self, next)?))
+        Engine::draft_picks(self, next, k)
     }
-    fn verify(&mut self, tokens: [u32; 2]) -> anyhow::Result<[u32; 2]> {
+    fn verify(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<u32>> {
         Engine::verify_picks(self, tokens)
     }
-    fn rollback(&mut self) -> anyhow::Result<()> {
-        Engine::rollback(self)
+    fn rollback(&mut self, n: usize) -> anyhow::Result<()> {
+        Engine::rollback(self, n)
     }
+}
+
+/// Tokens a speculative step drafts: `TEENY_QWEN4_DRAFTS`, 1 by default.
+fn drafts() -> usize {
+    static N: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+        std::env::var("TEENY_QWEN4_DRAFTS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1)
+            .clamp(1, super::gpu::MAX_DRAFTS)
+    });
+    *N
 }
 
 impl Snap for Snapshot {

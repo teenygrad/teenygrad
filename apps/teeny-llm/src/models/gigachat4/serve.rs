@@ -68,17 +68,17 @@ pub(crate) trait ServeEngine: Sized + 'static {
     /// The state a conversation of `n` or fewer tokens overwrites.
     fn save(&self, n: usize) -> anyhow::Result<Self::Snapshot>;
     fn restore(&mut self, snap: &Self::Snapshot) -> anyhow::Result<()>;
-    /// A greedy guess at the token after `next`, the engine having read every token
-    /// before `next`; None when the engine cannot draft.
-    fn draft(&mut self, _next: u32) -> anyhow::Result<Option<u32>> {
-        Ok(None)
+    /// Greedy guesses at the tokens after `next` (at most `room`), the engine having
+    /// read every token before `next`; none when the engine cannot draft.
+    fn draft(&mut self, _next: u32, _room: usize) -> anyhow::Result<Vec<u32>> {
+        Ok(Vec::new())
     }
-    /// Reads the next token and its draft; the greedy pick after each.
-    fn verify(&mut self, _tokens: [u32; 2]) -> anyhow::Result<[u32; 2]> {
+    /// Reads the next token and its drafts; the greedy pick after each.
+    fn verify(&mut self, _tokens: &[u32]) -> anyhow::Result<Vec<u32>> {
         anyhow::bail!("this engine does not draft")
     }
-    /// Forgets the draft the last verify read.
-    fn rollback(&mut self) -> anyhow::Result<()> {
+    /// Forgets the last `n` drafts the last verify read.
+    fn rollback(&mut self, _n: usize) -> anyhow::Result<()> {
         anyhow::bail!("this engine does not draft")
     }
 }
@@ -1037,9 +1037,9 @@ impl<E: ServeEngine> Worker<E> {
                 .to_vec(),
             None => Vec::new(),
         };
-        // A draft the last verify read, with the logits after it, while the model's
-        // pick still has to agree with it.
-        let mut queued: Option<(u32, u32)> = None;
+        // Drafts the last verify read and found right, each with the pick after it,
+        // while the reply still has to take them.
+        let mut queued: std::collections::VecDeque<(u32, u32)> = Default::default();
         // The pick a verify made already, in place of the logits'.
         let mut picked: Option<u32> = None;
         let reason = loop {
@@ -1084,31 +1084,39 @@ impl<E: ServeEngine> Worker<E> {
                 feed.extend_from_slice(&close);
                 out.extend_from_slice(&close);
             }
-            if let Some((d, after)) = queued.take() {
+            if let Some(&(d, after)) = queued.front() {
                 if feed == [d] {
                     // Read already, by the verify.
+                    queued.pop_front();
                     self.cached.push(d);
                     picked = Some(after);
                     continue;
                 }
-                self.engine().rollback().map_err(fail)?;
+                self.engine().rollback(queued.len()).map_err(fail)?;
+                queued.clear();
             }
             self.cached.extend_from_slice(&feed);
-            let room = self.cached.len() < self.engine().context();
-            let draft = if feed.len() == 1 && room {
-                self.engine().draft(next).map_err(fail)?
+            let room = self.engine().context().saturating_sub(self.cached.len());
+            let drafts = if feed.len() == 1 && room > 0 {
+                self.engine().draft(next, room).map_err(fail)?
             } else {
-                None
+                Vec::new()
             };
-            if let Some(d) = draft {
-                // Greedy, so the draft is right exactly when the model picks it.
-                let [first, after] = self.engine().verify([next, d]).map_err(fail)?;
-                if first == d {
-                    queued = Some((d, after));
-                } else {
-                    self.engine().rollback().map_err(fail)?;
+            if !drafts.is_empty() {
+                // Greedy, so a draft is right exactly when the model picks it.
+                let mut tokens = vec![next];
+                tokens.extend_from_slice(&drafts);
+                let picks = self.engine().verify(&tokens).map_err(fail)?;
+                let right = drafts
+                    .iter()
+                    .zip(&picks)
+                    .take_while(|(d, p)| d == p)
+                    .count();
+                if right < drafts.len() {
+                    self.engine().rollback(drafts.len() - right).map_err(fail)?;
                 }
-                picked = Some(first);
+                queued.extend((0..right).map(|i| (drafts[i], picks[i + 1])));
+                picked = Some(picks[0]);
             } else if self.cached.len() > self.engine().context() {
                 // Out of room mid-reply: a larger context, which reads the
                 // conversation so far again.
@@ -1120,10 +1128,10 @@ impl<E: ServeEngine> Worker<E> {
                 logits = self.engine().forward(&feed).map_err(fail)?;
             }
         };
-        if queued.is_some() {
-            // The reply ended before its last draft: the engine holds no more than
+        if !queued.is_empty() {
+            // The reply ended before its last drafts: the engine holds no more than
             // `cached`.
-            self.engine().rollback().map_err(fail)?;
+            self.engine().rollback(queued.len()).map_err(fail)?;
         }
         Ok((reason, out.len(), reused))
     }

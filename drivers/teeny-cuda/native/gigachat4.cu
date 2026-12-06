@@ -121,9 +121,10 @@ extern "C" __global__ void __launch_bounds__(128) gigachat4_gemv_q8(
     const int* qr = reinterpret_cast<const int*>(q + size_t(n) * K);
     const float* sr = s + size_t(n) * (K / 32);
     if (T == 1) return gemv_q8_wide<1>(qr, sr, x, y, N, K, n, lane);
-    // A speculative step's two tokens: the same wide loads, each token summed in the
+    // A speculative step's two or three tokens: the same wide loads, each token summed in the
     // same order as alone, so a verify's logits match a lone decode's.
     if (T == 2) return gemv_q8_wide<2>(qr, sr, x, y, N, K, n, lane);
+    if (T == 3) return gemv_q8_wide<3>(qr, sr, x, y, N, K, n, lane);
     for (int t0 = 0; t0 < T; t0 += TT) {
         const int tn = min(TT, T - t0);
         float acc[TT];
