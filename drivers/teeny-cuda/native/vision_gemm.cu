@@ -4,7 +4,7 @@
 // tensor cores, on a grid of x = N / 64 output tiles, y = ceil(M / 64) row tiles:
 //
 //   t = x[M, K] . w[N, K]^T + bias[N]      (bias optional)
-//   t = gelu(t)                            (GELU = 1: the exact, erf form)
+//   t = gelu(t)                            (GELU = 1: the exact, erf form; 2: tanh's)
 //   y = r + lambda[N] * t                  (r optional: a residual; lambda optional, 1)
 //
 // x and y are f32 with row strides ldx and ldy (so a layer can read a column block of
@@ -37,6 +37,11 @@ __device__ __forceinline__ uint32_t ld32(const __nv_bfloat16* p) {
 
 __device__ __forceinline__ float gelu(float x) {
     return 0.5f * x * (1.f + erff(x * 0.70710678118654752f));
+}
+
+// GELU's tanh approximation, as ggml computes GELU.
+__device__ __forceinline__ float gelu_tanh(float x) {
+    return 0.5f * x * (1.f + tanhf(0.7978845608028654f * x * (1.f + 0.044715f * x * x)));
 }
 }  // namespace
 
@@ -150,9 +155,12 @@ extern "C" __global__ void __launch_bounds__(THREADS) vision_gemm_native(
                 const int rr = wm + mt * 16 + g + h * 8;
                 if (rr >= rows) continue;
                 float v0 = acc[mt][nt][2 * h] + b0, v1 = acc[mt][nt][2 * h + 1] + b1;
-                if (GELU) {
+                if (GELU == 1) {
                     v0 = gelu(v0);
                     v1 = gelu(v1);
+                } else if (GELU == 2) {
+                    v0 = gelu_tanh(v0);
+                    v1 = gelu_tanh(v1);
                 }
                 if (r) {
                     const float2 rv = *reinterpret_cast<const float2*>(r + size_t(m0 + rr) * ldr + n);

@@ -380,6 +380,14 @@ extern "C" __global__ void qwen4_scale_sigmoid(float* __restrict__ y, const floa
     y[t * E + blockIdx.x * blockDim.x + threadIdx.x] *= sigmoid(g[t * stride]);
 }
 
+// The rope position of cache row `row` for pair i of the first ROPE dims: the row
+// itself, or with an image in the sequence, its entry in rp [rows][3] (the interleaved
+// M-RoPE of llama.cpp's qwen4exp, sections 11, 11 and 10 over the 32 pairs: pair i
+// turns by component i % 3, the temporal position, the patch row or its column).
+__device__ __forceinline__ float rope_pos(const int* rp, int row, int i) {
+    return rp ? float(rp[3 * row + i % 3]) : float(row);
+}
+
 // Attention inputs of token t (position pos0 + t): the query heads split from their
 // gates, q and k RMS-normed per head and rotated (NEOX pairs i, i + ROPE / 2 on the
 // first ROPE dims), k and v stored to the f16 caches. qg [T][HEADS][2 D] (q then gate
@@ -389,7 +397,7 @@ extern "C" __global__ void __launch_bounds__(D) qwen4_attn_prep(
     const float* __restrict__ qg, const float* __restrict__ k, const float* __restrict__ v,
     const float* __restrict__ q_norm, const float* __restrict__ k_norm, float* __restrict__ q,
     float* __restrict__ gate, __half* __restrict__ kc, __half* __restrict__ vc, int pos0, float base,
-    float eps) {
+    float eps, const int* __restrict__ rp) {
     __shared__ float red[8];
     __shared__ float row[D];
     const int b = blockIdx.x, t = blockIdx.y, j = threadIdx.x;
@@ -415,7 +423,7 @@ extern "C" __global__ void __launch_bounds__(D) qwen4_attn_prep(
     float out = row[j];
     if (j < ROPE) {
         const int i = j % (ROPE / 2);
-        const float theta = float(pos) * powf(base, -2.f * float(i) / float(ROPE));
+        const float theta = rope_pos(rp, pos, i) * powf(base, -2.f * float(i) / float(ROPE));
         float sn, cs;
         sincosf(theta, &sn, &cs);
         out = j < ROPE / 2 ? row[j] * cs - row[j + ROPE / 2] * sn : row[j - ROPE / 2] * sn + row[j] * cs;
@@ -932,7 +940,7 @@ constexpr int IDX_H = 4, IDX_D = 128, KPOOL = 4, IDX_TOP = 512;
 // into the cache (raw [ctx][IDX_D], unnormed and unrotated). Grid (IDX_H + 1, T), IDX_D threads.
 extern "C" __global__ void __launch_bounds__(IDX_D) qwen4_idx_prep(
     float* __restrict__ iq, const float* __restrict__ ik, const float* __restrict__ q_norm,
-    float* __restrict__ raw, int pos0, float base, float eps) {
+    float* __restrict__ raw, int pos0, float base, float eps, const int* __restrict__ rp) {
     __shared__ float red[4];
     __shared__ float row[IDX_D];
     const int b = blockIdx.x, t = blockIdx.y, j = threadIdx.x, pos = pos0 + t;
@@ -951,7 +959,7 @@ extern "C" __global__ void __launch_bounds__(IDX_D) qwen4_idx_prep(
     float out = row[j];
     if (j < ROPE) {
         const int i = j % (ROPE / 2);
-        const float theta = float(pos) * powf(base, -2.f * float(i) / float(ROPE));
+        const float theta = rope_pos(rp, pos, i) * powf(base, -2.f * float(i) / float(ROPE));
         float sn, cs;
         sincosf(theta, &sn, &cs);
         out = j < ROPE / 2 ? row[j] * cs - row[j + ROPE / 2] * sn : row[j - ROPE / 2] * sn + row[j] * cs;
@@ -963,7 +971,7 @@ extern "C" __global__ void __launch_bounds__(IDX_D) qwen4_idx_prep(
 // rotated to the first member's position. IDX_D threads.
 extern "C" __global__ void __launch_bounds__(IDX_D) qwen4_idx_pool(
     const float* __restrict__ raw, const float* __restrict__ k_norm, float* __restrict__ pooled, int b0,
-    float base, float eps) {
+    float base, float eps, const int* __restrict__ rp) {
     __shared__ float red[4];
     __shared__ float row[IDX_D];
     const int b = b0 + blockIdx.x, j = threadIdx.x;
@@ -980,7 +988,7 @@ extern "C" __global__ void __launch_bounds__(IDX_D) qwen4_idx_pool(
     float out = row[j];
     if (j < ROPE) {
         const int i = j % (ROPE / 2);
-        const float theta = float(b * KPOOL) * powf(base, -2.f * float(i) / float(ROPE));
+        const float theta = rope_pos(rp, b * KPOOL, i) * powf(base, -2.f * float(i) / float(ROPE));
         float sn, cs;
         sincosf(theta, &sn, &cs);
         out = j < ROPE / 2 ? row[j] * cs - row[j + ROPE / 2] * sn : row[j - ROPE / 2] * sn + row[j] * cs;

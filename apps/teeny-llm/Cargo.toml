@@ -48,7 +48,7 @@ inkling2 = [
 # GigaChat4 (ai-sage/GigaChat4-37B-A4B) from llama.cpp's GGUF. For now the CPU
 # reference only; it needs no backend.
 gigachat4 = ["dep:anyhow", "dep:half", "dep:memmap2", "dep:rayon", "hf-tokenizer"]
-qwen4 = ["gigachat4"]
+qwen4 = ["gigachat4", "dep:image"]
 # GigaChat4 on CUDA GPUs, with teeny-cuda's native kernels.
 gigachat4-cuda = [
   "gigachat4",

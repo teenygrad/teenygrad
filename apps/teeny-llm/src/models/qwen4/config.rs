@@ -60,6 +60,9 @@ pub struct Config {
     pub ple_conv: usize,
     pub ple_head_dim: usize,
     pub ple_eos: u32,
+    /// The token an image's rows stand for in the n-gram hashes (llama.cpp's
+    /// ple_image_token_id, else the end of text).
+    pub ple_image: u32,
     pub ple_mult: Vec<u64>,
     pub ple_offsets: Vec<u64>,
     pub ple_vocab: Vec<u64>,
@@ -129,6 +132,10 @@ impl Config {
             ple_conv: g.usize(&k("ple.conv_kernel"))?,
             ple_head_dim: g.usize(&k("embedding_length_per_layer_input"))?,
             ple_eos: u32::try_from(g.int(&k("ple.eos_token_id"))?)?,
+            ple_image: match g.int(&k("ple.image_token_id")) {
+                Ok(id) if id != 0 => u32::try_from(id)?,
+                _ => u32::try_from(g.int(&k("ple.eos_token_id"))?)?,
+            },
             ple_mult: u64s(g, &k("ple.layer_multipliers"))?,
             ple_offsets: u64s(g, &k("ple.head_offsets"))?,
             ple_vocab: u64s(g, &k("ple.head_vocab_sizes"))?,

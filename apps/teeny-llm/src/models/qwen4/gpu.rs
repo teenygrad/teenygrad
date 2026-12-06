@@ -43,6 +43,34 @@ use crate::models::gigachat4::quants::Kind;
 
 type Ptr = u64;
 
+#[path = "vision.rs"]
+mod vision;
+
+pub use vision::Grid;
+
+/// Token ids from here on are an image's rows: every row of an image carries the same
+/// id, derived from its bytes ([`Engine::image_tokens`]), so a conversation's cache is
+/// reused only for the same image.
+pub const IMAGE_ID: u32 = 0x8000_0000;
+
+/// Whether `t` is an image's row rather than a token.
+pub fn is_image(t: u32) -> bool {
+    t >= IMAGE_ID
+}
+
+/// Rows past a sequence's end whose rope positions [`Engine::write_rope`] writes too,
+/// for the MTP block's drafts there.
+const ROPE_AHEAD: usize = 8;
+
+/// Images whose embeddings are kept for their rows to be read again.
+const KEPT_IMAGES: usize = 8;
+
+/// An image the engine has seen: its grid, and its rows of embeddings while kept.
+struct Image {
+    grid: Grid,
+    emb: Option<Vec<f32>>,
+}
+
 /// Space left free on each GPU for scratch, caches and the driver.
 const RESERVE: usize = 1 << 30;
 
@@ -1260,6 +1288,8 @@ struct SeqRows {
     pos0: usize,
     st: LayerState,
     parity: usize,
+    /// Its rope positions on this layer's GPU, null for a sequence without images.
+    rp: Ptr,
 }
 
 pub struct Engine<'g> {
@@ -1300,6 +1330,16 @@ pub struct Engine<'g> {
     /// Slots whose MTP block missed rows (they decoded in a batch, which skips it):
     /// [`Self::settle`] runs it over them before the slot's next single-sequence call.
     lag: Vec<bool>,
+    /// Each slot's rope positions on each GPU ([ctx + ROPE_AHEAD][3] ints, see
+    /// [`Self::write_rope`]), and whether the slot's sequence holds an image (else
+    /// every row's position is its index, and the kernels skip the table).
+    rope_tabs: Vec<Vec<Ptr>>,
+    rope_on: Vec<bool>,
+    /// The vision tower, on the output head's GPU, once loaded.
+    vision: Option<vision::Vision>,
+    images: std::collections::HashMap<u32, Image>,
+    /// The kept embeddings' images, oldest first.
+    kept: Vec<u32>,
     _cuda: Cuda<'static>,
 }
 
@@ -1558,6 +1598,15 @@ impl<'g> Engine<'g> {
             seqs.push(seq);
         }
         let side = Self::load_side(g, &c, &gpus, &layers, mtp.as_ref(), out_gpu, out_bytes)?;
+        let mut rope_tabs = Vec::with_capacity(slots);
+        for _ in 0..slots {
+            let mut per = Vec::with_capacity(gpus.len());
+            for gpu in &gpus {
+                gpu.enter()?;
+                per.push(zeros((ctx + ROPE_AHEAD) * 3)?);
+            }
+            rope_tabs.push(per);
+        }
         Ok(Self {
             g,
             cfg: c,
@@ -1581,6 +1630,11 @@ impl<'g> Engine<'g> {
             seqs,
             cur: 0,
             lag: vec![false; slots],
+            rope_tabs,
+            rope_on: vec![false; slots],
+            vision: None,
+            images: std::collections::HashMap::new(),
+            kept: Vec::new(),
             _cuda: cuda,
         })
     }
@@ -2349,6 +2403,12 @@ impl<'g> Engine<'g> {
             at.push((slot, all.len(), toks.len()));
             all.extend_from_slice(toks);
         }
+        for &(slot, pos0, t) in &at {
+            if let Err(e) = self.write_rope(slot, pos0, pos0 + t) {
+                self.drop_feeds(&at);
+                return Err(e);
+            }
+        }
         Ok(at)
     }
 
@@ -2626,10 +2686,9 @@ impl<'g> Engine<'g> {
                 at >= 0 && at as usize + p + 1 - first <= m.len,
                 "slot {slot}'s MTP block lost its trunk rows"
             );
-            for &tok in toks[first..].iter().chain([&next]) {
-                self.g
-                    .rows("token_embd.weight", tok as usize, 1, &mut emb)?;
-            }
+            self.embed(toks, first, p, &mut emb)?;
+            self.g
+                .rows("token_embd.weight", next as usize, 1, &mut emb)?;
             let h = m.h + (at as usize * hcd * 4) as Ptr;
             segs.push((slot, first, p + 1 - first, h));
         }
@@ -2846,10 +2905,7 @@ impl<'g> Engine<'g> {
         let total: usize = at.iter().map(|a| a.2).sum();
         let mut emb = Vec::with_capacity(total * c.embd);
         for &(slot, pos0, t) in at {
-            for &tok in &self.slot_tokens(slot)[pos0..pos0 + t] {
-                self.g
-                    .rows("token_embd.weight", tok as usize, 1, &mut emb)?;
-            }
+            self.embed(self.slot_tokens(slot), pos0, pos0 + t, &mut emb)?;
         }
         let mut r = Vec::with_capacity(total * c.hc_dim());
         for row in emb.chunks_exact(c.embd) {
@@ -3030,9 +3086,14 @@ impl<'g> Engine<'g> {
     fn mtp_rows(&mut self, pos0: usize, tokens: &[u32], h: Ptr, slot: usize) -> anyhow::Result<()> {
         let t = tokens.len();
         let mut emb = Vec::with_capacity(t * self.cfg.embd);
-        for &tok in tokens {
-            self.g
-                .rows("token_embd.weight", tok as usize, 1, &mut emb)?;
+        for (j, &tok) in tokens.iter().enumerate() {
+            // An image row is one the sequence holds already: read it there.
+            if self.tokens.get(pos0 + j) == Some(&tok) {
+                self.embed(&self.tokens, pos0 + j, pos0 + j + 1, &mut emb)?;
+            } else {
+                self.g
+                    .rows("token_embd.weight", tok as usize, 1, &mut emb)?;
+            }
         }
         let mg = self.mtp.as_ref().expect("callers check").layer.gpu;
         self.graphing = self.use_graphs && t <= 1 + MAX_DRAFTS;
@@ -3095,6 +3156,16 @@ impl<'g> Engine<'g> {
             pos0: pos,
             st: q.layers[li],
             parity: q.parity,
+            rp: self.rope_table(slot, li),
+        }
+    }
+
+    /// Slot `slot`'s rope positions on layer `li`'s GPU, or null without images.
+    fn rope_table(&self, slot: usize, li: usize) -> Ptr {
+        if self.rope_on[slot] {
+            self.rope_tabs[slot][self.layer_at(li).gpu]
+        } else {
+            0
         }
     }
 
@@ -3106,17 +3177,189 @@ impl<'g> Engine<'g> {
             pos0,
             st: self.live(li),
             parity: self.parity,
+            rp: self.rope_table(self.cur, li),
         }
+    }
+
+    /// Loads the vision tower of an mmproj file, so prompts can hold images.
+    pub fn load_vision(&mut self, path: &std::path::Path) -> anyhow::Result<()> {
+        let g = Gguf::open(path)?;
+        self.gpus[self.out_gpu].enter()?;
+        let v = vision::Vision::load(&g)?;
+        anyhow::ensure!(
+            v.out_width == self.cfg.embd,
+            "the vision tower's rows are {} wide, the model's {}",
+            v.out_width,
+            self.cfg.embd
+        );
+        self.vision = Some(v);
+        Ok(())
+    }
+
+    pub fn has_vision(&self) -> bool {
+        self.vision.is_some()
+    }
+
+    /// An image's rows in a prompt: its id (every row's) and how many rows it takes.
+    /// The image is not read beyond its header until [`Self::embed_image`].
+    pub fn image_tokens(&self, bytes: &[u8]) -> anyhow::Result<(u32, usize)> {
+        anyhow::ensure!(self.vision.is_some(), "no vision tower loaded");
+        let grid = vision::grid(bytes)?;
+        // FNV-1a, folded below IMAGE_ID.
+        let hash = bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
+            (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+        });
+        let id = IMAGE_ID | ((hash ^ (hash >> 32)) as u32 & !IMAGE_ID);
+        Ok((id, grid.tokens()))
+    }
+
+    /// Whether image `id`'s rows can be read now (its embeddings are kept).
+    pub fn image_ready(&self, id: u32) -> bool {
+        self.images.get(&id).is_some_and(|i| i.emb.is_some())
+    }
+
+    /// Runs the vision tower over image `id` ([`Self::image_tokens`]'s), keeping its
+    /// rows for the prompts that read them.
+    pub fn embed_image(&mut self, id: u32, bytes: &[u8]) -> anyhow::Result<()> {
+        if self.image_ready(id) {
+            return Ok(());
+        }
+        self.flush()?;
+        let v = self.vision.as_ref().context("no vision tower loaded")?;
+        let patches = vision::preprocess(bytes)?;
+        let grid = patches.grid;
+        anyhow::ensure!(
+            self.images.get(&id).is_none_or(|i| i.grid == grid),
+            "image {id:#x} is not the one its rows were made for"
+        );
+        self.gpus[self.out_gpu].enter()?;
+        let emb = v.encode(&patches)?;
+        self.kept.retain(|&k| k != id);
+        self.kept.push(id);
+        while self.kept.len() > KEPT_IMAGES {
+            let old = self.kept.remove(0);
+            if let Some(i) = self.images.get_mut(&old) {
+                i.emb = None;
+            }
+        }
+        self.images.insert(
+            id,
+            Image {
+                grid,
+                emb: Some(emb),
+            },
+        );
+        Ok(())
+    }
+
+    /// The embeddings of rows `from..to` of `toks`, onto `out`: a token's row of the
+    /// table, or an image row's of its image.
+    fn embed(
+        &self,
+        toks: &[u32],
+        from: usize,
+        to: usize,
+        out: &mut Vec<f32>,
+    ) -> anyhow::Result<()> {
+        let embd = self.cfg.embd;
+        let mut run = (u32::MAX, 0usize);
+        for i in from..to {
+            let tok = toks[i];
+            if !is_image(tok) {
+                self.g.rows("token_embd.weight", tok as usize, 1, out)?;
+                continue;
+            }
+            if run.0 != tok {
+                // Where this image's rows start: its id repeats back to there.
+                let mut s = i;
+                while s > 0 && toks[s - 1] == tok {
+                    s -= 1;
+                }
+                run = (tok, s);
+            }
+            let img = self.images.get(&tok).context("a row of an unknown image")?;
+            let emb = img
+                .emb
+                .as_ref()
+                .with_context(|| format!("image {tok:#x}'s rows were not embedded"))?;
+            let k = (i - run.1) % img.grid.tokens();
+            out.extend_from_slice(&emb[k * embd..(k + 1) * embd]);
+        }
+        Ok(())
+    }
+
+    /// The rope positions (temporal, row, column) of rows `from..to` of `toks` (rows
+    /// past its end as text), as llama.cpp's mtmd gives them: an image's rows all at
+    /// the position its first takes, offset by their place in its grid, and the text
+    /// after it max(nx, ny) positions on. None for a sequence without images, whose
+    /// rows sit at their own index.
+    fn rope_rows(&self, toks: &[u32], from: usize, to: usize) -> anyhow::Result<Option<Vec<i32>>> {
+        if !toks.iter().any(|&t| is_image(t)) {
+            return Ok(None);
+        }
+        let mut out = Vec::with_capacity(3 * (to - from));
+        let (mut delta, mut i) = (0i64, 0usize);
+        while i < to {
+            match toks.get(i) {
+                Some(&id) if is_image(id) => {
+                    let g = self
+                        .images
+                        .get(&id)
+                        .context("a row of an unknown image")?
+                        .grid;
+                    let n = g.tokens();
+                    let p0 = i as i64 + delta;
+                    for k in 0..n.min(to - i) {
+                        if i + k >= from {
+                            out.extend(
+                                [p0, p0 + (k / g.nx) as i64, p0 + (k % g.nx) as i64]
+                                    .map(|v| v as i32),
+                            );
+                        }
+                    }
+                    i += n;
+                    delta += g.nx.max(g.ny) as i64 - n as i64;
+                }
+                _ => {
+                    if i >= from {
+                        let p = (i as i64 + delta) as i32;
+                        out.extend([p, p, p]);
+                    }
+                    i += 1;
+                }
+            }
+        }
+        Ok(Some(out))
+    }
+
+    /// Before slot `slot` reads rows `from..to`: its rope positions into its tables on
+    /// every GPU, from the pool before `from` (pooled keys rotate to their first row's
+    /// position) to ROPE_AHEAD rows past `to`; or, without images, the tables off.
+    fn write_rope(&mut self, slot: usize, from: usize, to: usize) -> anyhow::Result<()> {
+        let from = from.saturating_sub(KPOOL);
+        let to = (to + ROPE_AHEAD).min(self.ctx + ROPE_AHEAD);
+        let rows = self.rope_rows(self.slot_tokens(slot), from, to)?;
+        self.rope_on[slot] = rows.is_some();
+        let Some(rows) = rows else {
+            return Ok(());
+        };
+        let bits: Vec<f32> = rows.iter().map(|&v| f32::from_bits(v as u32)).collect();
+        for gpu in 0..self.gpus.len() {
+            self.gpus[gpu].enter()?;
+            self.stage(gpu, self.rope_tabs[slot][gpu] + (from * 12) as Ptr, &bits)?;
+        }
+        Ok(())
     }
 
     /// The n-gram table rows of token `i` of the conversation (spec 2.2).
     fn ple_rows(&self, tokens: &[u32], i: usize, rows: &mut Vec<usize>) {
         let c = &self.cfg;
+        let tok = |t: u32| if is_image(t) { c.ple_image } else { t };
         let mut ctx = vec![c.ple_eos; c.ple_ngram];
-        ctx[0] = tokens[i];
+        ctx[0] = tok(tokens[i]);
         let mut cut = false;
         for (s, slot) in ctx.iter_mut().enumerate().skip(1) {
-            let t = i.checked_sub(s).map(|j| tokens[j]);
+            let t = i.checked_sub(s).map(|j| tok(tokens[j]));
             cut |= t.is_none_or(|t| t == c.ple_eos);
             if !cut {
                 *slot = t.unwrap_or(c.ple_eos);
@@ -3149,9 +3392,12 @@ impl<'g> Engine<'g> {
         self.tokens.extend_from_slice(tokens);
         // The embeddings, each as all the streams, and the n-gram rows.
         let mut emb = Vec::with_capacity(t * c.embd);
-        for &tok in tokens {
-            self.g
-                .rows("token_embd.weight", tok as usize, 1, &mut emb)?;
+        let ran = self
+            .embed(&self.tokens, pos0, pos0 + t, &mut emb)
+            .and_then(|()| self.write_rope(self.cur, pos0, pos0 + t));
+        if ran.is_err() {
+            self.tokens.truncate(pos0);
+            ran?;
         }
         let mut r = Vec::with_capacity(t * c.hc_dim());
         for row in emb.chunks_exact(c.embd) {
@@ -3393,6 +3639,7 @@ impl<'g> Engine<'g> {
                 A::I(pos0 as i32),
                 A::F(c.rope_base),
                 A::F(c.eps),
+                A::P(g.rp),
             ],
         )?;
         let (b0, nb) = (pos0 / KPOOL, (pos0 + t) / KPOOL);
@@ -3408,6 +3655,7 @@ impl<'g> Engine<'g> {
                     A::I(b0 as i32),
                     A::F(c.rope_base),
                     A::F(c.eps),
+                    A::P(g.rp),
                 ],
             )?;
         }
@@ -3667,6 +3915,7 @@ impl<'g> Engine<'g> {
                 A::I(pos0 as i32),
                 A::F(c.rope_base),
                 A::F(c.eps),
+                A::P(g.rp),
             ],
         )?;
         let n = pos0 + t;

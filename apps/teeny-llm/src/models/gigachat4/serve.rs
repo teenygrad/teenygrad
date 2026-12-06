@@ -115,6 +115,23 @@ pub(crate) trait ServeEngine: Sized + 'static {
     fn verify_batch(&mut self, _rows: &[(usize, Vec<u32>)]) -> anyhow::Result<Vec<Vec<u32>>> {
         anyhow::bail!("this engine does not draft in batches")
     }
+    /// Loads a vision tower from the model's folder when there is one, so prompts can
+    /// hold images; whether it did.
+    fn load_vision(&mut self, _dir: &std::path::Path) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+    /// An image's rows in a prompt: the id each row carries, and how many rows.
+    fn image_tokens(&self, _bytes: &[u8]) -> anyhow::Result<(u32, usize)> {
+        anyhow::bail!("this model reads no images")
+    }
+    /// Embeds image `id` (from [`Self::image_tokens`]) unless its rows are ready.
+    fn embed_image(&mut self, _id: u32, _bytes: &[u8]) -> anyhow::Result<()> {
+        anyhow::bail!("this model reads no images")
+    }
+    /// Whether `t` is an image's row rather than a token.
+    fn is_image(&self, _t: u32) -> bool {
+        false
+    }
     /// Whether [`Self::group_feed`] and [`Self::group_collect`] work: two batches in
     /// flight at once, each GPU working on one.
     fn pipelines(&self) -> bool {
@@ -289,7 +306,14 @@ pub(crate) fn load_gguf<E: ServeEngine>(
     };
 
     let (jobs, inbox) = mpsc::channel::<Job>();
-    let (ready_tx, ready) = mpsc::sync_channel::<Result<()>>(1);
+    let (ready_tx, ready) = mpsc::sync_channel::<Result<bool>>(1);
+    let vision_dir = if path.is_file() {
+        path.parent()
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_default()
+    } else {
+        path.clone()
+    };
     let worker_tok = tokenizer.clone();
     std::thread::Builder::new()
         .name(format!("{model}"))
@@ -302,13 +326,20 @@ pub(crate) fn load_gguf<E: ServeEngine>(
             } else {
                 E::load(g, first)
             };
-            let engine = match loaded {
+            let mut engine = match loaded {
                 Ok(e) => e,
                 Err(e) => {
                     let _ = ready_tx.send(Err(Error::Inference(format!(
                         "loading {model} onto the GPUs: {e:#}"
                     ))));
                     return;
+                }
+            };
+            let vision = match engine.load_vision(&vision_dir) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("no vision: loading the vision tower failed: {e:#}");
+                    false
                 }
             };
             let mut worker = Worker {
@@ -324,7 +355,7 @@ pub(crate) fn load_gguf<E: ServeEngine>(
                 head: None,
                 types: Value::Null,
             };
-            let _ = ready_tx.send(Ok(()));
+            let _ = ready_tx.send(Ok(vision));
             if slots > 1 {
                 batch::serve(worker, slots, inbox);
                 return;
@@ -335,11 +366,13 @@ pub(crate) fn load_gguf<E: ServeEngine>(
             }
         })
         .map_err(|e| Error::Inference(format!("starting the {model} worker thread: {e}")))?;
-    ready.recv().map_err(|_| {
+    let vision = ready.recv().map_err(|_| {
         Error::Inference(format!(
             "the {model} worker stopped while loading (it panicked)"
         ))
     })??;
+    let mut capabilities = capabilities(context);
+    capabilities.input.image = vision;
     options.report("ready");
 
     let chat = Arc::new(GgufChat {
@@ -350,7 +383,7 @@ pub(crate) fn load_gguf<E: ServeEngine>(
                 .map_or(0, |d| d.as_secs()),
             owned_by: dialect.owned_by.to_owned(),
         },
-        capabilities: capabilities(context),
+        capabilities,
         jobs,
         think_by_default: think_by_default(dialect.thinking_var)?,
     });
@@ -390,6 +423,9 @@ pub struct GgufChat {
 
 struct Job {
     messages: Value,
+    /// The user messages' images, in order: each image part of `messages` names its
+    /// index (`teeny_image`).
+    images: Vec<Arc<Vec<u8>>>,
     tools: Value,
     reasoning: bool,
     /// The most tokens the reasoning may take; see [`think_cap`].
@@ -410,12 +446,13 @@ impl ChatModel for GgufChat {
 
     fn chat(&self, request: ChatRequest) -> BoxFuture<'_, Result<ChatStream>> {
         Box::pin(async move {
-            let messages = template_messages(&request)?;
+            let (messages, images) = template_messages(&request)?;
             let (started, on_start) = oneshot::channel();
             let (events, stream) = async_mpsc::unbounded();
             self.jobs
                 .send(Job {
                     messages,
+                    images,
                     tools: template_tools(&request),
                     reasoning: match request.reasoning_effort {
                         None => self.think_by_default,
@@ -445,8 +482,49 @@ impl GgufChat {
 
 /// The template's `messages`: OpenAI-style JSON, with tool-call arguments as objects,
 /// which the template requires.
-fn template_messages(request: &ChatRequest) -> Result<Value> {
+/// The bytes of an image sent as a `data:` URL (`data:image/png;base64,...`). Images
+/// by `https:` URL would have the server fetch them, which it does not.
+fn image_bytes(url: &str) -> std::result::Result<Vec<u8>, String> {
+    let Some(rest) = url.strip_prefix("data:") else {
+        return Err("only images sent inline, as base64 `data:` URLs, are read".into());
+    };
+    let (meta, data) = rest
+        .split_once(',')
+        .ok_or_else(|| "the image `data:` URL has no data".to_string())?;
+    if !meta.ends_with(";base64") {
+        return Err("the image `data:` URL is not base64".into());
+    }
+    base64_decode(data).ok_or_else(|| "the image's base64 is malformed".into())
+}
+
+/// Standard or URL-safe base64; padding and whitespace optional.
+fn base64_decode(text: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(text.len() * 3 / 4);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for c in text.bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' | b' ' | b'\n' | b'\r' | b'\t' => continue,
+            _ => return None,
+        };
+        acc = (acc << 6) | u32::from(v);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
+}
+
+fn template_messages(request: &ChatRequest) -> Result<(Value, Vec<Arc<Vec<u8>>>)> {
     let mut messages = Vec::with_capacity(request.messages.len());
+    let mut images = Vec::new();
     for (i, m) in request.messages.iter().enumerate() {
         let text = |parts: &[ContentPart]| -> Result<String> {
             parts
@@ -464,6 +542,36 @@ fn template_messages(request: &ChatRequest) -> Result<Value> {
         messages.push(match m {
             Message::Developer { content, .. } | Message::System { content, .. } => {
                 json!({"role": "system", "content": content})
+            }
+            Message::User { content, .. }
+                if content
+                    .iter()
+                    .any(|p| matches!(p, ContentPart::Image { .. })) =>
+            {
+                let mut parts = Vec::with_capacity(content.len());
+                for (j, p) in content.iter().enumerate() {
+                    parts.push(match p {
+                        ContentPart::Text(t) => json!({"type": "text", "text": t}),
+                        ContentPart::Image { url, .. } => {
+                            let bytes =
+                                image_bytes(url).map_err(|detail| Error::UnsupportedParameter {
+                                    model: request.model.clone(),
+                                    parameter: format!("messages[{i}].content[{j}]"),
+                                    detail,
+                                })?;
+                            images.push(Arc::new(bytes));
+                            json!({"type": "image", "teeny_image": images.len() - 1})
+                        }
+                        _ => {
+                            return Err(Error::UnsupportedParameter {
+                                model: request.model.clone(),
+                                parameter: format!("messages[{i}].content[{j}]"),
+                                detail: "only text and image content is supported".into(),
+                            });
+                        }
+                    });
+                }
+                json!({"role": "user", "content": parts})
             }
             Message::User { content, .. } => json!({"role": "user", "content": text(content)?}),
             Message::Assistant(a) => {
@@ -501,7 +609,7 @@ fn template_messages(request: &ChatRequest) -> Result<Value> {
             } => json!({"role": "tool", "tool_call_id": tool_call_id, "content": content}),
         });
     }
-    Ok(Value::Array(messages))
+    Ok((Value::Array(messages), images))
 }
 
 /// The function tools the model is shown: none under `tool_choice: none`, only the
@@ -740,6 +848,10 @@ impl<E: ServeEngine> Worker<E> {
         };
         let room = self.reply_room(&job);
         let head = self.head_len(&job, &prompt);
+        if let Err(e) = self.embed_images(&job) {
+            let _ = job.started.send(Err(e));
+            return;
+        }
         let _ = job.started.send(Ok(()));
         // With room for a full reply even when this request asks for less: growing
         // empties the cache, and the next turn of a conversation is longer still.
@@ -794,13 +906,75 @@ impl<E: ServeEngine> Worker<E> {
             .template
             .render(messages, &job.tools, job.reasoning)
             .map_err(|e| Error::InvalidRequest(format!("rendering the chat template: {e:#}")))?;
-        Ok(self
+        let ids = self
             .tok
             .inner()
             .encode(text, false)
             .map_err(|e| Error::Inference(format!("tokenizing the prompt: {e}")))?
             .get_ids()
-            .to_vec())
+            .to_vec();
+        self.expand_images(messages, job, ids)
+    }
+
+    /// Each image placeholder of the rendered prompt (the template's `<|image_pad|>`,
+    /// one per image part of `messages`, in order) as the image's rows.
+    fn expand_images(&self, messages: &Value, job: &Job, ids: Vec<u32>) -> Result<Vec<u32>> {
+        if job.images.is_empty() {
+            return Ok(ids);
+        }
+        let order: Vec<usize> = messages
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|m| m["content"].as_array())
+            .flatten()
+            .filter_map(|p| p["teeny_image"].as_u64())
+            .map(|i| i as usize)
+            .collect();
+        let pad = self
+            .tok
+            .inner()
+            .token_to_id("<|image_pad|>")
+            .ok_or_else(|| {
+                Error::InvalidRequest("this model's template has no image placeholder".into())
+            })?;
+        let engine = self
+            .engine
+            .as_ref()
+            .ok_or_else(|| Error::Inference("the engine is reloading".into()))?;
+        let mut out = Vec::with_capacity(ids.len());
+        let mut next = order.iter();
+        for id in ids {
+            if id != pad {
+                out.push(id);
+                continue;
+            }
+            let i = *next.next().ok_or_else(|| {
+                Error::InvalidRequest("the prompt has more image placeholders than images".into())
+            })?;
+            let (image, rows) = engine
+                .image_tokens(&job.images[i])
+                .map_err(|e| Error::InvalidRequest(format!("reading image {i}: {e:#}")))?;
+            out.extend(std::iter::repeat_n(image, rows));
+        }
+        if next.next().is_some() {
+            return Err(Error::InvalidRequest(
+                "an image's placeholder is missing from the rendered prompt".into(),
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Embeds every image of `job` whose rows are not ready.
+    fn embed_images(&mut self, job: &Job) -> Result<()> {
+        for bytes in &job.images {
+            let e = self.engine();
+            let ran = e
+                .image_tokens(bytes)
+                .and_then(|(id, _)| e.embed_image(id, bytes));
+            ran.map_err(|e| Error::Inference(format!("embedding an image: {e:#}")))?;
+        }
+        Ok(())
     }
 
     /// How many of the prompt's tokens are its system messages and tools: the length
@@ -1501,6 +1675,26 @@ fn parse_qwen_calls(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn base64_decodes_standard_and_url_safe_with_or_without_padding() {
+        assert_eq!(base64_decode("aGVsbG8=").as_deref(), Some(&b"hello"[..]));
+        assert_eq!(base64_decode("aGVsbG8").as_deref(), Some(&b"hello"[..]));
+        assert_eq!(base64_decode("+/8=").as_deref(), Some(&[0xfb, 0xff][..]));
+        assert_eq!(base64_decode("-_8").as_deref(), Some(&[0xfb, 0xff][..]));
+        assert_eq!(base64_decode("aGVs\nbG8="), Some(b"hello".to_vec()));
+        assert_eq!(base64_decode("aGV*bG8="), None);
+    }
+
+    #[test]
+    fn only_base64_data_urls_are_read() {
+        assert_eq!(
+            image_bytes("data:image/png;base64,aGVsbG8=").unwrap(),
+            b"hello"
+        );
+        assert!(image_bytes("https://example.com/a.png").is_err());
+        assert!(image_bytes("data:image/png,hello").is_err());
+    }
 
     fn run(chunks: &[&str], reasoning: bool) -> (String, String, Vec<(String, String)>) {
         let mut p = Parser::new(reasoning, ToolFormat::Gcml, &Value::Null);

@@ -64,6 +64,8 @@ struct Req {
     queued: VecDeque<(u32, u32)>,
     /// The pipeline group reading its token (and drafts) now.
     flight: Option<Flight>,
+    /// The prompt's images, embedded as their rows come up.
+    images: Vec<std::sync::Arc<Vec<u8>>>,
     done: bool,
 }
 
@@ -210,6 +212,7 @@ fn admit<E: ServeEngine>(
         close,
         queued: VecDeque::new(),
         flight: None,
+        images: job.images.clone(),
         done: false,
         prompt,
     })
@@ -241,6 +244,20 @@ fn prefill<E: ServeEngine>(
     }
     let from = lane.cached.len();
     let part = &r.prompt[from..(from + piece).min(r.prompt.len())];
+    // The images whose rows this piece reads go through the vision tower first.
+    let mut seen = Vec::new();
+    for &t in part {
+        if !e.is_image(t) || seen.contains(&t) {
+            continue;
+        }
+        seen.push(t);
+        let bytes = r
+            .images
+            .iter()
+            .find(|b| e.image_tokens(b).is_ok_and(|(id, _)| id == t))
+            .ok_or_else(|| anyhow::anyhow!("the bytes of image {t:#x} are missing"))?;
+        e.embed_image(t, bytes)?;
+    }
     let logits = e.forward(part)?;
     lane.cached.extend_from_slice(part);
     if lane.cached.len() == r.prompt.len() {

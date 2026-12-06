@@ -89,6 +89,34 @@ impl ServeEngine for Engine<'static> {
     fn rollback_slot(&mut self, slot: usize, n: usize) -> anyhow::Result<()> {
         Engine::rollback_slot(self, slot, n)
     }
+    fn load_vision(&mut self, dir: &std::path::Path) -> anyhow::Result<bool> {
+        if std::env::var("TEENY_QWEN4_VISION").as_deref() == Ok("0") {
+            return Ok(false);
+        }
+        let mut found: Vec<_> = std::fs::read_dir(dir)?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                name.starts_with("mmproj") && name.ends_with(".gguf")
+            })
+            .collect();
+        found.sort();
+        let Some(path) = found.first() else {
+            return Ok(false);
+        };
+        eprintln!("loading the vision tower from {}", path.display());
+        Engine::load_vision(self, path)?;
+        Ok(true)
+    }
+    fn image_tokens(&self, bytes: &[u8]) -> anyhow::Result<(u32, usize)> {
+        Engine::image_tokens(self, bytes)
+    }
+    fn embed_image(&mut self, id: u32, bytes: &[u8]) -> anyhow::Result<()> {
+        Engine::embed_image(self, id, bytes)
+    }
+    fn is_image(&self, t: u32) -> bool {
+        super::gpu::is_image(t)
+    }
     fn pipelines(&self) -> bool {
         self.can_pipeline()
     }
