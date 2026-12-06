@@ -55,6 +55,27 @@ pub unsafe fn copy_h_to_d<T>(dst: DevicePtr, src: *const T, count: usize) -> Res
     Ok(())
 }
 
+/// [`copy_h_to_d`] queued on the current stream instead of waited for: the copy runs
+/// after the stream's earlier work and before its later work. From pinned memory the
+/// host goes on at once; pageable memory still waits for the stream to reach the copy.
+///
+/// # Safety
+/// As [`copy_h_to_d`]; pinned `src` must stay valid and unchanged until the copy has run.
+pub unsafe fn copy_h_to_d_queued<T>(dst: DevicePtr, src: *const T, count: usize) -> Result<()> {
+    let status = unsafe {
+        cuda::cuMemcpyHtoDAsync_v2(
+            dst,
+            src.cast(),
+            count * std::mem::size_of::<T>(),
+            super::graph::current_stream(),
+        )
+    };
+    if status != cuda::cudaError_enum_CUDA_SUCCESS {
+        return Err(Error::from_cuda_error(status).into());
+    }
+    Ok(())
+}
+
 /// Copy `count` elements of type `T` from device memory to host memory.
 ///
 /// # Safety
@@ -87,7 +108,12 @@ pub unsafe fn copy_d_to_d<T>(dst: DevicePtr, src: DevicePtr, count: usize) -> Re
     }
     // Queued on the current stream: the default one, or a step graph's capture.
     let status = unsafe {
-        cuda::cuMemcpyAsync(dst, src, count * std::mem::size_of::<T>(), super::graph::current_stream())
+        cuda::cuMemcpyAsync(
+            dst,
+            src,
+            count * std::mem::size_of::<T>(),
+            super::graph::current_stream(),
+        )
     };
     if status != cuda::cudaError_enum_CUDA_SUCCESS {
         return Err(Error::from_cuda_error(status).into());

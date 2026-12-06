@@ -10,8 +10,8 @@
 //
 //   y[s, n] = sum_g ws[n, g] xs[s, g] (q_w . q_x)[g] - wm[n, g] xm[s, g]
 //
-// lists, slots, split-K and the grid as qwen4_tc: x = ceil(N / 64), y = experts,
-// z = ceil(list / 128) * kparts; 256 threads. K is a multiple of 256.
+// lists, slots, split-K and the grid as qwen4_tc: x = ceil(N / ROWS), y = experts,
+// z = ceil(list / SL) * kparts; 256 threads. K is a multiple of 256.
 // `qwen4_i8_native` is the build's entry.
 
 #include "iq_gemv.cuh"
@@ -98,34 +98,34 @@ __device__ __forceinline__ void mma(int* c, const uint32_t* a, const uint32_t* b
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
 }
 
-// A block takes ROWS rows by 128 slots; each warp 16 MT rows by 8 NT slots.
-template <class Q, int ROWS, int MT, int NT>
+// A block takes ROWS rows by SL slots; each warp 16 MT rows by 8 NT slots.
+template <class Q, int SL, int ROWS, int MT, int NT>
 __device__ __forceinline__ void gemm(const int8_t* __restrict__ xq, const float* __restrict__ xs,
                                      const float* __restrict__ xm, const uint8_t* __restrict__ w,
                                      const int* __restrict__ lists, float* __restrict__ y, int N, int K, int TOP_K,
                                      int list, int kparts, int dense, size_t pstride) {
     __shared__ __align__(16) uint32_t sw[ROWS][STRIDE];
-    __shared__ __align__(16) uint32_t sx[SLOTS][STRIDE];
-    __shared__ float wsc[ROWS][G], wmn[ROWS][G], xsc[SLOTS][G], xsm[SLOTS][G];
-    __shared__ int slot[SLOTS];
+    __shared__ __align__(16) uint32_t sx[SL][STRIDE];
+    __shared__ float wsc[ROWS][G], wmn[ROWS][G], xsc[SL][G], xsm[SL][G];
+    __shared__ int slot[SL];
     const int expert = blockIdx.y;
     const int* mine = lists + size_t(expert) * (list + 1);
     // dense > 0: the slots are 0 .. dense - 1 (a dense projection), no list.
     const int count = dense > 0 ? dense : mine[0];
-    const int sblocks = (list + SLOTS - 1) / SLOTS;
+    const int sblocks = (list + SL - 1) / SL;
     const int kp = blockIdx.z / sblocks;
     const int kn = K / kparts, kbeg = kp * kn;
-    const int s0 = (blockIdx.z % sblocks) * SLOTS;
+    const int s0 = (blockIdx.z % sblocks) * SL;
     if (s0 >= count) return;
-    const int sn = min(SLOTS, count - s0);
+    const int sn = min(SL, count - s0);
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int g = lane >> 2, tig = lane & 3;
-    if (tid < SLOTS) slot[tid] = tid < sn ? (dense > 0 ? s0 + tid : mine[1 + s0 + tid]) : -1;
+    if (tid < SL) slot[tid] = tid < sn ? (dense > 0 ? s0 + tid : mine[1 + s0 + tid]) : -1;
     const int n0 = blockIdx.x * ROWS;
     const size_t row_bytes = size_t(K / iq::QK) * Q::BYTES;
     const uint8_t* rows = w + (size_t(expert) * N + n0) * row_bytes;
     constexpr int RW = ROWS / (16 * MT);
-    static_assert(RW * (SLOTS / (8 * NT)) == 8, "8 warps cover the tile");
+    static_assert(RW * (SL / (8 * NT)) == 8, "8 warps cover the tile");
     const int wr = (warp % RW) * 16 * MT, ws = (warp / RW) * 8 * NT;
     const bool live = ws < sn;
     float acc[MT][NT][4] = {};
@@ -165,16 +165,16 @@ __device__ __forceinline__ void gemm(const int8_t* __restrict__ xq, const float*
                 }
             }
         }
-        // Activations: 128 slots x 128 bytes as 16-byte pieces, four per thread.
+        // Activations: SL slots x 128 bytes as 16-byte pieces, four per thread.
 #pragma unroll
-        for (int i = tid; i < SLOTS * (KS / 16); i += 256) {
+        for (int i = tid; i < SL * (KS / 16); i += 256) {
             const int si = i / (KS / 16), p = i % (KS / 16);
             const int sl = slot[si];
             uint4 v = make_uint4(0, 0, 0, 0);
             if (sl >= 0) v = *reinterpret_cast<const uint4*>(xq + size_t(sl / TOP_K) * K + k0 + 16 * p);
             *reinterpret_cast<uint4*>(&sx[si][4 * p]) = v;
         }
-        for (int i = tid; i < SLOTS * G; i += 256) {
+        for (int i = tid; i < SL * G; i += 256) {
             const int si = i / G, gi = i % G;
             const int sl = slot[si];
             float a = 0.f, m = 0.f;
@@ -444,16 +444,19 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_i8_quant(const float* __
     }
 }
 
-#define QWEN4_I8(NAME, FORMAT, ROWS, MT, NT)                                                                                 \
+#define QWEN4_I8(NAME, FORMAT, SL, ROWS, MT, NT)                                                                                 \
     extern "C" __global__ void __launch_bounds__(256, 2)                                                       \
         NAME(const int8_t* __restrict__ xq, const float* __restrict__ xs, const float* __restrict__ xm,       \
              const uint8_t* __restrict__ w, const int* __restrict__ lists, float* __restrict__ y, int N, int K, \
              int TOP_K, int list, int kparts, int dense, size_t pstride) {                                                                \
-        i8::gemm<FORMAT, ROWS, MT, NT>(xq, xs, xm, w, lists, y, N, K, TOP_K, list, kparts, dense, pstride);                               \
+        i8::gemm<FORMAT, SL, ROWS, MT, NT>(xq, xs, xm, w, lists, y, N, K, TOP_K, list, kparts, dense, pstride);                               \
     }
 
-QWEN4_I8(qwen4_i8_iq3s, i8::Iq3s, 64, 2, 4)
-QWEN4_I8(qwen4_i8_q4k, i8::Q4k, 64, 2, 4)
+QWEN4_I8(qwen4_i8_iq3s, i8::Iq3s, 128, 64, 2, 4)
+QWEN4_I8(qwen4_i8_q4k, i8::Q4k, 128, 64, 2, 4)
+// Experts: a prompt chunk gives each about 32 tokens, so half-width slot tiles.
+QWEN4_I8(qwen4_i8_iq3s_e, i8::Iq3s, 64, 128, 2, 4)
+QWEN4_I8(qwen4_i8_q4k_e, i8::Q4k, 64, 128, 2, 4)
 
 #define QWEN4_I8D(NAME, FORMAT)                                                                         \
     extern "C" __global__ void __launch_bounds__(256, 1)                                               \

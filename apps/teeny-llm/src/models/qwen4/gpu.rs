@@ -140,6 +140,36 @@ fn put<T: Copy>(dst: Ptr, v: &[T]) -> anyhow::Result<()> {
     unsafe { mem::copy_h_to_d(dst, v.as_ptr(), v.len()) }
 }
 
+/// A pinned host buffer a GPU's prompt uploads go through, and the mark after its last
+/// copy. A waited upload from pageable memory held the host until that GPU's queue
+/// drained, so in a prompt the first GPU idled while the last read the chunk before.
+struct Staging {
+    host: *mut f32,
+    words: usize,
+    copied: Event,
+}
+
+impl Staging {
+    fn new(words: usize) -> anyhow::Result<Self> {
+        Ok(Self {
+            host: mem::alloc_host::<f32>(words)?,
+            words,
+            copied: Event::new()?,
+        })
+    }
+}
+
+// Safety: the buffer is owned and only touched by the engine's thread, as its GPUs are.
+unsafe impl Send for Staging {}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        // Safety: `host` came from alloc_host; the context is still alive (Gpu drops
+        // its device last), and freeing waits for copies still reading it.
+        let _ = unsafe { mem::free_host(self.host) };
+    }
+}
+
 /// Q8_0 as gigachat4_gemv_q8 reads it: int8 rows and an f32 scale per 32.
 fn quantize_q8(v: &[f32]) -> (Vec<i8>, Vec<f32>) {
     let mut q = vec![0i8; v.len()];
@@ -229,6 +259,9 @@ struct Kernels {
     i8_quant: Function,
     i8_iq3s: Function,
     i8_q4k: Function,
+    /// The expert kernels: 64 slots by 128 rows (see qwen4_i8.cu).
+    i8_iq3s_e: Function,
+    i8_q4k_e: Function,
     i8d_iq3s: Function,
     i8d_q4k: Function,
     tc_iq3s: Function,
@@ -302,6 +335,8 @@ impl Kernels {
             i8_quant: i8m.function("qwen4_i8_quant")?,
             i8_iq3s: i8m.function("qwen4_i8_iq3s")?,
             i8_q4k: i8m.function("qwen4_i8_q4k")?,
+            i8_iq3s_e: i8m.function("qwen4_i8_iq3s_e")?,
+            i8_q4k_e: i8m.function("qwen4_i8_q4k_e")?,
             i8d_iq3s: dense_i8(&i8m, "qwen4_i8d_iq3s", I8D_SMEM_IQ3S)?,
             i8d_q4k: dense_i8(&i8m, "qwen4_i8d_q4k", I8D_SMEM_Q4K)?,
             tc_iq3s: t("iq3s")?,
@@ -410,7 +445,18 @@ impl Kernels {
         }
         // A dense projection with few rows splits K until the blocks cover the GPU
         // (~2 per SM); the parts add into y.
-        let sblocks = CHUNK.div_ceil(128);
+        // Experts: 64 slots by 128 rows (see qwen4_i8.cu).
+        let (i8f, sl, rows_tile) = match i8f {
+            Some(_) if experts > 1 => {
+                let f = match kind {
+                    Kind::Q4K => self.i8_q4k_e,
+                    _ => self.i8_iq3s_e,
+                };
+                (Some(f), 64, 128)
+            }
+            f => (f, 128, 64),
+        };
+        let sblocks = CHUNK.div_ceil(sl);
         let mut kparts = 1;
         if experts == 1 {
             let blocks = n.div_ceil(64) * rows.div_ceil(128);
@@ -420,7 +466,7 @@ impl Kernels {
         }
         let (out, pstride) = self.split_out(s, y, rows * n, kparts)?;
         let grid = [
-            n.div_ceil(64) as u32,
+            n.div_ceil(if i8f.is_some() { rows_tile } else { 64 }) as u32,
             experts as u32,
             (sblocks * kparts) as u32,
         ];
@@ -979,6 +1025,9 @@ struct Gpu {
     /// so far, `sent` a residual copied off it.
     done: Event,
     sent: Event,
+    /// Prompt uploads alternate between these (see [`Engine::upload`]).
+    staging: [Staging; 2],
+    staged: std::cell::Cell<usize>,
     /// Last, so it drops last: its context's destruction would leave the graphs,
     /// events and modules above to destroy handles of a dead context.
     dev: CudaDevice<'static>,
@@ -1302,6 +1351,8 @@ impl<'g> Engine<'g> {
                 })
             };
             let graphs = [graph()?, graph()?, graph()?, graph()?, graph()?, graph()?];
+            // The largest upload: a chunk's residual rows.
+            let stage_words = CHUNK * c.hc_dim().max(c.embd);
             gpus.push(Gpu {
                 dev,
                 k,
@@ -1310,6 +1361,8 @@ impl<'g> Engine<'g> {
                 started: false,
                 done: Event::new()?,
                 sent: Event::new()?,
+                staging: [Staging::new(stage_words)?, Staging::new(stage_words)?],
+                staged: std::cell::Cell::new(0),
             });
         }
         let mut order: Vec<usize> = (0..gpus.len()).collect();
@@ -2371,7 +2424,7 @@ impl<'g> Engine<'g> {
         let gpu = &self.gpus[m.layer.gpu];
         gpu.dev.make_current()?;
         let (k, s) = (&gpu.k, &gpu.s);
-        put(s.emb, emb)?;
+        self.upload(m.layer.gpu, s.emb, emb)?;
         let hcd = c.hc_dim();
         for j in (0..t).step_by(MTP_ROWS) {
             let n = MTP_ROWS.min(t - j);
@@ -2485,8 +2538,8 @@ impl<'g> Engine<'g> {
         }
         let mut cur = self.layers[0].gpu;
         self.gpus[cur].dev.make_current()?;
-        put(self.gpus[cur].s.r, &r)?;
         self.graphing = self.use_graphs && t <= 1 + MAX_DRAFTS;
+        self.upload(cur, self.gpus[cur].s.r, &r)?;
         for g in &mut self.gpus {
             g.started = false;
         }
@@ -2520,6 +2573,14 @@ impl<'g> Engine<'g> {
         cur: &mut usize,
     ) -> anyhow::Result<()> {
         self.record(*cur)?;
+        // Every layer of a GPU reads the same n-gram rows: unrecorded, they go up once.
+        let ple_on = |e: &Self, gpu: usize| -> anyhow::Result<()> {
+            if e.graphing || ple.is_empty() {
+                return Ok(());
+            }
+            e.upload(gpu, e.gpus[gpu].s.emb, ple)
+        };
+        ple_on(self, *cur)?;
         for l in 0..self.layers.len() {
             let gpu = self.layers[l].gpu;
             if gpu != *cur {
@@ -2527,6 +2588,7 @@ impl<'g> Engine<'g> {
                 self.cross(*cur, gpu, t)?;
                 *cur = gpu;
                 self.record(gpu)?;
+                ple_on(self, gpu)?;
             }
             match batch {
                 None => self.layer(l, &[self.whole(l, t, pos0)], t, ple)?,
@@ -2588,6 +2650,28 @@ impl<'g> Engine<'g> {
                 }
             }
         }
+    }
+
+    /// `v` into `dst` on GPU `gpu` (current), queued from pinned memory so the host
+    /// goes on while the GPU works: two buffers alternate, so this waits only for the
+    /// copy two uploads ago. Recorded steps upload as before.
+    fn upload(&self, gpu: usize, dst: Ptr, v: &[f32]) -> anyhow::Result<()> {
+        if self.graphing {
+            return put(dst, v);
+        }
+        let g = &self.gpus[gpu];
+        let i = g.staged.get();
+        g.staged.set(i ^ 1);
+        let st = &g.staging[i];
+        anyhow::ensure!(v.len() <= st.words, "an upload of {} words", v.len());
+        st.copied.synchronize()?;
+        // Safety: `host` holds `words` floats, and its last copy has run.
+        unsafe {
+            std::ptr::copy_nonoverlapping(v.as_ptr(), st.host, v.len());
+            mem::copy_h_to_d_queued(dst, st.host, v.len())?;
+        }
+        st.copied.record()?;
+        Ok(())
     }
 
     fn cross(&self, from: usize, to: usize, t: usize) -> anyhow::Result<()> {
@@ -2742,7 +2826,10 @@ impl<'g> Engine<'g> {
         let off = |p: Ptr, row: usize, width: usize| p + (row * width * 4) as Ptr;
         let hcd = c.hc_dim();
         if let Some(p) = &layer.ple {
-            put(s.emb, ple)?;
+            // Unrecorded, run_layers_of uploaded it on entering this GPU.
+            if self.graphing {
+                put(s.emb, ple)?;
+            }
             p.key.apply(k, s, s.emb, s.pkey, t)?;
             p.value.apply(k, s, s.emb, s.pval, t)?;
             run(

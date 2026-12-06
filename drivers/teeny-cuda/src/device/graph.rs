@@ -549,7 +549,10 @@ impl StepGraph {
     pub fn mark(&mut self) -> Result<()> {
         if self.event.is_null() {
             check(unsafe {
-                cuda::cuEventCreate(&mut self.event, cuda::CUevent_flags_enum_CU_EVENT_DISABLE_TIMING)
+                cuda::cuEventCreate(
+                    &mut self.event,
+                    cuda::CUevent_flags_enum_CU_EVENT_DISABLE_TIMING,
+                )
             })?;
         }
         check(unsafe { cuda::cuEventRecord(self.event, self.stream) })
@@ -588,7 +591,9 @@ impl Event {
     /// An event of the current context.
     pub fn new() -> Result<Self> {
         let mut event = std::ptr::null_mut();
-        check(unsafe { cuda::cuEventCreate(&mut event, cuda::CUevent_flags_enum_CU_EVENT_DISABLE_TIMING) })?;
+        check(unsafe {
+            cuda::cuEventCreate(&mut event, cuda::CUevent_flags_enum_CU_EVENT_DISABLE_TIMING)
+        })?;
         Ok(Self { event })
     }
 
@@ -601,6 +606,12 @@ impl Event {
     /// Makes the current stream, of any context, wait for the last [`Self::record`].
     pub fn wait(&self) -> Result<()> {
         check(unsafe { cuda::cuStreamWaitEvent(current_stream(), self.event, 0) })
+    }
+
+    /// Blocks the host until the work before the last [`Self::record`] has run (at
+    /// once if it was never recorded).
+    pub fn synchronize(&self) -> Result<()> {
+        check(unsafe { cuda::cuEventSynchronize(self.event) })
     }
 }
 
