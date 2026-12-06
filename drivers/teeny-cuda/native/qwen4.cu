@@ -1025,27 +1025,28 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_idx_score(
 
 // Each token's top IDX_TOP visible blocks into sel [T][IDX_TOP] (unordered; all of
 // them when it sees no more), by a radix select over the scores' bits (non-negative
-// floats order as their bits). Ties at the threshold go to the lowest blocks.
-// Grid T, 256 threads; sel rows are of tokens t0 ..
-extern "C" __global__ void __launch_bounds__(256) qwen4_idx_topk(const float* __restrict__ score,
+// floats order as their bits). Ties at the threshold are taken in no set order, as
+// llama.cpp's top_k. Grid T, TOPK_THREADS threads; sel rows are of tokens t0 ..
+constexpr int TOPK_THREADS = 1024;
+extern "C" __global__ void __launch_bounds__(TOPK_THREADS) qwen4_idx_topk(const float* __restrict__ score,
                                                                 int* __restrict__ sel, int pos0, int t0, int NB) {
     __shared__ int hist[256];
-    __shared__ int fill;
+    __shared__ int fill, ties;
     __shared__ uint32_t prefix_s, need_s;
     const int r = blockIdx.x, tid = threadIdx.x;
     const int vis = min((pos0 + t0 + r + 1) / KPOOL, NB);
     int* out = sel + size_t(t0 + r) * IDX_TOP;
     if (vis <= IDX_TOP) {
-        for (int b = tid; b < IDX_TOP; b += 256) out[b] = b < vis ? b : -1;
+        for (int b = tid; b < IDX_TOP; b += TOPK_THREADS) out[b] = b < vis ? b : -1;
         return;
     }
     const uint32_t* bits = reinterpret_cast<const uint32_t*>(score + size_t(r) * NB);
     // Find the IDX_TOP-th largest bit pattern, 8 bits at a time from the top.
     uint32_t prefix = 0, mask = 0, need = IDX_TOP;
     for (int shift = 24; shift >= 0; shift -= 8) {
-        hist[tid] = 0;
+        if (tid < 256) hist[tid] = 0;
         __syncthreads();
-        for (int b = tid; b < vis; b += 256) {
+        for (int b = tid; b < vis; b += TOPK_THREADS) {
             const uint32_t v = bits[b];
             if ((v & mask) == prefix) atomicAdd(&hist[(v >> shift) & 255], 1);
         }
@@ -1066,16 +1067,17 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_idx_topk(const float* __
         __syncthreads();
     }
     // prefix is the threshold: take all above it, then `need` of those equal, lowest first.
-    if (tid == 0) fill = 0;
+    if (tid == 0) fill = 0, ties = 0;
     __syncthreads();
-    for (int b = tid; b < vis; b += 256)
+    for (int b = tid; b < vis; b += TOPK_THREADS)
         if (bits[b] > prefix) out[atomicAdd(&fill, 1)] = b;
     __syncthreads();
-    if (tid == 0) {
-        int f = fill, left = int(need);
-        for (int b = 0; b < vis && left > 0; ++b)
-            if (bits[b] == prefix) out[f++] = b, --left;
-    }
+    const int above = fill;
+    for (int b = tid; b < vis; b += TOPK_THREADS)
+        if (bits[b] == prefix) {
+            const int k = atomicAdd(&ties, 1);
+            if (k < int(need)) out[above + k] = b;
+        }
 }
 
 // Attention over each token's selected blocks and tail: as qwen4_attn_split, the keys

@@ -1444,7 +1444,7 @@ impl<'g> Engine<'g> {
             run(
                 k.idx_topk,
                 [tt as u32, 1, 1],
-                256,
+                1024,
                 &[
                     A::P(s.score),
                     A::P(s.sel),
