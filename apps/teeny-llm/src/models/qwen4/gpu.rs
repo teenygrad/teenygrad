@@ -45,10 +45,13 @@ type Ptr = u64;
 const RESERVE: usize = 1 << 30;
 
 /// Tokens a forward pass takes at once.
-pub const CHUNK: usize = 256;
+pub const CHUNK: usize = 1024;
 
 /// The most splits one token's attention is spread over.
 const MAX_SPLITS: usize = 32;
+
+/// Token-splits the attention scratch holds: a chunk of many tokens takes fewer splits.
+const SPLIT_ROWS: usize = 256 * MAX_SPLITS;
 
 /// Below this many tokens a native projection runs a pass per token; at or above it,
 /// on tensor cores once for all of them.
@@ -134,7 +137,8 @@ struct Kernels {
     hc_act: Function,
     hc_collapse: Function,
     hc_combine: Function,
-    gdn: Function,
+    gdn_cols: Function,
+    gdn_norm: Function,
     route: Function,
     scale_sigmoid: Function,
     attn_prep: Function,
@@ -142,6 +146,10 @@ struct Kernels {
     attn_combine: Function,
     ple_gate: Function,
     ple_conv: Function,
+    tc_half: Function,
+    tc_iq3s: Function,
+    tc_q4k: Function,
+    tc_q6k: Function,
 }
 
 impl Kernels {
@@ -161,6 +169,8 @@ impl Kernels {
         let (m3, q6k) = native("q6k")?;
         let g = |n: &str| g4.function(&format!("gigachat4_{n}"));
         let q = |n: &str| q4.function(&format!("qwen4_{n}"));
+        let tcm = Module::load("qwen4_tc")?;
+        let t = |n: &str| tcm.function(&format!("qwen4_tc_{n}"));
         Ok(Self {
             gemv_q8: g("gemv_q8")?,
             gemm_q8: g("gemm_q8")?,
@@ -175,7 +185,8 @@ impl Kernels {
             hc_act: q("hc_act")?,
             hc_collapse: q("hc_collapse")?,
             hc_combine: q("hc_combine")?,
-            gdn: q("gdn")?,
+            gdn_cols: q("gdn_cols")?,
+            gdn_norm: q("gdn_norm")?,
             route: q("route")?,
             scale_sigmoid: q("scale_sigmoid")?,
             attn_prep: q("attn_prep")?,
@@ -183,8 +194,68 @@ impl Kernels {
             attn_combine: q("attn_combine")?,
             ple_gate: q("ple_gate")?,
             ple_conv: q("ple_conv")?,
-            _modules: vec![g4, q4, m1, m2, m3],
+            tc_half: t("half")?,
+            tc_iq3s: t("iq3s")?,
+            tc_q4k: t("q4k")?,
+            tc_q6k: t("q6k")?,
+            _modules: vec![g4, q4, m1, m2, m3, tcm],
         })
+    }
+
+    /// The f16-activation tensor-core projection of `kind` (qwen4_tc.cu), unless
+    /// `TEENY_QWEN4_TC=0`.
+    fn tc(&self, kind: Kind) -> Option<Function> {
+        static ON: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| std::env::var("TEENY_QWEN4_TC").as_deref() != Ok("0"));
+        if !*ON {
+            return None;
+        }
+        match kind {
+            Kind::IQ3S => Some(self.tc_iq3s),
+            Kind::Q4K => Some(self.tc_q4k),
+            Kind::Q6K => Some(self.tc_q6k),
+            _ => None,
+        }
+    }
+
+    /// `rows` x `k` f32 activations to f16 in `s.half`, then qwen4_tc over `lists`.
+    #[allow(clippy::too_many_arguments)]
+    fn run_tc(
+        &self,
+        f: Function,
+        s: &Scratch,
+        x: Ptr,
+        rows: usize,
+        w: Ptr,
+        lists: Ptr,
+        y: Ptr,
+        experts: usize,
+        n: usize,
+        k: usize,
+        top: usize,
+    ) -> anyhow::Result<()> {
+        let len = rows * k;
+        run(
+            self.tc_half,
+            [len.div_ceil(256) as u32, 1, 1],
+            256,
+            &[A::P(x), A::P(s.half), A::I(len as i32)],
+        )?;
+        run(
+            f,
+            [(n / 64) as u32, experts as u32, CHUNK.div_ceil(128) as u32],
+            256,
+            &[
+                A::P(s.half),
+                A::P(w),
+                A::P(lists),
+                A::P(y),
+                A::I(n as i32),
+                A::I(k as i32),
+                A::I(top as i32),
+                A::I(CHUNK as i32),
+            ],
+        )
     }
 
     fn native(&self, kind: Kind) -> anyhow::Result<Native> {
@@ -300,6 +371,13 @@ impl Proj {
             }
             Self::Native { w, kind, n, k: kk } => {
                 let f = k.native(kind)?;
+                if t >= TC_FROM
+                    && n.is_multiple_of(64)
+                    && let Some(tc) = k.tc(kind)
+                {
+                    put(s.identity, &[t as i32])?;
+                    return k.run_tc(tc, s, x, t, w, s.identity, y, 1, n, kk, 1);
+                }
                 if t >= TC_FROM && n.is_multiple_of(32) {
                     // One "expert" whose slots are the chunk's tokens.
                     put(s.identity, &[t as i32])?;
@@ -379,6 +457,16 @@ impl Experts {
         grouped: bool,
     ) -> anyhow::Result<()> {
         let f = k.native(self.kind)?;
+        if grouped
+            && self.n.is_multiple_of(64)
+            && let Some(tc) = k.tc(self.kind)
+        {
+            // Slot s reads x row s / top: a per-slot x (top = 1) has a row per slot.
+            let rows = if top == 1 { t * s.top } else { t };
+            return k.run_tc(
+                tc, s, x, rows, self.w, s.lists, y, s.experts, self.n, self.k, top,
+            );
+        }
         if grouped {
             return run(
                 f.tc,
@@ -442,6 +530,8 @@ struct Scratch {
     k: Ptr,
     v: Ptr,
     part: Ptr,
+    /// The GDN scan's unnormed output.
+    raw: Ptr,
     router: Ptr,
     ids: Ptr,
     wts: Ptr,
@@ -465,6 +555,8 @@ struct Scratch {
     /// One zero, the expert id of a native projection's slots.
     zero: Ptr,
     logits: Ptr,
+    /// f16 activations for qwen4_tc (allocated as f32, twice the room needed).
+    half: Ptr,
 }
 
 impl Scratch {
@@ -492,7 +584,8 @@ impl Scratch {
             ag: zeros(t * c.heads * c.head_dim)?,
             k: zeros(t * c.kv_heads * c.head_dim)?,
             v: zeros(t * c.kv_heads * c.head_dim)?,
-            part: zeros(t * c.heads * MAX_SPLITS * (2 + c.head_dim))?,
+            part: zeros(SPLIT_ROWS * c.heads * (2 + c.head_dim))?,
+            raw: zeros(t * c.ssm_v_heads * c.ssm_state)?,
             router: zeros(t * c.experts)?,
             ids: zeros(slots)?,
             wts: zeros(slots)?,
@@ -510,6 +603,7 @@ impl Scratch {
             pval: zeros(t * c.embd)?,
             pgated: zeros(t * c.hc_dim())?,
             pxn: zeros(t * c.hc_dim())?,
+            half: zeros((slots * ff).max(t * c.hc_dim()).max(t * c.conv_dim()))?,
             identity: upload(&identity)?,
             zero: zeros(1)?,
             logits: zeros(c.vocab)?,
@@ -523,7 +617,7 @@ struct Gpu {
     s: Scratch,
     /// A decoded token's work on this GPU, replayed as CUDA graphs: about a thousand
     /// small launches a token otherwise cost the host more than the GPUs' work.
-    graph: StepGraph,
+    graph: Option<StepGraph>,
     /// Whether this step has recorded on this GPU yet.
     started: bool,
 }
@@ -637,6 +731,7 @@ impl<'g> Engine<'g> {
         );
         let down_n = g.info("blk.0.hc_attn_down_inject.weight")?.ne[1];
         let ff = g.info("blk.0.ffn_gate_exps.weight")?.ne[1];
+        let use_graphs = std::env::var("TEENY_QWEN4_GRAPH").as_deref() != Ok("0");
         let cuda = Cuda::try_new()?;
         let count = i32::try_from(cuda.list_devices()?.len())?;
         anyhow::ensure!(count > 0, "no CUDA GPU");
@@ -648,7 +743,11 @@ impl<'g> Engine<'g> {
             let k = Kernels::load()?;
             let s = Scratch::new(&c, down_n, ff)?;
             free.push(mem::mem_info()?.0.saturating_sub(RESERVE));
-            let graph = StepGraph::new()?;
+            let graph = if use_graphs {
+                Some(StepGraph::new()?)
+            } else {
+                None
+            };
             gpus.push(Gpu {
                 dev,
                 k,
@@ -701,7 +800,7 @@ impl<'g> Engine<'g> {
             tokens: Vec::new(),
             parity: 0,
             graphing: false,
-            use_graphs: std::env::var("TEENY_QWEN4_GRAPH").as_deref() != Ok("0"),
+            use_graphs,
             _cuda: cuda,
         })
     }
@@ -939,11 +1038,12 @@ impl<'g> Engine<'g> {
         }
         let g = &mut self.gpus[gpu];
         g.dev.make_current()?;
+        let graph = g.graph.as_mut().expect("graphing implies the graphs exist");
         if g.started {
-            g.graph.resume()
+            graph.resume()
         } else {
             g.started = true;
-            g.graph.begin()
+            graph.begin()
         }
     }
 
@@ -954,13 +1054,18 @@ impl<'g> Engine<'g> {
         }
         let g = &mut self.gpus[gpu];
         g.dev.make_current()?;
-        g.graph.end_and_launch()
+        g.graph
+            .as_mut()
+            .expect("graphing implies the graphs exist")
+            .end_and_launch()
     }
 
     fn abort_graphs(&mut self) {
         if self.graphing {
             for g in &mut self.gpus {
-                g.graph.abort();
+                if let Some(graph) = g.graph.as_mut() {
+                    graph.abort();
+                }
             }
         }
     }
@@ -1067,21 +1172,32 @@ impl<'g> Engine<'g> {
                 qkvz.apply(k, s, s.h, s.big, t)?;
                 ba.apply(k, s, s.h, s.ba, t)?;
                 run(
-                    k.gdn,
-                    [c.ssm_v_heads as u32, 1, 1],
-                    c.ssm_state as u32,
+                    k.gdn_cols,
+                    [c.ssm_v_heads as u32, (c.ssm_state / 16) as u32, 1],
+                    32,
                     &[
                         A::P(s.big),
                         A::P(s.ba),
                         A::P(*dt),
                         A::P(*a),
                         A::P(*conv),
-                        A::P(*norm),
                         A::P(rings[self.parity]),
                         A::P(rings[self.parity ^ 1]),
                         A::P(*state),
-                        A::P(s.o),
+                        A::P(s.raw),
                         A::I(t as i32),
+                        A::F(c.eps),
+                    ],
+                )?;
+                run(
+                    k.gdn_norm,
+                    [c.ssm_v_heads as u32, t as u32, 1],
+                    c.ssm_state as u32,
+                    &[
+                        A::P(s.raw),
+                        A::P(s.big),
+                        A::P(*norm),
+                        A::P(s.o),
                         A::F(c.eps),
                     ],
                 )?;
@@ -1120,7 +1236,7 @@ impl<'g> Engine<'g> {
                     ],
                 )?;
                 let n = pos0 + t;
-                let splits = (n / 512).clamp(1, MAX_SPLITS);
+                let splits = (n / 512).clamp(1, MAX_SPLITS).min((SPLIT_ROWS / t).max(1));
                 let per = n.div_ceil(splits);
                 run(
                     k.attn_split,

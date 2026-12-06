@@ -179,6 +179,125 @@ extern "C" __global__ void __launch_bounds__(SV) qwen4_gdn(
             ring_out[i * CONV_DIM + chans[c]] = input(T - (CONV_K - 1) + i, chans[c]);
 }
 
+// The GDN scan with each state column in registers: column j of head h's state only
+// meets the others through q and k, so a column's 128 values are held by two lanes (64
+// each, their sums meeting by a shuffle), a warp takes 16 columns and a head spreads
+// over SV / 16 warps (grid (V_HEADS, SV / 16), 32 threads). Every warp works
+// out the head's q and k (conv, SiLU, L2 norm) itself. The output is left unnormed in
+// `raw` [T][VALUE_DIM] for qwen4_gdn_norm. Otherwise as qwen4_gdn.
+extern "C" __global__ void __launch_bounds__(32) qwen4_gdn_cols(
+    const float* __restrict__ qkvz, const float* __restrict__ ba, const float* __restrict__ dt,
+    const float* __restrict__ a, const float* __restrict__ conv_w, const float* __restrict__ ring_in,
+    float* __restrict__ ring_out, float* __restrict__ state, float* __restrict__ raw, int T, float eps) {
+    constexpr int PER = SV / 32;  // q and k channels per lane
+    __shared__ float sq[SV], sk[SV];
+    __shared__ float wq[SV][CONV_K], wk[SV][CONV_K];
+    const int h = blockIdx.x, lane = threadIdx.x;
+    const int j = blockIdx.y * 16 + (lane >> 1);  // this thread's column
+    const int i0 = (lane & 1) * (SV / 2);        // and its half of it
+    const int kh = h % K_HEADS;
+    auto input = [&](int i, int ch) {
+        return i < 0 ? ring_in[(i + CONV_K - 1) * CONV_DIM + ch] : qkvz[size_t(i) * QKVZ + ch];
+    };
+    // Lane l's q and k channels l, l + 32, ...; and its value channel.
+    int qch[PER], kch[PER];
+    float wv[CONV_K];
+#pragma unroll
+    for (int p = 0; p < PER; ++p) {
+        qch[p] = kh * SV + lane + 32 * p;
+        kch[p] = KEY_DIM + kh * SV + lane + 32 * p;
+#pragma unroll
+        for (int i = 0; i < CONV_K; ++i) {
+            wq[lane + 32 * p][i] = conv_w[qch[p] * CONV_K + i];
+            wk[lane + 32 * p][i] = conv_w[kch[p] * CONV_K + i];
+        }
+    }
+    __syncwarp();
+    const int vch = 2 * KEY_DIM + h * SV + j;
+#pragma unroll
+    for (int i = 0; i < CONV_K; ++i) wv[i] = conv_w[vch * CONV_K + i];
+    float s[SV / 2];
+    float* m = state + size_t(h) * SV * SV + j;
+#pragma unroll
+    for (int i = 0; i < SV / 2; ++i) s[i] = m[(i0 + i) * SV];
+    const float scale = rsqrtf(float(SV));
+    const float dth = dt[h], ah = a[h];
+    for (int t = 0; t < T; ++t) {
+        float qv[PER], kv[PER], q2 = 0.f, k2 = 0.f;
+#pragma unroll
+        for (int p = 0; p < PER; ++p) {
+            float x = 0.f, y = 0.f;
+#pragma unroll
+            for (int i = 0; i < CONV_K; ++i) {
+                x += input(t - (CONV_K - 1) + i, qch[p]) * wq[lane + 32 * p][i];
+                y += input(t - (CONV_K - 1) + i, kch[p]) * wk[lane + 32 * p][i];
+            }
+            qv[p] = silu(x);
+            kv[p] = silu(y);
+            q2 += qv[p] * qv[p];
+            k2 += kv[p] * kv[p];
+        }
+        const float rq = rsqrtf(warp_sum(q2) + eps), rk = rsqrtf(warp_sum(k2) + eps);
+        __syncwarp();
+#pragma unroll
+        for (int p = 0; p < PER; ++p) {
+            sq[lane + 32 * p] = qv[p] * rq;
+            sk[lane + 32 * p] = kv[p] * rk;
+        }
+        __syncwarp();
+        float v = 0.f;
+#pragma unroll
+        for (int i = 0; i < CONV_K; ++i) v += input(t - (CONV_K - 1) + i, vch) * wv[i];
+        v = silu(v);
+        const float b = sigmoid(ba[t * 2 * V_HEADS + h]);
+        const float decay = expf(softplus(ba[t * 2 * V_HEADS + V_HEADS + h] + dth) * ah);
+        float mem = 0.f;
+#pragma unroll
+        for (int i = 0; i < SV / 2; ++i) {
+            s[i] *= decay;
+            mem += s[i] * sk[i0 + i];
+        }
+        mem += __shfl_xor_sync(0xFFFFFFFFu, mem, 1);
+        const float delta = (v - mem) * b;
+        float out = 0.f;
+#pragma unroll
+        for (int i = 0; i < SV / 2; ++i) {
+            s[i] += sk[i0 + i] * delta;
+            out += s[i] * sq[i0 + i];
+        }
+        out += __shfl_xor_sync(0xFFFFFFFFu, out, 1);
+        if ((lane & 1) == 0) raw[size_t(t) * VALUE_DIM + h * SV + j] = out * scale;
+    }
+#pragma unroll
+    for (int i = 0; i < SV / 2; ++i) m[(i0 + i) * SV] = s[i];
+    // The last inputs for the next chunk: each warp its value channel, the first warp
+    // of a head its q and k channels (the head's other warps write the same values).
+#pragma unroll
+    for (int i = 0; i < CONV_K - 1; ++i) {
+        ring_out[i * CONV_DIM + vch] = input(T - (CONV_K - 1) + i, vch);
+#pragma unroll
+        for (int p = 0; p < PER; ++p) {
+            ring_out[i * CONV_DIM + qch[p]] = input(T - (CONV_K - 1) + i, qch[p]);
+            ring_out[i * CONV_DIM + kch[p]] = input(T - (CONV_K - 1) + i, kch[p]);
+        }
+    }
+}
+
+// The GDN output's per-head RMS norm (ssm_norm) and sigmoid(z) gate: raw and y
+// [T][VALUE_DIM]. Grid (V_HEADS, T), SV threads.
+extern "C" __global__ void __launch_bounds__(SV) qwen4_gdn_norm(const float* __restrict__ raw,
+                                                                const float* __restrict__ qkvz,
+                                                                const float* __restrict__ norm_w,
+                                                                float* __restrict__ y, float eps) {
+    __shared__ float red[4];
+    const int h = blockIdx.x, j = threadIdx.x;
+    const size_t t = blockIdx.y;
+    const float out = raw[t * VALUE_DIM + h * SV + j];
+    const float r = rsqrtf(block_sum(out * out, red) / float(SV) + eps);
+    const float z = qkvz[t * QKVZ + CONV_DIM + h * SV + j];
+    y[t * VALUE_DIM + h * SV + j] = out * r * norm_w[j] * sigmoid(z);
+}
+
 // Softmax routing: the `top` most probable experts and their probabilities
 // renormalised over the picks. logits [T][EXPERTS]; ids (as floats) and wts [T][top].
 // A block of EXPERTS threads per token.
