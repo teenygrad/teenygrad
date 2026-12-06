@@ -2,6 +2,8 @@
 //
 //   cargo test -p teeny-kernels --test test_index_range
 
+mod testing;
+
 use teeny_core::graph::matmul_plan;
 use teeny_core::model::RuntimeOp;
 use teeny_kernels::math::gemm::{MatMulRowsRuntimeOp, MatMulRuntimeOp};
@@ -94,33 +96,9 @@ mod execution {
     use teeny_core::graph::{DtypeRepr, Graph, Op};
     use teeny_core::model::LoweringMode;
     use teeny_kernels::graph::TritonLowering;
-    use teeny_runtime::Target;
     use teeny_runtime::model::RuntimeModel;
 
-    #[cfg(feature = "cuda")]
-    fn device_and_target<'a>() -> (teeny_runtime::Device<'a>, Target) {
-        let env = teeny_test::cuda::setup_cuda_env().expect("cuda env");
-        let target = Target::new(env.capability);
-        (env.device, target)
-    }
-
-    #[cfg(all(riscv_backend, not(feature = "cuda")))]
-    fn device_and_target<'a>() -> (teeny_runtime::Device<'a>, Target) {
-        use teeny_riscv::compiler::target::Capability;
-        (
-            teeny_runtime::Device::new(Default::default()),
-            Target::new(Capability::SpacemitK3),
-        )
-    }
-
-    #[cfg(all(x86_backend, not(any(feature = "cuda", riscv_backend))))]
-    fn device_and_target<'a>() -> (teeny_runtime::Device<'a>, Target) {
-        use teeny_x86::compiler::target::Capability;
-        (
-            teeny_runtime::Device::new(Default::default()),
-            Target::new(Capability::Native),
-        )
-    }
+    use crate::testing::device_and_target;
 
     /// The executor refuses the node before it allocates the output. The small input
     /// with a huge declared output stands in for an op that grows its input.

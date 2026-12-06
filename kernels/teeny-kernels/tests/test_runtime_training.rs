@@ -20,37 +20,13 @@
     any(feature = "cuda", riscv_backend, x86_backend)
 ))]
 
+mod testing;
+
+use crate::testing::{compile, device_and_target};
 use teeny_core::graph::{DtypeRepr, Graph, Op};
 use teeny_core::model::LoweringMode;
-use teeny_kernels::graph::TritonLowering;
 use teeny_kernels::nn::optim::adam::AdamwStep;
-use teeny_runtime::Target;
 use teeny_runtime::model::{AdamW, AdamwProgram, RuntimeModel};
-
-#[cfg(feature = "cuda")]
-fn device_and_target<'a>() -> (teeny_runtime::Device<'a>, Target) {
-    let env = teeny_test::cuda::setup_cuda_env().expect("cuda env");
-    let target = Target::new(env.capability);
-    (env.device, target)
-}
-
-#[cfg(all(riscv_backend, not(feature = "cuda")))]
-fn device_and_target<'a>() -> (teeny_runtime::Device<'a>, Target) {
-    use teeny_riscv::compiler::target::Capability;
-    (
-        teeny_runtime::Device::new(Default::default()),
-        Target::new(Capability::SpacemitK3),
-    )
-}
-
-#[cfg(all(x86_backend, not(any(feature = "cuda", riscv_backend))))]
-fn device_and_target<'a>() -> (teeny_runtime::Device<'a>, Target) {
-    use teeny_x86::compiler::target::Capability;
-    (
-        teeny_runtime::Device::new(Default::default()),
-        Target::new(Capability::Native),
-    )
-}
 
 const TOL: f32 = 1e-4;
 
@@ -107,25 +83,6 @@ fn linear(g: &mut Graph, x: usize, rows: usize, k: usize, n: usize) -> usize {
         DtypeRepr::F32,
         vec![Some(rows), Some(n)],
     )
-}
-
-fn compile<'a>(
-    device: &teeny_runtime::Device<'a>,
-    target: &Target,
-    graph: &Graph,
-    rows: usize,
-    mode: LoweringMode,
-) -> RuntimeModel<'a> {
-    RuntimeModel::compile(
-        device,
-        graph,
-        &TritonLowering::new(),
-        mode,
-        target,
-        rows,
-        false,
-    )
-    .expect("compile")
 }
 
 /// The DAG node of the `nth` op (in graph order) with parameter slots.

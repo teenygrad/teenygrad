@@ -46,11 +46,12 @@ use crate::nn::{
             HardtanhForward, HardtanhForwardDispatch, Relu6Forward, Relu6ForwardDispatch,
         },
         misc::{
-            LeakyReluForward, LeakyReluRuntimeOp, SoftplusForward, SoftplusForwardDispatch,
+            LeakyReluForward, LeakyReluForwardDispatch, SoftplusForward, SoftplusForwardDispatch,
             SoftshrinkForward, SoftshrinkForwardDispatch, SoftsignForward, SoftsignForwardDispatch,
             ThresholdForward, ThresholdForwardDispatch,
         },
         relu::{ReluBackward, ReluForward},
+        scalar::ScalarActivationOp,
         sigmoid::{
             LogsigmoidForward, LogsigmoidForwardDispatch, SigmoidForwardDispatch,
             SiluForwardDispatch,
@@ -327,6 +328,32 @@ fn exec_from(
     })
 }
 
+/// Block size of the elementwise activations that take scalars.
+const ACTIVATION_BLOCK: i32 = 1024;
+
+/// An elementwise activation whose kernel takes scalar arguments (LeakyReLU's slope,
+/// ELU's alpha, ...): `inst`, from the kernel's dispatch, with its runtime op replaced
+/// by a [`ScalarActivationOp`] that passes `forward` to the forward kernel and
+/// `backward` to the backward kernel, in their argument order.
+fn scalar_activation(
+    node: &GraphNode,
+    mut inst: teeny_core::model::KernelInstance,
+    forward: &[f64],
+    backward: &[f64],
+) -> Box<KernelExecutable> {
+    let narrow = |v: &[f64]| v.iter().map(|&x| x as f32).collect::<Vec<f32>>();
+    let backward = inst.backward.as_ref().map(|_| narrow(backward));
+    inst.runtime_op = Arc::new(ScalarActivationOp::new(
+        ACTIVATION_BLOCK,
+        &narrow(forward),
+        backward.as_deref(),
+    ));
+    // Pointwise fusion composes kernels from `(x, y, n_elements)` alone, which would
+    // drop the scalars.
+    inst.pointwise_fuse_block_size = None;
+    exec_from(node.shape.clone(), node.dtype, inst)
+}
+
 // ---------------------------------------------------------------------------
 // KernelExecutable — compilable unit produced by TritonLowering
 // ---------------------------------------------------------------------------
@@ -471,8 +498,9 @@ macro_rules! impl_stub_runtime_op_float {
 // A stub here does not mean the op cannot run: the `#[kernel]` macro generates a
 // dispatch that requires one, so a kernel whose arguments the lowering supplies
 // through a wrapper of its own keeps its stub as well. InstanceNormForwardInference
-// and LeakyReluForward are both like that, and their wrappers are
-// `InstanceNormRuntimeOp` and `LeakyReluRuntimeOp`.
+// is like that, with `InstanceNormRuntimeOp`, and so are the activations with scalar
+// arguments (LeakyReluForward here, EluForward and the rest below), with
+// `ScalarActivationOp`.
 impl_stub_runtime_op_float!(InstanceNormForwardInference);
 impl_stub_runtime_op_float!(LeakyReluForward);
 impl_stub_runtime_op_float!(BatchNormForwardInference);
@@ -506,7 +534,9 @@ impl_stub_runtime_op_num!(CircularPad1dForward);
 impl_stub_runtime_op_num!(CircularPad2dForward);
 impl_stub_runtime_op_num!(CircularPad3dForward);
 
-// Activation — dtype-generic (D: Float) kernels without runtime support yet.
+// Activations with scalar arguments: the lowering wraps each in a
+// `ScalarActivationOp` holding the op's scalars (see `scalar_activation`), so these
+// stubs only satisfy the dispatch.
 // GeluForward, GeluErfForward, SiluForward, and TanhForward have real RuntimeOp impls in their
 // kernel modules.
 impl_stub_runtime_op_float!(EluForward);
@@ -3626,20 +3656,22 @@ impl TritonLowering {
                 Op::Relu => make_num_kernel!(ReluForward(1024), ReluBackward(1024), node),
 
                 // --- Activation (D: Float — dtype-dispatched) ---
-                Op::Elu { .. } => exec_from(
-                    node.shape.clone(),
-                    node.dtype,
-                    EluForwardDispatch::dispatch(node.dtype, 1024)?,
+                Op::Elu { alpha } => scalar_activation(
+                    node,
+                    EluForwardDispatch::dispatch(node.dtype, ACTIVATION_BLOCK)?,
+                    &[*alpha],
+                    &[*alpha],
                 ),
                 Op::Selu => exec_from(
                     node.shape.clone(),
                     node.dtype,
                     SeluForwardDispatch::dispatch(node.dtype, 1024)?,
                 ),
-                Op::Celu { .. } => exec_from(
-                    node.shape.clone(),
-                    node.dtype,
-                    CeluForwardDispatch::dispatch(node.dtype, 1024)?,
+                Op::Celu { alpha } => scalar_activation(
+                    node,
+                    CeluForwardDispatch::dispatch(node.dtype, ACTIVATION_BLOCK)?,
+                    &[*alpha],
+                    &[*alpha],
                 ),
                 Op::Gelu {
                     approximate: GeluApproximate::None,
@@ -3660,10 +3692,11 @@ impl TritonLowering {
                     node.dtype,
                     MishForwardDispatch::dispatch(node.dtype, 1024)?,
                 ),
-                Op::Hardtanh { .. } => exec_from(
-                    node.shape.clone(),
-                    node.dtype,
-                    HardtanhForwardDispatch::dispatch(node.dtype, 1024)?,
+                Op::Hardtanh { min_val, max_val } => scalar_activation(
+                    node,
+                    HardtanhForwardDispatch::dispatch(node.dtype, ACTIVATION_BLOCK)?,
+                    &[*min_val, *max_val],
+                    &[*min_val, *max_val],
                 ),
                 Op::Relu6 => exec_from(
                     node.shape.clone(),
@@ -3680,70 +3713,40 @@ impl TritonLowering {
                     node.dtype,
                     HardswishForwardDispatch::dispatch(node.dtype, 1024)?,
                 ),
-                Op::Hardshrink { .. } => exec_from(
-                    node.shape.clone(),
-                    node.dtype,
-                    HardshrinkForwardDispatch::dispatch(node.dtype, 1024)?,
+                Op::Hardshrink { lambda } => scalar_activation(
+                    node,
+                    HardshrinkForwardDispatch::dispatch(node.dtype, ACTIVATION_BLOCK)?,
+                    &[*lambda],
+                    &[*lambda],
                 ),
-                Op::LeakyRelu { negative_slope } => {
-                    // The slope was being dropped here, and the kernel it reached had
-                    // no runtime dispatch at all: it compiled and then panicked when
-                    // the executor asked for its argument count.
-                    let what = node_label(graph, node_index);
-                    macro_rules! build_leaky {
-                        ($ty:ty) => {{
-                            let rop = LeakyReluRuntimeOp::<$ty>::new(1024, *negative_slope as f32);
-                            let kernel = rop.kernel();
-                            let name = kernel.name.to_string();
-                            let source = kernel.source.clone();
-                            let body = kernel.kernel_source.clone();
-                            let erased: Arc<dyn RuntimeOp> = Arc::new(rop);
-                            (name, source, body, erased)
-                        }};
-                    }
-                    let (name, kernel_source, kernel_body, runtime_op) = match node.dtype {
-                        DtypeRepr::F32 => build_leaky!(f32),
-                        DtypeRepr::F64 => build_leaky!(f64),
-                        other => {
-                            return Err(anyhow::anyhow!(
-                                "Op::LeakyRelu {what}: {other:?} is not a float dtype"
-                            ));
-                        }
-                    };
-                    Box::new(KernelExecutable {
-                        entry_point: format!("{name}_entry_point"),
-                        name,
-                        kernel_source,
-                        kernel_body,
-                        pointwise_fuse_block_size: None,
-                        shape: node.shape.clone(),
-                        dtype: node.dtype,
-                        #[cfg(feature = "training")]
-                        backward_kernel_source: String::new(),
-                        #[cfg(feature = "training")]
-                        backward_entry_point: String::new(),
-                        runtime_op,
-                    })
-                }
-                Op::Threshold { .. } => exec_from(
-                    node.shape.clone(),
-                    node.dtype,
-                    ThresholdForwardDispatch::dispatch(node.dtype, 1024)?,
+                Op::LeakyRelu { negative_slope } => scalar_activation(
+                    node,
+                    LeakyReluForwardDispatch::dispatch(node.dtype, ACTIVATION_BLOCK)?,
+                    &[*negative_slope],
+                    &[*negative_slope],
+                ),
+                Op::Threshold { threshold, value } => scalar_activation(
+                    node,
+                    ThresholdForwardDispatch::dispatch(node.dtype, ACTIVATION_BLOCK)?,
+                    &[*threshold, *value],
+                    &[*threshold],
                 ),
                 Op::Softsign => exec_from(
                     node.shape.clone(),
                     node.dtype,
                     SoftsignForwardDispatch::dispatch(node.dtype, 1024)?,
                 ),
-                Op::Softshrink { .. } => exec_from(
-                    node.shape.clone(),
-                    node.dtype,
-                    SoftshrinkForwardDispatch::dispatch(node.dtype, 1024)?,
+                Op::Softshrink { lambda } => scalar_activation(
+                    node,
+                    SoftshrinkForwardDispatch::dispatch(node.dtype, ACTIVATION_BLOCK)?,
+                    &[*lambda],
+                    &[*lambda],
                 ),
-                Op::Softplus { .. } => exec_from(
-                    node.shape.clone(),
-                    node.dtype,
-                    SoftplusForwardDispatch::dispatch(node.dtype, 1024)?,
+                Op::Softplus { beta, threshold } => scalar_activation(
+                    node,
+                    SoftplusForwardDispatch::dispatch(node.dtype, ACTIVATION_BLOCK)?,
+                    &[*beta, *threshold],
+                    &[*beta, *threshold],
                 ),
                 Op::Sigmoid => exec_from(
                     node.shape.clone(),

@@ -7,6 +7,8 @@
 //! answer, which is what made FoundationStereo's feature normalization produce 1.5e13
 //! where nothing can exceed 1.
 
+mod testing;
+
 use teeny_core::graph::{DtypeRepr, Graph, Op};
 use teeny_core::model::{Lowering, LoweringMode};
 use teeny_kernels::graph::TritonLowering;
@@ -140,30 +142,7 @@ mod execution {
     use teeny_runtime::Target;
     use teeny_runtime::model::RuntimeModel;
 
-    fn device_and_target<'a>() -> (teeny_runtime::Device<'a>, Target) {
-        #[cfg(feature = "cuda")]
-        {
-            let device = teeny_runtime::open().expect("a CUDA device");
-            let target = teeny_runtime::default_target(&device).expect("target");
-            (device, target)
-        }
-        #[cfg(all(riscv_backend, not(feature = "cuda")))]
-        {
-            use teeny_riscv::compiler::target::Capability;
-            (
-                teeny_runtime::Device::new(Default::default()),
-                Target::new(Capability::GenericRvv1_0),
-            )
-        }
-        #[cfg(all(x86_backend, not(any(feature = "cuda", riscv_backend))))]
-        {
-            use teeny_x86::compiler::target::Capability;
-            (
-                teeny_runtime::Device::new(Default::default()),
-                Target::new(Capability::Native),
-            )
-        }
-    }
+    use crate::testing::device_and_target;
 
     /// Values that make a wrong grouping visible: distinct, and not symmetric about any
     /// axis, so summing the wrong 4 of them cannot land on the right answer.
