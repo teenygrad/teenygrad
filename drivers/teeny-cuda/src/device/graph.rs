@@ -574,3 +574,38 @@ impl Drop for StepGraph {
         unsafe { cuda::cuStreamDestroy_v2(self.stream) };
     }
 }
+
+/// A point in the current stream's work, for ordering streams of different devices
+/// without the host waiting: record it on one device, make another wait for it.
+pub struct Event {
+    event: cuda::CUevent,
+}
+
+// Safety: a CUevent is a driver handle, usable from any thread.
+unsafe impl Send for Event {}
+
+impl Event {
+    /// An event of the current context.
+    pub fn new() -> Result<Self> {
+        let mut event = std::ptr::null_mut();
+        check(unsafe { cuda::cuEventCreate(&mut event, cuda::CUevent_flags_enum_CU_EVENT_DISABLE_TIMING) })?;
+        Ok(Self { event })
+    }
+
+    /// Marks the current stream after the work queued on it so far (the event's context
+    /// must be current).
+    pub fn record(&self) -> Result<()> {
+        check(unsafe { cuda::cuEventRecord(self.event, current_stream()) })
+    }
+
+    /// Makes the current stream, of any context, wait for the last [`Self::record`].
+    pub fn wait(&self) -> Result<()> {
+        check(unsafe { cuda::cuStreamWaitEvent(current_stream(), self.event, 0) })
+    }
+}
+
+impl Drop for Event {
+    fn drop(&mut self) {
+        unsafe { cuda::cuEventDestroy_v2(self.event) };
+    }
+}

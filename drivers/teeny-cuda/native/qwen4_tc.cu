@@ -25,13 +25,14 @@ constexpr int ROWS = 64, SLOTS = 128, KS = 64, PAD = KS + 8;
 template <class Q>
 __device__ __forceinline__ void gemm(const __half* __restrict__ x, const uint8_t* __restrict__ w,
                                      const int* __restrict__ lists, float* __restrict__ y, int N, int K,
-                                     int TOP_K, int list, int kparts) {
+                                     int TOP_K, int list, int kparts, int dense) {
     __shared__ __align__(32) __half sw[ROWS][PAD];
     __shared__ __align__(32) __half sx[SLOTS][PAD];
     __shared__ int slot[SLOTS];
     const int expert = blockIdx.y;
     const int* mine = lists + size_t(expert) * (list + 1);
-    const int count = mine[0];
+    // dense > 0: the slots are 0 .. dense - 1 (a dense projection), no list.
+    const int count = dense > 0 ? dense : mine[0];
     // z: the slot block, then (split-K) the part of K; parts add into a zeroed y.
     const int sblocks = (list + SLOTS - 1) / SLOTS;
     const int kp = blockIdx.z / sblocks;
@@ -40,7 +41,7 @@ __device__ __forceinline__ void gemm(const __half* __restrict__ x, const uint8_t
     if (s0 >= count) return;
     const int sn = min(SLOTS, count - s0);
     const int tid = threadIdx.x, warp = tid >> 5;
-    if (tid < SLOTS) slot[tid] = tid < sn ? mine[1 + s0 + tid] : -1;
+    if (tid < SLOTS) slot[tid] = tid < sn ? (dense > 0 ? s0 + tid : mine[1 + s0 + tid]) : -1;
     const int n0 = blockIdx.x * ROWS;
     const size_t row_bytes = size_t(K / iq::QK) * Q::BYTES;
     const uint8_t* rows = w + (size_t(expert) * N + n0) * row_bytes;
@@ -132,8 +133,8 @@ extern "C" __global__ void qwen4_tc_half(const float* __restrict__ x, __half* __
 #define QWEN4_TC(NAME, FORMAT)                                                                           \
     extern "C" __global__ void __launch_bounds__(256)                                                    \
         NAME(const __half* __restrict__ x, const uint8_t* __restrict__ w, const int* __restrict__ lists, \
-             float* __restrict__ y, int N, int K, int TOP_K, int list, int kparts) {                     \
-        tc::gemm<FORMAT>(x, w, lists, y, N, K, TOP_K, list, kparts);                                     \
+             float* __restrict__ y, int N, int K, int TOP_K, int list, int kparts, int dense) {                     \
+        tc::gemm<FORMAT>(x, w, lists, y, N, K, TOP_K, list, kparts, dense);                                   \
     }
 
 QWEN4_TC(qwen4_tc_iq3s, iq::Iq3s)

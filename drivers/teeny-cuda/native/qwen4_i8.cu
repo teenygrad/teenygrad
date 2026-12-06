@@ -86,14 +86,15 @@ template <class Q>
 __device__ __forceinline__ void gemm(const int8_t* __restrict__ xq, const float* __restrict__ xs,
                                      const float* __restrict__ xm, const uint8_t* __restrict__ w,
                                      const int* __restrict__ lists, float* __restrict__ y, int N, int K, int TOP_K,
-                                     int list, int kparts) {
+                                     int list, int kparts, int dense) {
     __shared__ __align__(16) uint32_t sw[ROWS][STRIDE];
     __shared__ __align__(16) uint32_t sx[SLOTS][STRIDE];
     __shared__ float wsc[ROWS][G], wmn[ROWS][G], xsc[SLOTS][G], xsm[SLOTS][G];
     __shared__ int slot[SLOTS];
     const int expert = blockIdx.y;
     const int* mine = lists + size_t(expert) * (list + 1);
-    const int count = mine[0];
+    // dense > 0: the slots are 0 .. dense - 1 (a dense projection), no list.
+    const int count = dense > 0 ? dense : mine[0];
     const int sblocks = (list + SLOTS - 1) / SLOTS;
     const int kp = blockIdx.z / sblocks;
     const int kn = K / kparts, kbeg = kp * kn;
@@ -102,7 +103,7 @@ __device__ __forceinline__ void gemm(const int8_t* __restrict__ xq, const float*
     const int sn = min(SLOTS, count - s0);
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int g = lane >> 2, tig = lane & 3;
-    if (tid < SLOTS) slot[tid] = tid < sn ? mine[1 + s0 + tid] : -1;
+    if (tid < SLOTS) slot[tid] = tid < sn ? (dense > 0 ? s0 + tid : mine[1 + s0 + tid]) : -1;
     const int n0 = blockIdx.x * ROWS;
     const size_t row_bytes = size_t(K / iq::QK) * Q::BYTES;
     const uint8_t* rows = w + (size_t(expert) * N + n0) * row_bytes;
@@ -244,8 +245,8 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_i8_quant(const float* __
     extern "C" __global__ void __launch_bounds__(256, 2)                                                       \
         NAME(const int8_t* __restrict__ xq, const float* __restrict__ xs, const float* __restrict__ xm,       \
              const uint8_t* __restrict__ w, const int* __restrict__ lists, float* __restrict__ y, int N, int K, \
-             int TOP_K, int list, int kparts) {                                                                \
-        i8::gemm<FORMAT>(xq, xs, xm, w, lists, y, N, K, TOP_K, list, kparts);                                 \
+             int TOP_K, int list, int kparts, int dense) {                                                                \
+        i8::gemm<FORMAT>(xq, xs, xm, w, lists, y, N, K, TOP_K, list, kparts, dense);                               \
     }
 
 QWEN4_I8(qwen4_i8_iq3s, i8::Iq3s)

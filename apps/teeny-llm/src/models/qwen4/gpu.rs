@@ -31,7 +31,7 @@
 //! `idx_top_k` = 2048 tokens), the MTP block, and CUDA graphs.
 
 use teeny_core::device::context::Context;
-use teeny_cuda::device::graph::StepGraph;
+use teeny_cuda::device::graph::{Event, StepGraph};
 use teeny_cuda::device::{CudaDevice, context::Cuda, mem, synchronize};
 use teeny_cuda::native::{Function, Module, launch_bytes};
 
@@ -257,6 +257,9 @@ impl Kernels {
         top: usize,
     ) -> anyhow::Result<()> {
         let len = rows * k;
+        // A dense projection's slots are its rows, passed as a count rather than a list
+        // uploaded per call (an upload waits for the GPU's queue, holding up the host).
+        let dense = if experts == 1 { rows } else { 0 };
         let i8f = self.i8(kind);
         if i8f.is_some() {
             let groups = len / 32;
@@ -321,6 +324,7 @@ impl Kernels {
                     A::I(top as i32),
                     A::I(CHUNK as i32),
                     A::I(kparts as i32),
+                    A::I(dense as i32),
                 ],
             );
         }
@@ -338,6 +342,7 @@ impl Kernels {
                 A::I(top as i32),
                 A::I(CHUNK as i32),
                 A::I(kparts as i32),
+                A::I(dense as i32),
             ],
         )
     }
@@ -460,7 +465,6 @@ impl Proj {
                     && let Some((w, kind)) = raw
                     && let Some(tc) = k.tc(kind)
                 {
-                    put(s.identity, &[t as i32])?;
                     return k.run_tc(kind, tc, s, x, t, w, s.identity, y, 1, n, kk, 1);
                 }
                 if t >= TC_FROM && n >= 256 {
@@ -499,7 +503,6 @@ impl Proj {
                 if t >= TC_FROM
                     && let Some(tc) = k.tc(kind)
                 {
-                    put(s.identity, &[t as i32])?;
                     return k.run_tc(kind, tc, s, x, t, w, s.identity, y, 1, n, kk, 1);
                 }
                 if t >= TC_FROM && n.is_multiple_of(32) {
@@ -787,6 +790,10 @@ struct Gpu {
     graph: Option<StepGraph>,
     /// Whether this step has recorded on this GPU yet.
     started: bool,
+    /// Marks of this GPU's queue for the prompt hand-offs between GPUs: `done` its work
+    /// so far, `sent` a residual copied off it.
+    done: Event,
+    sent: Event,
 }
 
 /// A hyper-connection mix's weights.
@@ -921,6 +928,8 @@ impl<'g> Engine<'g> {
                 s,
                 graph,
                 started: false,
+                done: Event::new()?,
+                sent: Event::new()?,
             });
         }
         let mut order: Vec<usize> = (0..gpus.len()).collect();
@@ -1099,10 +1108,15 @@ impl<'g> Engine<'g> {
             "the context holds {} positions",
             self.ctx
         );
-        let mut last = 0;
+        let (mut last, mut at) = (0, self.out_gpu);
         for part in tokens.chunks(CHUNK) {
-            self.chunk(part)?;
+            at = self.chunk(part)?;
             last = part.len();
+        }
+        // The head reads only the last chunk: a residual moved back after every chunk
+        // would hold the first GPU's next chunk until the last GPU finished.
+        if at != self.out_gpu {
+            self.cross(at, self.out_gpu, last)?;
         }
         self.logits(last - 1)
     }
@@ -1132,7 +1146,8 @@ impl<'g> Engine<'g> {
     }
 
     /// `t` tokens through every layer.
-    fn chunk(&mut self, tokens: &[u32]) -> anyhow::Result<()> {
+    /// Returns the GPU holding the chunk's final residual.
+    fn chunk(&mut self, tokens: &[u32]) -> anyhow::Result<usize> {
         let c = self.cfg.clone();
         let t = tokens.len();
         let pos0 = self.tokens.len();
@@ -1171,11 +1186,8 @@ impl<'g> Engine<'g> {
             self.abort_graphs();
         }
         ran?;
-        if cur != self.out_gpu {
-            self.cross(cur, self.out_gpu, t)?;
-        }
         self.parity ^= 1;
-        Ok(())
+        Ok(cur)
     }
 
     fn run_layers(
@@ -1240,6 +1252,21 @@ impl<'g> Engine<'g> {
 
     fn cross(&self, from: usize, to: usize, t: usize) -> anyhow::Result<()> {
         let n = t * self.cfg.hc_dim();
+        if !self.graphing {
+            // Queued, not waited for: `from` copies once `to` has finished its earlier
+            // work (the residual it overwrites), and `to` goes on once the copy is done,
+            // so the host can start `from` on the next chunk while `to` works on this one.
+            let (a, b) = (&self.gpus[from], &self.gpus[to]);
+            b.dev.make_current()?;
+            b.done.record()?;
+            a.dev.make_current()?;
+            b.done.wait()?;
+            // Safety: both residual buffers hold CHUNK rows.
+            unsafe { mem::copy_d_to_d::<f32>(b.s.r, a.s.r, n)? };
+            a.sent.record()?;
+            b.dev.make_current()?;
+            return a.sent.wait();
+        }
         let mut rows = vec![0f32; n];
         self.gpus[from].dev.make_current()?;
         synchronize()?;
