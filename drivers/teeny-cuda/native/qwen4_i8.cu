@@ -114,7 +114,7 @@ __device__ __forceinline__ void gemm(const int8_t* __restrict__ xq, const float*
         const int blk = k0 / iq::QK, piece0 = (k0 % iq::QK) / 8;
         // Weights: 64 rows x 16 pieces of 8, four per thread; a piece 0 of a group brings
         // its scales.
-#pragma unroll
+#pragma unroll 1
         for (int i = tid; i < ROWS * (KS / 8); i += 256) {
             const int r = i / (KS / 8), p = i % (KS / 8);
             uint32_t q[2] = {0, 0};
