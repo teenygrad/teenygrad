@@ -963,7 +963,6 @@ impl Scratch {
 }
 
 struct Gpu {
-    dev: CudaDevice<'static>,
     k: Kernels,
     s: Scratch,
     /// A decoded token's work on this GPU, replayed as CUDA graphs: about a thousand
@@ -977,6 +976,17 @@ struct Gpu {
     /// so far, `sent` a residual copied off it.
     done: Event,
     sent: Event,
+    /// Last, so it drops last: its context's destruction would leave the graphs,
+    /// events and modules above to destroy handles of a dead context.
+    dev: CudaDevice<'static>,
+}
+
+impl Drop for Gpu {
+    fn drop(&mut self) {
+        // The fields' destructors run next, in this GPU's context rather than
+        // whichever GPU was current last.
+        let _ = self.dev.make_current();
+    }
 }
 
 /// A hyper-connection mix's weights.
