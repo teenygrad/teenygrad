@@ -14,14 +14,16 @@
  * limitations under the License.
  */
 
-//! GigaChat4 as a [`ChatModel`]: [`Model::load`](crate::models::Model::load) starts a
-//! worker thread that owns the GPU [`Engine`], and [`GigaChat4Chat`] sends it requests
-//! and streams the replies back.
+//! A GGUF chat model on the GPUs as a [`ChatModel`]: GigaChat4, and Qwen4 (whose
+//! engine and reply format plug in through [`ServeEngine`] and [`Dialect`]).
+//! [`Model::load`](crate::models::Model::load) starts a worker thread that owns the
+//! GPU engine, and [`GgufChat`] sends it requests and streams the replies back.
 //!
 //! The prompt is the GGUF's own chat template (`tokenizer.chat_template`), rendered
-//! with minijinja. Replies come back in its "chatml v5" layout: `<think>` reasoning,
-//! then text, then an optional `<｜GCML｜tool_calls>` block, which this file turns into
-//! reasoning, content and tool-call deltas.
+//! with minijinja. Replies come back as `<think>` reasoning, then text, then tool calls
+//! in the model's own layout (GigaChat4's `<｜GCML｜tool_calls>` block, Qwen4's
+//! `<tool_call>` elements), which this file turns into reasoning, content and
+//! tool-call deltas.
 //!
 //! Requests run one at a time. A request whose prompt extends the tokens already in the
 //! cache (the usual next turn of a conversation) only reads its new tokens.
@@ -36,7 +38,7 @@ use minijinja::{Environment, ErrorKind, context};
 use serde_json::{Value, json};
 
 use super::gguf::Gguf;
-use super::gpu::{Engine, Snapshot};
+use super::gpu::Engine;
 use crate::chat::{
     Capabilities, ChatEvent, ChatFinishReason, ChatModel, ChatRequest, ChatStream, ChatUsage,
     ContentPart, Delta, Message, ReasoningEffort, ToolCallDelta, ToolCallKind, ToolChoice,
@@ -52,16 +54,119 @@ pub const DEFAULT_CONTEXT: u32 = 32_768;
 
 const THINK_END: &str = "</think>";
 
-/// Set to `off` to have requests that set no `reasoning_effort` answer without
-/// thinking (quicker replies); a request asking for an effort still thinks.
-const THINKING_VAR: &str = "TEENY_GIGACHAT4_THINKING";
+/// A GPU engine the worker drives: read tokens, keep and put back its state.
+pub(crate) trait ServeEngine: Sized + 'static {
+    type Snapshot: Snap;
+    fn load(g: &'static Gguf, ctx: usize) -> anyhow::Result<Self>;
+    /// Feeds tokens; the logits after the last.
+    fn forward(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<f32>>;
+    fn reset(&mut self) -> anyhow::Result<()>;
+    /// The positions the caches hold.
+    fn context(&self) -> usize;
+    /// Prompt tokens to read between checks that the client is still there.
+    fn piece(&self) -> usize;
+    /// The state a conversation of `n` or fewer tokens overwrites.
+    fn save(&self, n: usize) -> anyhow::Result<Self::Snapshot>;
+    fn restore(&mut self, snap: &Self::Snapshot) -> anyhow::Result<()>;
+}
 
-fn think_by_default() -> Result<bool> {
-    match std::env::var(THINKING_VAR).as_deref() {
+pub(crate) trait Snap {
+    /// The most tokens a conversation may reach before restoring would be wrong.
+    fn rows(&self) -> usize;
+}
+
+impl ServeEngine for Engine<'static> {
+    type Snapshot = super::gpu::Snapshot;
+    fn load(g: &'static Gguf, ctx: usize) -> anyhow::Result<Self> {
+        Engine::load(g, ctx)
+    }
+    fn forward(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<f32>> {
+        Engine::forward(self, tokens)
+    }
+    fn reset(&mut self) -> anyhow::Result<()> {
+        Engine::reset(self)
+    }
+    fn context(&self) -> usize {
+        Engine::context(self)
+    }
+    fn piece(&self) -> usize {
+        Engine::piece(self)
+    }
+    fn save(&self, n: usize) -> anyhow::Result<Self::Snapshot> {
+        Engine::save(self, n)
+    }
+    fn restore(&mut self, snap: &Self::Snapshot) -> anyhow::Result<()> {
+        Engine::restore(self, snap)
+    }
+}
+
+impl Snap for super::gpu::Snapshot {
+    fn rows(&self) -> usize {
+        super::gpu::Snapshot::rows(self)
+    }
+}
+
+/// How a model's replies are laid out, and what else differs between the models.
+pub(crate) struct Dialect {
+    pub owned_by: &'static str,
+    /// Set to `off` to have requests that set no `reasoning_effort` answer without
+    /// thinking (quicker replies); a request asking for an effort still thinks.
+    pub thinking_var: &'static str,
+    /// Tokens besides EOS that end the model's turn, by their text.
+    pub stops: &'static [&'static str],
+    /// Text that ends the reply where it appears.
+    pub message_sep: Option<&'static str>,
+    pub tools: ToolFormat,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToolFormat {
+    /// One `<｜GCML｜tool_calls>` block of `<｜GCML｜invoke>` calls.
+    Gcml,
+    /// `<tool_call><function=…><parameter=…>…</parameter></function></tool_call>`
+    /// elements, to the end of the reply (Qwen's coder layout).
+    QwenXml,
+}
+
+pub(crate) const GIGACHAT4: Dialect = Dialect {
+    owned_by: "ai-sage",
+    thinking_var: "TEENY_GIGACHAT4_THINKING",
+    stops: &["<|message_sep|>"],
+    message_sep: Some("<|message_sep|>"),
+    tools: ToolFormat::Gcml,
+};
+
+pub(crate) const QWEN4: Dialect = Dialect {
+    owned_by: "qwen",
+    thinking_var: "TEENY_QWEN4_THINKING",
+    stops: &["<|im_end|>", "<|endoftext|>"],
+    message_sep: None,
+    tools: ToolFormat::QwenXml,
+};
+
+impl ToolFormat {
+    fn start(self) -> &'static str {
+        match self {
+            Self::Gcml => "<｜GCML｜tool_calls>",
+            Self::QwenXml => "<tool_call>",
+        }
+    }
+
+    /// What closes the calls; None: they run to the end of the reply.
+    fn end(self) -> Option<&'static str> {
+        match self {
+            Self::Gcml => Some("</｜GCML｜tool_calls>"),
+            Self::QwenXml => None,
+        }
+    }
+}
+
+fn think_by_default(var: &str) -> Result<bool> {
+    match std::env::var(var).as_deref() {
         Err(_) | Ok("on") => Ok(true),
         Ok("off") => Ok(false),
         Ok(other) => Err(Error::Weights(format!(
-            "{THINKING_VAR} is {other:?}; it takes on or off"
+            "{var} is {other:?}; it takes on or off"
         ))),
     }
 }
@@ -77,11 +182,16 @@ fn think_cap(effort: Option<ReasoningEffort>) -> Option<usize> {
         ReasoningEffort::None | ReasoningEffort::High => None,
     }
 }
-const TOOLS_START: &str = "<｜GCML｜tool_calls>";
-const TOOLS_END: &str = "</｜GCML｜tool_calls>";
-const MESSAGE_SEP: &str = "<|message_sep|>";
-
 pub(crate) fn load(model: Model, options: &LoadOptions) -> Result<LoadedModel> {
+    load_gguf::<Engine<'static>>(model, options, &GIGACHAT4)
+}
+
+/// Loads a GGUF chat model onto the GPUs with engine `E`, replying in `dialect`.
+pub(crate) fn load_gguf<E: ServeEngine>(
+    model: Model,
+    options: &LoadOptions,
+    dialect: &'static Dialect,
+) -> Result<LoadedModel> {
     let weights = |e: anyhow::Error| Error::Weights(format!("{e:#}"));
     let dir = options.model_dir.as_deref().ok_or_else(|| {
         Error::Weights(format!(
@@ -95,7 +205,7 @@ pub(crate) fn load(model: Model, options: &LoadOptions) -> Result<LoadedModel> {
     let g: &'static Gguf = Box::leak(Box::new(Gguf::open(&path).map_err(weights)?));
     let parameters = g.tensors.values().map(|t| t.elements() as u64).sum();
     let tokenizer = Arc::new(super::tokenizer::load(g).map_err(weights)?);
-    let template = Template::new(g, &tokenizer).map_err(weights)?;
+    let template = Template::new(g, &tokenizer, dialect).map_err(weights)?;
     let context = options.context_length_for(model, DEFAULT_CONTEXT)?;
 
     let (jobs, inbox) = mpsc::channel::<Job>();
@@ -107,7 +217,7 @@ pub(crate) fn load(model: Model, options: &LoadOptions) -> Result<LoadedModel> {
             // The caches start small, where they fit on the GPUs beside the weights,
             // and grow with the conversation up to `context`.
             let first = (DEFAULT_CONTEXT as usize).min(context as usize);
-            let engine = match Engine::load(g, first) {
+            let engine = match E::load(g, first) {
                 Ok(e) => e,
                 Err(e) => {
                     let _ = ready_tx.send(Err(Error::Inference(format!(
@@ -118,6 +228,7 @@ pub(crate) fn load(model: Model, options: &LoadOptions) -> Result<LoadedModel> {
             };
             let mut worker = Worker {
                 engine: Some(engine),
+                dialect,
                 g,
                 max: context as usize,
                 tok: worker_tok,
@@ -126,6 +237,7 @@ pub(crate) fn load(model: Model, options: &LoadOptions) -> Result<LoadedModel> {
                 cut: std::cell::Cell::new(None),
                 saved: None,
                 head: None,
+                types: Value::Null,
             };
             let _ = ready_tx.send(Ok(()));
             // Runs until every handle is dropped, which closes the channel.
@@ -141,17 +253,17 @@ pub(crate) fn load(model: Model, options: &LoadOptions) -> Result<LoadedModel> {
     })??;
     options.report("ready");
 
-    let chat = Arc::new(GigaChat4Chat {
+    let chat = Arc::new(GgufChat {
         info: ModelInfo {
             id: options.id_for(model),
             created: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs()),
-            owned_by: "ai-sage".to_owned(),
+            owned_by: dialect.owned_by.to_owned(),
         },
         capabilities: capabilities(context),
         jobs,
-        think_by_default: think_by_default()?,
+        think_by_default: think_by_default(dialect.thinking_var)?,
     });
     let tokenizer: Arc<dyn Tokenizer> = tokenizer;
     Ok(LoadedModel::from_chat(chat)
@@ -178,11 +290,12 @@ pub fn capabilities(context_length: u32) -> Capabilities {
     }
 }
 
-pub struct GigaChat4Chat {
+pub struct GgufChat {
     info: ModelInfo,
     capabilities: Capabilities,
     jobs: mpsc::Sender<Job>,
-    /// Whether a request that sets no `reasoning_effort` thinks; see [`THINKING_VAR`].
+    /// Whether a request that sets no `reasoning_effort` thinks; see
+    /// [`Dialect::thinking_var`].
     think_by_default: bool,
 }
 
@@ -197,7 +310,7 @@ struct Job {
     events: async_mpsc::UnboundedSender<Result<ChatEvent>>,
 }
 
-impl ChatModel for GigaChat4Chat {
+impl ChatModel for GgufChat {
     fn info(&self) -> ModelInfo {
         self.info.clone()
     }
@@ -232,7 +345,7 @@ impl ChatModel for GigaChat4Chat {
     }
 }
 
-impl GigaChat4Chat {
+impl GgufChat {
     fn stopped(&self) -> Error {
         Error::Inference(format!(
             "the {} worker thread has stopped (it panicked); reload the model",
@@ -338,7 +451,7 @@ struct Template {
 }
 
 impl Template {
-    fn new(g: &Gguf, tok: &HfTokenizer) -> anyhow::Result<Self> {
+    fn new(g: &Gguf, tok: &HfTokenizer, dialect: &Dialect) -> anyhow::Result<Self> {
         let source = g.str("tokenizer.chat_template")?.to_owned();
         let inner = tok.inner();
         let name = |key: &str| -> anyhow::Result<String> {
@@ -347,9 +460,12 @@ impl Template {
                 .id_to_token(id)
                 .ok_or_else(|| anyhow::anyhow!("{key} {id} is not in the vocabulary"))
         };
-        let bos = name("tokenizer.ggml.bos_token_id")?;
+        // Qwen4's GGUF has no BOS (its template uses none).
+        let bos = name("tokenizer.ggml.bos_token_id").unwrap_or_default();
         let mut stop = vec![g.usize("tokenizer.ggml.eos_token_id")? as u32];
-        stop.extend(inner.token_to_id(MESSAGE_SEP));
+        for s in dialect.stops {
+            stop.extend(inner.token_to_id(s).filter(|id| !stop.contains(id)));
+        }
 
         let mut env = Environment::new();
         minijinja_contrib::add_to_environment(&mut env);
@@ -362,7 +478,7 @@ impl Template {
         );
         env.add_filter("tojson", tojson);
         env.add_function("dict", dict);
-        env.add_template_owned("chat", source)?;
+        env.add_template_owned("chat", strip_generation(&source))?;
         Ok(Self { env, bos, stop })
     }
 
@@ -372,10 +488,30 @@ impl Template {
             messages => messages,
             tools => tools,
             reasoning => reasoning,
+            enable_thinking => reasoning,
             add_generation_prompt => true,
             bos_token => self.bos,
         })?)
     }
+}
+
+/// The template without Hugging Face's `{% generation %}` / `{% endgeneration %}`
+/// tags (Qwen4's), which only mark the training loss and which minijinja lacks.
+fn strip_generation(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut rest = source;
+    while let Some(i) = rest.find("{%") {
+        let Some(j) = rest[i..].find("%}") else { break };
+        let tag = &rest[i + 2..i + j];
+        let word = tag.trim_matches(|c: char| c == '-' || c.is_whitespace());
+        out.push_str(&rest[..i]);
+        if word != "generation" && word != "endgeneration" {
+            out.push_str(&rest[i..i + j + 2]);
+        }
+        rest = &rest[i + j + 2..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Python's `dict(value, **kwargs)`: `value` a mapping or a sequence of `(key, value)`
@@ -470,9 +606,10 @@ const SAVE_ROWS: usize = 16_384;
 /// The shortest system prompt worth keeping the state after.
 const MIN_HEAD: usize = 1024;
 
-struct Worker {
+struct Worker<E: ServeEngine> {
     /// None only while it is being replaced by a larger one.
-    engine: Option<Engine<'static>>,
+    engine: Option<E>,
+    dialect: &'static Dialect,
     g: &'static Gguf,
     /// The context the caches may grow to.
     max: usize,
@@ -485,20 +622,23 @@ struct Worker {
     cut: std::cell::Cell<Option<usize>>,
     /// A longer conversation set aside while short unrelated requests (a client's
     /// titles, summaries or subagents) run: its tokens and the state they overwrite.
-    saved: Option<(Vec<u32>, Snapshot)>,
+    saved: Option<(Vec<u32>, E::Snapshot)>,
     /// The state after the last long system prompt (with its tools), read once and
     /// put back for the next conversation that starts with it: a client's new
     /// sessions, and prompts whose compaction moved.
-    head: Option<(Vec<u32>, Snapshot)>,
+    head: Option<(Vec<u32>, E::Snapshot)>,
+    /// The request's tools, whose parameter types the parser reads.
+    types: Value,
 }
 
-impl Worker {
+impl<E: ServeEngine> Worker<E> {
     fn run(&mut self, job: Job) {
         // A client that left while this waited in the queue: nothing to do.
         if job.events.is_closed() {
             eprintln!("skipped a request whose client left");
             return;
         }
+        self.types = job.tools.clone();
         let events = job.events.clone();
         let send = |e: Result<ChatEvent>| events.unbounded_send(e).is_ok();
         let gone = || events.is_closed();
@@ -742,7 +882,7 @@ impl Worker {
         Ok(())
     }
 
-    fn engine(&mut self) -> &mut Engine<'static> {
+    fn engine(&mut self) -> &mut E {
         self.engine
             .as_mut()
             .expect("the engine is only None while grow replaces it")
@@ -762,14 +902,14 @@ impl Worker {
         self.saved = None;
         self.head = None;
         self.cached.clear();
-        match Engine::load(self.g, ctx) {
+        match E::load(self.g, ctx) {
             Ok(e) => {
                 self.engine = Some(e);
                 Ok(())
             }
             Err(e) => {
                 // Back to the size that loaded before, so later requests still run.
-                let back = Engine::load(self.g, now).map_err(|b| {
+                let back = E::load(self.g, now).map_err(|b| {
                     Error::Inference(format!(
                         "growing the context to {ctx}: {e:#}; reloading at {now}: {b:#}"
                     ))
@@ -871,7 +1011,7 @@ impl Worker {
 
         let room = self.max - self.cached.len();
         let limit = max_tokens.map_or(room, |m| (m as usize).min(room));
-        let mut parser = Parser::new(reasoning);
+        let mut parser = Parser::new(reasoning, self.dialect.tools, &self.types);
         let mut out: Vec<u32> = Vec::new();
         // What closes the reasoning when it reaches think_cap, as the model writes it.
         let close: Vec<u32> = match think_cap {
@@ -895,9 +1035,13 @@ impl Worker {
                 .inner()
                 .decode(&out, false)
                 .map_err(|e| Error::Inference(format!("decoding: {e}")))?;
-            let ended = stopped || text.contains(MESSAGE_SEP);
+            let sep = self.dialect.message_sep;
+            let ended = stopped || sep.is_some_and(|m| text.contains(m));
             let done = ended || out.len() >= limit;
-            let text = text.split(MESSAGE_SEP).next().unwrap_or_default();
+            let text = match sep {
+                Some(m) => text.split(m).next().unwrap_or_default(),
+                None => &text,
+            };
             // Also while nothing is streamed (a tool call still being parsed).
             let mut gone = gone();
             for delta in parser.feed(text, done) {
@@ -961,6 +1105,9 @@ enum Phase {
 
 /// Splits the reply's text, as it grows, into reasoning, content and tool calls.
 struct Parser {
+    format: ToolFormat,
+    /// Per tool, its parameters' JSON types (Qwen's calls give every value as text).
+    types: std::collections::HashMap<String, serde_json::Map<String, Value>>,
     phase: Phase,
     /// How much of the text has been handed out (or deliberately skipped).
     seen: usize,
@@ -970,8 +1117,22 @@ struct Parser {
 }
 
 impl Parser {
-    fn new(reasoning: bool) -> Self {
+    fn new(reasoning: bool, format: ToolFormat, tools: &Value) -> Self {
+        let types = tools
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|t| {
+                let f = &t["function"];
+                Some((
+                    f["name"].as_str()?.to_owned(),
+                    f["parameters"]["properties"].as_object()?.clone(),
+                ))
+            })
+            .collect();
         Self {
+            format,
+            types,
             phase: if reasoning {
                 Phase::Think
             } else {
@@ -1023,9 +1184,10 @@ impl Parser {
                         self.answering = true;
                         continue;
                     }
-                    if let Some(i) = rest.find(TOOLS_START) {
+                    let start = self.format.start();
+                    if let Some(i) = rest.find(start) {
                         push(&mut deltas, rest[..i].trim_end(), false);
-                        self.seen += i + TOOLS_START.len();
+                        self.seen += i + start.len();
                         self.phase = Phase::Tools;
                         continue;
                     }
@@ -1034,7 +1196,7 @@ impl Parser {
                     let end = if done {
                         rest.len()
                     } else {
-                        let tail = rest.len() - partial(rest, TOOLS_START);
+                        let tail = rest.len() - partial(rest, start);
                         rest[..tail].trim_end().len()
                     };
                     push(&mut deltas, &rest[..end], false);
@@ -1042,12 +1204,16 @@ impl Parser {
                     break;
                 }
                 Phase::Tools => {
-                    let end = rest.find(TOOLS_END);
+                    let end = self.format.end().and_then(|e| rest.find(e));
                     if end.is_none() && !done {
                         break;
                     }
                     let block = &rest[..end.unwrap_or(rest.len())];
-                    for (name, args) in parse_calls(block) {
+                    let calls = match self.format {
+                        ToolFormat::Gcml => parse_calls(block),
+                        ToolFormat::QwenXml => parse_qwen_calls(block, &self.types),
+                    };
+                    for (name, args) in calls {
                         deltas.push(Delta {
                             tool_calls: vec![ToolCallDelta {
                                 index: self.calls,
@@ -1151,12 +1317,62 @@ fn parse_calls(block: &str) -> Vec<(String, Value)> {
     calls
 }
 
+/// The calls of a Qwen reply from its first `<tool_call>` on (that tag taken off):
+/// `<function=NAME>` elements of `<parameter=KEY>\nVALUE\n</parameter>`. A value is
+/// JSON where the tool declares a parameter of another type than string and it
+/// parses, else text.
+fn parse_qwen_calls(
+    block: &str,
+    types: &std::collections::HashMap<String, serde_json::Map<String, Value>>,
+) -> Vec<(String, Value)> {
+    const FUNCTION: &str = "<function=";
+    const FUNCTION_END: &str = "</function>";
+    const PARAM: &str = "<parameter=";
+    const PARAM_END: &str = "</parameter>";
+    let mut calls = Vec::new();
+    let mut rest = block;
+    while let Some(start) = rest.find(FUNCTION) {
+        rest = &rest[start + FUNCTION.len()..];
+        let Some(q) = rest.find('>') else { break };
+        let name = rest[..q].trim().to_owned();
+        rest = &rest[q + 1..];
+        let body_end = rest.find(FUNCTION_END).unwrap_or(rest.len());
+        let mut body = &rest[..body_end];
+        rest = &rest[(body_end + FUNCTION_END.len()).min(rest.len())..];
+        let props = types.get(&name);
+        let mut args = serde_json::Map::new();
+        while let Some(p) = body.find(PARAM) {
+            body = &body[p + PARAM.len()..];
+            let Some(q) = body.find('>') else { break };
+            let key = body[..q].trim().to_owned();
+            body = &body[q + 1..];
+            let end = body.find(PARAM_END).unwrap_or(body.len());
+            // The template writes a newline after the tag and before the close.
+            let raw = body[..end].strip_prefix('\n').unwrap_or(&body[..end]);
+            let raw = raw.strip_suffix('\n').unwrap_or(raw);
+            body = &body[(end + PARAM_END.len()).min(body.len())..];
+            let declared = props
+                .and_then(|p| p.get(&key))
+                .and_then(|p| p["type"].as_str());
+            let value = match declared {
+                Some(t) if t != "string" => {
+                    serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.to_owned()))
+                }
+                _ => Value::String(raw.to_owned()),
+            };
+            args.insert(key, value);
+        }
+        calls.push((name, Value::Object(args)));
+    }
+    calls
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn run(chunks: &[&str], reasoning: bool) -> (String, String, Vec<(String, String)>) {
-        let mut p = Parser::new(reasoning);
+        let mut p = Parser::new(reasoning, ToolFormat::Gcml, &Value::Null);
         let (mut think, mut text, mut calls) = (String::new(), String::new(), Vec::new());
         let mut whole = String::new();
         for (i, c) in chunks.iter().enumerate() {
@@ -1195,6 +1411,43 @@ mod tests {
         assert_eq!(calls[0].0, "read");
         let args: Value = serde_json::from_str(&calls[0].1).unwrap();
         assert_eq!(args, json!({"path": "a.rs", "limit": 10}));
+    }
+
+    #[test]
+    fn test_qwen_tool_calls_typed_by_schema() {
+        let tools = json!([{"type": "function", "function": {"name": "read", "parameters": {
+            "type": "object",
+            "properties": {"path": {"type": "string"}, "limit": {"type": "integer"}}}}}]);
+        let reply = "look</think>\n\nReading.\n\n<tool_call>\n<function=read>\n<parameter=path>\n123\n\
+                     </parameter>\n<parameter=limit>\n10\n</parameter>\n</function>\n</tool_call>\n\
+                     <tool_call>\n<function=read>\n<parameter=path>\nb.rs\n</parameter>\n</function>\n</tool_call>";
+        let mut p = Parser::new(true, ToolFormat::QwenXml, &tools);
+        let (mut think, mut text, mut calls) = (String::new(), String::new(), Vec::new());
+        let mut whole = String::new();
+        let chars: Vec<char> = reply.chars().collect();
+        for (i, c) in chars.iter().enumerate() {
+            whole.push(*c);
+            for d in p.feed(&whole, i + 1 == chars.len()) {
+                think.push_str(d.reasoning.as_deref().unwrap_or(""));
+                text.push_str(d.content.as_deref().unwrap_or(""));
+                for c in d.tool_calls {
+                    calls.push((c.name.unwrap_or_default(), c.input));
+                }
+            }
+        }
+        assert_eq!(think, "look");
+        assert_eq!(text, "Reading.");
+        assert_eq!(calls.len(), 2);
+        let first: Value = serde_json::from_str(&calls[0].1).unwrap();
+        assert_eq!(first, json!({"path": "123", "limit": 10}));
+        let second: Value = serde_json::from_str(&calls[1].1).unwrap();
+        assert_eq!(second, json!({"path": "b.rs"}));
+    }
+
+    #[test]
+    fn test_strip_generation_keeps_other_tags() {
+        let t = "{%- if a -%}x{%- generation -%}y{% endgeneration %}{%- endif -%}";
+        assert_eq!(strip_generation(t), "{%- if a -%}xy{%- endif -%}");
     }
 
     #[test]

@@ -124,6 +124,10 @@ name = "qwen4_ref"
 required-features = ["qwen4"]
 
 [[example]]
+name = "gguf_tokenize"
+required-features = ["gigachat4"]
+
+[[example]]
 name = "qwen4_gpu"
 required-features = ["qwen4-cuda"]
 

@@ -916,6 +916,22 @@ pub struct Engine<'g> {
     _cuda: Cuda<'static>,
 }
 
+/// What [`Engine::save`] keeps.
+pub struct Snapshot {
+    /// The cache rows kept.
+    n: usize,
+    tokens: Vec<u32>,
+    parity: usize,
+    bufs: Vec<Vec<u8>>,
+}
+
+impl Snapshot {
+    /// The most tokens a conversation may reach before restoring would be wrong.
+    pub fn rows(&self) -> usize {
+        self.n
+    }
+}
+
 fn f32s(g: &Gguf, name: &str) -> anyhow::Result<Ptr> {
     upload(&g.f32(name)?)
 }
@@ -1161,6 +1177,86 @@ impl<'g> Engine<'g> {
         self.tokens.clear();
         self.parity = 0;
         Ok(())
+    }
+
+    /// How many prompt tokens to feed at a time when the caller wants to check in
+    /// between (a client may leave).
+    pub fn piece(&self) -> usize {
+        4 * CHUNK
+    }
+
+    /// The state a conversation of `n` or fewer tokens overwrites: the recurrent
+    /// states, the n-gram history, and the first `n` rows of the attention and indexer
+    /// caches. A short unrelated request can then run, and [`Self::restore`] put back
+    /// the longer conversation without reading it again.
+    pub fn save(&self, n: usize) -> anyhow::Result<Snapshot> {
+        let n = n.min(self.tokens.len());
+        for gpu in &self.gpus {
+            gpu.dev.make_current()?;
+            synchronize()?;
+        }
+        let mut bufs = Vec::new();
+        for (gpu, dev, len) in self.regions(n) {
+            self.gpus[gpu].dev.make_current()?;
+            let mut b = vec![0u8; len];
+            // Safety: regions() gives spans inside the buffers' allocations.
+            unsafe { mem::copy_d_to_h(b.as_mut_ptr(), dev, len)? };
+            bufs.push(b);
+        }
+        Ok(Snapshot {
+            n,
+            tokens: self.tokens.clone(),
+            parity: self.parity,
+            bufs,
+        })
+    }
+
+    /// Puts back what [`Self::save`] saved. The caller makes sure that since then no
+    /// conversation went past the snapshot's `n` tokens, nor did the engine reload.
+    pub fn restore(&mut self, snap: &Snapshot) -> anyhow::Result<()> {
+        for ((gpu, dev, len), b) in self.regions(snap.n).into_iter().zip(&snap.bufs) {
+            self.gpus[gpu].dev.make_current()?;
+            anyhow::ensure!(b.len() == len, "a snapshot of another engine");
+            // Safety: as in save().
+            unsafe { mem::copy_h_to_d(dev, b.as_ptr(), len)? };
+        }
+        for gpu in &self.gpus {
+            gpu.dev.make_current()?;
+            synchronize()?;
+        }
+        self.tokens.clone_from(&snap.tokens);
+        self.parity = snap.parity;
+        Ok(())
+    }
+
+    /// The GPU spans save() keeps, in a fixed order: (GPU, address, bytes).
+    fn regions(&self, n: usize) -> Vec<(usize, Ptr, usize)> {
+        let c = &self.cfg;
+        let mut out = Vec::new();
+        for l in &self.layers {
+            let g = l.gpu;
+            match &l.mixer {
+                Mixer::Gdn { rings, state, .. } => {
+                    for r in rings {
+                        out.push((g, *r, 4 * (c.conv_kernel - 1) * c.conv_dim()));
+                    }
+                    out.push((g, *state, 4 * c.ssm_v_heads * c.ssm_state * c.ssm_state));
+                }
+                Mixer::Attn { kc, vc, idx, .. } => {
+                    let row = 2 * c.kv_heads * c.head_dim;
+                    out.push((g, *kc, n * row));
+                    out.push((g, *vc, n * row));
+                    if let Some(ix) = idx {
+                        out.push((g, ix.raw, 4 * n * c.idx_dim));
+                        out.push((g, ix.pooled, 4 * (n / KPOOL) * c.idx_dim));
+                    }
+                }
+            }
+            if let Some(p) = &l.ple {
+                out.push((g, p.hist, 4 * (c.ple_conv - 1) * c.ple_ngram * c.hc_dim()));
+            }
+        }
+        out
     }
 
     /// Feeds `tokens` and returns the logits after the last.

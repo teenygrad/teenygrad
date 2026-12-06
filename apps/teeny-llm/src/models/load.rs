@@ -84,7 +84,9 @@ impl LoadOptions {
 
     /// The id `model` reports: [`Self::served_name`], or else its tag.
     pub fn id_for(&self, model: super::Model) -> String {
-        self.served_name.clone().unwrap_or_else(|| model.tag().to_owned())
+        self.served_name
+            .clone()
+            .unwrap_or_else(|| model.tag().to_owned())
     }
 
     /// Reports loading progress to `progress`.
@@ -275,12 +277,24 @@ impl Model {
             Model::FunctionGemma3 => super::functiongemma::load(self, options),
             #[cfg(all(
                 feature = "inkling2",
-                any(feature = "cuda", feature = "qemu", feature = "riscv", feature = "x86", feature = "xpu")
+                any(
+                    feature = "cuda",
+                    feature = "qemu",
+                    feature = "riscv",
+                    feature = "x86",
+                    feature = "xpu"
+                )
             ))]
             Model::Inkling2Mini => super::inkling2::load(self, options),
             #[cfg(all(
                 feature = "inkling2",
-                not(any(feature = "cuda", feature = "qemu", feature = "riscv", feature = "x86", feature = "xpu"))
+                not(any(
+                    feature = "cuda",
+                    feature = "qemu",
+                    feature = "riscv",
+                    feature = "x86",
+                    feature = "xpu"
+                ))
             ))]
             Model::Inkling2Mini => Err(Error::Inference(
                 "inkling2 needs a backend: build with cuda, riscv or qemu".into(),
@@ -290,6 +304,12 @@ impl Model {
             #[cfg(all(feature = "gigachat4", not(feature = "gigachat4-cuda")))]
             Model::GigaChat4 => Err(Error::Inference(
                 "gigachat4 serves on CUDA only: build with gigachat4-cuda".into(),
+            )),
+            #[cfg(feature = "qwen4-cuda")]
+            Model::Qwen4 => super::qwen4::serve::load(self, options),
+            #[cfg(all(feature = "qwen4", not(feature = "qwen4-cuda")))]
+            Model::Qwen4 => Err(Error::Inference(
+                "qwen4 serves on CUDA only: build with qwen4-cuda".into(),
             )),
         }
     }

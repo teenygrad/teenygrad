@@ -27,11 +27,11 @@ use crate::{Error, Result};
 pub mod functiongemma;
 #[cfg(feature = "gigachat4")]
 pub mod gigachat4;
-#[cfg(feature = "qwen4")]
-pub mod qwen4;
 #[cfg(feature = "inkling2")]
 pub mod inkling2;
 mod load;
+#[cfg(feature = "qwen4")]
+pub mod qwen4;
 // Only model graph builders use it.
 #[cfg(feature = "functiongemma3")]
 mod scope;
@@ -62,6 +62,10 @@ pub enum Model {
     /// (`models::gigachat4`).
     #[cfg(feature = "gigachat4")]
     GigaChat4,
+    /// Qwen4 35B-A3B: hyper-connections, GDN, sparse-block attention and an n-gram
+    /// embedding, from a GGUF (`models::qwen4`).
+    #[cfg(feature = "qwen4")]
+    Qwen4,
 }
 
 /// What a [`Model`] is, known without loading it. The exact parameter count and the
@@ -98,6 +102,8 @@ impl Model {
         Model::Inkling2Mini,
         #[cfg(feature = "gigachat4")]
         Model::GigaChat4,
+        #[cfg(feature = "qwen4")]
+        Model::Qwen4,
     ];
 
     /// What the model is.
@@ -142,6 +148,18 @@ impl Model {
                 hf_repo: "ai-sage/GigaChat4-37B-A4B",
                 license: "Noncommercial License for individuals 1.0",
             },
+            #[cfg(feature = "qwen4")]
+            Model::Qwen4 => ModelSpec {
+                tag: "qwen4:35b",
+                family: "qwen4",
+                size: "35b",
+                display_name: "Qwen4 35B-A3B",
+                architecture: "Qwen4 (hyper-connections, GDN + QSA MoE)",
+                nominal_parameters: 35_000_000_000,
+                context_length: 1_048_576,
+                hf_repo: "Qwen/Qwen4-35B-A3B",
+                license: "Apache 2.0",
+            },
         }
     }
 
@@ -154,6 +172,8 @@ impl Model {
             Model::Inkling2Mini => true,
             #[cfg(feature = "gigachat4")]
             Model::GigaChat4 => true,
+            #[cfg(feature = "qwen4")]
+            Model::Qwen4 => true,
         }
     }
 
@@ -189,6 +209,8 @@ impl Model {
             // A single GGUF holds everything; its loader finds it in the folder.
             #[cfg(feature = "gigachat4")]
             Model::GigaChat4 => &[],
+            #[cfg(feature = "qwen4")]
+            Model::Qwen4 => &[],
         }
     }
 
