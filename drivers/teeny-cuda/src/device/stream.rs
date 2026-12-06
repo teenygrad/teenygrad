@@ -30,6 +30,51 @@ use crate::{
     errors::{Error, Result},
 };
 
+// ---------------------------------------------------------------------------
+// Inline PTX for GPU-side f32 gradient accumulation: dst[i] += src[i]
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "training")]
+const GRAD_ACCUM_F32_PTX: &[u8] = b"\
+// meta:name=grad_accum_f32\n\
+// meta:num_warps=4\n\
+.version 7.0\n\
+.target sm_60\n\
+.address_size 64\n\
+\n\
+.visible .entry grad_accum_f32(\n\
+    .param .u64 param0,\n\
+    .param .u64 param1,\n\
+    .param .u32 param2,\n\
+    .param .u64 param3,\n\
+    .param .u64 param4\n\
+)\n\
+{\n\
+    .reg .pred %p0;\n\
+    .reg .u32 %r<5>;\n\
+    .reg .u64 %rd<5>;\n\
+    .reg .f32 %f<3>;\n\
+    ld.param.u64 %rd0, [param0];\n\
+    ld.param.u64 %rd1, [param1];\n\
+    ld.param.u32 %r0,  [param2];\n\
+    mov.u32 %r1, %ctaid.x;\n\
+    mov.u32 %r2, %ntid.x;\n\
+    mov.u32 %r3, %tid.x;\n\
+    mad.lo.u32 %r4, %r1, %r2, %r3;\n\
+    setp.ge.u32 %p0, %r4, %r0;\n\
+    @%p0 bra $L__return;\n\
+    mul.wide.u32 %rd2, %r4, 4;\n\
+    add.u64 %rd3, %rd0, %rd2;\n\
+    add.u64 %rd4, %rd1, %rd2;\n\
+    ld.global.f32 %f0, [%rd3];\n\
+    ld.global.f32 %f1, [%rd4];\n\
+    add.f32 %f2, %f0, %f1;\n\
+    st.global.f32 [%rd3], %f2;\n\
+$L__return:\n\
+    ret;\n\
+}\n\
+";
+
 fn check(status: cuda::CUresult, what: &str) -> Result<()> {
     if status == cuda::cudaError_enum_CUDA_SUCCESS {
         Ok(())
@@ -213,7 +258,7 @@ impl<'a> teeny_core::device::stream::Stream<'a> for CudaStream {
         let program = match self.accumulate.get() {
             Some(p) => p,
             None => {
-                let p = CudaProgram::try_from_ptx(crate::model::GRAD_ACCUM_F32_PTX)?;
+                let p = CudaProgram::try_from_ptx(GRAD_ACCUM_F32_PTX)?;
                 self.accumulate.get_or_init(|| p)
             }
         };

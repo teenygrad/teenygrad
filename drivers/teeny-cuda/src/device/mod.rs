@@ -427,20 +427,9 @@ impl<'a> Device<'a> for CudaDevice<'a> {
 
 impl<'a> CudaDevice<'a> {
     /// Launch a kernel on the given stream without allocating scratch or
-    /// synchronising. Used during CUDA graph capture: the caller must have
-    /// already appended the global-scratch-pad and profile-scratch-pad pointers
+    /// synchronising, as [`crate::device::stream::CudaStream`] does. The caller must
+    /// have already appended the global-scratch-pad and profile-scratch-pad pointers
     /// to `packer` before calling this.
-    pub(crate) fn launch_on_stream<K: Kernel>(
-        &self,
-        program: &CudaProgram<'_, K>,
-        cfg: &CudaLaunchConfig,
-        packer: &mut CudaArgPacker,
-        stream: cuda::CUstream,
-    ) -> Result<()> {
-        Self::launch_on_stream_raw(program, cfg, packer, stream)
-    }
-
-    /// [`Self::launch_on_stream`], for callers without a device at hand.
     pub(crate) fn launch_on_stream_raw<K: Kernel>(
         program: &CudaProgram<'_, K>,
         cfg: &CudaLaunchConfig,
@@ -474,9 +463,9 @@ impl<'a> CudaDevice<'a> {
 
     /// Launch a pre-loaded kernel using a dynamically-built arg list.
     ///
-    /// Use this instead of `launch` when the kernel type is erased (e.g. in
-    /// `LoadedModel::forward`) and arguments are packed by `CudaArgPacker`
-    /// via a `RuntimeOp` rather than a static `Kernel::Args` tuple.
+    /// Use this instead of `launch` when the kernel type is erased and arguments
+    /// are packed by `CudaArgPacker` (e.g. via a `RuntimeOp`) rather than a static
+    /// `Kernel::Args` tuple.
     pub fn launch_with_packer<K: Kernel>(
         &self,
         program: &CudaProgram<'_, K>,

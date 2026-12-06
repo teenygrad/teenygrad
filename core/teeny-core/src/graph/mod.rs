@@ -17,9 +17,6 @@
 use alloc::{collections::BTreeMap, string::String, sync::Arc, vec, vec::Vec};
 use core::any::Any;
 
-/// Graph-to-FXGraph lowering.
-pub mod compiler;
-
 /// Materialised constant values carried alongside the graph.
 pub mod constant;
 
