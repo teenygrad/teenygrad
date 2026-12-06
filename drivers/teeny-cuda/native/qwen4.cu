@@ -935,9 +935,14 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_gdc_carry(
 // token attends to those blocks and its unfinished tail block. With IDX_TOP or fewer
 // finished blocks that is every earlier token, so dense attention serves until then.
 constexpr int IDX_H = 4, IDX_D = 128, KPOOL = 4, IDX_TOP = 512;
+// Raw keys are read only to pool their block, so the cache keeps the last RAW_RING
+// positions (at pos % RAW_RING), not all of them: 512 bytes a token a layer saved. A
+// call writes at most RAW_RING - KPOOL tokens, so an unfinished block's earlier members
+// survive until it is pooled. Matches gpu.rs.
+constexpr int RAW_RING = 2048;
 
 // The indexer's queries (normed, rotated, in place in iq [T][IDX_H IDX_D]) and raw keys
-// into the cache (raw [ctx][IDX_D], unnormed and unrotated). Grid (IDX_H + 1, T), IDX_D threads.
+// into the cache (raw [RAW_RING][IDX_D], unnormed and unrotated). Grid (IDX_H + 1, T), IDX_D threads.
 extern "C" __global__ void __launch_bounds__(IDX_D) qwen4_idx_prep(
     float* __restrict__ iq, const float* __restrict__ ik, const float* __restrict__ q_norm,
     float* __restrict__ raw, int pos0, float base, float eps, const int* __restrict__ rp) {
@@ -945,7 +950,7 @@ extern "C" __global__ void __launch_bounds__(IDX_D) qwen4_idx_prep(
     __shared__ float row[IDX_D];
     const int b = blockIdx.x, t = blockIdx.y, j = threadIdx.x, pos = pos0 + t;
     if (b == IDX_H) {
-        raw[size_t(pos) * IDX_D + j] = ik[size_t(t) * IDX_D + j];
+        raw[size_t(pos % RAW_RING) * IDX_D + j] = ik[size_t(t) * IDX_D + j];
         return;
     }
     float* q = iq + size_t(t) * IDX_H * IDX_D + b * IDX_D;
@@ -977,7 +982,7 @@ extern "C" __global__ void __launch_bounds__(IDX_D) qwen4_idx_pool(
     const int b = b0 + blockIdx.x, j = threadIdx.x;
     float x = 0.f;
 #pragma unroll
-    for (int m = 0; m < KPOOL; ++m) x += raw[size_t(b * KPOOL + m) * IDX_D + j];
+    for (int m = 0; m < KPOOL; ++m) x += raw[size_t((b * KPOOL + m) % RAW_RING) * IDX_D + j];
     x /= float(KPOOL);
     float s = warp_sum(x * x);
     if ((j & 31) == 0) red[j >> 5] = s;

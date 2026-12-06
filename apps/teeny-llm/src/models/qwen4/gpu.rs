@@ -71,8 +71,11 @@ struct Image {
     emb: Option<Vec<f32>>,
 }
 
-/// Space left free on each GPU for scratch, caches and the driver.
-const RESERVE: usize = 1 << 30;
+/// Space left free on each GPU for what is allocated after the layers (the vision
+/// tower, its working set while it reads an image) and the driver. A 105k-token prompt
+/// then an image peaked at 400 MiB over the loaded size on the output GPU, nothing on
+/// the other; 1 GiB cost 20k tokens of context.
+const RESERVE: usize = 512 << 20;
 
 /// Tokens a forward pass takes at once.
 pub const CHUNK: usize = 1024;
@@ -1164,7 +1167,7 @@ struct Idx {
     k: Ptr,
     q_norm: Ptr,
     k_norm: Ptr,
-    /// Raw keys [ctx][idx_dim] and pooled block keys [ctx / 4][idx_dim].
+    /// Raw keys [RAW_RING][idx_dim] (position p at p % RAW_RING) and pooled block keys [ctx / 4][idx_dim].
     raw: Ptr,
     pooled: Ptr,
 }
@@ -1173,6 +1176,9 @@ struct Idx {
 /// many over the cache's blocks.
 const SCORE_WORDS: usize = 16 << 20;
 const KPOOL: usize = 4;
+/// Rows of the raw indexer-key ring (`RAW_RING` in qwen4.cu): only the pooling reads
+/// raw keys, so older ones need no room.
+const RAW_RING: usize = 2048;
 const IDX_TOP: usize = 512;
 
 struct Ple {
@@ -1498,21 +1504,22 @@ impl<'g> Engine<'g> {
         let out_bytes = Proj::bytes(g, "output.weight")?;
         // The output head on the GPU with the most room, the fastest here: it is the
         // largest single read of a decoded token.
-        let (mut at, mut used) = (0, out_bytes);
+        let mut left = free.clone();
+        left[order[0]] = left[order[0]].saturating_sub(out_bytes);
+        let mut at = 0;
         let mut layers = Vec::with_capacity(c.layers);
         for l in 0..c.layers {
             let need =
                 Self::layer_bytes(g, &c, l, ctx)? + (slots - 1) * Self::state_bytes(&c, l, ctx);
-            while used + need > free[order[at]] {
+            while need > left[order[at]] {
                 at += 1;
-                used = 0;
                 anyhow::ensure!(
                     at < order.len(),
                     "the model does not fit the GPUs (layer {l})"
                 );
             }
-            used += need;
             let gpu = order[at];
+            left[gpu] -= need;
             gpus[gpu].enter()?;
             layers.push(Self::load_layer(g, &c, l, gpu, ctx)?);
             eprint!("\rloaded layer {}/{} on GPU {gpu}", l + 1, c.layers);
@@ -1526,12 +1533,17 @@ impl<'g> Engine<'g> {
             let need = Self::layer_bytes(g, &c, l, ctx)?
                 + (slots - 1) * Self::state_bytes(&c, l, ctx)
                 + 4 * ((CHUNK + 2) * c.hc_dim() * slots + MTP_ROWS * c.hc * 2 * c.embd);
-            while used + need > free[order[at]] {
-                at += 1;
-                used = 0;
-                anyhow::ensure!(at < order.len(), "the model does not fit the GPUs (MTP)");
-            }
-            let gpu = order[at];
+            let gpu = order[at..]
+                .iter()
+                .copied()
+                .find(|&i| need <= left[i])
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "the model does not fit the GPUs (MTP: {} MiB, the GPUs have {:?} MiB)",
+                        need >> 20,
+                        left.iter().map(|b| b >> 20).collect::<Vec<_>>()
+                    )
+                })?;
             gpus[gpu].enter()?;
             let p = |n: &str| format!("blk.{l}.nextn.{n}");
             let layer = Self::load_layer(g, &c, l, gpu, ctx)?;
@@ -1702,7 +1714,7 @@ impl<'g> Engine<'g> {
         } else {
             let mut b = 2 * (ctx + KV_PAD) * c.kv_heads * c.head_dim * 2;
             if c.compress.get(l).is_some_and(|&r| r > 0) {
-                b += 4 * (ctx + ctx / KPOOL + 1) * c.idx_dim;
+                b += 4 * (RAW_RING + ctx / KPOOL + 1) * c.idx_dim;
             }
             b
         };
@@ -1728,7 +1740,7 @@ impl<'g> Engine<'g> {
                 st.kc = zeros(kv / 2)?;
                 st.vc = zeros(kv / 2)?;
                 if idx.is_some() {
-                    st.raw = zeros(ctx * c.idx_dim)?;
+                    st.raw = zeros(RAW_RING * c.idx_dim)?;
                     st.pooled = zeros((ctx / KPOOL + 1) * c.idx_dim)?;
                 }
             }
@@ -1876,7 +1888,7 @@ impl<'g> Engine<'g> {
             if c.compress[l] > 0 {
                 // f32 indexer weights over their Q8 estimate, and the indexer caches.
                 total += 3 * c.embd * (c.idx_heads + 1) * c.idx_dim
-                    + 4 * (ctx + ctx / KPOOL + 1) * c.idx_dim;
+                    + 4 * (RAW_RING + ctx / KPOOL + 1) * c.idx_dim;
             }
         }
         Ok(total + (16 << 20))
@@ -1937,7 +1949,7 @@ impl<'g> Engine<'g> {
                         k: f32s(g, &p("indexer.k_proj.weight"))?,
                         q_norm: f32s(g, &p("indexer.q_norm.weight"))?,
                         k_norm: f32s(g, &p("indexer.k_norm.weight"))?,
-                        raw: zeros(ctx * c.idx_dim)?,
+                        raw: zeros(RAW_RING * c.idx_dim)?,
                         pooled: zeros((ctx / KPOOL + 1) * c.idx_dim)?,
                     })
                 } else {
@@ -2120,7 +2132,7 @@ impl<'g> Engine<'g> {
                     out.push((g, *kc, n * row));
                     out.push((g, *vc, n * row));
                     if let Some(ix) = idx {
-                        out.push((g, ix.raw, 4 * n * c.idx_dim));
+                        out.push((g, ix.raw, 4 * n.min(RAW_RING) * c.idx_dim));
                         out.push((g, ix.pooled, 4 * (n / KPOOL) * c.idx_dim));
                     }
                 }
@@ -3650,6 +3662,10 @@ impl<'g> Engine<'g> {
     fn index(&self, k: &Kernels, s: &Scratch, ix: &Idx, g: &SeqRows) -> anyhow::Result<bool> {
         let c = &self.cfg;
         let (t, pos0) = (g.t, g.pos0);
+        anyhow::ensure!(
+            t + KPOOL <= RAW_RING,
+            "{t} tokens overrun the raw indexer keys"
+        );
         let h = s.h + (g.row * c.embd * 4) as Ptr;
         f32_proj(k, ix.q, h, s.iq, c.idx_heads * c.idx_dim, c.embd, t)?;
         f32_proj(k, ix.k, h, s.ik, c.idx_dim, c.embd, t)?;
