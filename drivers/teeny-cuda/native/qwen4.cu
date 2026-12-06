@@ -588,6 +588,20 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_gemm_f32(
 // Scratch g (per call): qn, kn [T][KEY_DIM], v [T][VALUE_DIM], b, lg [T][V_HEADS]; then
 // per head, over Tp = T rounded up to 64: w, u, qg, kd [V_HEADS][Tp][SV], p [V_HEADS][Tp/64][64][64],
 // gl [V_HEADS][Tp/64].
+// TF32 tensor-core helpers (mma.sync m16n8k8, f32 accumulate).
+__device__ __forceinline__ uint32_t tf32(float x) {
+    uint32_t r;
+    asm("cvt.rna.tf32.f32 %0, %1;\n" : "=r"(r) : "f"(x));
+    return r;
+}
+__device__ __forceinline__ void mma_tf32(float* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+        "{%0,%1,%2,%3};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
 namespace gdc {
 constexpr int C = 64;
 struct Bufs {
@@ -667,25 +681,42 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_gdc_piece(float* __restr
     const float* kb = B.kn + size_t(t0) * KEY_DIM + kh * SV;
     const float* qb = B.qn + size_t(t0) * KEY_DIM + kh * SV;
     float* pp = B.p + (size_t(h) * (Tp / C) + c) * C * C;
-    for (int e = tid; e < C * C; e += 256) {
-        const int t = e / C, j = e % C;
-        float kk = 0.f, qk = 0.f;
-        if (j <= t && t < n) {
-            const float4* kt = reinterpret_cast<const float4*>(kb + size_t(t) * KEY_DIM);
-            const float4* qt = reinterpret_cast<const float4*>(qb + size_t(t) * KEY_DIM);
-            const float4* kj = reinterpret_cast<const float4*>(kb + size_t(j) * KEY_DIM);
-#pragma unroll 8
-            for (int i = 0; i < SV / 4; ++i) {
-                const float4 x = kj[i], y = kt[i], z = qt[i];
-                kk += x.x * y.x + x.y * y.y + x.z * y.z + x.w * y.w;
-                qk += x.x * z.x + x.y * z.y + x.z * z.z + x.w * z.w;
+    // kk = K K^T and qk = Q K^T on TF32 tensor cores: warp w takes rows 16 (w & 3) and
+    // the 4 column tiles of half w >> 2, of both.
+    {
+        const int warp = tid >> 5, lane = tid & 31, g = lane >> 2, q4 = lane & 3;
+        const int m0 = 16 * (warp & 3), nb = 32 * (warp >> 2);
+        auto row = [&](const float* base, int t, int d) { return t < n ? base[size_t(t) * KEY_DIM + d] : 0.f; };
+        float kk[4][4] = {}, qk[4][4] = {};
+        for (int d = 0; d < SV; d += 8) {
+            uint32_t ak[4], aq[4];
+            const int ra = m0 + g, rb = m0 + g + 8;
+            ak[0] = tf32(row(kb, ra, d + q4)); ak[1] = tf32(row(kb, rb, d + q4));
+            ak[2] = tf32(row(kb, ra, d + q4 + 4)); ak[3] = tf32(row(kb, rb, d + q4 + 4));
+            aq[0] = tf32(row(qb, ra, d + q4)); aq[1] = tf32(row(qb, rb, d + q4));
+            aq[2] = tf32(row(qb, ra, d + q4 + 4)); aq[3] = tf32(row(qb, rb, d + q4 + 4));
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int col = nb + 8 * j + g;
+                const uint32_t b0 = tf32(row(kb, col, d + q4)), b1 = tf32(row(kb, col, d + q4 + 4));
+                mma_tf32(kk[j], ak, b0, b1);
+                mma_tf32(qk[j], aq, b0, b1);
             }
-            const float d = expf(G[t] - G[j]);
-            kk *= bt[t] * d;
-            qk *= d;
         }
-        A[t][j] = j < t ? kk : 0.f;
-        pp[e] = qk;
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const int t = m0 + g + 8 * (e >> 1), jj = nb + 8 * j + 2 * q4 + (e & 1);
+                float a = 0.f, b = 0.f;
+                if (jj <= t && t < n) {
+                    const float dcy = expf(G[t] - G[jj]);
+                    a = kk[j][e] * bt[t] * dcy;
+                    b = qk[j][e] * dcy;
+                }
+                A[t][jj] = jj < t ? a : 0.f;
+                pp[t * C + jj] = b;
+            }
     }
     __syncthreads();
     // Column tid: u's (tid < SV, b v) or w's (b e^G k).
@@ -718,76 +749,112 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_gdc_piece(float* __restr
 }
 
 // The state's carry through the pieces, a quarter of the value columns per block: o into
-// raw (scaled), the state back to `state`. Grid (V_HEADS, SV / 32), 256 threads.
+// raw (scaled), the state back to `state`. The products run on TF32 tensor cores, the
+// state and D in shared memory (rows padded to 40: fragment loads hit distinct banks).
+// Grid (V_HEADS, SV / 32), 256 threads.
 extern "C" __global__ void __launch_bounds__(256) qwen4_gdc_carry(
     float* __restrict__ g, float* __restrict__ state, float* __restrict__ raw, int T) {
     using gdc::C;
-    constexpr int CW = 32;
-    __shared__ float S[SV][CW + 1];
-    __shared__ float Dl[C][CW + 1];
+    constexpr int CW = 32, LD = CW + 8;
+    __shared__ float S[SV][LD];
+    __shared__ float Dl[C][LD];
     const gdc::Bufs B(g, T);
     const int Tp = (T + C - 1) / C * C;
     const int h = blockIdx.x, c0 = blockIdx.y * CW, tid = threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31, gr = lane >> 2, q4 = lane & 3;
     float* st = state + size_t(h) * SV * SV;
     for (int e = tid; e < SV * CW; e += 256) S[e / CW][e % CW] = st[(e / CW) * SV + c0 + e % CW];
     __syncthreads();
     const float scale = rsqrtf(float(SV));
-    const int r = tid >> 2, cc = (tid & 3) * 8;  // row r, columns cc .. cc + 8
+    // Steps 1 and 2: warp w takes rows 16 (w >> 1) and column tiles 2 (w & 1) + {0, 1}.
+    const int m0 = 16 * (warp >> 1), n0 = 16 * (warp & 1);
+    // A fragment of row-major X [64][ld] at rows m0, columns k .. k + 8.
+    auto frag = [&](const float* x, int ld, int k, uint32_t* a) {
+        a[0] = tf32(x[size_t(m0 + gr) * ld + k + q4]);
+        a[1] = tf32(x[size_t(m0 + gr + 8) * ld + k + q4]);
+        a[2] = tf32(x[size_t(m0 + gr) * ld + k + q4 + 4]);
+        a[3] = tf32(x[size_t(m0 + gr + 8) * ld + k + q4 + 4]);
+    };
     for (int c = 0; c < Tp / C; ++c) {
         const size_t base = (size_t(h) * Tp + c * C) * SV;
         // D = U - W S.
         {
-            float acc[8];
-            const float* ur = B.u + base + size_t(r) * SV + c0 + cc;
+            float acc[2][4] = {};
+            for (int k = 0; k < SV; k += 8) {
+                uint32_t a[4];
+                frag(B.w + base, SV, k, a);
 #pragma unroll
-            for (int x = 0; x < 8; ++x) acc[x] = ur[x];
-            const float* wr = B.w + base + size_t(r) * SV;
-            for (int i = 0; i < SV; ++i) {
-                const float wv = wr[i];
-#pragma unroll
-                for (int x = 0; x < 8; ++x) acc[x] -= wv * S[i][cc + x];
+                for (int j = 0; j < 2; ++j) {
+                    const int col = n0 + 8 * j + gr;
+                    mma_tf32(acc[j], a, tf32(S[k + q4][col]), tf32(S[k + q4 + 4][col]));
+                }
             }
 #pragma unroll
-            for (int x = 0; x < 8; ++x) Dl[r][cc + x] = acc[x];
+            for (int j = 0; j < 2; ++j)
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const int r = m0 + gr + 8 * (e >> 1), col = n0 + 8 * j + 2 * q4 + (e & 1);
+                    Dl[r][col] = B.u[base + size_t(r) * SV + c0 + col] - acc[j][e];
+                }
         }
         __syncthreads();
-        // o = qg S + p D.
+        // o = qg S + p D (p is lower triangular: k-steps past the rows are zero).
         {
-            float acc[8] = {};
-            const float* qr = B.qg + base + size_t(r) * SV;
-            for (int i = 0; i < SV; ++i) {
-                const float qv = qr[i];
+            float acc[2][4] = {};
+            for (int k = 0; k < SV; k += 8) {
+                uint32_t a[4];
+                frag(B.qg + base, SV, k, a);
 #pragma unroll
-                for (int x = 0; x < 8; ++x) acc[x] += qv * S[i][cc + x];
+                for (int j = 0; j < 2; ++j) {
+                    const int col = n0 + 8 * j + gr;
+                    mma_tf32(acc[j], a, tf32(S[k + q4][col]), tf32(S[k + q4 + 4][col]));
+                }
             }
-            const float* pr = B.p + (size_t(h) * (Tp / C) + c) * C * C + size_t(r) * C;
-            for (int j = 0; j <= r; ++j) {
-                const float pv = pr[j];
+            const float* pc = B.p + (size_t(h) * (Tp / C) + c) * C * C;
+            for (int k = 0; k < m0 + 16; k += 8) {
+                uint32_t a[4];
+                frag(pc, C, k, a);
 #pragma unroll
-                for (int x = 0; x < 8; ++x) acc[x] += pv * Dl[j][cc + x];
+                for (int j = 0; j < 2; ++j) {
+                    const int col = n0 + 8 * j + gr;
+                    mma_tf32(acc[j], a, tf32(Dl[k + q4][col]), tf32(Dl[k + q4 + 4][col]));
+                }
             }
-            const int t = c * C + r;
-            if (t < T)
 #pragma unroll
-                for (int x = 0; x < 8; ++x) raw[size_t(t) * VALUE_DIM + h * SV + c0 + cc + x] = acc[x] * scale;
+            for (int j = 0; j < 2; ++j)
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const int t = c * C + m0 + gr + 8 * (e >> 1), col = n0 + 8 * j + 2 * q4 + (e & 1);
+                    if (t < T) raw[size_t(t) * VALUE_DIM + h * SV + c0 + col] = acc[j][e] * scale;
+                }
         }
-        __syncthreads();
-        // S = e^G_last S + kd^T D: row i = tid >> 1, 16 columns.
+        // S = e^G_last S + kd^T D: warp w takes rows 16 w, all 4 column tiles.
         {
-            const int i = tid >> 1, x0 = (tid & 1) * 16;
             const float gl = B.gl[h * (Tp / C) + c];
-            float acc[16];
+            const int s0 = 16 * warp;
+            float acc[4][4];
 #pragma unroll
-            for (int x = 0; x < 16; ++x) acc[x] = gl * S[i][x0 + x];
-            const float* kd = B.kd + base + i;
-            for (int j = 0; j < C; ++j) {
-                const float kv = kd[size_t(j) * SV];
+            for (int j = 0; j < 4; ++j)
 #pragma unroll
-                for (int x = 0; x < 16; ++x) acc[x] += kv * Dl[j][x0 + x];
+                for (int e = 0; e < 4; ++e)
+                    acc[j][e] = gl * S[s0 + gr + 8 * (e >> 1)][8 * j + 2 * q4 + (e & 1)];
+            const float* kd = B.kd + base;
+            for (int k = 0; k < C; k += 8) {
+                // A [i][j] = kd [j][i].
+                uint32_t a[4];
+                a[0] = tf32(kd[size_t(k + q4) * SV + s0 + gr]);
+                a[1] = tf32(kd[size_t(k + q4) * SV + s0 + gr + 8]);
+                a[2] = tf32(kd[size_t(k + q4 + 4) * SV + s0 + gr]);
+                a[3] = tf32(kd[size_t(k + q4 + 4) * SV + s0 + gr + 8]);
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    mma_tf32(acc[j], a, tf32(Dl[k + q4][8 * j + gr]), tf32(Dl[k + q4 + 4][8 * j + gr]));
             }
             __syncthreads();
 #pragma unroll
-            for (int x = 0; x < 16; ++x) S[i][x0 + x] = acc[x];
+            for (int j = 0; j < 4; ++j)
+#pragma unroll
+                for (int e = 0; e < 4; ++e) S[s0 + gr + 8 * (e >> 1)][8 * j + 2 * q4 + (e & 1)] = acc[j][e];
         }
         __syncthreads();
     }
