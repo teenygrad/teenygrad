@@ -211,6 +211,10 @@ pub struct CreateChatCompletionRequest {
     pub response_format: Option<Value>,
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+    /// Arguments for the model's chat template (llama.cpp's and vLLM's extension).
+    /// `enable_thinking` is read, as Qwen's switch for reasoning.
+    #[serde(default)]
+    pub chat_template_kwargs: Option<serde_json::Map<String, Value>>,
     #[serde(default)]
     pub verbosity: Option<String>,
     #[serde(default)]
@@ -684,6 +688,27 @@ impl CreateChatCompletionRequest {
                 })
             })
             .transpose()?;
+        // Qwen's template switch, as clients written for llama.cpp or vLLM send it: off
+        // overrides any effort; on keeps a given effort, else thinks in full.
+        let thinking = match self
+            .chat_template_kwargs
+            .as_ref()
+            .and_then(|k| k.get("enable_thinking"))
+        {
+            None => None,
+            Some(Value::Bool(b)) => Some(*b),
+            Some(_) => {
+                return Err(invalid(
+                    "`chat_template_kwargs.enable_thinking` must be a boolean",
+                    "chat_template_kwargs.enable_thinking",
+                ));
+            }
+        };
+        let reasoning_effort = match thinking {
+            Some(false) => Some(chat::ReasoningEffort::None),
+            Some(true) => reasoning_effort.or(Some(chat::ReasoningEffort::High)),
+            None => reasoning_effort,
+        };
         let verbosity = self
             .verbosity
             .as_deref()
@@ -1119,6 +1144,41 @@ mod tests {
         assert_eq!((r.n, r.logprobs), (2, Some(chat::Logprobs { top: 3 })));
         assert_eq!(r.sampling.logit_bias, vec![(50256, -100.0)]);
         assert!(r.include_usage);
+    }
+
+    #[test]
+    fn test_maps_enable_thinking_to_reasoning_effort() {
+        use chat::ReasoningEffort as E;
+        let effort = |extra: Value| {
+            let mut v = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]});
+            let fields = extra.as_object().expect("an object").clone();
+            v.as_object_mut().expect("an object").extend(fields);
+            parse(v).map(|r| r.reasoning_effort)
+        };
+        let off = json!({"chat_template_kwargs": {"enable_thinking": false}});
+        let on = json!({"chat_template_kwargs": {"enable_thinking": true}});
+        assert_eq!(effort(off).unwrap(), Some(E::None));
+        assert_eq!(effort(on).unwrap(), Some(E::High));
+        assert_eq!(
+            effort(json!({"chat_template_kwargs": {"enable_thinking": true}, "reasoning_effort": "low"}))
+                .unwrap(),
+            Some(E::Low)
+        );
+        assert_eq!(
+            effort(json!({"chat_template_kwargs": {"enable_thinking": false}, "reasoning_effort": "low"}))
+                .unwrap(),
+            Some(E::None)
+        );
+        assert_eq!(effort(json!({})).unwrap(), None);
+        assert_eq!(
+            effort(json!({"chat_template_kwargs": {"other": 1}})).unwrap(),
+            None
+        );
+        let bad = effort(json!({"chat_template_kwargs": {"enable_thinking": "no"}})).unwrap_err();
+        assert_eq!(
+            bad.body.param.as_deref(),
+            Some("chat_template_kwargs.enable_thinking")
+        );
     }
 
     #[test]
