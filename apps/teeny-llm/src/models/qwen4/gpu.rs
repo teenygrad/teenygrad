@@ -155,6 +155,9 @@ struct Kernels {
     ple_conv: Function,
     tc_half: Function,
     tc_zero: Function,
+    i8_quant: Function,
+    i8_iq3s: Function,
+    i8_q4k: Function,
     tc_iq3s: Function,
     tc_q4k: Function,
     tc_q6k: Function,
@@ -178,6 +181,7 @@ impl Kernels {
         let g = |n: &str| g4.function(&format!("gigachat4_{n}"));
         let q = |n: &str| q4.function(&format!("qwen4_{n}"));
         let tcm = Module::load("qwen4_tc")?;
+        let i8m = Module::load("qwen4_i8")?;
         let t = |n: &str| tcm.function(&format!("qwen4_tc_{n}"));
         Ok(Self {
             gemv_q8: g("gemv_q8")?,
@@ -209,10 +213,13 @@ impl Kernels {
             ple_conv: q("ple_conv")?,
             tc_half: t("half")?,
             tc_zero: t("zero")?,
+            i8_quant: i8m.function("qwen4_i8_quant")?,
+            i8_iq3s: i8m.function("qwen4_i8_iq3s")?,
+            i8_q4k: i8m.function("qwen4_i8_q4k")?,
             tc_iq3s: t("iq3s")?,
             tc_q4k: t("q4k")?,
             tc_q6k: t("q6k")?,
-            _modules: vec![g4, q4, m1, m2, m3, tcm],
+            _modules: vec![g4, q4, m1, m2, m3, tcm, i8m],
         })
     }
 
@@ -236,6 +243,7 @@ impl Kernels {
     #[allow(clippy::too_many_arguments)]
     fn run_tc(
         &self,
+        kind: Kind,
         f: Function,
         s: &Scratch,
         x: Ptr,
@@ -249,12 +257,29 @@ impl Kernels {
         top: usize,
     ) -> anyhow::Result<()> {
         let len = rows * k;
-        run(
-            self.tc_half,
-            [len.div_ceil(256) as u32, 1, 1],
-            256,
-            &[A::P(x), A::P(s.half), A::I(len as i32)],
-        )?;
+        let i8f = self.i8(kind);
+        if i8f.is_some() {
+            let groups = len / 32;
+            run(
+                self.i8_quant,
+                [groups.div_ceil(8) as u32, 1, 1],
+                256,
+                &[
+                    A::P(x),
+                    A::P(s.half),
+                    A::P(s.xs),
+                    A::P(s.xs + 4 * (s.xs_len as u64)),
+                    A::I(groups as i32),
+                ],
+            )?;
+        } else {
+            run(
+                self.tc_half,
+                [len.div_ceil(256) as u32, 1, 1],
+                256,
+                &[A::P(x), A::P(s.half), A::I(len as i32)],
+            )?;
+        }
         // A dense projection with few rows splits K until the blocks cover the GPU
         // (~2 per SM); the parts add into y.
         let sblocks = CHUNK.div_ceil(128);
@@ -274,13 +299,34 @@ impl Kernels {
                 &[A::P(y), A::I(len as i32)],
             )?;
         }
+        let grid = [
+            n.div_ceil(64) as u32,
+            experts as u32,
+            (sblocks * kparts) as u32,
+        ];
+        if let Some(f) = i8f {
+            return run(
+                f,
+                grid,
+                256,
+                &[
+                    A::P(s.half),
+                    A::P(s.xs),
+                    A::P(s.xs + 4 * (s.xs_len as u64)),
+                    A::P(w),
+                    A::P(lists),
+                    A::P(y),
+                    A::I(n as i32),
+                    A::I(k as i32),
+                    A::I(top as i32),
+                    A::I(CHUNK as i32),
+                    A::I(kparts as i32),
+                ],
+            );
+        }
         run(
             f,
-            [
-                n.div_ceil(64) as u32,
-                experts as u32,
-                (sblocks * kparts) as u32,
-            ],
+            grid,
             256,
             &[
                 A::P(s.half),
@@ -294,6 +340,17 @@ impl Kernels {
                 A::I(kparts as i32),
             ],
         )
+    }
+
+    /// The int8 projection of `kind` (qwen4_i8.cu), unless `TEENY_QWEN4_I8=0`.
+    fn i8(&self, kind: Kind) -> Option<Function> {
+        static ON: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| std::env::var("TEENY_QWEN4_I8").as_deref() != Ok("0"));
+        match kind {
+            Kind::IQ3S if *ON => Some(self.i8_iq3s),
+            Kind::Q4K if *ON => Some(self.i8_q4k),
+            _ => None,
+        }
     }
 
     fn native(&self, kind: Kind) -> anyhow::Result<Native> {
@@ -404,7 +461,7 @@ impl Proj {
                     && let Some(tc) = k.tc(kind)
                 {
                     put(s.identity, &[t as i32])?;
-                    return k.run_tc(tc, s, x, t, w, s.identity, y, 1, n, kk, 1);
+                    return k.run_tc(kind, tc, s, x, t, w, s.identity, y, 1, n, kk, 1);
                 }
                 if t >= TC_FROM && n >= 256 {
                     return run(
@@ -443,7 +500,7 @@ impl Proj {
                     && let Some(tc) = k.tc(kind)
                 {
                     put(s.identity, &[t as i32])?;
-                    return k.run_tc(tc, s, x, t, w, s.identity, y, 1, n, kk, 1);
+                    return k.run_tc(kind, tc, s, x, t, w, s.identity, y, 1, n, kk, 1);
                 }
                 if t >= TC_FROM && n.is_multiple_of(32) {
                     // One "expert" whose slots are the chunk's tokens.
@@ -528,7 +585,7 @@ impl Experts {
             // Slot s reads x row s / top: a per-slot x (top = 1) has a row per slot.
             let rows = if top == 1 { t * s.top } else { t };
             return k.run_tc(
-                tc, s, x, rows, self.w, s.lists, y, s.experts, self.n, self.k, top,
+                self.kind, tc, s, x, rows, self.w, s.lists, y, s.experts, self.n, self.k, top,
             );
         }
         if grouped {
@@ -651,6 +708,9 @@ struct Scratch {
     logits: Ptr,
     /// The chunked GDN's working set (qwen4.cu's gdc::Bufs).
     gdc: Ptr,
+    /// qwen4_i8's activation scales then group sums, `xs_len` each (int8 values in `half`).
+    xs: Ptr,
+    xs_len: usize,
     /// f16 activations for qwen4_tc (allocated as f32, twice the room needed).
     half: Ptr,
 }
@@ -659,6 +719,7 @@ impl Scratch {
     fn new(c: &Config, down_n: usize, ff: usize) -> anyhow::Result<Self> {
         let t = CHUNK;
         let slots = t * c.experts_used;
+        let half_len = (slots * ff).max(t * c.hc_dim()).max(t * c.conv_dim());
         let mut identity: Vec<i32> = vec![t as i32];
         identity.extend(0..t as i32);
         Ok(Self {
@@ -707,7 +768,9 @@ impl Scratch {
                 );
                 t * (2 * key + value + 2 * vh) + vh * t * (4 * c.ssm_state + 64) + vh * t / 64
             })?,
-            half: zeros((slots * ff).max(t * c.hc_dim()).max(t * c.conv_dim()))?,
+            xs: zeros(2 * half_len / 32)?,
+            xs_len: half_len / 32,
+            half: zeros(half_len)?,
             identity: upload(&identity)?,
             zero: zeros(1)?,
             logits: zeros(c.vocab)?,
