@@ -49,6 +49,24 @@ impl ServeEngine for Engine<'static> {
     fn restore(&mut self, snap: &Snapshot) -> anyhow::Result<()> {
         Engine::restore(self, snap)
     }
+    fn draft(&mut self, next: u32) -> anyhow::Result<Option<u32>> {
+        if !self.can_draft() {
+            return Ok(None);
+        }
+        let logits = Engine::draft(self, next)?;
+        let best = logits
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map_or(0, |(i, _)| i as u32);
+        Ok(Some(best))
+    }
+    fn verify(&mut self, tokens: [u32; 2]) -> anyhow::Result<[Vec<f32>; 2]> {
+        Engine::verify(self, tokens)
+    }
+    fn rollback(&mut self) -> anyhow::Result<()> {
+        Engine::rollback(self)
+    }
 }
 
 impl Snap for Snapshot {

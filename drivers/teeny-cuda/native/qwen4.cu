@@ -189,7 +189,8 @@ extern "C" __global__ void __launch_bounds__(SV) qwen4_gdn(
 extern "C" __global__ void __launch_bounds__(32) qwen4_gdn_cols(
     const float* __restrict__ qkvz, const float* __restrict__ ba, const float* __restrict__ dt,
     const float* __restrict__ a, const float* __restrict__ conv_w, const float* __restrict__ ring_in,
-    float* __restrict__ ring_out, float* __restrict__ state, float* __restrict__ raw, int T, float eps) {
+    float* __restrict__ ring_out, float* __restrict__ state, float* __restrict__ raw, int T, float eps,
+    float* __restrict__ snap) {
     constexpr int PER = SV / 32;  // q and k channels per lane
     __shared__ float sq[SV], sk[SV];
     __shared__ float wq[SV][CONV_K], wk[SV][CONV_K];
@@ -268,6 +269,23 @@ extern "C" __global__ void __launch_bounds__(32) qwen4_gdn_cols(
         }
         out += __shfl_xor_sync(0xFFFFFFFFu, out, 1);
         if ((lane & 1) == 0) raw[size_t(t) * VALUE_DIM + h * SV + j] = out * scale;
+        if (snap != nullptr && t == 0) {
+            // The state and ring after the first token, for a rejected draft's rollback:
+            // [V_HEADS][SV][SV] then [CONV_K - 1][CONV_DIM], as state and ring_out.
+            float* ms = snap + size_t(h) * SV * SV + j;
+#pragma unroll
+            for (int i = 0; i < SV / 2; ++i) ms[(i0 + i) * SV] = s[i];
+            float* ring1 = snap + size_t(V_HEADS) * SV * SV;
+#pragma unroll
+            for (int i = 0; i < CONV_K - 1; ++i) {
+                ring1[i * CONV_DIM + vch] = input(1 - (CONV_K - 1) + i, vch);
+#pragma unroll
+                for (int p = 0; p < PER; ++p) {
+                    ring1[i * CONV_DIM + qch[p]] = input(1 - (CONV_K - 1) + i, qch[p]);
+                    ring1[i * CONV_DIM + kch[p]] = input(1 - (CONV_K - 1) + i, kch[p]);
+                }
+            }
+        }
     }
 #pragma unroll
     for (int i = 0; i < SV / 2; ++i) m[(i0 + i) * SV] = s[i];
@@ -517,7 +535,8 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_ple_gate(
 // oldest first, updated here; w [HCD][PLE_TAPS]. A thread per channel, T tokens in order.
 extern "C" __global__ void qwen4_ple_conv(float* __restrict__ r, const float* __restrict__ gated,
                                           const float* __restrict__ xn, float* __restrict__ hist,
-                                          const float* __restrict__ w, int T) {
+                                          const float* __restrict__ w, int T,
+                                          float* __restrict__ snap) {
     const int ch = blockIdx.x * blockDim.x + threadIdx.x;
     if (ch >= HCD) return;
     auto at = [&](int i) { return i >= 0 ? xn[size_t(i) * HCD + ch] : hist[(PLE_HIST + i) * HCD + ch]; };
@@ -531,10 +550,44 @@ extern "C" __global__ void qwen4_ple_conv(float* __restrict__ r, const float* __
         r[size_t(t) * HCD + ch] += gated[size_t(t) * HCD + ch] + silu(acc);
     }
     float keep[PLE_HIST];
+    if (snap != nullptr) {
+        // The history after the first token, for a rejected draft's rollback.
+#pragma unroll
+        for (int i = 0; i < PLE_HIST; ++i) keep[i] = at(1 - PLE_HIST + i);
+#pragma unroll
+        for (int i = 0; i < PLE_HIST; ++i) snap[i * HCD + ch] = keep[i];
+    }
 #pragma unroll
     for (int i = 0; i < PLE_HIST; ++i) keep[i] = at(T - PLE_HIST + i);
 #pragma unroll
     for (int i = 0; i < PLE_HIST; ++i) hist[i * HCD + ch] = keep[i];
+}
+
+// The MTP block's input (llama.cpp qwen4exp graph_mtp): the trunk's residual h [T][HCD]
+// RMS-normed over all its streams (hnorm), the next token's embedding e [T][E] RMS-normed
+// (enorm), and for each stream the pair [enorm(e), hnorm(h) of that stream] into out
+// [T][HC][2E], the rows nextn.eh_proj takes. A block of 256 per token.
+extern "C" __global__ void __launch_bounds__(256) qwen4_mtp_in(
+    const float* __restrict__ h, const float* __restrict__ e, const float* __restrict__ hnorm,
+    const float* __restrict__ enorm, float* __restrict__ out, float eps) {
+    __shared__ float red[8];
+    const size_t t = blockIdx.x;
+    h += t * HCD;
+    e += t * E;
+    out += t * HC * 2 * E;
+    float sh = 0.f, se = 0.f;
+    for (int i = threadIdx.x; i < HCD; i += blockDim.x) sh += h[i] * h[i];
+    for (int i = threadIdx.x; i < E; i += blockDim.x) se += e[i] * e[i];
+    const float rh = rsqrtf(block_sum(sh, red) / float(HCD) + eps);
+    const float re = rsqrtf(block_sum(se, red) / float(E) + eps);
+    for (int i = threadIdx.x; i < E; i += blockDim.x) {
+        const float en = e[i] * re * enorm[i];
+#pragma unroll
+        for (int s = 0; s < HC; ++s) {
+            out[s * 2 * E + i] = en;
+            out[s * 2 * E + E + i] = h[s * E + i] * rh * hnorm[s * E + i];
+        }
+    }
 }
 
 // Y [T][N] = X [T][K] W^T for an f32 weight [N][K], over a chunk of prompt: 64 x 64

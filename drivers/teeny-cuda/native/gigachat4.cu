@@ -60,6 +60,54 @@ extern "C" __global__ void gigachat4_native() {}
 // Tokens a dense projection's warp takes per pass over its weight row.
 constexpr int TT = 16;
 
+// gigachat4_gemv_q8 for TN decoded tokens: no per-token accumulators to carry beyond
+// TN. 16 quants a lane, so each warp load is 512 bytes and several are in flight: a
+// 4-byte load at a time left the row's reads bound by their latency.
+template <int TN>
+__device__ __forceinline__ void gemv_q8_wide(const int* __restrict__ qr, const float* __restrict__ sr,
+                                             const float* __restrict__ x, float* __restrict__ y,
+                                             int N, int K, int n, int lane) {
+    float acc[TN];
+#pragma unroll
+    for (int t = 0; t < TN; ++t) acc[t] = 0.f;
+    const int K512 = K & ~511;
+#pragma unroll 4
+    for (int k0 = 0; k0 < K512; k0 += 512) {
+        const int k = k0 + 16 * lane;
+        const int4 w = __ldg(reinterpret_cast<const int4*>(qr + k / 4));
+        const float d = __ldg(sr + k / 32);
+        const int ws[4] = {w.x, w.y, w.z, w.w};
+#pragma unroll
+        for (int t = 0; t < TN; ++t) {
+            const float4* xp = reinterpret_cast<const float4*>(x + size_t(t) * K + k);
+            float a = 0.f;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float4 xv = xp[j];
+                a += float(int8_t(ws[j])) * xv.x + float(int8_t(ws[j] >> 8)) * xv.y +
+                     float(int8_t(ws[j] >> 16)) * xv.z + float(int8_t(ws[j] >> 24)) * xv.w;
+            }
+            acc[t] += d * a;
+        }
+    }
+    for (int k0 = K512; k0 < K; k0 += 128) {
+        const int k = k0 + 4 * lane;
+        const int w = __ldg(qr + k / 4);
+        const float d = __ldg(sr + k / 32);
+#pragma unroll
+        for (int t = 0; t < TN; ++t) {
+            const float4 xv = *reinterpret_cast<const float4*>(x + size_t(t) * K + k);
+            acc[t] += d * (float(int8_t(w)) * xv.x + float(int8_t(w >> 8)) * xv.y +
+                           float(int8_t(w >> 16)) * xv.z + float(int8_t(w >> 24)) * xv.w);
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < TN; ++t) {
+        const float v = warp_sum(acc[t]);
+        if (lane == 0) y[size_t(t) * N + n] = v;
+    }
+}
+
 // Y = X W^T for a dense weight stored as int8 rows and one f32 scale per 32 (Q8_0's
 // values, re-laid at load so the quants are aligned): q [N][K], s [N][K / 32];
 // X [T][K], Y [T][N]. A warp per row, four rows per block of 128; grid N / 4. Each
@@ -72,39 +120,10 @@ extern "C" __global__ void __launch_bounds__(128) gigachat4_gemv_q8(
     if (n >= N) return;
     const int* qr = reinterpret_cast<const int*>(q + size_t(n) * K);
     const float* sr = s + size_t(n) * (K / 32);
-    if (T == 1) {
-        // A decoded token: no per-token accumulators to carry.
-        // 16 quants a lane, so each warp load is 512 bytes and several are in flight:
-        // a 4-byte load at a time left the row's reads bound by their latency.
-        float acc = 0.f;
-        const int K512 = K & ~511;
-#pragma unroll 4
-        for (int k0 = 0; k0 < K512; k0 += 512) {
-            const int k = k0 + 16 * lane;
-            const int4 w = __ldg(reinterpret_cast<const int4*>(qr + k / 4));
-            const float d = __ldg(sr + k / 32);
-            const float4* xp = reinterpret_cast<const float4*>(x + k);
-            const int ws[4] = {w.x, w.y, w.z, w.w};
-            float a = 0.f;
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const float4 xv = xp[j];
-                a += float(int8_t(ws[j])) * xv.x + float(int8_t(ws[j] >> 8)) * xv.y +
-                     float(int8_t(ws[j] >> 16)) * xv.z + float(int8_t(ws[j] >> 24)) * xv.w;
-            }
-            acc += d * a;
-        }
-        for (int k0 = K512; k0 < K; k0 += 128) {
-            const int k = k0 + 4 * lane;
-            const int w = __ldg(qr + k / 4);
-            const float4 xv = *reinterpret_cast<const float4*>(x + k);
-            acc += __ldg(sr + k / 32) * (float(int8_t(w)) * xv.x + float(int8_t(w >> 8)) * xv.y +
-                                         float(int8_t(w >> 16)) * xv.z + float(int8_t(w >> 24)) * xv.w);
-        }
-        acc = warp_sum(acc);
-        if (lane == 0) y[n] = acc;
-        return;
-    }
+    if (T == 1) return gemv_q8_wide<1>(qr, sr, x, y, N, K, n, lane);
+    // A speculative step's two tokens: the same wide loads, each token summed in the
+    // same order as alone, so a verify's logits match a lone decode's.
+    if (T == 2) return gemv_q8_wide<2>(qr, sr, x, y, N, K, n, lane);
     for (int t0 = 0; t0 < T; t0 += TT) {
         const int tn = min(TT, T - t0);
         float acc[TT];

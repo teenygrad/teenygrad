@@ -17,7 +17,10 @@
 //! Runs Qwen4 on the GPUs: checks a prompt token by token, and as one chunk, against
 //! the CPU reference's top tokens, then times decoding.
 //!
-//! `cargo run --release --example qwen4_gpu --features qwen4-cuda -- <model.gguf> <id,id,...|@ids-file> [--ctx N] [--decode N] [--prompt N] [--no-ref]`
+//! `cargo run --release --example qwen4_gpu --features qwen4-cuda -- <model.gguf> <id,id,...|@ids-file> [--ctx N] [--decode N] [--prompt N] [--no-ref] [--spec]`
+//!
+//! `--spec` then decodes again with the MTP block's drafts (greedy, so the ids should
+//! match), and reports how many drafts were taken.
 
 use std::path::Path;
 use std::time::Instant;
@@ -42,6 +45,27 @@ fn show(t: &[(usize, f32)]) -> String {
         .map(|(k, p)| format!("{k}:{p:.4}"))
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// The top probability's lead over the second.
+fn lead(logits: &[f32]) -> f32 {
+    let (mut a, mut b) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+    for &l in logits {
+        if l > a {
+            (a, b) = (l, a);
+        } else if l > b {
+            b = l;
+        }
+    }
+    let total: f32 = logits.iter().map(|v| (v - a).exp()).sum();
+    (1.0 - (b - a).exp()) / total
+}
+
+fn max_diff(a: &[f32], b: &[f32]) -> f32 {
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0f32, f32::max)
 }
 
 fn argmax(v: &[f32]) -> u32 {
@@ -155,5 +179,103 @@ fn main() -> anyhow::Result<()> {
         decode as f32 / s
     );
     println!("ids {:?}", &out[..out.len().min(24)]);
+
+    if args.iter().any(|a| a == "--spec") {
+        // A verify against two lone decodes, and a rollback against never having read
+        // the wrong draft. The prompt goes in token by token: a chunk's split-K sums
+        // vary from run to run.
+        let prime = |gpu: &mut Engine| -> anyhow::Result<Vec<f32>> {
+            let mut l = Vec::new();
+            for &t in &tokens {
+                l = gpu.forward(&[t])?;
+            }
+            Ok(l)
+        };
+        gpu.reset()?;
+        let a = argmax(&prime(&mut gpu)?);
+        let l1 = gpu.forward(&[a])?;
+        let b = argmax(&l1);
+        let l2 = gpu.forward(&[b])?;
+        // The same again, which should match exactly.
+        gpu.reset()?;
+        prime(&mut gpu)?;
+        let n1 = gpu.forward(&[a])?;
+        let n2 = gpu.forward(&[b])?;
+        gpu.reset()?;
+        prime(&mut gpu)?;
+        let [v1, v2] = gpu.verify([a, b])?;
+        gpu.reset()?;
+        prime(&mut gpu)?;
+        gpu.verify([a, b ^ 1])?;
+        gpu.rollback()?;
+        let r2 = gpu.forward(&[b])?;
+        println!(
+            "decode vs decode again: max |logit diff| {:.4}, {:.4}",
+            max_diff(&l1, &n1),
+            max_diff(&l2, &n2)
+        );
+        println!(
+            "verify vs decode: max |logit diff| {:.4}, {:.4}; after a rollback {:.4}",
+            max_diff(&l1, &v1),
+            max_diff(&l2, &v2),
+            max_diff(&l2, &r2)
+        );
+        // Plain greedy from the same exact prompt state, for the ids to match.
+        gpu.reset()?;
+        let first = argmax(&prime(&mut gpu)?);
+        let (mut want, mut margin, mut next) = (Vec::new(), Vec::new(), first);
+        for _ in 0..decode {
+            let logits = gpu.forward(&[next])?;
+            next = argmax(&logits);
+            margin.push(lead(&logits));
+            want.push(next);
+        }
+        gpu.reset()?;
+        prime(&mut gpu)?;
+        let mut next = first;
+        let start = Instant::now();
+        let (mut spec, mut steps, mut taken) = (Vec::new(), 0, 0);
+        let (mut t_draft, mut t_verify) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
+        while spec.len() < decode {
+            let t0 = Instant::now();
+            let d = argmax(&gpu.draft(next)?);
+            let t1 = Instant::now();
+            let [a, b] = gpu.verify([next, d])?;
+            t_draft += t1 - t0;
+            t_verify += t1.elapsed();
+            steps += 1;
+            let y = argmax(&a);
+            if y == d {
+                taken += 1;
+                spec.push(y);
+                next = argmax(&b);
+                spec.push(next);
+            } else {
+                gpu.rollback()?;
+                next = y;
+                spec.push(next);
+            }
+        }
+        let s = start.elapsed().as_secs_f32();
+        spec.truncate(decode);
+        let same = spec.iter().zip(&want).take_while(|(a, b)| a == b).count();
+        if same < decode {
+            // A near tie may go either way between sums rounded differently.
+            println!(
+                "first difference at {same}: plain greedy's pick led by {:.4} probability",
+                margin[same]
+            );
+        }
+        println!(
+            "speculative: {decode} tokens in {s:.2} s: {:.1} tokens/s, {taken}/{steps} drafts taken, first {same} ids match",
+            decode as f32 / s
+        );
+        println!(
+            "per step: draft {:.2} ms, verify {:.2} ms",
+            t_draft.as_secs_f64() * 1e3 / steps as f64,
+            t_verify.as_secs_f64() * 1e3 / steps as f64
+        );
+        println!("ids {:?}", &spec[..spec.len().min(24)]);
+    }
     Ok(())
 }
