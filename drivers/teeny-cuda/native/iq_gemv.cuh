@@ -178,6 +178,47 @@ __device__ __forceinline__ void expert_gemv(const float* __restrict__ x, const u
     }
 }
 
+// The routed experts' gate and up projections and their SwiGLU in one pass: act[s, n] =
+// silu(min(g, limit)) * clamp(u, -limit, limit) (gigachat4_swiglu's expression), g and
+// u summed in expert_gemv's order, so act matches the three-kernel path bit for bit.
+// A warp takes one output, its gate and up rows' loads in flight together: as many
+// warps as the two projections' launches had, in one launch rather than three.
+// Grid: x = N / 4, y = routed slots.
+__device__ __forceinline__ float gateup_silu(float x) { return x * (1.f / (1.f + expf(-x))); }
+template <class Q>
+__device__ __forceinline__ void expert_gateup(const float* __restrict__ x, const uint8_t* __restrict__ wg,
+                                              const uint8_t* __restrict__ wu, const float* __restrict__ ids,
+                                              float* __restrict__ act, int N, int K, int TOP_K, float limit) {
+    const int slot = blockIdx.y;
+    const int token = slot / TOP_K;
+    const int expert = int(__ldg(ids + slot));
+    const int lane = threadIdx.x & 31;
+    const int n = blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int blocks = K / QK;
+    const size_t row_bytes = size_t(blocks) * Q::BYTES;
+    const float* xr = x + size_t(token) * K + 8 * lane;
+    const uint8_t* rows[2] = {wg + (size_t(expert) * N + n) * row_bytes, wu + (size_t(expert) * N + n) * row_bytes};
+    float acc[2] = {0.f, 0.f};
+#pragma unroll 2
+    for (int b = 0; b < blocks; ++b) {
+        const float4 x0 = *reinterpret_cast<const float4*>(xr + b * QK);
+        const float4 x1 = *reinterpret_cast<const float4*>(xr + b * QK + 4);
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            float v[8];
+            Q::decode(rows[r] + size_t(b) * Q::BYTES, lane, v);
+            acc[r] += v[0] * x0.x + v[1] * x0.y + v[2] * x0.z + v[3] * x0.w + v[4] * x1.x + v[5] * x1.y +
+                      v[6] * x1.z + v[7] * x1.w;
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < 2; ++r)
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) acc[r] += __shfl_xor_sync(0xFFFFFFFFu, acc[r], o);
+    if (lane == 0)
+        act[size_t(slot) * N + n] = gateup_silu(fminf(acc[0], limit)) * fminf(fmaxf(acc[1], -limit), limit);
+}
+
 // A dense projection of TN decoded tokens (y [TN][N] = x [TN][K] W^T, one "expert"):
 // each block of weights decoded once for all of them, each token's sum taken in
 // expert_gemv's order, so its result matches a lone token's bit for bit. Grid: x = N / ROWS.
@@ -399,4 +440,10 @@ __device__ __forceinline__ void expert_gemm_tc(const float* __restrict__ x, cons
         NAME##_dense3(const float* __restrict__ x, const uint8_t* __restrict__ w, float* __restrict__ y,      \
                       int N, int K) {                                                                        \
         iq::dense_gemv<FORMAT, 3>(x, w, y, N, K);                                                            \
+    }                                                                                                        \
+    extern "C" __global__ void __launch_bounds__(iq::THREADS)                                                \
+        NAME##_gateup(const float* __restrict__ x, const uint8_t* __restrict__ wg,                            \
+                      const uint8_t* __restrict__ wu, const float* __restrict__ ids, float* __restrict__ act, \
+                      int N, int K, int TOP_K, float limit) {                                                \
+        iq::expert_gateup<FORMAT>(x, wg, wu, ids, act, N, K, TOP_K, limit);                                  \
     }

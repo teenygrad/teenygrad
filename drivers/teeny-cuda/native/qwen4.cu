@@ -323,12 +323,13 @@ extern "C" __global__ void __launch_bounds__(SV) qwen4_gdn_norm(const float* __r
 // A block of EXPERTS threads per token.
 extern "C" __global__ void __launch_bounds__(EXPERTS) qwen4_route(const float* __restrict__ logits,
                                                                   float* __restrict__ ids,
-                                                                  float* __restrict__ wts, int top) {
+                                                                  float* __restrict__ wts, int top,
+                                                                  int stride) {
     __shared__ float prob[EXPERTS];
     __shared__ float red[8];
     __shared__ int pick[32];
     const int t = threadIdx.x;
-    logits += size_t(blockIdx.x) * EXPERTS;
+    logits += size_t(blockIdx.x) * stride;  // a row may carry the shared gate after
     ids += size_t(blockIdx.x) * top;
     wts += size_t(blockIdx.x) * top;
     const float l = logits[t];
@@ -373,9 +374,10 @@ extern "C" __global__ void __launch_bounds__(EXPERTS) qwen4_route(const float* _
 }
 
 // y[t] *= sigmoid(g[t]), the shared expert's gate. Grid (E / 256, T), 256.
-extern "C" __global__ void qwen4_scale_sigmoid(float* __restrict__ y, const float* __restrict__ g) {
+extern "C" __global__ void qwen4_scale_sigmoid(float* __restrict__ y, const float* __restrict__ g,
+                                               int stride) {
     const size_t t = blockIdx.y;
-    y[t * E + blockIdx.x * blockDim.x + threadIdx.x] *= sigmoid(g[t]);
+    y[t * E + blockIdx.x * blockDim.x + threadIdx.x] *= sigmoid(g[t * stride]);
 }
 
 // Attention inputs of token t (position pos0 + t): the query heads split from their

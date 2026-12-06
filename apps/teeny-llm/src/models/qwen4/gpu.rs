@@ -181,6 +181,8 @@ struct Native {
     /// speculative step).
     dense2: Function,
     dense3: Function,
+    /// The routed gate and up projections with their SwiGLU, for a decoded token.
+    gateup: Function,
 }
 
 struct Kernels {
@@ -244,6 +246,7 @@ impl Kernels {
                 tc: m.function(&format!("expert_gemv_{n}_native_tc"))?,
                 dense2: m.function(&format!("expert_gemv_{n}_native_dense2"))?,
                 dense3: m.function(&format!("expert_gemv_{n}_native_dense3"))?,
+                gateup: m.function(&format!("expert_gemv_{n}_native_gateup"))?,
             };
             Ok((m, k))
         };
@@ -862,7 +865,6 @@ struct Scratch {
     sg: Ptr,
     su: Ptr,
     sa: Ptr,
-    shg: Ptr,
     emb: Ptr,
     pkey: Ptr,
     pval: Ptr,
@@ -920,7 +922,7 @@ impl Scratch {
             v: zeros(t * c.kv_heads * c.head_dim)?,
             part: zeros(SPLIT_ROWS * c.heads * (2 + c.head_dim))?,
             raw: zeros(t * c.ssm_v_heads * c.ssm_state)?,
-            router: zeros(t * c.experts)?,
+            router: zeros(t * (c.experts + 1))?,
             ids: zeros(slots)?,
             wts: zeros(slots)?,
             lists: zeros(c.experts * (t + 1))?,
@@ -931,7 +933,6 @@ impl Scratch {
             sg: zeros(t * ff)?,
             su: zeros(t * ff)?,
             sa: zeros(t * ff)?,
-            shg: zeros(t)?,
             emb: zeros(t * c.embd)?,
             pkey: zeros(t * c.hc_dim())?,
             pval: zeros(t * c.embd)?,
@@ -1057,6 +1058,8 @@ struct Ple {
 }
 
 struct Ffn {
+    /// [experts + 1][embd]: the router's rows, then the shared expert's gate, one
+    /// projection rather than a launch for a single row.
     router: Ptr,
     gate: Experts,
     up: Experts,
@@ -1064,7 +1067,6 @@ struct Ffn {
     sh_gate: Proj,
     sh_up: Proj,
     sh_down: Proj,
-    sh_g: Ptr,
 }
 
 struct Layer {
@@ -1450,14 +1452,17 @@ impl<'g> Engine<'g> {
             mixer,
             ffn_mix: Self::load_mix(g, &p("hc_ffn"))?,
             ffn: Ffn {
-                router: f32s(g, &p("ffn_gate_inp.weight"))?,
+                router: {
+                    let mut w = g.f32(&p("ffn_gate_inp.weight"))?;
+                    w.extend(g.f32(&p("ffn_gate_inp_shexp.weight"))?);
+                    upload(&w)?
+                },
                 gate: Experts::load(g, &p("ffn_gate_exps.weight"))?,
                 up: Experts::load(g, &p("ffn_up_exps.weight"))?,
                 down: Experts::load(g, &p("ffn_down_exps.weight"))?,
                 sh_gate: Proj::load(g, &p("ffn_gate_shexp.weight"))?,
                 sh_up: Proj::load(g, &p("ffn_up_shexp.weight"))?,
                 sh_down: Proj::load(g, &p("ffn_down_shexp.weight"))?,
-                sh_g: f32s(g, &p("ffn_gate_inp_shexp.weight"))?,
             },
             ple,
         })
@@ -2460,12 +2465,19 @@ impl<'g> Engine<'g> {
         let c = &self.cfg;
         let top = c.experts_used;
         let ff = f.gate.n;
-        f32_proj(k, f.router, s.h, s.router, c.experts, c.embd, t)?;
+        let rn = c.experts + 1;
+        f32_proj(k, f.router, s.h, s.router, rn, c.embd, t)?;
         run(
             k.route,
             [t as u32, 1, 1],
             c.experts as u32,
-            &[A::P(s.router), A::P(s.ids), A::P(s.wts), A::I(top as i32)],
+            &[
+                A::P(s.router),
+                A::P(s.ids),
+                A::P(s.wts),
+                A::I(top as i32),
+                A::I(rn as i32),
+            ],
         )?;
         let grouped = t >= TC_FROM;
         if grouped {
@@ -2482,21 +2494,42 @@ impl<'g> Engine<'g> {
                 ],
             )?;
         }
-        f.gate.apply(k, s, s.h, s.eg, t, top, grouped)?;
-        f.up.apply(k, s, s.h, s.eu, t, top, grouped)?;
-        let n = t * top * ff;
-        run(
-            k.swiglu,
-            [n.div_ceil(256) as u32, 1, 1],
-            256,
-            &[
-                A::P(s.eg),
-                A::P(s.eu),
-                A::P(s.ea),
-                A::I(n as i32),
-                A::F(f32::INFINITY),
-            ],
-        )?;
+        let fused =
+            !grouped && f.gate.kind == f.up.kind && (f.gate.n, f.gate.k) == (f.up.n, f.up.k);
+        if fused {
+            run(
+                k.native(f.gate.kind)?.gateup,
+                [(ff / 4) as u32, (t * top) as u32, 1],
+                128,
+                &[
+                    A::P(s.h),
+                    A::P(f.gate.w),
+                    A::P(f.up.w),
+                    A::P(s.ids),
+                    A::P(s.ea),
+                    A::I(ff as i32),
+                    A::I(f.gate.k as i32),
+                    A::I(top as i32),
+                    A::F(f32::INFINITY),
+                ],
+            )?;
+        } else {
+            f.gate.apply(k, s, s.h, s.eg, t, top, grouped)?;
+            f.up.apply(k, s, s.h, s.eu, t, top, grouped)?;
+            let n = t * top * ff;
+            run(
+                k.swiglu,
+                [n.div_ceil(256) as u32, 1, 1],
+                256,
+                &[
+                    A::P(s.eg),
+                    A::P(s.eu),
+                    A::P(s.ea),
+                    A::I(n as i32),
+                    A::F(f32::INFINITY),
+                ],
+            )?;
+        }
         f.down.apply(k, s, s.ea, s.ed, t, 1, grouped)?;
         // The shared expert into y, gated, then the routed experts on top.
         f.sh_gate.apply(k, s, s.h, s.sg, t)?;
@@ -2515,12 +2548,15 @@ impl<'g> Engine<'g> {
             ],
         )?;
         f.sh_down.apply(k, s, s.sa, s.y, t)?;
-        f32_proj(k, f.sh_g, s.h, s.shg, 1, c.embd, t)?;
         run(
             k.scale_sigmoid,
             [(c.embd / 256) as u32, t as u32, 1],
             256,
-            &[A::P(s.y), A::P(s.shg)],
+            &[
+                A::P(s.y),
+                A::P(s.router + (c.experts * 4) as Ptr),
+                A::I(rn as i32),
+            ],
         )?;
         run(
             k.moe_combine,
