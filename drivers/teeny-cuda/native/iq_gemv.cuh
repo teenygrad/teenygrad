@@ -114,6 +114,24 @@ struct Q4k {
         for (int j = 0; j < 8; ++j) v[j] = d * float((qs[j] >> shift) & 0x0F) - dm;
     }
 };
+// Q6_K: low nibbles ql[128], high bit pairs qh[64], int8 scales[16] (one per 16) and
+// an f16 scale at 208. Element e of a half (128) is quarter e / 32, l = e % 32 of it.
+struct Q6k {
+    static constexpr int BYTES = 210;
+    __device__ static void decode(const uint8_t* b, int lane, float* v) {
+        const int n = lane >> 4, quarter = (lane >> 2) & 3, l0 = 8 * (lane & 3);
+        const uint8_t* ql = b + 64 * n + (quarter & 1) * 32;
+        const uint8_t* qh = b + 128 + 32 * n;
+        const float d = half_at(b + 208) * float(int8_t(b[192 + 8 * n + l0 / 16 + 2 * quarter]));
+        const int lshift = (quarter >> 1) * 4, hshift = 2 * quarter;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int l = l0 + j;
+            const int q = ((ql[l] >> lshift) & 0x0F) | (((qh[l] >> hshift) & 3) << 4);
+            v[j] = d * float(q - 32);
+        }
+    }
+};
 template <class Q>
 __device__ __forceinline__ void expert_gemv(const float* __restrict__ x, const uint8_t* __restrict__ w,
                                             const float* __restrict__ ids, float* __restrict__ y, int N, int K,

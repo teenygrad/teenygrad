@@ -30,11 +30,10 @@
 //! Not yet: the indexer's sparse block selection (attention is dense, exact up to
 //! `idx_top_k` = 2048 tokens), the MTP block, and CUDA graphs.
 
-use std::ffi::c_void;
-
 use teeny_core::device::context::Context;
+use teeny_cuda::device::graph::StepGraph;
 use teeny_cuda::device::{CudaDevice, context::Cuda, mem, synchronize};
-use teeny_cuda::native::{Function, Module, launch};
+use teeny_cuda::native::{Function, Module, launch_bytes};
 
 use super::config::Config;
 use crate::models::gigachat4::gguf::Gguf;
@@ -63,19 +62,19 @@ enum A {
     F(f32),
 }
 
+/// Launches `f`, or records it when a decode step's graph is recording. Each kernel
+/// below is called with its C signature's arguments, and every pointer is a live
+/// allocation of the size the kernel reads or writes.
 fn run(f: Function, grid: [u32; 3], block: u32, args: &[A]) -> anyhow::Result<()> {
-    let mut store = args.to_vec();
-    let mut ptrs: Vec<*mut c_void> = store
-        .iter_mut()
+    let bytes = args
+        .iter()
         .map(|a| match a {
-            A::P(p) => (p as *mut Ptr).cast(),
-            A::I(i) => (i as *mut i32).cast(),
-            A::F(f) => (f as *mut f32).cast(),
+            A::P(p) => p.to_ne_bytes().to_vec(),
+            A::I(i) => i.to_ne_bytes().to_vec(),
+            A::F(f) => f.to_ne_bytes().to_vec(),
         })
         .collect();
-    // Safety: each kernel below is called with its C signature's arguments, and every
-    // pointer is a live allocation of the size the kernel reads or writes.
-    unsafe { launch(f, grid, block, &mut ptrs) }
+    launch_bytes(f, grid, block, bytes)
 }
 
 fn upload<T: Copy>(v: &[T]) -> anyhow::Result<Ptr> {
@@ -130,6 +129,7 @@ struct Kernels {
     expert_lists: Function,
     iq3s: Native,
     q4k: Native,
+    q6k: Native,
     hc_norm: Function,
     hc_act: Function,
     hc_collapse: Function,
@@ -158,6 +158,7 @@ impl Kernels {
         };
         let (m1, iq3s) = native("iq3s")?;
         let (m2, q4k) = native("q4k")?;
+        let (m3, q6k) = native("q6k")?;
         let g = |n: &str| g4.function(&format!("gigachat4_{n}"));
         let q = |n: &str| q4.function(&format!("qwen4_{n}"));
         Ok(Self {
@@ -169,6 +170,7 @@ impl Kernels {
             expert_lists: g("expert_lists")?,
             iq3s,
             q4k,
+            q6k,
             hc_norm: q("hc_norm")?,
             hc_act: q("hc_act")?,
             hc_collapse: q("hc_collapse")?,
@@ -181,7 +183,7 @@ impl Kernels {
             attn_combine: q("attn_combine")?,
             ple_gate: q("ple_gate")?,
             ple_conv: q("ple_conv")?,
-            _modules: vec![g4, q4, m1, m2],
+            _modules: vec![g4, q4, m1, m2, m3],
         })
     }
 
@@ -189,6 +191,7 @@ impl Kernels {
         match kind {
             Kind::IQ3S => Ok(self.iq3s),
             Kind::Q4K => Ok(self.q4k),
+            Kind::Q6K => Ok(self.q6k),
             other => anyhow::bail!("no projection kernel for {other:?}"),
         }
     }
@@ -249,7 +252,9 @@ impl Proj {
     /// Whether a kernel reads the weight as stored: its slot pass takes 8 rows a block
     /// and whole 256-element blocks.
     fn native(kind: Kind, n: usize, k: usize) -> bool {
-        matches!(kind, Kind::IQ3S | Kind::Q4K) && n.is_multiple_of(8) && k.is_multiple_of(256)
+        matches!(kind, Kind::IQ3S | Kind::Q4K | Kind::Q6K)
+            && n.is_multiple_of(8)
+            && k.is_multiple_of(256)
     }
 
     fn n(&self) -> usize {
@@ -516,6 +521,11 @@ struct Gpu {
     dev: CudaDevice<'static>,
     k: Kernels,
     s: Scratch,
+    /// A decoded token's work on this GPU, replayed as CUDA graphs: about a thousand
+    /// small launches a token otherwise cost the host more than the GPUs' work.
+    graph: StepGraph,
+    /// Whether this step has recorded on this GPU yet.
+    started: bool,
 }
 
 /// A hyper-connection mix's weights.
@@ -592,6 +602,10 @@ pub struct Engine<'g> {
     /// Every token fed so far, for the n-gram hashes.
     tokens: Vec<u32>,
     parity: usize,
+    /// Whether this step is recorded as graphs (a decoded token, unless
+    /// TEENY_QWEN4_GRAPH=0).
+    graphing: bool,
+    use_graphs: bool,
     _cuda: Cuda<'static>,
 }
 
@@ -634,16 +648,24 @@ impl<'g> Engine<'g> {
             let k = Kernels::load()?;
             let s = Scratch::new(&c, down_n, ff)?;
             free.push(mem::mem_info()?.0.saturating_sub(RESERVE));
-            gpus.push(Gpu { dev, k, s });
+            let graph = StepGraph::new()?;
+            gpus.push(Gpu {
+                dev,
+                k,
+                s,
+                graph,
+                started: false,
+            });
         }
         let mut order: Vec<usize> = (0..gpus.len()).collect();
         order.sort_by_key(|&i| std::cmp::Reverse(free[i]));
         let out_bytes = Proj::bytes(g, "output.weight")?;
-        let (mut at, mut used) = (0, 0usize);
+        // The output head on the GPU with the most room, the fastest here: it is the
+        // largest single read of a decoded token.
+        let (mut at, mut used) = (0, out_bytes);
         let mut layers = Vec::with_capacity(c.layers);
         for l in 0..c.layers {
-            let need =
-                Self::layer_bytes(g, &c, l, ctx)? + if l + 1 == c.layers { out_bytes } else { 0 };
+            let need = Self::layer_bytes(g, &c, l, ctx)?;
             while used + need > free[order[at]] {
                 at += 1;
                 used = 0;
@@ -659,7 +681,7 @@ impl<'g> Engine<'g> {
             eprint!("\rloaded layer {}/{} on GPU {gpu}", l + 1, c.layers);
         }
         eprintln!();
-        let out_gpu = layers.last().map_or(order[0], |l: &Layer| l.gpu);
+        let out_gpu = order[0];
         gpus[out_gpu].dev.make_current()?;
         let head = Mix {
             norm: f32s(g, "output_hc_norm.weight")?,
@@ -678,6 +700,8 @@ impl<'g> Engine<'g> {
             ctx,
             tokens: Vec::new(),
             parity: 0,
+            graphing: false,
+            use_graphs: std::env::var("TEENY_QWEN4_GRAPH").as_deref() != Ok("0"),
             _cuda: cuda,
         })
     }
@@ -871,19 +895,74 @@ impl<'g> Engine<'g> {
         let mut cur = self.layers[0].gpu;
         self.gpus[cur].dev.make_current()?;
         put(self.gpus[cur].s.r, &r)?;
-        for l in 0..self.layers.len() {
-            let gpu = self.layers[l].gpu;
-            if gpu != cur {
-                self.cross(cur, gpu, t)?;
-                cur = gpu;
-            }
-            self.layer(l, t, pos0, &ple)?;
+        self.graphing = self.use_graphs && t == 1;
+        for g in &mut self.gpus {
+            g.started = false;
         }
+        let ran = self.run_layers(t, pos0, &ple, &mut cur);
+        if ran.is_err() {
+            self.abort_graphs();
+        }
+        ran?;
         if cur != self.out_gpu {
             self.cross(cur, self.out_gpu, t)?;
         }
         self.parity ^= 1;
         Ok(())
+    }
+
+    fn run_layers(
+        &mut self,
+        t: usize,
+        pos0: usize,
+        ple: &[f32],
+        cur: &mut usize,
+    ) -> anyhow::Result<()> {
+        self.record(*cur)?;
+        for l in 0..self.layers.len() {
+            let gpu = self.layers[l].gpu;
+            if gpu != *cur {
+                self.launch(*cur)?;
+                self.cross(*cur, gpu, t)?;
+                *cur = gpu;
+                self.record(gpu)?;
+            }
+            self.layer(l, t, pos0, ple)?;
+        }
+        self.launch(*cur)
+    }
+
+    /// Starts recording this step's next work on `gpu`, when graphing.
+    fn record(&mut self, gpu: usize) -> anyhow::Result<()> {
+        if !self.graphing {
+            return Ok(());
+        }
+        let g = &mut self.gpus[gpu];
+        g.dev.make_current()?;
+        if g.started {
+            g.graph.resume()
+        } else {
+            g.started = true;
+            g.graph.begin()
+        }
+    }
+
+    /// Launches what `gpu` recorded since [`Self::record`].
+    fn launch(&mut self, gpu: usize) -> anyhow::Result<()> {
+        if !self.graphing {
+            return Ok(());
+        }
+        let g = &mut self.gpus[gpu];
+        g.dev.make_current()?;
+        g.graph.end_and_launch()
+    }
+
+    fn abort_graphs(&mut self) {
+        if self.graphing {
+            for g in &mut self.gpus {
+                g.graph.abort();
+            }
+        }
     }
 
     fn cross(&self, from: usize, to: usize, t: usize) -> anyhow::Result<()> {
@@ -1178,17 +1257,30 @@ impl<'g> Engine<'g> {
 
     /// The logits after row `row` of the last chunk.
     fn logits(&mut self, row: usize) -> anyhow::Result<Vec<f32>> {
+        self.record(self.out_gpu)?;
+        let head = self.head_pass(row);
+        if head.is_err() {
+            self.abort_graphs();
+        }
+        head?;
+        self.launch(self.out_gpu)?;
+        let c = &self.cfg;
+        let s = &self.gpus[self.out_gpu].s;
+        let mut out = vec![0f32; c.vocab];
+        synchronize()?;
+        // Safety: logits holds `vocab` floats.
+        unsafe { mem::copy_d_to_h(out.as_mut_ptr(), s.logits, c.vocab)? };
+        Ok(out)
+    }
+
+    /// The output head on row `row` of the last chunk, into the logits buffer.
+    fn head_pass(&self, row: usize) -> anyhow::Result<()> {
         let c = &self.cfg;
         let gpu = &self.gpus[self.out_gpu];
         gpu.dev.make_current()?;
         let (k, s) = (&gpu.k, &gpu.s);
         let r = s.r + (row * c.hc_dim() * 4) as Ptr;
         self.mix(k, s, &self.head, r, 1)?;
-        self.out.apply(k, s, s.h, s.logits, 1)?;
-        let mut out = vec![0f32; c.vocab];
-        synchronize()?;
-        // Safety: logits holds `vocab` floats.
-        unsafe { mem::copy_d_to_h(out.as_mut_ptr(), s.logits, c.vocab)? };
-        Ok(out)
+        self.out.apply(k, s, s.h, s.logits, 1)
     }
 }

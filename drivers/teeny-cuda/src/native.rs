@@ -107,3 +107,43 @@ pub unsafe fn launch(
         )
     })
 }
+
+/// Queues `f` with `args`, each parameter's bytes in order: on the current stream, or
+/// kept as part of the step a [`crate::device::graph::StepGraph`] on this thread is
+/// recording.
+pub fn launch_bytes(
+    f: Function,
+    grid: [u32; 3],
+    block: u32,
+    args: Vec<Vec<u8>>,
+) -> anyhow::Result<()> {
+    use crate::device::graph;
+    if graph::recording() {
+        graph::record(graph::Work::Kernel {
+            func: f.0 as usize,
+            grid,
+            block: [block, 1, 1],
+            shared: 0,
+            args,
+        });
+        return Ok(());
+    }
+    let mut store = args;
+    let mut ptrs: Vec<*mut std::ffi::c_void> =
+        store.iter_mut().map(|a| a.as_mut_ptr().cast()).collect();
+    check(unsafe {
+        crate::cuda::cuLaunchKernel(
+            f.0,
+            grid[0],
+            grid[1],
+            grid[2],
+            block,
+            1,
+            1,
+            0,
+            graph::current_stream(),
+            ptrs.as_mut_ptr(),
+            std::ptr::null_mut(),
+        )
+    })
+}
