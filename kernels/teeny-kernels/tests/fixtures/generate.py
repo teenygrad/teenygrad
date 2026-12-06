@@ -1150,4 +1150,34 @@ save(f"{d}/dy.bin", dy_ge)
 save(f"{d}/expected_forward.bin", y_ge.detach())
 save(f"{d}/expected_backward.bin", x_ge_r.grad)
 
+# ── Activations with scalar arguments, at non-default values (teenygrad#158) ───
+# Through RuntimeModel, so the scalars the lowering passes are checked, not just the
+# kernels. x is an odd multiple of 1/128: exact in TF32 (the training test feeds it
+# through a Linear, which multiplies in TF32 on CUDA), and never on a kink (0, a lambda,
+# a bound, Softplus's switch at threshold / beta), where the gradient is a convention.
+# Its own generator, so adding it changed none of the fixtures above.
+print("act_params")
+gen = torch.Generator().manual_seed(158)
+for name, fn in [
+    ("leaky_relu", lambda x: F.leaky_relu(x, negative_slope=0.2)),
+    ("elu", lambda x: F.elu(x, alpha=0.5)),
+    ("celu", lambda x: F.celu(x, alpha=0.7)),
+    ("hardtanh", lambda x: F.hardtanh(x, min_val=-1.95, max_val=2.9)),
+    ("hardshrink", lambda x: F.hardshrink(x, lambd=0.8)),
+    ("threshold", lambda x: F.threshold(x, 0.3, -1.5)),
+    ("softshrink", lambda x: F.softshrink(x, lambd=0.8)),
+    ("softplus", lambda x: F.softplus(x, beta=2.0, threshold=5.0)),
+]:
+    d = os.path.join(BASE, "act_params", name)
+    os.makedirs(d, exist_ok=True)
+    x = (torch.round(torch.empty(N_ACT).uniform_(-5, 5, generator=gen) * 64) + 0.5) / 64
+    dy = torch.empty(N_ACT).uniform_(-2, 2, generator=gen)
+    x_r = x.clone().requires_grad_(True)
+    y = fn(x_r)
+    y.backward(dy)
+    save(f"{d}/x.bin", x)
+    save(f"{d}/dy.bin", dy)
+    save(f"{d}/expected_forward.bin", y.detach())
+    save(f"{d}/expected_backward.bin", x_r.grad)
+
 print("\nDone — all fixtures generated.")
