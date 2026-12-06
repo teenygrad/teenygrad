@@ -105,6 +105,23 @@ fn model_parser() -> impl clap::builder::TypedValueParser<Value = Model> {
     PossibleValuesParser::new(Model::tags()).try_map(|tag| tag.parse::<Model>())
 }
 
+/// Ctrl-C, or SIGTERM (what service managers and container runtimes stop with): either
+/// lets in-flight requests finish and the models drop, freeing their GPUs in order.
+async fn stop_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut term) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = term.recv() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}
+
 /// Loads the models `args` names, one after another on a blocking thread (loading
 /// compiles kernels), adding each to `engine` once it is ready and telling `events`
 /// how it goes. The server is already listening.
@@ -272,7 +289,7 @@ async fn main() -> anyhow::Result<()> {
     let api: Arc<dyn Engine> = engine.clone();
     let app = teeny_api::router(api, events.clone()).layer(cors(&args)?);
     let serve = axum::serve(listener, app).with_graceful_shutdown(async {
-        let _ = tokio::signal::ctrl_c().await;
+        stop_signal().await;
         tracing::info!("shutting down");
     });
     // The models load while the server listens, so `/v1/events` shows their progress;
