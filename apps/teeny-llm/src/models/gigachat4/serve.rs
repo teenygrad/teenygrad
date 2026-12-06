@@ -60,6 +60,10 @@ pub(crate) trait ServeEngine: Sized + 'static {
     fn load(g: &'static Gguf, ctx: usize) -> anyhow::Result<Self>;
     /// Feeds tokens; the logits after the last.
     fn forward(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<f32>>;
+    /// Feeds tokens whose logits nobody reads: a prompt's pieces before its last.
+    fn feed(&mut self, tokens: &[u32]) -> anyhow::Result<()> {
+        self.forward(tokens).map(drop)
+    }
     fn reset(&mut self) -> anyhow::Result<()>;
     /// The positions the caches hold.
     fn context(&self) -> usize;
@@ -1223,7 +1227,8 @@ impl<E: ServeEngine> Worker<E> {
                 .chunks(piece)
                 .chain(prompt[..0].chunks(piece))
         };
-        for part in parts {
+        let mut parts = parts.peekable();
+        while let Some(part) = parts.next() {
             if keep_head && self.cached.len() == head {
                 let snap = self.engine().save(head).map_err(fail)?;
                 self.head = Some((self.cached.clone(), snap));
@@ -1236,7 +1241,12 @@ impl<E: ServeEngine> Worker<E> {
                 );
                 return Ok((ChatFinishReason::Stop, 0, reused));
             }
-            logits = self.engine().forward(part).map_err(fail)?;
+            // Only the last piece's logits are read; the others leave the GPUs running.
+            if parts.peek().is_some() {
+                self.engine().feed(part).map_err(fail)?;
+            } else {
+                logits = self.engine().forward(part).map_err(fail)?;
+            }
             self.cached.extend_from_slice(part);
         }
 

@@ -1182,10 +1182,13 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_attn_sparse(
 // head, a warp each, so each K/V tile in shared memory serves 8 heads; tiles of 16 keys,
 // double-buffered with cp.async. mask (null: every earlier key): per token, `words`
 // words holding a bit per KPOOL-key block it may see (QSA's selection, qwen4_sel_mask);
-// its unfinished block is always seen. Writes qwen4_attn_combine's part with one split.
-// Grid (KV_HEADS, ceil(T / 16)), 256 threads.
+// its unfinished block is always seen. Each of `splits` blocks along z takes an equal
+// share of the key tiles and writes its split of qwen4_attn_combine's part.
+// Grid (KV_HEADS, ceil(T / 16), splits), 256 threads.
 namespace fa2 {
 constexpr int QT = 16, KT = 16;  // 4 K/V tiles of 16 keys fit the 48 KB static limit
+// Words of qwen4_attn_fa's selection bitmap, a bit per KPOOL keys: 262144 positions.
+constexpr int FA_WORDS = 262144 / KPOOL / 32;
 constexpr int LD = D + 8;  // a padded row: the fragment loads hit 32 distinct banks
 constexpr float LOG2E = 1.4426950408889634f;
 __device__ __forceinline__ void mma(float* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
@@ -1208,7 +1211,7 @@ __device__ __forceinline__ void cp16(void* dst, const void* src) {
 extern "C" __global__ void __launch_bounds__(256, 1) qwen4_attn_fa(
     const __half* __restrict__ q, const __half* __restrict__ kc, const __half* __restrict__ vc,
     const uint32_t* __restrict__ mask, int words, float* __restrict__ part, int pos0, int T,
-    float scale) {
+    float scale, int splits) {
     using namespace fa2;
     __shared__ __align__(16) __half sk[2][KT][LD];
     __shared__ __align__(16) __half sv[2][KT][LD];
@@ -1233,24 +1236,43 @@ extern "C" __global__ void __launch_bounds__(256, 1) qwen4_attn_fa(
                                 : 0u;
         }
 
-    // Whether tile j has a key some token sees (block-uniform).
-    auto needed = [&](int j) {
-        const int p0 = j * KT;
-        bool any = false;
+    // The KPOOL-key blocks some token of this block sees, OR'd once into shared memory:
+    // walking the tiles then reads bits, where testing each tile against every token's
+    // mask cost a block barrier per tile, linear in the context however few it selects.
+    __shared__ uint32_t seen[FA_WORDS];
+    if (mask) {
+        for (int w = tid; w < words; w += 256) {
+            uint32_t u = 0;
+            for (int i = 0; i < tn; ++i) u |= mask[size_t(t0 + i) * words + w];
+            seen[w] = u;
+        }
+        __syncthreads();
+        // Each token's unfinished block is always seen.
         if (tid < tn) {
             const int pos = pos0 + t0 + tid;
-            const int tail0 = (pos + 1) / KPOOL * KPOOL;
-            if (p0 <= pos) {
-                if (!mask || (tail0 < p0 + KT && pos >= p0)) any = true;
-                else any = (mask[size_t(t0 + tid) * words + p0 / KPOOL / 32] >> (p0 / KPOOL % 32)) & ((1u << (KT / KPOOL)) - 1);
-            }
+            for (int b = (pos + 1) / KPOOL; b <= pos / KPOOL; ++b) atomicOr(&seen[b / 32], 1u << (b % 32));
         }
-        return __syncthreads_or(any) != 0;
+        __syncthreads();
+    }
+    // This split's share of the key tiles: [first, tiles).
+    const int all = last / KT + 1, share = (all + splits - 1) / splits;
+    const int first = min(all, int(blockIdx.z) * share), tiles = min(all, first + share);
+    constexpr uint32_t TILE_BITS = (1u << (KT / KPOOL)) - 1;
+    auto needed = [&](int j) {
+        const int b = j * (KT / KPOOL);
+        return ((seen[b / 32] >> (b % 32)) & TILE_BITS) != 0;
     };
-    const int tiles = last / KT + 1;
     auto next = [&](int j) {
-        for (++j; j < tiles; ++j)
-            if (!mask || needed(j)) return j;
+        if (!mask) return j + 1 < tiles ? j + 1 : -1;
+        for (++j; j < tiles; ++j) {
+            // A word with nothing seen skips its tiles at once.
+            const int b = j * (KT / KPOOL);
+            if (b % 32 == 0 && seen[b / 32] == 0) {
+                j += 32 / (KT / KPOOL) - 1;
+                continue;
+            }
+            if (needed(j)) return j;
+        }
         return -1;
     };
     auto load = [&](int buf, int j) {
@@ -1268,7 +1290,7 @@ extern "C" __global__ void __launch_bounds__(256, 1) qwen4_attn_fa(
 #pragma unroll
     for (int n = 0; n < D / 8; ++n) o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.f;
     float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f};
-    int j = (!mask || needed(0)) ? 0 : next(0), buf = 0;
+    int j = first >= tiles ? -1 : (!mask || needed(first)) ? first : next(first), buf = 0;
     if (j >= 0) load(0, j);
     while (j >= 0) {
         const int jn = next(j);
@@ -1359,7 +1381,7 @@ extern "C" __global__ void __launch_bounds__(256, 1) qwen4_attn_fa(
         l[i] += __shfl_xor_sync(0xffffffff, l[i], 1);
         l[i] += __shfl_xor_sync(0xffffffff, l[i], 2);
         if (r[i] >= T) continue;
-        float* out = part + (size_t(r[i]) * HEADS + h) * (2 + D);
+        float* out = part + ((size_t(r[i]) * HEADS + h) * splits + blockIdx.z) * (2 + D);
 #pragma unroll
         for (int n = 0; n < D / 8; ++n) {
             out[2 + 8 * n + 2 * c] = o[n][2 * i];

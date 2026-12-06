@@ -83,6 +83,8 @@ const MAX_SPLITS: usize = 32;
 /// context of a thousand tokens then fills 8 splits rather than 2, as each split's
 /// keys are a chain of dependent steps.
 const SPLIT_KEYS: usize = 128;
+/// Keys per split of qwen4_attn_fa: past this, a prompt chunk's attention splits its keys.
+const FA_SPLIT_KEYS: usize = 4096;
 
 /// Token-splits the attention scratch holds: a chunk of many tokens takes fewer splits.
 const SPLIT_ROWS: usize = 256 * MAX_SPLITS;
@@ -2130,6 +2132,30 @@ impl<'g> Engine<'g> {
         out
     }
 
+    /// Feeds `tokens` without the logits after them: a long prompt's pieces before its
+    /// last. Nothing waits for the GPUs, so the next piece's chunks queue behind these
+    /// and both GPUs stay busy; [`Self::forward`]'s head would drain them every piece
+    /// (16% of reading a 60k prompt in 4096-token pieces).
+    pub fn feed(&mut self, tokens: &[u32]) -> anyhow::Result<()> {
+        anyhow::ensure!(!tokens.is_empty(), "no tokens to feed");
+        self.flush()?;
+        self.settle()?;
+        anyhow::ensure!(
+            self.tokens.len() + tokens.len() <= self.ctx,
+            "the context holds {} positions",
+            self.ctx
+        );
+        for part in tokens.chunks(CHUNK) {
+            let pos0 = self.tokens.len();
+            let at = self.chunk(part)?;
+            if self.mtp_live() {
+                self.stash(at, part.len())?;
+                self.catch_up(pos0, part)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Feeds `tokens` and returns the logits after the last.
     pub fn forward(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<f32>> {
         anyhow::ensure!(!tokens.is_empty(), "no tokens to feed");
@@ -3932,6 +3958,11 @@ impl<'g> Engine<'g> {
                     t * words <= SCORE_WORDS,
                     "the QSA bitmap outgrows its buffer"
                 );
+                // qwen4_attn_fa ORs a block's bitmaps into FA_WORDS words of shared memory.
+                anyhow::ensure!(
+                    words <= 262_144 / KPOOL / 32,
+                    "qwen4_attn_fa's selection bitmap holds 262144 positions"
+                );
                 run(
                     k.sel_mask,
                     [t as u32, 1, 1],
@@ -3946,9 +3977,12 @@ impl<'g> Engine<'g> {
                 256,
                 &[A::P(sq), A::P(s.half), A::I(len as i32)],
             )?;
+            // Long contexts split each block's keys: a 1024-token chunk is only 128 blocks
+            // of the kernel, each walking every key alone.
+            let splits = (n / FA_SPLIT_KEYS).clamp(1, SPLIT_ROWS / t);
             run(
                 k.attn_fa,
-                [c.kv_heads as u32, t.div_ceil(16) as u32, 1],
+                [c.kv_heads as u32, t.div_ceil(16) as u32, splits as u32],
                 256,
                 &[
                     A::P(s.half),
@@ -3960,13 +3994,14 @@ impl<'g> Engine<'g> {
                     A::I(pos0 as i32),
                     A::I(t as i32),
                     A::F(scale),
+                    A::I(splits as i32),
                 ],
             )?;
             return run(
                 k.attn_combine,
                 [c.heads as u32, t as u32, 1],
                 c.head_dim as u32,
-                &[A::P(s.part), A::P(sag), A::P(so), A::I(1)],
+                &[A::P(s.part), A::P(sag), A::P(so), A::I(splits as i32)],
             );
         }
         let (f, splits, per, keys) = if sparse {

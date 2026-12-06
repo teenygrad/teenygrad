@@ -415,8 +415,18 @@ fn main() -> anyhow::Result<()> {
     if prompt > 0 {
         gpu.reset()?;
         let long: Vec<u32> = (0..prompt).map(|i| tokens[i % tokens.len()]).collect();
+        // `--piece N` reads it N tokens a call, as the server does between its checks
+        // that the client is still there.
+        let piece = opt("--piece", prompt)?.max(1);
         let start = Instant::now();
-        gpu.forward(&long)?;
+        let parts: Vec<&[u32]> = long.chunks(piece).collect();
+        for (i, part) in parts.iter().enumerate() {
+            if i + 1 < parts.len() {
+                gpu.feed(part)?;
+            } else {
+                gpu.forward(part)?;
+            }
+        }
         let s = start.elapsed().as_secs_f32();
         println!(
             "read {prompt} tokens in {s:.2} s: {:.0} tokens/s",

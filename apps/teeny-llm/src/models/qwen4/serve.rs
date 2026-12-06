@@ -34,6 +34,9 @@ impl ServeEngine for Engine<'static> {
     fn forward(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<f32>> {
         Engine::forward(self, tokens)
     }
+    fn feed(&mut self, tokens: &[u32]) -> anyhow::Result<()> {
+        Engine::feed(self, tokens)
+    }
     fn reset(&mut self) -> anyhow::Result<()> {
         Engine::reset(self)
     }

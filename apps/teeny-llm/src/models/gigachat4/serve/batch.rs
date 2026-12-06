@@ -136,7 +136,7 @@ pub(super) fn serve<E: ServeEngine>(mut w: Worker<E>, slots: usize, inbox: mpsc:
             } else {
                 w.engine().piece()
             };
-            if let Err(e) = prefill(&mut w, &mut lanes, r, piece) {
+            if let Err(e) = prefill(&mut w, &mut lanes, r, piece, !replying) {
                 end_with(&mut lanes, r, &Error::Inference(format!("{e:#}")));
             }
         }
@@ -219,12 +219,14 @@ fn admit<E: ServeEngine>(
 }
 
 /// Reads up to `piece` more of `r`'s prompt into its lane; its first pick once all of
-/// it is read.
+/// it is read. `alone` (nothing replying, so the next work is this prompt's next piece)
+/// feeds pieces before the last without their logits, leaving the GPUs running.
 fn prefill<E: ServeEngine>(
     w: &mut Worker<E>,
     lanes: &mut [Lane],
     r: &mut Req,
     piece: usize,
+    alone: bool,
 ) -> anyhow::Result<()> {
     let lane = &mut lanes[r.lane];
     if r.events.is_closed() {
@@ -257,6 +259,11 @@ fn prefill<E: ServeEngine>(
             .find(|b| e.image_tokens(b).is_ok_and(|(id, _)| id == t))
             .ok_or_else(|| anyhow::anyhow!("the bytes of image {t:#x} are missing"))?;
         e.embed_image(t, bytes)?;
+    }
+    if alone && from + part.len() < r.prompt.len() {
+        e.feed(part)?;
+        lane.cached.extend_from_slice(part);
+        return Ok(());
     }
     let logits = e.forward(part)?;
     lane.cached.extend_from_slice(part);
