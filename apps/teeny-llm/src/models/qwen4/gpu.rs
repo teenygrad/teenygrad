@@ -1,0 +1,1194 @@
+/*
+ * Copyright (c) 2026 teenygrad (https://teenygrad.org).
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+//! Qwen4 on CUDA GPUs: the reference's forward pass (reference.rs) on teeny-cuda's
+//! native kernels (native/qwen4.cu, the shared gemv kernels and the i-quant expert
+//! projections).
+//!
+//! - **Weights stay in their GGUF formats** where a kernel reads them (IQ3_S and Q4_K,
+//!   for the experts and for dense projections, through the expert kernels with one
+//!   expert): re-quantising the dense weights to int8 would double the bytes each token
+//!   reads. The rest (odd shapes, the output head) is re-quantised to Q8_0.
+//! - **Layers** go to the GPUs in order, most free memory first; the residual crosses
+//!   between them through the host.
+//! - **The n-gram table** (20B values) stays in host memory: each token's 16 rows are
+//!   decoded on the CPU and uploaded.
+//!
+//! Not yet: the indexer's sparse block selection (attention is dense, exact up to
+//! `idx_top_k` = 2048 tokens), the MTP block, and CUDA graphs.
+
+use std::ffi::c_void;
+
+use teeny_core::device::context::Context;
+use teeny_cuda::device::{CudaDevice, context::Cuda, mem, synchronize};
+use teeny_cuda::native::{Function, Module, launch};
+
+use super::config::Config;
+use crate::models::gigachat4::gguf::Gguf;
+use crate::models::gigachat4::quants::Kind;
+
+type Ptr = u64;
+
+/// Space left free on each GPU for scratch, caches and the driver.
+const RESERVE: usize = 1 << 30;
+
+/// Tokens a forward pass takes at once.
+pub const CHUNK: usize = 256;
+
+/// The most splits one token's attention is spread over.
+const MAX_SPLITS: usize = 32;
+
+/// Below this many tokens a native projection runs a pass per token; at or above it,
+/// on tensor cores once for all of them.
+const TC_FROM: usize = 16;
+
+/// One kernel argument.
+#[derive(Clone, Copy)]
+enum A {
+    P(Ptr),
+    I(i32),
+    F(f32),
+}
+
+fn run(f: Function, grid: [u32; 3], block: u32, args: &[A]) -> anyhow::Result<()> {
+    let mut store = args.to_vec();
+    let mut ptrs: Vec<*mut c_void> = store
+        .iter_mut()
+        .map(|a| match a {
+            A::P(p) => (p as *mut Ptr).cast(),
+            A::I(i) => (i as *mut i32).cast(),
+            A::F(f) => (f as *mut f32).cast(),
+        })
+        .collect();
+    // Safety: each kernel below is called with its C signature's arguments, and every
+    // pointer is a live allocation of the size the kernel reads or writes.
+    unsafe { launch(f, grid, block, &mut ptrs) }
+}
+
+fn upload<T: Copy>(v: &[T]) -> anyhow::Result<Ptr> {
+    let p = mem::alloc(std::mem::size_of_val(v).max(4))?;
+    // Safety: `p` holds `v`.
+    unsafe { mem::copy_h_to_d(p, v.as_ptr(), v.len())? };
+    Ok(p)
+}
+
+fn zeros(words: usize) -> anyhow::Result<Ptr> {
+    let p = mem::alloc(words.max(1) * 4)?;
+    // Safety: `p` holds `words` words.
+    unsafe { mem::zero_words(p, words.max(1))? };
+    Ok(p)
+}
+
+fn put<T: Copy>(dst: Ptr, v: &[T]) -> anyhow::Result<()> {
+    // Safety: the callers' buffers hold at least `v`.
+    unsafe { mem::copy_h_to_d(dst, v.as_ptr(), v.len()) }
+}
+
+/// Q8_0 as gigachat4_gemv_q8 reads it: int8 rows and an f32 scale per 32.
+fn quantize_q8(v: &[f32]) -> (Vec<i8>, Vec<f32>) {
+    let mut q = vec![0i8; v.len()];
+    let mut s = vec![0f32; v.len() / 32];
+    for ((q, s), v) in q.chunks_mut(32).zip(s.iter_mut()).zip(v.chunks(32)) {
+        let amax = v.iter().fold(0f32, |m, x| m.max(x.abs()));
+        *s = amax / 127.0;
+        let inv = if *s > 0.0 { 1.0 / *s } else { 0.0 };
+        q.iter_mut()
+            .zip(v)
+            .for_each(|(q, x)| *q = (x * inv).round() as i8);
+    }
+    (q, s)
+}
+
+/// An i-quant / K-quant projection kernel pair: one pass per routed slot, and the
+/// tensor-core one for a chunk's slots grouped by expert.
+#[derive(Clone, Copy)]
+struct Native {
+    slot: Function,
+    tc: Function,
+}
+
+struct Kernels {
+    _modules: Vec<Module>,
+    gemv_q8: Function,
+    gemm_q8: Function,
+    gemv_f32: Function,
+    swiglu: Function,
+    moe_combine: Function,
+    expert_lists: Function,
+    iq3s: Native,
+    q4k: Native,
+    hc_norm: Function,
+    hc_act: Function,
+    hc_collapse: Function,
+    hc_combine: Function,
+    gdn: Function,
+    route: Function,
+    scale_sigmoid: Function,
+    attn_prep: Function,
+    attn_split: Function,
+    attn_combine: Function,
+    ple_gate: Function,
+    ple_conv: Function,
+}
+
+impl Kernels {
+    fn load() -> anyhow::Result<Self> {
+        let g4 = Module::load("gigachat4")?;
+        let q4 = Module::load("qwen4")?;
+        let native = |n: &str| -> anyhow::Result<(Module, Native)> {
+            let m = Module::load(&format!("expert_gemv_{n}"))?;
+            let k = Native {
+                slot: m.function(&format!("expert_gemv_{n}_native"))?,
+                tc: m.function(&format!("expert_gemv_{n}_native_tc"))?,
+            };
+            Ok((m, k))
+        };
+        let (m1, iq3s) = native("iq3s")?;
+        let (m2, q4k) = native("q4k")?;
+        let g = |n: &str| g4.function(&format!("gigachat4_{n}"));
+        let q = |n: &str| q4.function(&format!("qwen4_{n}"));
+        Ok(Self {
+            gemv_q8: g("gemv_q8")?,
+            gemm_q8: g("gemm_q8")?,
+            gemv_f32: g("gemv_f32")?,
+            swiglu: g("swiglu")?,
+            moe_combine: g("moe_combine")?,
+            expert_lists: g("expert_lists")?,
+            iq3s,
+            q4k,
+            hc_norm: q("hc_norm")?,
+            hc_act: q("hc_act")?,
+            hc_collapse: q("hc_collapse")?,
+            hc_combine: q("hc_combine")?,
+            gdn: q("gdn")?,
+            route: q("route")?,
+            scale_sigmoid: q("scale_sigmoid")?,
+            attn_prep: q("attn_prep")?,
+            attn_split: q("attn_split")?,
+            attn_combine: q("attn_combine")?,
+            ple_gate: q("ple_gate")?,
+            ple_conv: q("ple_conv")?,
+            _modules: vec![g4, q4, m1, m2],
+        })
+    }
+
+    fn native(&self, kind: Kind) -> anyhow::Result<Native> {
+        match kind {
+            Kind::IQ3S => Ok(self.iq3s),
+            Kind::Q4K => Ok(self.q4k),
+            other => anyhow::bail!("no projection kernel for {other:?}"),
+        }
+    }
+}
+
+/// A projection `[n][k]`: as the GGUF stores it, or re-quantised to Q8_0.
+enum Proj {
+    Q8 {
+        q: Ptr,
+        s: Ptr,
+        n: usize,
+        k: usize,
+    },
+    Native {
+        w: Ptr,
+        kind: Kind,
+        n: usize,
+        k: usize,
+    },
+}
+
+impl Proj {
+    fn load(g: &Gguf, name: &str) -> anyhow::Result<Self> {
+        let info = g.info(name)?;
+        let k = info.row();
+        let n = info.elements() / k;
+        if Self::native(info.kind, n, k) {
+            return Ok(Self::Native {
+                w: upload(g.raw(name)?)?,
+                kind: info.kind,
+                n,
+                k,
+            });
+        }
+        anyhow::ensure!(k.is_multiple_of(128), "{name}: rows of {k}");
+        let mut rows = Vec::with_capacity(n * k);
+        g.rows(name, 0, n, &mut rows)?;
+        let (q, s) = quantize_q8(&rows);
+        Ok(Self::Q8 {
+            q: upload(&q)?,
+            s: upload(&s)?,
+            n,
+            k,
+        })
+    }
+
+    fn bytes(g: &Gguf, name: &str) -> anyhow::Result<usize> {
+        let info = g.info(name)?;
+        let k = info.row();
+        let n = info.elements() / k;
+        Ok(if Self::native(info.kind, n, k) {
+            g.raw(name)?.len()
+        } else {
+            n * k + n * k / 8
+        })
+    }
+
+    /// Whether a kernel reads the weight as stored: its slot pass takes 8 rows a block
+    /// and whole 256-element blocks.
+    fn native(kind: Kind, n: usize, k: usize) -> bool {
+        matches!(kind, Kind::IQ3S | Kind::Q4K) && n.is_multiple_of(8) && k.is_multiple_of(256)
+    }
+
+    fn n(&self) -> usize {
+        match self {
+            Self::Q8 { n, .. } | Self::Native { n, .. } => *n,
+        }
+    }
+
+    /// `y [t][n] = x [t][k] W^T`.
+    fn apply(&self, k: &Kernels, s: &Scratch, x: Ptr, y: Ptr, t: usize) -> anyhow::Result<()> {
+        match *self {
+            Self::Q8 { q, s: sc, n, k: kk } => {
+                if t >= TC_FROM && n >= 256 {
+                    return run(
+                        k.gemm_q8,
+                        [n.div_ceil(32) as u32, t.div_ceil(64) as u32, 1],
+                        128,
+                        &[
+                            A::P(q),
+                            A::P(sc),
+                            A::P(x),
+                            A::P(y),
+                            A::I(n as i32),
+                            A::I(kk as i32),
+                            A::I(t as i32),
+                        ],
+                    );
+                }
+                run(
+                    k.gemv_q8,
+                    [n.div_ceil(4) as u32, 1, 1],
+                    128,
+                    &[
+                        A::P(q),
+                        A::P(sc),
+                        A::P(x),
+                        A::P(y),
+                        A::I(n as i32),
+                        A::I(kk as i32),
+                        A::I(t as i32),
+                    ],
+                )
+            }
+            Self::Native { w, kind, n, k: kk } => {
+                let f = k.native(kind)?;
+                if t >= TC_FROM && n.is_multiple_of(32) {
+                    // One "expert" whose slots are the chunk's tokens.
+                    put(s.identity, &[t as i32])?;
+                    return run(
+                        f.tc,
+                        [(n / 32) as u32, 1, t.div_ceil(32) as u32],
+                        128,
+                        &[
+                            A::P(x),
+                            A::P(w),
+                            A::P(s.identity),
+                            A::P(y),
+                            A::I(n as i32),
+                            A::I(kk as i32),
+                            A::I(1),
+                            A::I(CHUNK as i32),
+                        ],
+                    );
+                }
+                run(
+                    f.slot,
+                    [(n / 8) as u32, t as u32, 1],
+                    128,
+                    &[
+                        A::P(x),
+                        A::P(w),
+                        A::P(s.zero),
+                        A::P(y),
+                        A::I(n as i32),
+                        A::I(kk as i32),
+                        A::I(1),
+                        A::I(0),
+                        A::I(0),
+                        A::P(0),
+                        A::P(0),
+                    ],
+                )
+            }
+        }
+    }
+}
+
+/// A stacked expert tensor as the GGUF stores it: `[experts][n][k]`.
+struct Experts {
+    w: Ptr,
+    kind: Kind,
+    n: usize,
+    k: usize,
+}
+
+impl Experts {
+    fn load(g: &Gguf, name: &str) -> anyhow::Result<Self> {
+        let info = g.info(name)?;
+        anyhow::ensure!(
+            matches!(info.kind, Kind::IQ3S | Kind::Q4K),
+            "{name} is {:?}, which has no expert kernel",
+            info.kind
+        );
+        Ok(Self {
+            w: upload(g.raw(name)?)?,
+            kind: info.kind,
+            k: info.ne[0],
+            n: info.ne[1],
+        })
+    }
+
+    /// The routed slots' projections: `slots` rows of `y [n]`; slot s reads x row
+    /// `s / top` and expert `ids[s]`.
+    fn apply(
+        &self,
+        k: &Kernels,
+        s: &Scratch,
+        x: Ptr,
+        y: Ptr,
+        t: usize,
+        top: usize,
+        grouped: bool,
+    ) -> anyhow::Result<()> {
+        let f = k.native(self.kind)?;
+        if grouped {
+            return run(
+                f.tc,
+                [
+                    (self.n / 32) as u32,
+                    s.experts as u32,
+                    CHUNK.div_ceil(32) as u32,
+                ],
+                128,
+                &[
+                    A::P(x),
+                    A::P(self.w),
+                    A::P(s.lists),
+                    A::P(y),
+                    A::I(self.n as i32),
+                    A::I(self.k as i32),
+                    A::I(top as i32),
+                    A::I(CHUNK as i32),
+                ],
+            );
+        }
+        // ids [t][slots per token]; a slot of a per-row x (top = 1) is its own row.
+        let stride = if top == 1 { 1 } else { top };
+        run(
+            f.slot,
+            [(self.n / 8) as u32, (t * s.top) as u32, 1],
+            128,
+            &[
+                A::P(x),
+                A::P(self.w),
+                A::P(s.ids),
+                A::P(y),
+                A::I(self.n as i32),
+                A::I(self.k as i32),
+                A::I(top as i32),
+                A::I(stride as i32),
+                A::I(0),
+                A::P(0),
+                A::P(0),
+            ],
+        )
+    }
+}
+
+/// Per-GPU scratch, for up to [`CHUNK`] tokens.
+struct Scratch {
+    experts: usize,
+    top: usize,
+    r: Ptr,
+    xn: Ptr,
+    both: Ptr,
+    lo: Ptr,
+    gate: Ptr,
+    h: Ptr,
+    y: Ptr,
+    big: Ptr,
+    ba: Ptr,
+    o: Ptr,
+    q: Ptr,
+    ag: Ptr,
+    k: Ptr,
+    v: Ptr,
+    part: Ptr,
+    router: Ptr,
+    ids: Ptr,
+    wts: Ptr,
+    lists: Ptr,
+    eg: Ptr,
+    eu: Ptr,
+    ea: Ptr,
+    ed: Ptr,
+    sg: Ptr,
+    su: Ptr,
+    sa: Ptr,
+    shg: Ptr,
+    emb: Ptr,
+    pkey: Ptr,
+    pval: Ptr,
+    pgated: Ptr,
+    pxn: Ptr,
+    /// `[CHUNK, 0, 1, .., CHUNK - 1]`, a native projection's slot list (its count set
+    /// per call).
+    identity: Ptr,
+    /// One zero, the expert id of a native projection's slots.
+    zero: Ptr,
+    logits: Ptr,
+}
+
+impl Scratch {
+    fn new(c: &Config, down_n: usize, ff: usize) -> anyhow::Result<Self> {
+        let t = CHUNK;
+        let slots = t * c.experts_used;
+        let mut identity: Vec<i32> = vec![t as i32];
+        identity.extend(0..t as i32);
+        Ok(Self {
+            experts: c.experts,
+            top: c.experts_used,
+            r: zeros(t * c.hc_dim())?,
+            xn: zeros(t * c.hc_dim())?,
+            both: zeros(t * down_n)?,
+            lo: zeros(t * c.hc_rank)?,
+            gate: zeros(t * c.hc_dim())?,
+            h: zeros(t * c.embd)?,
+            y: zeros(t * c.embd)?,
+            big: zeros(
+                t * (c.conv_dim() + c.ssm_v_heads * c.ssm_state).max(2 * c.heads * c.head_dim),
+            )?,
+            ba: zeros(t * 2 * c.ssm_v_heads)?,
+            o: zeros(t * (c.ssm_v_heads * c.ssm_state).max(c.heads * c.head_dim))?,
+            q: zeros(t * c.heads * c.head_dim)?,
+            ag: zeros(t * c.heads * c.head_dim)?,
+            k: zeros(t * c.kv_heads * c.head_dim)?,
+            v: zeros(t * c.kv_heads * c.head_dim)?,
+            part: zeros(t * c.heads * MAX_SPLITS * (2 + c.head_dim))?,
+            router: zeros(t * c.experts)?,
+            ids: zeros(slots)?,
+            wts: zeros(slots)?,
+            lists: zeros(c.experts * (t + 1))?,
+            eg: zeros(slots * ff)?,
+            eu: zeros(slots * ff)?,
+            ea: zeros(slots * ff)?,
+            ed: zeros(slots * c.embd)?,
+            sg: zeros(t * ff)?,
+            su: zeros(t * ff)?,
+            sa: zeros(t * ff)?,
+            shg: zeros(t)?,
+            emb: zeros(t * c.embd)?,
+            pkey: zeros(t * c.hc_dim())?,
+            pval: zeros(t * c.embd)?,
+            pgated: zeros(t * c.hc_dim())?,
+            pxn: zeros(t * c.hc_dim())?,
+            identity: upload(&identity)?,
+            zero: zeros(1)?,
+            logits: zeros(c.vocab)?,
+        })
+    }
+}
+
+struct Gpu {
+    dev: CudaDevice<'static>,
+    k: Kernels,
+    s: Scratch,
+}
+
+/// A hyper-connection mix's weights.
+struct Mix {
+    norm: Ptr,
+    /// The gate's down projection, then the injection weights (absent for the head).
+    down: Proj,
+    up: Proj,
+}
+
+enum Mixer {
+    Gdn {
+        qkvz: Proj,
+        ba: Proj,
+        conv: Ptr,
+        dt: Ptr,
+        a: Ptr,
+        norm: Ptr,
+        out: Proj,
+        rings: [Ptr; 2],
+        state: Ptr,
+    },
+    Attn {
+        q: Proj,
+        k: Proj,
+        v: Proj,
+        q_norm: Ptr,
+        k_norm: Ptr,
+        out: Proj,
+        kc: Ptr,
+        vc: Ptr,
+    },
+}
+
+struct Ple {
+    key: Proj,
+    value: Proj,
+    nk: Ptr,
+    nq: Ptr,
+    nc: Ptr,
+    conv: Ptr,
+    hist: Ptr,
+}
+
+struct Ffn {
+    router: Ptr,
+    gate: Experts,
+    up: Experts,
+    down: Experts,
+    sh_gate: Proj,
+    sh_up: Proj,
+    sh_down: Proj,
+    sh_g: Ptr,
+}
+
+struct Layer {
+    gpu: usize,
+    attn_mix: Mix,
+    mixer: Mixer,
+    ffn_mix: Mix,
+    ffn: Ffn,
+    ple: Option<Ple>,
+}
+
+pub struct Engine<'g> {
+    g: &'g Gguf,
+    pub cfg: Config,
+    gpus: Vec<Gpu>,
+    layers: Vec<Layer>,
+    head: Mix,
+    out: Proj,
+    out_gpu: usize,
+    ctx: usize,
+    /// Every token fed so far, for the n-gram hashes.
+    tokens: Vec<u32>,
+    parity: usize,
+    _cuda: Cuda<'static>,
+}
+
+fn f32s(g: &Gguf, name: &str) -> anyhow::Result<Ptr> {
+    upload(&g.f32(name)?)
+}
+
+impl<'g> Engine<'g> {
+    /// Opens every CUDA GPU and loads the model across them, with caches for `ctx`
+    /// positions.
+    pub fn load(g: &'g Gguf, ctx: usize) -> anyhow::Result<Self> {
+        let c = Config::from_gguf(g)?;
+        anyhow::ensure!(
+            c.embd == 2048
+                && c.hc == 4
+                && c.hc_rank == 256
+                && c.ssm_state == 128
+                && c.ssm_k_heads == 16
+                && c.ssm_v_heads == 32
+                && c.conv_kernel == 4
+                && c.heads == 16
+                && c.kv_heads == 2
+                && c.head_dim == 256
+                && c.rope_dims == 64
+                && c.experts == 256
+                && c.ple_conv == 4
+                && c.ple_ngram == 3,
+            "the kernels are built for Qwen4-35B-A3B's shapes"
+        );
+        let down_n = g.info("blk.0.hc_attn_down_inject.weight")?.ne[1];
+        let ff = g.info("blk.0.ffn_gate_exps.weight")?.ne[1];
+        let cuda = Cuda::try_new()?;
+        let count = i32::try_from(cuda.list_devices()?.len())?;
+        anyhow::ensure!(count > 0, "no CUDA GPU");
+        let mut gpus = Vec::new();
+        let mut free = Vec::new();
+        for id in 0..count {
+            let dev = CudaDevice::try_new(id)?;
+            dev.make_current()?;
+            let k = Kernels::load()?;
+            let s = Scratch::new(&c, down_n, ff)?;
+            free.push(mem::mem_info()?.0.saturating_sub(RESERVE));
+            gpus.push(Gpu { dev, k, s });
+        }
+        let mut order: Vec<usize> = (0..gpus.len()).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(free[i]));
+        let out_bytes = Proj::bytes(g, "output.weight")?;
+        let (mut at, mut used) = (0, 0usize);
+        let mut layers = Vec::with_capacity(c.layers);
+        for l in 0..c.layers {
+            let need =
+                Self::layer_bytes(g, &c, l, ctx)? + if l + 1 == c.layers { out_bytes } else { 0 };
+            while used + need > free[order[at]] {
+                at += 1;
+                used = 0;
+                anyhow::ensure!(
+                    at < order.len(),
+                    "the model does not fit the GPUs (layer {l})"
+                );
+            }
+            used += need;
+            let gpu = order[at];
+            gpus[gpu].dev.make_current()?;
+            layers.push(Self::load_layer(g, &c, l, gpu, ctx)?);
+            eprint!("\rloaded layer {}/{} on GPU {gpu}", l + 1, c.layers);
+        }
+        eprintln!();
+        let out_gpu = layers.last().map_or(order[0], |l: &Layer| l.gpu);
+        gpus[out_gpu].dev.make_current()?;
+        let head = Mix {
+            norm: f32s(g, "output_hc_norm.weight")?,
+            down: Proj::load(g, "output_hc_down.weight")?,
+            up: Proj::load(g, "output_hc_up.weight")?,
+        };
+        let out = Proj::load(g, "output.weight")?;
+        Ok(Self {
+            g,
+            cfg: c,
+            gpus,
+            layers,
+            head,
+            out,
+            out_gpu,
+            ctx,
+            tokens: Vec::new(),
+            parity: 0,
+            _cuda: cuda,
+        })
+    }
+
+    fn layer_bytes(g: &Gguf, c: &Config, l: usize, ctx: usize) -> anyhow::Result<usize> {
+        let mut total = 0;
+        let prefix = format!("blk.{l}.");
+        for (name, info) in &g.tensors {
+            if !name.starts_with(&prefix) || name.contains("nextn") {
+                continue;
+            }
+            total += if name.contains("_exps") || info.ne.len() == 1 || info.kind == Kind::F32 {
+                g.raw(name)?.len()
+            } else {
+                Proj::bytes(g, name)?
+            };
+        }
+        if !c.is_recurrent(l) {
+            total += 2 * ctx * c.kv_heads * c.head_dim * 2;
+        }
+        Ok(total + (16 << 20))
+    }
+
+    fn load_mix(g: &Gguf, p: &str) -> anyhow::Result<Mix> {
+        Ok(Mix {
+            norm: f32s(g, &format!("{p}_norm.weight"))?,
+            down: Proj::load(g, &format!("{p}_down_inject.weight"))?,
+            up: Proj::load(g, &format!("{p}_up.weight"))?,
+        })
+    }
+
+    fn load_layer(g: &Gguf, c: &Config, l: usize, gpu: usize, ctx: usize) -> anyhow::Result<Layer> {
+        let p = |n: &str| format!("blk.{l}.{n}");
+        let mixer = if c.is_recurrent(l) {
+            Mixer::Gdn {
+                qkvz: Proj::load(g, &p("attn_qkv_gate.weight"))?,
+                ba: Proj::load(g, &p("ssm_beta_alpha.weight"))?,
+                conv: f32s(g, &p("ssm_conv1d.weight"))?,
+                dt: f32s(g, &p("ssm_dt.bias"))?,
+                a: f32s(g, &p("ssm_a"))?,
+                norm: f32s(g, &p("ssm_norm.weight"))?,
+                out: Proj::load(g, &p("ssm_out.weight"))?,
+                rings: [
+                    zeros((c.conv_kernel - 1) * c.conv_dim())?,
+                    zeros((c.conv_kernel - 1) * c.conv_dim())?,
+                ],
+                state: zeros(c.ssm_v_heads * c.ssm_state * c.ssm_state)?,
+            }
+        } else {
+            let kv = ctx * c.kv_heads * c.head_dim;
+            Mixer::Attn {
+                q: Proj::load(g, &p("attn_q.weight"))?,
+                k: Proj::load(g, &p("attn_k.weight"))?,
+                v: Proj::load(g, &p("attn_v.weight"))?,
+                q_norm: f32s(g, &p("attn_q_norm.weight"))?,
+                k_norm: f32s(g, &p("attn_k_norm.weight"))?,
+                out: Proj::load(g, &p("attn_output.weight"))?,
+                kc: zeros(kv / 2)?,
+                vc: zeros(kv / 2)?,
+            }
+        };
+        let ple = if l == c.ple_layer {
+            Some(Ple {
+                key: Proj::load(g, &p("ple_key.weight"))?,
+                value: Proj::load(g, &p("ple_value.weight"))?,
+                nk: f32s(g, &p("ple_norm_key.weight"))?,
+                nq: f32s(g, &p("ple_norm_query.weight"))?,
+                nc: f32s(g, &p("ple_norm_conv.weight"))?,
+                conv: f32s(g, &p("ple_conv1d.weight"))?,
+                hist: zeros((c.ple_conv - 1) * c.ple_ngram * c.hc_dim())?,
+            })
+        } else {
+            None
+        };
+        Ok(Layer {
+            gpu,
+            attn_mix: Self::load_mix(g, &p("hc_attn"))?,
+            mixer,
+            ffn_mix: Self::load_mix(g, &p("hc_ffn"))?,
+            ffn: Ffn {
+                router: f32s(g, &p("ffn_gate_inp.weight"))?,
+                gate: Experts::load(g, &p("ffn_gate_exps.weight"))?,
+                up: Experts::load(g, &p("ffn_up_exps.weight"))?,
+                down: Experts::load(g, &p("ffn_down_exps.weight"))?,
+                sh_gate: Proj::load(g, &p("ffn_gate_shexp.weight"))?,
+                sh_up: Proj::load(g, &p("ffn_up_shexp.weight"))?,
+                sh_down: Proj::load(g, &p("ffn_down_shexp.weight"))?,
+                sh_g: f32s(g, &p("ffn_gate_inp_shexp.weight"))?,
+            },
+            ple,
+        })
+    }
+
+    pub fn context(&self) -> usize {
+        self.ctx
+    }
+
+    pub fn position(&self) -> usize {
+        self.tokens.len()
+    }
+
+    /// Forgets the conversation: zeroes every recurrent state.
+    pub fn reset(&mut self) -> anyhow::Result<()> {
+        let c = &self.cfg;
+        for l in &self.layers {
+            self.gpus[l.gpu].dev.make_current()?;
+            if let Mixer::Gdn { rings, state, .. } = &l.mixer {
+                for r in rings {
+                    // Safety: the rings and state hold these many words.
+                    unsafe { mem::zero_words(*r, (c.conv_kernel - 1) * c.conv_dim())? };
+                }
+                unsafe { mem::zero_words(*state, c.ssm_v_heads * c.ssm_state * c.ssm_state)? };
+            }
+            if let Some(p) = &l.ple {
+                unsafe { mem::zero_words(p.hist, (c.ple_conv - 1) * c.ple_ngram * c.hc_dim())? };
+            }
+        }
+        self.tokens.clear();
+        self.parity = 0;
+        Ok(())
+    }
+
+    /// Feeds `tokens` and returns the logits after the last.
+    pub fn forward(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<f32>> {
+        anyhow::ensure!(!tokens.is_empty(), "no tokens to feed");
+        anyhow::ensure!(
+            self.tokens.len() + tokens.len() <= self.ctx,
+            "the context holds {} positions",
+            self.ctx
+        );
+        let mut last = 0;
+        for part in tokens.chunks(CHUNK) {
+            self.chunk(part)?;
+            last = part.len();
+        }
+        self.logits(last - 1)
+    }
+
+    /// The n-gram table rows of token `i` of the conversation (spec 2.2).
+    fn ple_rows(&self, i: usize, rows: &mut Vec<usize>) {
+        let c = &self.cfg;
+        let mut ctx = vec![c.ple_eos; c.ple_ngram];
+        ctx[0] = self.tokens[i];
+        let mut cut = false;
+        for (s, slot) in ctx.iter_mut().enumerate().skip(1) {
+            let t = i.checked_sub(s).map(|j| self.tokens[j]);
+            cut |= t.is_none_or(|t| t == c.ple_eos);
+            if !cut {
+                *slot = t.unwrap_or(c.ple_eos);
+            }
+        }
+        for len in 2..=c.ple_ngram {
+            let mixed = (0..len).fold(0u64, |acc, j| {
+                acc ^ u64::from(ctx[j]).wrapping_mul(c.ple_mult[j])
+            });
+            for g in 0..c.ple_heads_per_ngram {
+                let h = (len - 2) * c.ple_heads_per_ngram + g;
+                rows.push((mixed % c.ple_vocab[h] + c.ple_offsets[h]) as usize);
+            }
+        }
+    }
+
+    /// `t` tokens through every layer.
+    fn chunk(&mut self, tokens: &[u32]) -> anyhow::Result<()> {
+        let c = self.cfg.clone();
+        let t = tokens.len();
+        let pos0 = self.tokens.len();
+        self.tokens.extend_from_slice(tokens);
+        // The embeddings, each as all the streams, and the n-gram rows.
+        let mut emb = Vec::with_capacity(t * c.embd);
+        for &tok in tokens {
+            self.g
+                .rows("token_embd.weight", tok as usize, 1, &mut emb)?;
+        }
+        let mut r = Vec::with_capacity(t * c.hc_dim());
+        for row in emb.chunks_exact(c.embd) {
+            for _ in 0..c.hc {
+                r.extend_from_slice(row);
+            }
+        }
+        let mut ple = Vec::with_capacity(t * c.embd);
+        let mut rows = Vec::new();
+        for i in pos0..pos0 + t {
+            rows.clear();
+            self.ple_rows(i, &mut rows);
+            for &row in &rows {
+                self.g
+                    .rows("per_layer_token_embd.weight", row, 1, &mut ple)?;
+            }
+        }
+        let mut cur = self.layers[0].gpu;
+        self.gpus[cur].dev.make_current()?;
+        put(self.gpus[cur].s.r, &r)?;
+        for l in 0..self.layers.len() {
+            let gpu = self.layers[l].gpu;
+            if gpu != cur {
+                self.cross(cur, gpu, t)?;
+                cur = gpu;
+            }
+            self.layer(l, t, pos0, &ple)?;
+        }
+        if cur != self.out_gpu {
+            self.cross(cur, self.out_gpu, t)?;
+        }
+        self.parity ^= 1;
+        Ok(())
+    }
+
+    fn cross(&self, from: usize, to: usize, t: usize) -> anyhow::Result<()> {
+        let n = t * self.cfg.hc_dim();
+        let mut rows = vec![0f32; n];
+        self.gpus[from].dev.make_current()?;
+        synchronize()?;
+        // Safety: both residual buffers hold CHUNK rows.
+        unsafe { mem::copy_d_to_h(rows.as_mut_ptr(), self.gpus[from].s.r, n)? };
+        self.gpus[to].dev.make_current()?;
+        put(self.gpus[to].s.r, &rows)
+    }
+
+    /// A hyper-connection mix of the residual's `t` rows into `s.h` (and the
+    /// injection weights into `s.both`).
+    fn mix(&self, k: &Kernels, s: &Scratch, m: &Mix, r: Ptr, t: usize) -> anyhow::Result<()> {
+        let c = &self.cfg;
+        let eps = c.eps;
+        run(
+            k.hc_norm,
+            [c.hc as u32, t as u32, 1],
+            256,
+            &[A::P(r), A::P(m.norm), A::P(s.xn), A::F(eps)],
+        )?;
+        m.down.apply(k, s, s.xn, s.both, t)?;
+        run(
+            k.hc_act,
+            [t as u32, 1, 1],
+            c.hc_rank as u32,
+            &[A::P(s.both), A::I(m.down.n() as i32), A::P(s.lo)],
+        )?;
+        m.up.apply(k, s, s.lo, s.gate, t)?;
+        run(
+            k.hc_collapse,
+            [(c.embd / 256) as u32, t as u32, 1],
+            256,
+            &[A::P(s.xn), A::P(s.gate), A::P(s.h)],
+        )
+    }
+
+    fn combine(&self, k: &Kernels, s: &Scratch, m: &Mix, t: usize) -> anyhow::Result<()> {
+        run(
+            k.hc_combine,
+            [(self.cfg.embd / 256) as u32, t as u32, 1],
+            256,
+            &[A::P(s.r), A::P(s.y), A::P(s.both), A::I(m.down.n() as i32)],
+        )
+    }
+
+    fn layer(&self, l: usize, t: usize, pos0: usize, ple: &[f32]) -> anyhow::Result<()> {
+        let c = &self.cfg;
+        let layer = &self.layers[l];
+        let gpu = &self.gpus[layer.gpu];
+        let (k, s) = (&gpu.k, &gpu.s);
+        if let Some(p) = &layer.ple {
+            put(s.emb, ple)?;
+            p.key.apply(k, s, s.emb, s.pkey, t)?;
+            p.value.apply(k, s, s.emb, s.pval, t)?;
+            run(
+                k.ple_gate,
+                [c.hc as u32, t as u32, 1],
+                256,
+                &[
+                    A::P(s.pkey),
+                    A::P(s.pval),
+                    A::P(s.r),
+                    A::P(p.nk),
+                    A::P(p.nq),
+                    A::P(p.nc),
+                    A::P(s.pgated),
+                    A::P(s.pxn),
+                    A::F(c.eps),
+                ],
+            )?;
+            run(
+                k.ple_conv,
+                [c.hc_dim().div_ceil(256) as u32, 1, 1],
+                256,
+                &[
+                    A::P(s.r),
+                    A::P(s.pgated),
+                    A::P(s.pxn),
+                    A::P(p.hist),
+                    A::P(p.conv),
+                    A::I(t as i32),
+                ],
+            )?;
+        }
+        self.mix(k, s, &layer.attn_mix, s.r, t)?;
+        match &layer.mixer {
+            Mixer::Gdn {
+                qkvz,
+                ba,
+                conv,
+                dt,
+                a,
+                norm,
+                out,
+                rings,
+                state,
+            } => {
+                qkvz.apply(k, s, s.h, s.big, t)?;
+                ba.apply(k, s, s.h, s.ba, t)?;
+                run(
+                    k.gdn,
+                    [c.ssm_v_heads as u32, 1, 1],
+                    c.ssm_state as u32,
+                    &[
+                        A::P(s.big),
+                        A::P(s.ba),
+                        A::P(*dt),
+                        A::P(*a),
+                        A::P(*conv),
+                        A::P(*norm),
+                        A::P(rings[self.parity]),
+                        A::P(rings[self.parity ^ 1]),
+                        A::P(*state),
+                        A::P(s.o),
+                        A::I(t as i32),
+                        A::F(c.eps),
+                    ],
+                )?;
+                out.apply(k, s, s.o, s.y, t)?;
+            }
+            Mixer::Attn {
+                q,
+                k: kp,
+                v,
+                q_norm,
+                k_norm,
+                out,
+                kc,
+                vc,
+            } => {
+                q.apply(k, s, s.h, s.big, t)?;
+                kp.apply(k, s, s.h, s.k, t)?;
+                v.apply(k, s, s.h, s.v, t)?;
+                run(
+                    k.attn_prep,
+                    [(c.heads + 2 * c.kv_heads) as u32, t as u32, 1],
+                    c.head_dim as u32,
+                    &[
+                        A::P(s.big),
+                        A::P(s.k),
+                        A::P(s.v),
+                        A::P(*q_norm),
+                        A::P(*k_norm),
+                        A::P(s.q),
+                        A::P(s.ag),
+                        A::P(*kc),
+                        A::P(*vc),
+                        A::I(pos0 as i32),
+                        A::F(c.rope_base),
+                        A::F(c.eps),
+                    ],
+                )?;
+                let n = pos0 + t;
+                let splits = (n / 512).clamp(1, MAX_SPLITS);
+                let per = n.div_ceil(splits);
+                run(
+                    k.attn_split,
+                    [c.heads as u32, t as u32, splits as u32],
+                    256,
+                    &[
+                        A::P(s.q),
+                        A::P(*kc),
+                        A::P(*vc),
+                        A::P(s.part),
+                        A::I(pos0 as i32),
+                        A::I(per as i32),
+                        A::F(1.0 / (c.head_dim as f32).sqrt()),
+                    ],
+                )?;
+                run(
+                    k.attn_combine,
+                    [c.heads as u32, t as u32, 1],
+                    c.head_dim as u32,
+                    &[A::P(s.part), A::P(s.ag), A::P(s.o), A::I(splits as i32)],
+                )?;
+                out.apply(k, s, s.o, s.y, t)?;
+            }
+        }
+        self.combine(k, s, &layer.attn_mix, t)?;
+        self.mix(k, s, &layer.ffn_mix, s.r, t)?;
+        self.ffn(k, s, &layer.ffn, t)?;
+        self.combine(k, s, &layer.ffn_mix, t)
+    }
+
+    fn ffn(&self, k: &Kernels, s: &Scratch, f: &Ffn, t: usize) -> anyhow::Result<()> {
+        let c = &self.cfg;
+        let top = c.experts_used;
+        let ff = f.gate.n;
+        run(
+            k.gemv_f32,
+            [c.experts.div_ceil(4) as u32, 1, 1],
+            128,
+            &[
+                A::P(f.router),
+                A::P(s.h),
+                A::P(s.router),
+                A::I(c.experts as i32),
+                A::I(c.embd as i32),
+                A::I(t as i32),
+            ],
+        )?;
+        run(
+            k.route,
+            [t as u32, 1, 1],
+            c.experts as u32,
+            &[A::P(s.router), A::P(s.ids), A::P(s.wts), A::I(top as i32)],
+        )?;
+        let grouped = t >= TC_FROM;
+        if grouped {
+            run(
+                k.expert_lists,
+                [c.experts.div_ceil(256) as u32, 1, 1],
+                256,
+                &[
+                    A::P(s.ids),
+                    A::I((t * top) as i32),
+                    A::I(c.experts as i32),
+                    A::I(CHUNK as i32),
+                    A::P(s.lists),
+                ],
+            )?;
+        }
+        f.gate.apply(k, s, s.h, s.eg, t, top, grouped)?;
+        f.up.apply(k, s, s.h, s.eu, t, top, grouped)?;
+        let n = t * top * ff;
+        run(
+            k.swiglu,
+            [n.div_ceil(256) as u32, 1, 1],
+            256,
+            &[
+                A::P(s.eg),
+                A::P(s.eu),
+                A::P(s.ea),
+                A::I(n as i32),
+                A::F(f32::INFINITY),
+            ],
+        )?;
+        f.down.apply(k, s, s.ea, s.ed, t, 1, grouped)?;
+        // The shared expert into y, gated, then the routed experts on top.
+        f.sh_gate.apply(k, s, s.h, s.sg, t)?;
+        f.sh_up.apply(k, s, s.h, s.su, t)?;
+        let sn = t * f.sh_gate.n();
+        run(
+            k.swiglu,
+            [sn.div_ceil(256) as u32, 1, 1],
+            256,
+            &[
+                A::P(s.sg),
+                A::P(s.su),
+                A::P(s.sa),
+                A::I(sn as i32),
+                A::F(f32::INFINITY),
+            ],
+        )?;
+        f.sh_down.apply(k, s, s.sa, s.y, t)?;
+        run(
+            k.gemv_f32,
+            [1, 1, 1],
+            128,
+            &[
+                A::P(f.sh_g),
+                A::P(s.h),
+                A::P(s.shg),
+                A::I(1),
+                A::I(c.embd as i32),
+                A::I(t as i32),
+            ],
+        )?;
+        run(
+            k.scale_sigmoid,
+            [(c.embd / 256) as u32, t as u32, 1],
+            256,
+            &[A::P(s.y), A::P(s.shg)],
+        )?;
+        run(
+            k.moe_combine,
+            [(c.embd / 256) as u32, t as u32, 1],
+            256,
+            &[
+                A::P(s.y),
+                A::P(s.ed),
+                A::P(s.wts),
+                A::I(c.embd as i32),
+                A::I(top as i32),
+            ],
+        )
+    }
+
+    /// The logits after row `row` of the last chunk.
+    fn logits(&mut self, row: usize) -> anyhow::Result<Vec<f32>> {
+        let c = &self.cfg;
+        let gpu = &self.gpus[self.out_gpu];
+        gpu.dev.make_current()?;
+        let (k, s) = (&gpu.k, &gpu.s);
+        let r = s.r + (row * c.hc_dim() * 4) as Ptr;
+        self.mix(k, s, &self.head, r, 1)?;
+        self.out.apply(k, s, s.h, s.logits, 1)?;
+        let mut out = vec![0f32; c.vocab];
+        synchronize()?;
+        // Safety: logits holds `vocab` floats.
+        unsafe { mem::copy_d_to_h(out.as_mut_ptr(), s.logits, c.vocab)? };
+        Ok(out)
+    }
+}

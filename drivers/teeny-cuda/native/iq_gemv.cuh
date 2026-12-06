@@ -91,6 +91,29 @@ struct Iq4xs {
     }
 };
 
+// Q4_K: an f16 scale and min, twelve bytes of six-bit sub-block scales and mins, and
+// 128 bytes of nibbles; sub-blocks 2j and 2j + 1 are the low and high nibbles of
+// bytes 32j .. 32j + 31.
+struct Q4k {
+    static constexpr int BYTES = 144;
+    __device__ static void decode(const uint8_t* b, int lane, float* v) {
+        const int ib = lane >> 2, l = lane & 3;
+        const uint8_t* sc = b + 4;
+        int s, m;
+        if (ib < 4) {
+            s = sc[ib] & 63;
+            m = sc[ib + 4] & 63;
+        } else {
+            s = (sc[ib + 4] & 0x0F) | ((sc[ib - 4] >> 6) << 4);
+            m = (sc[ib + 4] >> 4) | ((sc[ib] >> 6) << 4);
+        }
+        const float d = half_at(b) * float(s), dm = half_at(b + 2) * float(m);
+        const uint8_t* qs = b + 16 + 32 * (ib >> 1) + 8 * l;
+        const int shift = (ib & 1) * 4;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) v[j] = d * float((qs[j] >> shift) & 0x0F) - dm;
+    }
+};
 template <class Q>
 __device__ __forceinline__ void expert_gemv(const float* __restrict__ x, const uint8_t* __restrict__ w,
                                             const float* __restrict__ ids, float* __restrict__ y, int N, int K,

@@ -22,4 +22,6 @@
 //! It reuses GigaChat4's GGUF reader and quantisations.
 
 pub mod config;
+#[cfg(feature = "qwen4-cuda")]
+pub mod gpu;
 pub mod reference;

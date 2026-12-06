@@ -1,0 +1,418 @@
+// Copyright (c) 2026 teenygrad (https://teenygrad.org). Licensed under the Apache License 2.0.
+//
+// Qwen4's own kernels for a chunk of T tokens (T = 1 decoding): the hyper-connection
+// mix and combine, the Gated DeltaNet scan, gated attention with an f16 cache, softmax
+// routing and the n-gram embedding's gate and convolution. Row t of a [T][n] buffer
+// starts at t * n. Each follows teeny-llm's CPU reference (models/qwen4/reference.rs);
+// SPEC.md there describes the model. `qwen4_native` is the entry the build's metadata
+// names and does nothing. The projections themselves run on the shared gemv kernels.
+//
+// Shapes are Qwen4-35B-A3B's and fixed here: the host checks them against the GGUF.
+
+#include <cstdint>
+#include <cuda_fp16.h>
+
+namespace {
+constexpr int E = 2048;          // embedding
+constexpr int HC = 4;            // hyper-connection streams
+constexpr int HCD = HC * E;
+constexpr int LR = 256;          // hyper-connection gate rank
+constexpr int SV = 128;          // GDN key/value head dimension
+constexpr int K_HEADS = 16;      // GDN key heads
+constexpr int V_HEADS = 32;      // GDN value heads
+constexpr int KEY_DIM = K_HEADS * SV;
+constexpr int VALUE_DIM = V_HEADS * SV;
+constexpr int CONV_DIM = 2 * KEY_DIM + VALUE_DIM;
+constexpr int QKVZ = CONV_DIM + VALUE_DIM;  // the fused projection's row
+constexpr int CONV_K = 4;
+constexpr int HEADS = 16;        // attention
+constexpr int KV_HEADS = 2;
+constexpr int D = 256;           // attention head dimension
+constexpr int ROPE = 64;         // rotated dims of each head
+constexpr int EXPERTS = 256;
+constexpr int PLE_TAPS = 4;      // n-gram convolution taps
+constexpr int PLE_N = 3;         // and its dilation, the n-gram size
+constexpr int PLE_HIST = (PLE_TAPS - 1) * PLE_N;
+
+__device__ __forceinline__ float sigmoid(float x) { return 1.f / (1.f + expf(-x)); }
+__device__ __forceinline__ float silu(float x) { return x * sigmoid(x); }
+__device__ __forceinline__ float softplus(float x) { return x > 20.f ? x : log1pf(expf(x)); }
+
+__device__ __forceinline__ float warp_sum(float v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, o);
+    return v;
+}
+
+// The sum over a block of blockDim.x threads (a multiple of 32, up to 1024), to all.
+__device__ __forceinline__ float block_sum(float v, float* red) {
+    v = warp_sum(v);
+    __syncthreads();
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = v;
+    __syncthreads();
+    float s = 0.f;
+    for (int i = 0; i < int(blockDim.x >> 5); ++i) s += red[i];
+    __syncthreads();
+    return s;
+}
+
+// 1 / rms of `n` values spread over the block, `per` a thread from x[threadIdx.x * per].
+__device__ __forceinline__ float inv_rms(const float* x, int n, float eps, float* red) {
+    float s = 0.f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) s += x[i] * x[i];
+    return rsqrtf(block_sum(s, red) / float(n) + eps);
+}
+}  // namespace
+
+extern "C" __global__ void qwen4_native() {}
+
+// Each stream's RMS norm times its gamma: x, w and y [T][HC][E]. Grid (HC, T), 256.
+extern "C" __global__ void __launch_bounds__(256) qwen4_hc_norm(const float* __restrict__ x,
+                                                                const float* __restrict__ w,
+                                                                float* __restrict__ y, float eps) {
+    __shared__ float red[8];
+    const size_t off = size_t(blockIdx.y) * HCD + size_t(blockIdx.x) * E;
+    const float r = inv_rms(x + off, E, eps, red);
+    for (int i = threadIdx.x; i < E; i += blockDim.x)
+        y[off + i] = x[off + i] * r * w[blockIdx.x * E + i];
+}
+
+// The gate's low-rank activations: lo = silu(both[:LR] / HC), both [T][stride]. Grid T, LR.
+extern "C" __global__ void qwen4_hc_act(const float* __restrict__ both, int stride, float* __restrict__ lo) {
+    const int i = threadIdx.x;
+    lo[blockIdx.x * LR + i] = silu(both[size_t(blockIdx.x) * stride + i] * (1.f / HC));
+}
+
+// The block's input: h = sum_s xn[s] sigmoid(gate[s]) / HC. Grid (E / 256, T), 256.
+extern "C" __global__ void qwen4_hc_collapse(const float* __restrict__ xn, const float* __restrict__ gate,
+                                             float* __restrict__ h) {
+    const int e = blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t t = blockIdx.y;
+    float s = 0.f;
+#pragma unroll
+    for (int c = 0; c < HC; ++c) {
+        const size_t i = t * HCD + c * E + e;
+        s += xn[i] * sigmoid(gate[i]);
+    }
+    h[t * E + e] = s * (1.f / HC);
+}
+
+// The block's output back into each stream: r[s] += 2 sigmoid(inj[s] / HC) y, the
+// injection at both[LR..LR + HC] of each [T][stride] row. Grid (E / 256, T), 256.
+extern "C" __global__ void qwen4_hc_combine(float* __restrict__ r, const float* __restrict__ y,
+                                            const float* __restrict__ both, int stride) {
+    const int e = blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t t = blockIdx.y;
+    const float v = y[t * E + e];
+#pragma unroll
+    for (int c = 0; c < HC; ++c) {
+        const float w = 2.f * sigmoid(both[t * stride + LR + c] * (1.f / HC));
+        r[t * HCD + c * E + e] += w * v;
+    }
+}
+
+// T GDN tokens for one value head per block of SV threads; grid V_HEADS. As
+// gigachat4_gdn_chunk, but value head h reads key head h % K_HEADS (ggml's tiled
+// broadcast), and the output gate is sigmoid(z).
+//
+// qkvz [T][QKVZ]: q, k, v then z; ba [T][2 V_HEADS]: beta then alpha logits; dt, a:
+// V_HEADS; conv_w [CONV_DIM][CONV_K]; norm_w SV; ring_in / ring_out [CONV_K - 1][CONV_DIM]
+// oldest first (the host swaps them each chunk); state [V_HEADS][SV][SV] with
+// m[h][i][j] = S[j][i]; y [T][VALUE_DIM].
+extern "C" __global__ void __launch_bounds__(SV) qwen4_gdn(
+    const float* __restrict__ qkvz, const float* __restrict__ ba, const float* __restrict__ dt,
+    const float* __restrict__ a, const float* __restrict__ conv_w, const float* __restrict__ norm_w,
+    const float* __restrict__ ring_in, float* __restrict__ ring_out, float* __restrict__ state,
+    float* __restrict__ y, int T, float eps) {
+    __shared__ float red[4];
+    __shared__ float sq[SV], sk[SV];
+    const int h = blockIdx.x;
+    const int j = threadIdx.x;
+    const int kh = h % K_HEADS;
+    const int chans[3] = {kh * SV + j, KEY_DIM + kh * SV + j, 2 * KEY_DIM + h * SV + j};
+    auto input = [&](int i, int ch) {
+        return i < 0 ? ring_in[(i + CONV_K - 1) * CONV_DIM + ch] : qkvz[size_t(i) * QKVZ + ch];
+    };
+    float wconv[3][CONV_K];
+#pragma unroll
+    for (int c = 0; c < 3; ++c)
+#pragma unroll
+        for (int i = 0; i < CONV_K; ++i) wconv[c][i] = conv_w[chans[c] * CONV_K + i];
+    const float bn = rsqrtf(float(SV));
+    const float dth = dt[h], ah = a[h], nw = norm_w[j];
+    float* m = state + size_t(h) * SV * SV + j;
+    for (int t = 0; t < T; ++t) {
+        float mixed[3];
+#pragma unroll
+        for (int c = 0; c < 3; ++c) {
+            float s = 0.f;
+#pragma unroll
+            for (int i = 0; i < CONV_K; ++i) s += input(t - (CONV_K - 1) + i, chans[c]) * wconv[c][i];
+            mixed[c] = silu(s);
+        }
+        const float q = mixed[0] * rsqrtf(block_sum(mixed[0] * mixed[0], red) + eps);
+        const float k = mixed[1] * rsqrtf(block_sum(mixed[1] * mixed[1], red) + eps);
+        sq[j] = q;
+        sk[j] = k;
+        __syncthreads();
+        const float b = sigmoid(ba[t * 2 * V_HEADS + h]);
+        const float decay = expf(softplus(ba[t * 2 * V_HEADS + V_HEADS + h] + dth) * ah);
+        float kv = 0.f;
+        for (int i = 0; i < SV; ++i) kv += m[i * SV] * decay * sk[i];
+        const float delta = (mixed[2] - kv) * b;
+        float out = 0.f;
+        for (int i = 0; i < SV; ++i) {
+            const float s = m[i * SV] * decay + sk[i] * delta;
+            m[i * SV] = s;
+            out += s * sq[i];
+        }
+        out *= bn;
+        const float r = rsqrtf(block_sum(out * out, red) / float(SV) + eps);
+        const float z = qkvz[size_t(t) * QKVZ + CONV_DIM + h * SV + j];
+        y[size_t(t) * VALUE_DIM + h * SV + j] = out * r * nw * sigmoid(z);
+        __syncthreads();
+    }
+#pragma unroll
+    for (int c = 0; c < 3; ++c)
+#pragma unroll
+        for (int i = 0; i < CONV_K - 1; ++i)
+            ring_out[i * CONV_DIM + chans[c]] = input(T - (CONV_K - 1) + i, chans[c]);
+}
+
+// Softmax routing: the `top` most probable experts and their probabilities
+// renormalised over the picks. logits [T][EXPERTS]; ids (as floats) and wts [T][top].
+// A block of EXPERTS threads per token.
+extern "C" __global__ void __launch_bounds__(EXPERTS) qwen4_route(const float* __restrict__ logits,
+                                                                  float* __restrict__ ids,
+                                                                  float* __restrict__ wts, int top) {
+    __shared__ float prob[EXPERTS];
+    __shared__ float red[8];
+    __shared__ int pick[32];
+    const int t = threadIdx.x;
+    logits += size_t(blockIdx.x) * EXPERTS;
+    ids += size_t(blockIdx.x) * top;
+    wts += size_t(blockIdx.x) * top;
+    const float l = logits[t];
+    float mx = l;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, o));
+    if ((t & 31) == 0) red[t >> 5] = mx;
+    __syncthreads();
+    mx = red[0];
+    for (int i = 1; i < EXPERTS / 32; ++i) mx = fmaxf(mx, red[i]);
+    __syncthreads();
+    const float e = expf(l - mx);
+    const float total = block_sum(e, red);
+    prob[t] = e / total;
+    __syncthreads();
+    if (t < 32) {
+        for (int r = 0; r < top; ++r) {
+            float best = -1.f;
+            int bi = 0x7FFFFFFF;
+            for (int x = t; x < EXPERTS; x += 32)
+                if (prob[x] > best) { best = prob[x]; bi = x; }
+            for (int o = 16; o > 0; o >>= 1) {
+                const float ob = __shfl_xor_sync(0xFFFFFFFFu, best, o);
+                const int oi = __shfl_xor_sync(0xFFFFFFFFu, bi, o);
+                if (ob > best || (ob == best && oi < bi)) { best = ob; bi = oi; }
+            }
+            if (t == 0) { pick[r] = bi; red[0] = prob[bi]; prob[bi] = -2.f; }
+            __syncwarp();
+            if (t == 0) wts[r] = red[0];
+            __syncwarp();
+        }
+        if (t == 0) {
+            float sum = 0.f;
+            for (int r = 0; r < top; ++r) sum += wts[r];
+            sum = fmaxf(sum, 6.1035156e-5f);
+            for (int r = 0; r < top; ++r) {
+                ids[r] = float(pick[r]);
+                wts[r] /= sum;
+            }
+        }
+    }
+}
+
+// y[t] *= sigmoid(g[t]), the shared expert's gate. Grid (E / 256, T), 256.
+extern "C" __global__ void qwen4_scale_sigmoid(float* __restrict__ y, const float* __restrict__ g) {
+    const size_t t = blockIdx.y;
+    y[t * E + blockIdx.x * blockDim.x + threadIdx.x] *= sigmoid(g[t]);
+}
+
+// Attention inputs of token t (position pos0 + t): the query heads split from their
+// gates, q and k RMS-normed per head and rotated (NEOX pairs i, i + ROPE / 2 on the
+// first ROPE dims), k and v stored to the f16 caches. qg [T][HEADS][2 D] (q then gate
+// per head), k and v [T][KV_HEADS D]; q and gate out [T][HEADS D]; caches [ctx][KV_HEADS D].
+// Grid (HEADS + 2 KV_HEADS, T), D threads.
+extern "C" __global__ void __launch_bounds__(D) qwen4_attn_prep(
+    const float* __restrict__ qg, const float* __restrict__ k, const float* __restrict__ v,
+    const float* __restrict__ q_norm, const float* __restrict__ k_norm, float* __restrict__ q,
+    float* __restrict__ gate, __half* __restrict__ kc, __half* __restrict__ vc, int pos0, float base,
+    float eps) {
+    __shared__ float red[8];
+    __shared__ float row[D];
+    const int b = blockIdx.x, t = blockIdx.y, j = threadIdx.x;
+    const int pos = pos0 + t;
+    float x;
+    const float* w;
+    if (b < HEADS) {
+        const float* src = qg + size_t(t) * HEADS * 2 * D + b * 2 * D;
+        x = src[j];
+        gate[size_t(t) * HEADS * D + b * D + j] = src[D + j];
+        w = q_norm;
+    } else if (b < HEADS + KV_HEADS) {
+        x = k[size_t(t) * KV_HEADS * D + (b - HEADS) * D + j];
+        w = k_norm;
+    } else {
+        const int vh = b - HEADS - KV_HEADS;
+        vc[size_t(pos) * KV_HEADS * D + vh * D + j] = __float2half(v[size_t(t) * KV_HEADS * D + vh * D + j]);
+        return;
+    }
+    const float r = rsqrtf(block_sum(x * x, red) / float(D) + eps);
+    row[j] = x * r * w[j];
+    __syncthreads();
+    float out = row[j];
+    if (j < ROPE) {
+        const int i = j % (ROPE / 2);
+        const float theta = float(pos) * powf(base, -2.f * float(i) / float(ROPE));
+        float sn, cs;
+        sincosf(theta, &sn, &cs);
+        out = j < ROPE / 2 ? row[j] * cs - row[j + ROPE / 2] * sn : row[j - ROPE / 2] * sn + row[j] * cs;
+    }
+    if (b < HEADS) q[size_t(t) * HEADS * D + b * D + j] = out;
+    else kc[size_t(pos) * KV_HEADS * D + (b - HEADS) * D + j] = __float2half(out);
+}
+
+// A split of token t's attention for head h over cache positions [s * per, ...), up to
+// pos0 + t: its running max, sum and unnormalised output, part [T][HEADS][splits][2 + D].
+// Grid (HEADS, T, splits), 256 threads: warp w takes keys w, w + 8, ...; lane l holds
+// dims 8l .. 8l + 7.
+extern "C" __global__ void __launch_bounds__(256) qwen4_attn_split(
+    const float* __restrict__ q, const __half* __restrict__ kc, const __half* __restrict__ vc,
+    float* __restrict__ part, int pos0, int per, float scale) {
+    __shared__ float wm[8], wl[8];
+    __shared__ float wo[8][D];
+    const int h = blockIdx.x, t = blockIdx.y, s = blockIdx.z, splits = gridDim.z;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int kvh = h / (HEADS / KV_HEADS);
+    const int last = pos0 + t;
+    const int from = s * per, to = min(from + per, last + 1);
+    float qv[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) qv[i] = q[size_t(t) * HEADS * D + h * D + 8 * lane + i] * scale;
+    float mx = -INFINITY, sum = 0.f, acc[8] = {};
+    for (int p = from + warp; p < to; p += 8) {
+        const __half* kr = kc + size_t(p) * KV_HEADS * D + kvh * D + 8 * lane;
+        const uint4 kraw = *reinterpret_cast<const uint4*>(kr);
+        const __half2* k2 = reinterpret_cast<const __half2*>(&kraw);
+        float dotp = 0.f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float2 kf = __half22float2(k2[i]);
+            dotp += qv[2 * i] * kf.x + qv[2 * i + 1] * kf.y;
+        }
+        dotp = warp_sum(dotp);
+        const float nm = fmaxf(mx, dotp);
+        const float c = expf(mx - nm), e = expf(dotp - nm);
+        sum = sum * c + e;
+        const uint4 vraw = *reinterpret_cast<const uint4*>(vc + size_t(p) * KV_HEADS * D + kvh * D + 8 * lane);
+        const __half2* v2 = reinterpret_cast<const __half2*>(&vraw);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float2 vf = __half22float2(v2[i]);
+            acc[2 * i] = acc[2 * i] * c + e * vf.x;
+            acc[2 * i + 1] = acc[2 * i + 1] * c + e * vf.y;
+        }
+        mx = nm;
+    }
+    if (lane == 0) { wm[warp] = mx; wl[warp] = sum; }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) wo[warp][8 * lane + i] = acc[i];
+    __syncthreads();
+    float m = -INFINITY;
+    for (int w = 0; w < 8; ++w) m = fmaxf(m, wm[w]);
+    float* out = part + ((size_t(t) * HEADS + h) * splits + s) * (2 + D);
+    const int j = threadIdx.x;
+    float o = 0.f, l = 0.f;
+    for (int w = 0; w < 8; ++w) {
+        const float c = wm[w] == -INFINITY ? 0.f : expf(wm[w] - m);
+        o += wo[w][j] * c;
+        l += wl[w] * c;
+    }
+    out[2 + j] = o;
+    if (j == 0) { out[0] = m; out[1] = l; }
+}
+
+// Merges the splits and applies the gate: o [T][HEADS D] = attention * sigmoid(gate).
+// Grid (HEADS, T), D threads.
+extern "C" __global__ void __launch_bounds__(D) qwen4_attn_combine(const float* __restrict__ part,
+                                                                   const float* __restrict__ gate,
+                                                                   float* __restrict__ o, int splits) {
+    const int h = blockIdx.x, t = blockIdx.y, j = threadIdx.x;
+    const float* p = part + (size_t(t) * HEADS + h) * splits * (2 + D);
+    float m = -INFINITY;
+    for (int s = 0; s < splits; ++s) m = fmaxf(m, p[s * (2 + D)]);
+    float acc = 0.f, l = 0.f;
+    for (int s = 0; s < splits; ++s) {
+        const float ms = p[s * (2 + D)];
+        if (ms == -INFINITY) continue;
+        const float c = expf(ms - m);
+        acc += p[s * (2 + D) + 2 + j] * c;
+        l += p[s * (2 + D) + 1] * c;
+    }
+    const size_t i = size_t(t) * HEADS * D + h * D + j;
+    o[i] = acc / l * sigmoid(gate[i]);
+}
+
+// The n-gram embedding's gate, per token and stream (spec 2.3): the key and the
+// residual's query, normed per stream, score the value into `gated`, which is also
+// normed into `xn` for the convolution. key, r, gated, xn [T][HC][E]; value [T][E];
+// norms [HC][E]. Grid (HC, T), 256.
+extern "C" __global__ void __launch_bounds__(256) qwen4_ple_gate(
+    const float* __restrict__ key, const float* __restrict__ value, const float* __restrict__ r,
+    const float* __restrict__ nk, const float* __restrict__ nq, const float* __restrict__ nc,
+    float* __restrict__ gated, float* __restrict__ xn, float eps) {
+    __shared__ float red[8];
+    const int c = blockIdx.x;
+    const size_t t = blockIdx.y, off = t * HCD + c * E;
+    const float rk = inv_rms(key + off, E, eps, red);
+    const float rq = inv_rms(r + off, E, eps, red);
+    float d = 0.f;
+    for (int i = threadIdx.x; i < E; i += blockDim.x)
+        d += key[off + i] * rk * nk[c * E + i] * r[off + i] * rq * nq[c * E + i];
+    const float score = block_sum(d, red) * rsqrtf(float(E));
+    const float g = score == 0.f ? 0.5f : sigmoid(copysignf(sqrtf(fmaxf(fabsf(score), 1e-6f)), score));
+    float sq = 0.f;
+    for (int i = threadIdx.x; i < E; i += blockDim.x) {
+        const float v = value[t * E + i] * g;
+        gated[off + i] = v;
+        sq += v * v;
+    }
+    const float rc = rsqrtf(block_sum(sq, red) / float(E) + eps);
+    for (int i = threadIdx.x; i < E; i += blockDim.x) xn[off + i] = gated[off + i] * rc * nc[c * E + i];
+}
+
+// The n-gram embedding's depthwise causal convolution (dilation PLE_N) and its sum
+// into the residual: r += gated + silu(conv(xn)). hist [PLE_HIST][HCD], the last inputs
+// oldest first, updated here; w [HCD][PLE_TAPS]. A thread per channel, T tokens in order.
+extern "C" __global__ void qwen4_ple_conv(float* __restrict__ r, const float* __restrict__ gated,
+                                          const float* __restrict__ xn, float* __restrict__ hist,
+                                          const float* __restrict__ w, int T) {
+    const int ch = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ch >= HCD) return;
+    auto at = [&](int i) { return i >= 0 ? xn[size_t(i) * HCD + ch] : hist[(PLE_HIST + i) * HCD + ch]; };
+    float wk[PLE_TAPS];
+#pragma unroll
+    for (int k = 0; k < PLE_TAPS; ++k) wk[k] = w[ch * PLE_TAPS + k];
+    for (int t = 0; t < T; ++t) {
+        float acc = 0.f;
+#pragma unroll
+        for (int k = 0; k < PLE_TAPS; ++k) acc += wk[k] * at(t - (PLE_TAPS - 1 - k) * PLE_N);
+        r[size_t(t) * HCD + ch] += gated[size_t(t) * HCD + ch] + silu(acc);
+    }
+    float keep[PLE_HIST];
+#pragma unroll
+    for (int i = 0; i < PLE_HIST; ++i) keep[i] = at(T - PLE_HIST + i);
+#pragma unroll
+    for (int i = 0; i < PLE_HIST; ++i) hist[i * HCD + ch] = keep[i];
+}

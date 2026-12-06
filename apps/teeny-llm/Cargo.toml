@@ -57,6 +57,14 @@ gigachat4-cuda = [
   "dep:minijinja",
   "dep:minijinja-contrib",
 ]
+# Qwen4 on CUDA GPUs.
+qwen4-cuda = [
+  "qwen4", "gigachat4-cuda",
+  "cuda",
+  "dep:teeny-core",
+  "dep:minijinja",
+  "dep:minijinja-contrib",
+]
 # The kernels shared between models (`teeny_llm::kernels`). Enabled by every model
 # feature; on its own it builds the kernels without any model.
 kernels = ["dep:teeny-core", "dep:teeny-kvcache", "dep:teeny-macros", "dep:teeny-triton"]
@@ -114,6 +122,10 @@ required-features = ["gigachat4"]
 [[example]]
 name = "qwen4_ref"
 required-features = ["qwen4"]
+
+[[example]]
+name = "qwen4_gpu"
+required-features = ["qwen4-cuda"]
 
 [[example]]
 name = "gigachat4_gpu"
