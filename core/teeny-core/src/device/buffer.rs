@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-use crate::{dtype::Num, errors::Result};
+use crate::{dtype::Num, errors::Result, model::RawPtr};
 
 /// A device-side memory buffer holding elements of dtype `N`.
 pub trait Buffer<'a, N: Num>: Sized {
@@ -25,4 +25,13 @@ pub trait Buffer<'a, N: Num>: Sized {
     /// Copy elements from this device buffer into a host slice.
     /// The slice length must not exceed the buffer's allocated element count.
     fn to_host(&self, dst: &mut [N]) -> Result<()>;
+
+    /// The buffer's address as the device sees it, for a kernel's arguments.
+    fn as_raw_ptr(&self) -> RawPtr;
+
+    /// The buffer's storage as host memory, where it is host memory (the CPU backends), so a
+    /// loader can fill it in place. `None` where it isn't.
+    fn host_slice(&mut self) -> Option<&mut [N]> {
+        None
+    }
 }

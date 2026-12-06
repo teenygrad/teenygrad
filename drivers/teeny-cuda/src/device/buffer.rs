@@ -67,6 +67,10 @@ impl<'a, N: Num> Drop for CudaBuffer<'a, N> {
 }
 
 impl<'a, N: Num> Buffer<'a, N> for CudaBuffer<'a, N> {
+    fn as_raw_ptr(&self) -> teeny_core::model::RawPtr {
+        self.ptr as teeny_core::model::RawPtr
+    }
+
     fn to_device(&mut self, src: &[N]) -> teeny_core::errors::Result<()> {
         if src.len() > self.count {
             return Err(Error::BufferOverflow {

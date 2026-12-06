@@ -32,7 +32,8 @@ use crate::{Buffer, Device, ExecKernel, Program, Target};
 use anyhow::{Context, Result, anyhow, ensure};
 use teeny_core::device::Device as _;
 use teeny_core::device::buffer::Buffer as _;
-use teeny_core::device::program::{ArgVisitor, Kernel, KernelArgs};
+use teeny_core::device::program::{ArgVisitor, Kernel, KernelArgs, Program as _};
+use teeny_core::device::stream::Stream as _;
 use teeny_core::graph::{DtypeRepr, Graph, Shape};
 use teeny_core::model::{Lowering, LoweringMode, ParamBinding, RawPtr, RuntimeOp};
 
@@ -461,7 +462,7 @@ pub enum Feed<'f> {
 }
 
 fn ptr(buf: &Buffer<'_, f32>) -> RawPtr {
-    buf.as_device_ptr() as RawPtr
+    buf.as_raw_ptr()
 }
 
 /// A padded output buffer, for ops whose kernel writes rows with a stride wider than the
@@ -546,7 +547,13 @@ pub struct RuntimeModel<'a> {
     /// Slots that hold an operand's value and have not been loaded yet. A run refuses
     /// to start while any remain, since the kernel would read zeros.
     unloaded: BTreeSet<(usize, usize)>,
+    /// Unique to this model, so a [`Capture`] is only ever replayed by the model that
+    /// recorded it: its kernels read this model's inputs and weights.
+    id: u64,
 }
+
+/// Where each model's [`RuntimeModel::id`] comes from.
+static NEXT_MODEL_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 thread_local! {
     /// Compiled artifact path to loaded program, for every model this thread compiles:
@@ -793,6 +800,7 @@ impl<'a> RuntimeModel<'a> {
             feeds,
             operands,
             unloaded,
+            id: NEXT_MODEL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         })
     }
 
@@ -1292,47 +1300,9 @@ impl<'a> RuntimeModel<'a> {
         outputs: &[usize],
     ) -> Result<Vec<Vec<f32>>> {
         let run_started = Instant::now();
-        if let Some(&(node, param)) = self.unloaded.iter().next() {
-            let input = self
-                .operands
-                .iter()
-                .find(|(_, slots)| slots.contains(&(node, param)))
-                .map_or_else(|| "an operand".to_string(), |(&i, _)| self.display_name(i));
-            return Err(anyhow!(
-                "node {node} ({}) reads parameter slot {param} from {input}, which was \
-                 never loaded, so the kernel would read zeros. Load it with \
-                 `load_operand_f32` (or `load_param_f32`); {} slot(s) still unloaded",
-                self.display_name(node),
-                self.unloaded.len()
-            ));
-        }
-        ensure!(
-            inputs.len() == self.feeds.len(),
-            "run takes {} feed(s), in this order: {:?}; got {}",
-            self.feeds.len(),
-            self.feed_names(),
-            inputs.len()
-        );
+        self.check_runnable(inputs)?;
         self.borrowed.clear();
-        for (input_cursor, (&idx, feed)) in self.feeds.iter().zip(inputs).enumerate() {
-            // A feed of the wrong size is refused rather than copied in part: a short
-            // one would leave the rest of the buffer holding the last run's values.
-            let (Feed::Copy(data) | Feed::Borrow(data)) = *feed;
-            // In words, as the feed is: an i64 element is two, four u8s are one.
-            let node = &self.nodes[idx];
-            let elems: usize = node.output_shape.iter().product();
-            let words = (elems * dtype_bytes(node.dtype)).div_ceil(4);
-            if data.len() != words {
-                return Err(anyhow!(
-                    "feed {input_cursor} ({}): {} words, but its node holds {words} \
-                     ({elems} {:?} elements, shape {:?}). Feeds go in this order: {:?}",
-                    self.display_name(idx),
-                    data.len(),
-                    node.dtype,
-                    node.output_shape,
-                    self.feed_names()
-                ));
-            }
+        for (&idx, feed) in self.feeds.iter().zip(inputs) {
             match *feed {
                 Feed::Borrow(data) if crate::HOST_MEMORY => {
                     self.borrowed.insert(idx, data.as_ptr() as RawPtr);
@@ -1449,6 +1419,53 @@ impl<'a> RuntimeModel<'a> {
         out
     }
 
+    /// Fails if a run with `inputs` must not start: a slot that holds an operand's value
+    /// was never loaded, or the feeds are the wrong number or size.
+    fn check_runnable(&self, inputs: &[Feed<'_>]) -> Result<()> {
+        if let Some(&(node, param)) = self.unloaded.iter().next() {
+            let input = self
+                .operands
+                .iter()
+                .find(|(_, slots)| slots.contains(&(node, param)))
+                .map_or_else(|| "an operand".to_string(), |(&i, _)| self.display_name(i));
+            return Err(anyhow!(
+                "node {node} ({}) reads parameter slot {param} from {input}, which was \
+                 never loaded, so the kernel would read zeros. Load it with \
+                 `load_operand_f32` (or `load_param_f32`); {} slot(s) still unloaded",
+                self.display_name(node),
+                self.unloaded.len()
+            ));
+        }
+        ensure!(
+            inputs.len() == self.feeds.len(),
+            "run takes {} feed(s), in this order: {:?}; got {}",
+            self.feeds.len(),
+            self.feed_names(),
+            inputs.len()
+        );
+        for (input_cursor, (&idx, feed)) in self.feeds.iter().zip(inputs).enumerate() {
+            // A feed of the wrong size is refused rather than copied in part: a short
+            // one would leave the rest of the buffer holding the last run's values.
+            let (Feed::Copy(data) | Feed::Borrow(data)) = *feed;
+            // In words, as the feed is: an i64 element is two, four u8s are one.
+            let node = &self.nodes[idx];
+            let elems: usize = node.output_shape.iter().product();
+            let words = (elems * dtype_bytes(node.dtype)).div_ceil(4);
+            if data.len() != words {
+                return Err(anyhow!(
+                    "feed {input_cursor} ({}): {} words, but its node holds {words} \
+                     ({elems} {:?} elements, shape {:?}). Feeds go in this order: {:?}",
+                    self.display_name(idx),
+                    data.len(),
+                    node.dtype,
+                    node.output_shape,
+                    self.feed_names()
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Launches node `idx`'s kernel(s). Returns `None` for an `Input` node, and otherwise the
     /// de-padded output rows when the kernel wrote to a padded buffer (for the caller to copy
     /// into the node's output buffer).
@@ -1458,37 +1475,77 @@ impl<'a> RuntimeModel<'a> {
             return Ok(None);
         };
 
+        let input_ptrs: Vec<RawPtr> = self.parents[idx]
+            .iter()
+            .map(|&p| match self.borrowed.get(&p) {
+                Some(borrowed) => *borrowed,
+                None => self.nodes[p]
+                    .output
+                    .as_ref()
+                    .map_or(core::ptr::null_mut(), ptr),
+            })
+            .collect();
+        let out_ptr = match &op.padded {
+            Some(p) => ptr(&p.buf),
+            None => ptr(node
+                .output
+                .as_ref()
+                .ok_or_else(|| anyhow!("node {idx} holds no buffer to write its output into"))?),
+        };
+
+        let launches = self.node_launches(idx, &input_ptrs, out_ptr);
+        let n_launches = op.runtime_op.n_launches();
+        for launch in launches {
+            let cfg = crate::launch_config_grid(launch.grid, &op.program);
+            device
+                .launch(&op.program, &cfg, launch.args)
+                .with_context(|| {
+                    format!(
+                        "launch {}/{n_launches} failed at node {idx} ({}, grid={:?}, shape={:?})",
+                        launch.index,
+                        self.node_name(idx).unwrap_or("unnamed"),
+                        launch.grid,
+                        node.output_shape
+                    )
+                })?;
+        }
+
+        let Some(p) = &op.padded else {
+            return Ok(Some(None));
+        };
+        let mut padded = vec![0.0f32; p.n_rows * p.required_stride];
+        p.buf.to_host(&mut padded)?;
+        Ok(Some(Some(
+            padded
+                .chunks(p.required_stride)
+                .flat_map(|row| &row[..p.natural_stride])
+                .copied()
+                .collect(),
+        )))
+    }
+
+    /// The kernel launches op node `idx` makes when its parents' outputs are at
+    /// `input_ptrs` (one per parent, in order) and it writes to `out_ptr` (its padded
+    /// buffer, if it has one). Launches with nothing to do are left out.
+    fn node_launches(&self, idx: usize, input_ptrs: &[RawPtr], out_ptr: RawPtr) -> Vec<Launch> {
+        let node = &self.nodes[idx];
+        let Some(op) = node.op.as_ref() else {
+            return Vec::new();
+        };
         let act_inputs: Vec<(RawPtr, &[usize])> = self.parents[idx]
             .iter()
-            .map(|&p| {
-                (
-                    match self.borrowed.get(&p) {
-                        Some(borrowed) => *borrowed,
-                        None => self.nodes[p]
-                            .output
-                            .as_ref()
-                            .map_or(core::ptr::null_mut(), ptr),
-                    },
-                    self.nodes[p].output_shape.as_slice(),
-                )
-            })
+            .zip(input_ptrs)
+            .map(|(&p, &input)| (input, self.nodes[p].output_shape.as_slice()))
             .collect();
         let input_shapes: Vec<&[usize]> = act_inputs.iter().map(|(_, s)| *s).collect();
         let param_ptrs: Vec<RawPtr> = op.params.iter().map(ptr).collect();
-        let (out_ptr, row_stride) = match &op.padded {
-            Some(p) => (ptr(&p.buf), p.required_stride),
-            None => {
-                let buffer = node.output.as_ref().ok_or_else(|| {
-                    anyhow!("node {idx} holds no buffer to write its output into")
-                })?;
-                (
-                    ptr(buffer),
-                    op.runtime_op.forward_output_row_stride(&node.output_shape),
-                )
-            }
+        let row_stride = match &op.padded {
+            Some(p) => p.required_stride,
+            None => op.runtime_op.forward_output_row_stride(&node.output_shape),
         };
 
         let n_launches = op.runtime_op.n_launches();
+        let mut launches = Vec::with_capacity(n_launches);
         for launch_idx in 0..n_launches {
             let mut args = PackedArgs::default();
             let grid = if n_launches == 1 {
@@ -1529,30 +1586,22 @@ impl<'a> RuntimeModel<'a> {
                 }
                 continue;
             }
-            let cfg = crate::launch_config_grid(grid, &op.program);
-            device.launch(&op.program, &cfg, args).with_context(|| {
-                format!(
-                    "launch {launch_idx}/{n_launches} failed at node {idx} ({}, grid={grid:?}, \
-                         shape={:?})",
-                    self.node_name(idx).unwrap_or("unnamed"),
-                    node.output_shape
-                )
-            })?;
+            launches.push(Launch {
+                index: launch_idx,
+                grid,
+                args,
+            });
         }
-
-        let Some(p) = &op.padded else {
-            return Ok(Some(None));
-        };
-        let mut padded = vec![0.0f32; p.n_rows * p.required_stride];
-        p.buf.to_host(&mut padded)?;
-        Ok(Some(Some(
-            padded
-                .chunks(p.required_stride)
-                .flat_map(|row| &row[..p.natural_stride])
-                .copied()
-                .collect(),
-        )))
+        launches
     }
+}
+
+/// One kernel launch of a node: which of the node's launches it is, its grid, and its
+/// arguments.
+struct Launch {
+    index: usize,
+    grid: [u32; 3],
+    args: PackedArgs,
 }
 
 impl Drop for RuntimeModel<'_> {
@@ -1560,5 +1609,450 @@ impl Drop for RuntimeModel<'_> {
         if self.profile {
             Self::profile_add("\0dump", std::time::Duration::ZERO);
         }
+    }
+}
+
+/// One piece of device work in a [`Capture`], with every pointer fixed.
+enum Step {
+    /// Clear `bytes` bytes at `dst`: an activation before its node writes it, as a run's
+    /// pool does, or a kernel's global scratch.
+    Zero { dst: RawPtr, bytes: usize },
+    /// One kernel launch of node `node`.
+    Launch {
+        node: usize,
+        program: Rc<Program<'static, PackedKernel>>,
+        launch: Launch,
+        scratch: RawPtr,
+    },
+    /// Copy a padded output's rows into the node's own buffer, dropping the padding.
+    Unpad {
+        src: RawPtr,
+        src_pitch: usize,
+        dst: RawPtr,
+        dst_pitch: usize,
+        width: usize,
+        height: usize,
+    },
+}
+
+/// A forward pass of a [`RuntimeModel`], recorded once by [`RuntimeModel::capture`] and
+/// replayed by [`RuntimeModel::run_captured`].
+///
+/// Every pointer a replay uses is fixed when the capture is made: the model's inputs
+/// and weights, and activation buffers that the capture owns and no other run touches.
+/// On CUDA the pass is recorded as a CUDA graph, so a replay is one graph launch; on
+/// the CPU backends nothing is recorded and a replay issues the same launches again,
+/// without the per-run planning an ordinary run does.
+///
+/// A capture is made for the model's row count at the time ([`RuntimeModel::set_rows`])
+/// and replays only at that count, and only on the model that made it.
+pub struct Capture<'a> {
+    /// The [`RuntimeModel`] that made it.
+    model: u64,
+    /// The row count it was made at.
+    rows: usize,
+    /// The nodes a replay returns, in order.
+    outputs: Vec<usize>,
+    /// For each output, its buffer in `buffers`, or `None` for an `Input` node, whose
+    /// buffer is the model's.
+    output_buffers: Vec<Option<usize>>,
+    /// Activations and kernel scratch, held for as long as the capture is.
+    buffers: Vec<Buffer<'a, f32>>,
+    steps: Vec<Step>,
+    stream: crate::capture::Stream<'a>,
+    /// What the stream recorded: `None` where the backend records nothing.
+    recording: Option<crate::capture::Recording<'a>>,
+    /// The activation buffers the capture holds.
+    stats: BufferStats,
+}
+
+impl Capture<'_> {
+    /// The nodes [`RuntimeModel::run_captured`] returns, in that order.
+    pub fn outputs(&self) -> &[usize] {
+        &self.outputs
+    }
+
+    /// The row count this capture runs at.
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// The activation buffers this capture holds: `acquired` nodes' outputs served by
+    /// `allocated_words` words in all, which is also its `peak_words`, since a capture
+    /// keeps them all.
+    pub fn buffer_stats(&self) -> BufferStats {
+        self.stats
+    }
+
+    /// Kernel launches in a replay.
+    pub fn launches(&self) -> usize {
+        self.steps
+            .iter()
+            .filter(|s| matches!(s, Step::Launch { .. }))
+            .count()
+    }
+}
+
+impl<'a> RuntimeModel<'a> {
+    /// Records a forward pass that returns `outputs`, for [`Self::run_captured`] to
+    /// replay.
+    ///
+    /// Plans the pass as [`Self::run`] would, at the current row count: the same
+    /// launches in the same order, and activation buffers reused once nothing reads
+    /// them again. The buffers are the capture's own, allocated here and kept, so every
+    /// replay launches with the same pointers. Nothing is run: on CUDA the pass is
+    /// recorded as a CUDA graph, and on the CPU backends there is nothing to record.
+    ///
+    /// Fails if a slot that holds an operand's value has not been loaded, as `run` does,
+    /// or if an output is not a node of this model.
+    pub fn capture(&mut self, device: &Device<'a>, outputs: &[usize]) -> Result<Capture<'a>> {
+        if let Some(&bad) = outputs.iter().find(|&&o| o >= self.nodes.len()) {
+            return Err(anyhow!(
+                "capture: output {bad} is not a node of this model, which has {}",
+                self.nodes.len()
+            ));
+        }
+        // The feeds are checked at each replay, so check the rest here with feeds of the
+        // right shape.
+        let words: Vec<Vec<f32>> = self
+            .feeds
+            .iter()
+            .map(|&idx| {
+                let node = &self.nodes[idx];
+                vec![0.0; buffer_words(node.output_shape.iter().product(), node.dtype)]
+            })
+            .collect();
+        let feeds: Vec<Feed<'_>> = words.iter().map(|w| Feed::Copy(w)).collect();
+        self.check_runnable(&feeds)?;
+
+        let pinned: BTreeSet<usize> = outputs.iter().copied().collect();
+        let mut pool = BufferPool::default();
+        let mut held: Vec<Option<(Buffer<'a, f32>, usize)>> =
+            (0..self.nodes.len()).map(|_| None).collect();
+        // Where each node's output is: an input's in the model's own buffer, and an op's
+        // in the one this capture gives it.
+        let mut at: Vec<RawPtr> = self
+            .nodes
+            .iter()
+            .map(|n| match (&n.op, &n.output) {
+                (None, Some(buffer)) => ptr(buffer),
+                _ => core::ptr::null_mut(),
+            })
+            .collect();
+        let mut scratch: Vec<Buffer<'a, f32>> = Vec::new();
+        let mut steps = Vec::new();
+
+        for (step, &idx) in self.topo.iter().enumerate() {
+            let node = &self.nodes[idx];
+            let Some(op) = node.op.as_ref() else {
+                continue;
+            };
+            let words = node.words.max(1);
+            let (buffer, capacity) = pool.acquire(device, words)?;
+            at[idx] = ptr(&buffer);
+            held[idx] = Some((buffer, capacity));
+            // Cleared as a run's pool clears it, unless every word is written anyway: by
+            // a kernel that stores its whole output, or by the unpad copy.
+            if !op.runtime_op.overwrites_output() && op.padded.is_none() {
+                steps.push(Step::Zero {
+                    dst: at[idx],
+                    bytes: words * 4,
+                });
+            }
+
+            let input_ptrs: Vec<RawPtr> = self.parents[idx].iter().map(|&p| at[p]).collect();
+            let out_ptr = op.padded.as_ref().map_or(at[idx], |p| ptr(&p.buf));
+            for launch in self.node_launches(idx, &input_ptrs, out_ptr) {
+                let cfg = crate::launch_config_grid(launch.grid, &op.program);
+                let bytes = op.program.scratch_bytes(&cfg);
+                let scratch_ptr = if bytes == 0 {
+                    core::ptr::null_mut()
+                } else {
+                    let buffer = device.buffer::<f32>(bytes.div_ceil(4))?;
+                    let p = ptr(&buffer);
+                    scratch.push(buffer);
+                    // Triton's TMA descriptors expect clean scratch on every launch.
+                    steps.push(Step::Zero { dst: p, bytes });
+                    p
+                };
+                steps.push(Step::Launch {
+                    node: idx,
+                    program: Rc::clone(&op.program),
+                    launch,
+                    scratch: scratch_ptr,
+                });
+            }
+            if let Some(p) = &op.padded {
+                steps.push(Step::Unpad {
+                    src: ptr(&p.buf),
+                    src_pitch: p.required_stride * 4,
+                    dst: at[idx],
+                    dst_pitch: p.natural_stride * 4,
+                    width: p.natural_stride * 4,
+                    height: p.n_rows,
+                });
+            }
+
+            for &p in &self.parents[idx] {
+                if self.nodes[p].op.is_some()
+                    && self.nodes[p].last_reader == Some(step)
+                    && !pinned.contains(&p)
+                    && let Some((buffer, capacity)) = held[p].take()
+                {
+                    pool.release(capacity, buffer);
+                }
+            }
+        }
+
+        let stats = pool.stats();
+        let mut buffers: Vec<Buffer<'a, f32>> = Vec::new();
+        let mut index_of: HashMap<usize, usize> = HashMap::new();
+        for (idx, slot) in held.into_iter().enumerate() {
+            if let Some((buffer, _)) = slot {
+                index_of.insert(idx, buffers.len());
+                buffers.push(buffer);
+            }
+        }
+        buffers.extend(pool.free.into_values().flatten());
+        buffers.extend(scratch);
+        let output_buffers = outputs.iter().map(|o| index_of.get(o).copied()).collect();
+
+        let mut stream = crate::capture::Stream::new(device)?;
+        let recording = if crate::capture::CAPTURES {
+            stream.begin()?;
+            if let Err(e) = self.issue(device, &stream, &steps) {
+                stream.abandon();
+                return Err(e.context("capture: recording the pass failed"));
+            }
+            Some(stream.end()?)
+        } else {
+            None
+        };
+
+        Ok(Capture {
+            model: self.id,
+            rows: self.rows,
+            outputs: outputs.to_vec(),
+            output_buffers,
+            buffers,
+            steps,
+            stream,
+            recording,
+            stats: BufferStats {
+                acquired: stats.acquired,
+                reused: stats.reused,
+                allocated_words: stats.allocated_words,
+                peak_words: stats.allocated_words,
+            },
+        })
+    }
+
+    /// [`Self::run_captured_feeds`] with every input copied.
+    pub fn run_captured(
+        &mut self,
+        device: &Device<'a>,
+        capture: &Capture<'a>,
+        inputs: &[&[f32]],
+    ) -> Result<Vec<Vec<f32>>> {
+        let feeds: Vec<Feed<'_>> = inputs.iter().map(|d| Feed::Copy(d)).collect();
+        self.run_captured_feeds(device, capture, &feeds)
+    }
+
+    /// Replays `capture`: copies `inputs` into the model's input buffers, runs the
+    /// recorded pass, and returns the outputs it was captured for, in that order.
+    ///
+    /// The checks are [`Self::run_feeds`]'s, and fail before anything runs. A
+    /// [`Feed::Borrow`] is copied, since the recorded kernels read the model's input
+    /// buffers. Fails, too, if the capture was made by another model or at another row
+    /// count: its shapes would be wrong, so capture again.
+    pub fn run_captured_feeds(
+        &mut self,
+        device: &Device<'a>,
+        capture: &Capture<'a>,
+        inputs: &[Feed<'_>],
+    ) -> Result<Vec<Vec<f32>>> {
+        ensure!(
+            capture.model == self.id,
+            "this capture was recorded by another model; replay it with that one"
+        );
+        ensure!(
+            capture.rows == self.rows,
+            "this capture was recorded at {} rows and the model now runs {}; capture again, \
+             or `set_rows({})` to replay it",
+            capture.rows,
+            self.rows,
+            capture.rows
+        );
+        self.check_runnable(inputs)?;
+        for (&idx, feed) in self.feeds.iter().zip(inputs) {
+            let (Feed::Copy(data) | Feed::Borrow(data)) = *feed;
+            self.nodes[idx]
+                .output
+                .as_mut()
+                .ok_or_else(|| anyhow!("input node {idx} holds no buffer"))?
+                .to_device(data)?;
+        }
+
+        match &capture.recording {
+            Some(recording) => capture.stream.replay(recording)?,
+            None => self.issue(device, &capture.stream, &capture.steps)?,
+        }
+        capture.stream.synchronize()?;
+
+        capture
+            .outputs
+            .iter()
+            .zip(&capture.output_buffers)
+            .map(|(&idx, buffer)| match buffer {
+                Some(b) => {
+                    let node = &self.nodes[idx];
+                    let n: usize = node.output_shape.iter().product();
+                    let mut out = vec![0.0f32; buffer_words(n, node.dtype)];
+                    capture.buffers[*b].to_host(&mut out)?;
+                    Ok(out)
+                }
+                None => self.read_output_f32(idx),
+            })
+            .collect()
+    }
+
+    /// Issues `steps` on `stream`.
+    fn issue(
+        &self,
+        device: &Device<'a>,
+        stream: &crate::capture::Stream,
+        steps: &[Step],
+    ) -> Result<()> {
+        for step in steps {
+            match step {
+                Step::Zero { dst, bytes } => stream.zero(*dst, *bytes)?,
+                Step::Launch {
+                    node,
+                    program,
+                    launch,
+                    scratch,
+                } => {
+                    let cfg = crate::launch_config_grid(launch.grid, program);
+                    stream
+                        .launch::<PackedKernel>(
+                            device,
+                            program,
+                            &cfg,
+                            launch.args.clone(),
+                            *scratch,
+                        )
+                        .with_context(|| {
+                            format!(
+                                "launch {} failed at node {node} ({}, grid={:?}, shape={:?})",
+                                launch.index,
+                                self.node_name(*node).unwrap_or("unnamed"),
+                                launch.grid,
+                                self.nodes[*node].output_shape
+                            )
+                        })?;
+                }
+                Step::Unpad {
+                    src,
+                    src_pitch,
+                    dst,
+                    dst_pitch,
+                    width,
+                    height,
+                } => stream.copy_2d(*src, *src_pitch, *dst, *dst_pitch, *width, *height)?,
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Running a compiled model, whatever the backend: what a caller needs to load its
+/// weights, feed it, run it, and capture a run to replay.
+///
+/// [`RuntimeModel`] implements it. On CUDA a capture is a CUDA graph; on RISC-V and x86
+/// capturing records nothing and a replay is an ordinary run with its buffers fixed.
+pub trait GraphModel<'a> {
+    /// A recorded run, from [`Self::capture`].
+    type Captured;
+
+    /// The `Input` nodes [`Self::run`] takes a feed for, in that order.
+    fn feed_nodes(&self) -> &[usize];
+    /// [`Self::feed_nodes`]' names, for [`Self::run_named`].
+    fn feed_names(&self) -> Vec<String>;
+    /// The shape node `idx` produces at the current row count.
+    fn output_shape(&self, idx: usize) -> &[usize];
+    /// Fills parameter slot `param_idx` of node `node_idx`.
+    fn load_param_f32(&mut self, node_idx: usize, param_idx: usize, data: &[f32]) -> Result<()>;
+    /// Fills every slot that reads `Input` node `input_idx`, an imported weight.
+    fn load_operand_f32(&mut self, input_idx: usize, data: &[f32]) -> Result<()>;
+    /// Runs one forward pass and returns `outputs`, in order.
+    fn run(
+        &mut self,
+        device: &Device<'a>,
+        inputs: &[&[f32]],
+        outputs: &[usize],
+    ) -> Result<Vec<Vec<f32>>>;
+    /// [`Self::run`], with the feeds given by name.
+    fn run_named(
+        &mut self,
+        device: &Device<'a>,
+        inputs: &[(&str, &[f32])],
+        outputs: &[usize],
+    ) -> Result<Vec<Vec<f32>>>;
+    /// Records a forward pass that returns `outputs`, to replay with
+    /// [`Self::run_captured`].
+    fn capture(&mut self, device: &Device<'a>, outputs: &[usize]) -> Result<Self::Captured>;
+    /// Replays `captured` with `inputs`, returning the outputs it was captured for.
+    fn run_captured(
+        &mut self,
+        device: &Device<'a>,
+        captured: &Self::Captured,
+        inputs: &[&[f32]],
+    ) -> Result<Vec<Vec<f32>>>;
+}
+
+impl<'a> GraphModel<'a> for RuntimeModel<'a> {
+    type Captured = Capture<'a>;
+
+    fn feed_nodes(&self) -> &[usize] {
+        RuntimeModel::feed_nodes(self)
+    }
+    fn feed_names(&self) -> Vec<String> {
+        RuntimeModel::feed_names(self)
+    }
+    fn output_shape(&self, idx: usize) -> &[usize] {
+        RuntimeModel::output_shape(self, idx)
+    }
+    fn load_param_f32(&mut self, node_idx: usize, param_idx: usize, data: &[f32]) -> Result<()> {
+        RuntimeModel::load_param_f32(self, node_idx, param_idx, data)
+    }
+    fn load_operand_f32(&mut self, input_idx: usize, data: &[f32]) -> Result<()> {
+        RuntimeModel::load_operand_f32(self, input_idx, data)
+    }
+    fn run(
+        &mut self,
+        device: &Device<'a>,
+        inputs: &[&[f32]],
+        outputs: &[usize],
+    ) -> Result<Vec<Vec<f32>>> {
+        RuntimeModel::run(self, device, inputs, outputs)
+    }
+    fn run_named(
+        &mut self,
+        device: &Device<'a>,
+        inputs: &[(&str, &[f32])],
+        outputs: &[usize],
+    ) -> Result<Vec<Vec<f32>>> {
+        RuntimeModel::run_named(self, device, inputs, outputs)
+    }
+    fn capture(&mut self, device: &Device<'a>, outputs: &[usize]) -> Result<Capture<'a>> {
+        RuntimeModel::capture(self, device, outputs)
+    }
+    fn run_captured(
+        &mut self,
+        device: &Device<'a>,
+        captured: &Capture<'a>,
+        inputs: &[&[f32]],
+    ) -> Result<Vec<Vec<f32>>> {
+        RuntimeModel::run_captured(self, device, captured, inputs)
     }
 }

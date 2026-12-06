@@ -71,6 +71,7 @@ impl<'a> Device<'a> for X86Device<'a> {
     type Buffer<N: Num> = X86Buffer<'a, N>;
     type Program<K: Kernel> = X86Program<'a, K>;
     type LaunchConfig = X86LaunchConfig;
+    type Stream = teeny_elf::stream::HostStream<Self>;
 
     /// Allocates a zero-initialized host buffer -- host memory *is* the device memory here.
     fn buffer<N: Num>(&self, count: usize) -> Result<Self::Buffer<N>> {

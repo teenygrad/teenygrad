@@ -103,6 +103,17 @@ pub trait RuntimeOp: Send + Sync {
         self.forward_output_row_elems(output_shape)
     }
 
+    /// Whether the forward kernel writes every element of its output, so the output
+    /// need not be cleared before it runs. The default is `false`, which is always
+    /// safe: a kernel that writes only part of its output, or accumulates into it,
+    /// relies on the clear. Say `true` only for a kernel that stores every element,
+    /// such as an elementwise map; a captured run
+    /// (`teeny_runtime::model::RuntimeModel::capture`) then skips the clear, which
+    /// otherwise costs a memset per node on every replay.
+    fn overwrites_output(&self) -> bool {
+        false
+    }
+
     /// Natural (unpadded) length of one output row, in elements.
     ///
     /// Used with [`forward_output_row_stride`] to size the TMA padded buffer:
