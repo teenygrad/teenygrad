@@ -145,22 +145,36 @@ __device__ __forceinline__ void expert_gemv(const float* __restrict__ x, const u
     const int blocks = K / QK;
     const size_t row_bytes = size_t(blocks) * Q::BYTES;
     const float* xr = x + size_t(token) * K + 8 * lane;
+    // The warp's rows advance together, two blocks at a time, so their loads (and the
+    // codebook lookups that depend on them) are in flight at once: one row block by
+    // block waits out a chain of memory latencies. Each row still sums in order.
+    constexpr int R = ROWS / 4;
+    const int n0 = blockIdx.x * ROWS + warp * R;
+    const uint8_t* rows[R];
+    float acc[R];
 #pragma unroll
-    for (int r = 0; r < ROWS / 4; ++r) {
-        const int n = blockIdx.x * ROWS + warp * (ROWS / 4) + r;
-        const uint8_t* row = w + (size_t(expert) * N + n) * row_bytes;
-        float acc = 0.f;
-        for (int b = 0; b < blocks; ++b) {
+    for (int r = 0; r < R; ++r) {
+        rows[r] = w + (size_t(expert) * N + n0 + r) * row_bytes;
+        acc[r] = 0.f;
+    }
+#pragma unroll 2
+    for (int b = 0; b < blocks; ++b) {
+        const float4 x0 = *reinterpret_cast<const float4*>(xr + b * QK);
+        const float4 x1 = *reinterpret_cast<const float4*>(xr + b * QK + 4);
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
             float v[8];
-            Q::decode(row + size_t(b) * Q::BYTES, lane, v);
-            const float4 x0 = *reinterpret_cast<const float4*>(xr + b * QK);
-            const float4 x1 = *reinterpret_cast<const float4*>(xr + b * QK + 4);
-            acc += v[0] * x0.x + v[1] * x0.y + v[2] * x0.z + v[3] * x0.w + v[4] * x1.x + v[5] * x1.y +
-                   v[6] * x1.z + v[7] * x1.w;
+            Q::decode(rows[r] + size_t(b) * Q::BYTES, lane, v);
+            acc[r] += v[0] * x0.x + v[1] * x0.y + v[2] * x0.z + v[3] * x0.w + v[4] * x1.x + v[5] * x1.y +
+                      v[6] * x1.z + v[7] * x1.w;
         }
+    }
 #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, o);
-        if (lane == 0) y[size_t(slot) * N + n] = acc;
+    for (int r = 0; r < R; ++r) {
+        float a = acc[r];
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xFFFFFFFFu, a, o);
+        if (lane == 0) y[size_t(slot) * N + n0 + r] = a;
     }
 }
 
@@ -174,33 +188,39 @@ __device__ __forceinline__ void dense_gemv(const float* __restrict__ x, const ui
     const int warp = threadIdx.x >> 5;
     const int blocks = K / QK;
     const size_t row_bytes = size_t(blocks) * Q::BYTES;
+    // As in expert_gemv, the warp's rows advance together to keep loads in flight.
+    constexpr int R = ROWS / 4;
+    const int n0 = blockIdx.x * ROWS + warp * R;
+    float acc[R][TN];
 #pragma unroll
-    for (int r = 0; r < ROWS / 4; ++r) {
-        const int n = blockIdx.x * ROWS + warp * (ROWS / 4) + r;
-        const uint8_t* row = w + size_t(n) * row_bytes;
-        float acc[TN];
+    for (int r = 0; r < R; ++r)
 #pragma unroll
-        for (int t = 0; t < TN; ++t) acc[t] = 0.f;
-        for (int b = 0; b < blocks; ++b) {
-            float v[8];
-            Q::decode(row + size_t(b) * Q::BYTES, lane, v);
+        for (int t = 0; t < TN; ++t) acc[r][t] = 0.f;
+#pragma unroll 4
+    for (int b = 0; b < blocks; ++b) {
+        float v[R][8];
 #pragma unroll
-            for (int t = 0; t < TN; ++t) {
-                const float* xr = x + size_t(t) * K + 8 * lane + b * QK;
-                const float4 x0 = *reinterpret_cast<const float4*>(xr);
-                const float4 x1 = *reinterpret_cast<const float4*>(xr + 4);
-                acc[t] += v[0] * x0.x + v[1] * x0.y + v[2] * x0.z + v[3] * x0.w + v[4] * x1.x + v[5] * x1.y +
-                          v[6] * x1.z + v[7] * x1.w;
-            }
-        }
+        for (int r = 0; r < R; ++r) Q::decode(w + size_t(n0 + r) * row_bytes + size_t(b) * Q::BYTES, lane, v[r]);
 #pragma unroll
         for (int t = 0; t < TN; ++t) {
-            float a = acc[t];
+            const float* xr = x + size_t(t) * K + 8 * lane + b * QK;
+            const float4 x0 = *reinterpret_cast<const float4*>(xr);
+            const float4 x1 = *reinterpret_cast<const float4*>(xr + 4);
 #pragma unroll
-            for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xFFFFFFFFu, a, o);
-            if (lane == 0) y[size_t(t) * N + n] = a;
+            for (int r = 0; r < R; ++r)
+                acc[r][t] += v[r][0] * x0.x + v[r][1] * x0.y + v[r][2] * x0.z + v[r][3] * x0.w +
+                             v[r][4] * x1.x + v[r][5] * x1.y + v[r][6] * x1.z + v[r][7] * x1.w;
         }
     }
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int t = 0; t < TN; ++t) {
+            float a = acc[r][t];
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xFFFFFFFFu, a, o);
+            if (lane == 0) y[size_t(t) * N + n0 + r] = a;
+        }
 }
 
 // Slots a grouped program keeps sums for per pass over its weights.
