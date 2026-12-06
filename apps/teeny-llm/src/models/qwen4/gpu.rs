@@ -64,6 +64,11 @@ const I8D_SMEM_Q4K: u32 = 86528;
 /// Blocks a dense int8 projection aims for (split-K fills up to it): about two waves on
 /// the larger GPU at one block an SM.
 const DENSE_BLOCKS: usize = 140;
+
+/// Floats of split-K partial sums a GPU keeps: the K split stops below 2 * 340 blocks
+/// of 64 rows by 128 slots (2 * DENSE_BLOCKS of 128 by 128 for the dense kernel), so
+/// the parts never hold more.
+const SPLITK_LEN: usize = 2 * 340 * 64 * 128;
 /// Cache rows past the context, for qwen4_attn_fa's key tiles.
 const KV_PAD: usize = 64;
 
@@ -216,6 +221,7 @@ struct Kernels {
     mtp_in: Function,
     argmax: Function,
     tc_half: Function,
+    tc_reduce: Function,
     tc_zero: Function,
     i8_quant: Function,
     i8_iq3s: Function,
@@ -287,6 +293,7 @@ impl Kernels {
             mtp_in: q("mtp_in")?,
             argmax: am.function("logits_argmax_native")?,
             tc_half: t("half")?,
+            tc_reduce: t("reduce")?,
             tc_zero: t("zero")?,
             i8_quant: i8m.function("qwen4_i8_quant")?,
             i8_iq3s: i8m.function("qwen4_i8_iq3s")?,
@@ -372,16 +379,8 @@ impl Kernels {
             while tiles * kparts < DENSE_BLOCKS && (k / 256).is_multiple_of(kparts * 2) {
                 kparts *= 2;
             }
-            if kparts > 1 {
-                let len = rows * n;
-                run(
-                    self.tc_zero,
-                    [len.div_ceil(256) as u32, 1, 1],
-                    256,
-                    &[A::P(y), A::I(len as i32)],
-                )?;
-            }
-            return run_shared(
+            let (out, pstride) = self.split_out(s, y, rows * n, kparts)?;
+            run_shared(
                 f,
                 [
                     n.div_ceil(128) as u32,
@@ -395,13 +394,15 @@ impl Kernels {
                     A::P(s.xs),
                     A::P(s.xs + 4 * (s.xs_len as u64)),
                     A::P(w),
-                    A::P(y),
+                    A::P(out),
                     A::I(n as i32),
                     A::I(k as i32),
                     A::I(rows as i32),
                     A::I(kparts as i32),
+                    A::P(pstride),
                 ],
-            );
+            )?;
+            return self.split_reduce(out, y, rows * n, kparts);
         }
         // A dense projection with few rows splits K until the blocks cover the GPU
         // (~2 per SM); the parts add into y.
@@ -413,22 +414,14 @@ impl Kernels {
                 kparts *= 2;
             }
         }
-        if kparts > 1 {
-            let len = rows * n;
-            run(
-                self.tc_zero,
-                [len.div_ceil(256) as u32, 1, 1],
-                256,
-                &[A::P(y), A::I(len as i32)],
-            )?;
-        }
+        let (out, pstride) = self.split_out(s, y, rows * n, kparts)?;
         let grid = [
             n.div_ceil(64) as u32,
             experts as u32,
             (sblocks * kparts) as u32,
         ];
         if let Some(f) = i8f {
-            return run(
+            run(
                 f,
                 grid,
                 256,
@@ -438,15 +431,17 @@ impl Kernels {
                     A::P(s.xs + 4 * (s.xs_len as u64)),
                     A::P(w),
                     A::P(lists),
-                    A::P(y),
+                    A::P(out),
                     A::I(n as i32),
                     A::I(k as i32),
                     A::I(top as i32),
                     A::I(CHUNK as i32),
                     A::I(kparts as i32),
                     A::I(dense as i32),
+                    A::P(pstride),
                 ],
-            );
+            )?;
+            return self.split_reduce(out, y, rows * n, kparts);
         }
         run(
             f,
@@ -456,13 +451,55 @@ impl Kernels {
                 A::P(s.half),
                 A::P(w),
                 A::P(lists),
-                A::P(y),
+                A::P(out),
                 A::I(n as i32),
                 A::I(k as i32),
                 A::I(top as i32),
                 A::I(CHUNK as i32),
                 A::I(kparts as i32),
                 A::I(dense as i32),
+                A::P(pstride),
+            ],
+        )?;
+        self.split_reduce(out, y, rows * n, kparts)
+    }
+
+    /// Where a projection of `len` outputs split into `kparts` K parts writes: `y`
+    /// itself when whole, else a copy per part in `s.splitk` (the size_t stride between
+    /// copies goes as a pointer-sized argument), for [`Self::split_reduce`] to add in
+    /// order. An atomic sum's order, and so its rounding, varies from run to run.
+    fn split_out(
+        &self,
+        s: &Scratch,
+        y: Ptr,
+        len: usize,
+        kparts: usize,
+    ) -> anyhow::Result<(Ptr, Ptr)> {
+        if kparts == 1 {
+            return Ok((y, 0));
+        }
+        anyhow::ensure!(
+            kparts * len <= SPLITK_LEN,
+            "{kparts} K parts of {len} outputs overflow the split-K scratch"
+        );
+        Ok((s.splitk, len as Ptr))
+    }
+
+    /// `y` = the sum of [`Self::split_out`]'s copies, in K order.
+    fn split_reduce(&self, out: Ptr, y: Ptr, len: usize, kparts: usize) -> anyhow::Result<()> {
+        if kparts == 1 {
+            return Ok(());
+        }
+        run(
+            self.tc_reduce,
+            [len.div_ceil(256) as u32, 1, 1],
+            256,
+            &[
+                A::P(out),
+                A::P(y),
+                A::I(len as i32),
+                A::P(len as Ptr),
+                A::I(kparts as i32),
             ],
         )
     }
@@ -851,6 +888,8 @@ struct Scratch {
     xs_len: usize,
     /// f16 activations for qwen4_tc (allocated as f32, twice the room needed).
     half: Ptr,
+    /// Split-K partial sums: [`SPLITK_LEN`] floats.
+    splitk: Ptr,
 }
 
 impl Scratch {
@@ -913,6 +952,7 @@ impl Scratch {
             xs: zeros(2 * half_len / 32)?,
             xs_len: half_len / 32,
             half: zeros(half_len)?,
+            splitk: zeros(SPLITK_LEN)?,
             identity: upload(&identity)?,
             zero: zeros(1)?,
             // A speculative step's verify reads a row per token.

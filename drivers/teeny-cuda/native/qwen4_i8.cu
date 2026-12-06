@@ -103,7 +103,7 @@ template <class Q, int ROWS, int MT, int NT>
 __device__ __forceinline__ void gemm(const int8_t* __restrict__ xq, const float* __restrict__ xs,
                                      const float* __restrict__ xm, const uint8_t* __restrict__ w,
                                      const int* __restrict__ lists, float* __restrict__ y, int N, int K, int TOP_K,
-                                     int list, int kparts, int dense) {
+                                     int list, int kparts, int dense, size_t pstride) {
     __shared__ __align__(16) uint32_t sw[ROWS][STRIDE];
     __shared__ __align__(16) uint32_t sx[SLOTS][STRIDE];
     __shared__ float wsc[ROWS][G], wmn[ROWS][G], xsc[SLOTS][G], xsm[SLOTS][G];
@@ -251,8 +251,7 @@ __device__ __forceinline__ void gemm(const int8_t* __restrict__ xq, const float*
                 const int sl = slot[ws + 8 * nt + 2 * tig + (e & 1)];
                 if (sl < 0 || n >= N) continue;
                 float* d = y + size_t(sl) * N + n;
-                if (kparts > 1) atomicAdd(d, acc[mt][nt][e]);
-                else *d = acc[mt][nt][e];
+                d[size_t(kp) * pstride] = acc[mt][nt][e];  // as in qwen4_tc
             }
 }
 
@@ -283,7 +282,7 @@ __device__ __forceinline__ void cp16(void* dst, const void* src) {
 template <class Q>
 __device__ __forceinline__ void gemm_dense(const int8_t* __restrict__ xq, const float* __restrict__ xs,
                                            const float* __restrict__ xm, const uint8_t* __restrict__ w,
-                                           float* __restrict__ y, int N, int K, int T, int kparts) {
+                                           float* __restrict__ y, int N, int K, int T, int kparts, size_t pstride) {
     constexpr int NT = DS / 8, RAWW = DenseSmem<Q>::RAWW;
     extern __shared__ __align__(16) unsigned char smem_raw[];
     DenseSmem<Q>& sm = *reinterpret_cast<DenseSmem<Q>*>(smem_raw);
@@ -415,8 +414,7 @@ __device__ __forceinline__ void gemm_dense(const int8_t* __restrict__ xq, const 
             const int sl = 8 * nt + 2 * tig + (e & 1);
             if (sl >= sn || n >= N) continue;
             float* d = y + size_t(s0 + sl) * N + n;
-            if (kparts > 1) atomicAdd(d, acc[nt][e]);
-            else *d = acc[nt][e];
+            d[size_t(kp) * pstride] = acc[nt][e];  // as in qwen4_tc
         }
 }
 }  // namespace i8
@@ -450,8 +448,8 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_i8_quant(const float* __
     extern "C" __global__ void __launch_bounds__(256, 2)                                                       \
         NAME(const int8_t* __restrict__ xq, const float* __restrict__ xs, const float* __restrict__ xm,       \
              const uint8_t* __restrict__ w, const int* __restrict__ lists, float* __restrict__ y, int N, int K, \
-             int TOP_K, int list, int kparts, int dense) {                                                                \
-        i8::gemm<FORMAT, ROWS, MT, NT>(xq, xs, xm, w, lists, y, N, K, TOP_K, list, kparts, dense);                               \
+             int TOP_K, int list, int kparts, int dense, size_t pstride) {                                                                \
+        i8::gemm<FORMAT, ROWS, MT, NT>(xq, xs, xm, w, lists, y, N, K, TOP_K, list, kparts, dense, pstride);                               \
     }
 
 QWEN4_I8(qwen4_i8_iq3s, i8::Iq3s, 64, 2, 4)
@@ -460,8 +458,8 @@ QWEN4_I8(qwen4_i8_q4k, i8::Q4k, 64, 2, 4)
 #define QWEN4_I8D(NAME, FORMAT)                                                                         \
     extern "C" __global__ void __launch_bounds__(256, 1)                                               \
         NAME(const int8_t* __restrict__ xq, const float* __restrict__ xs, const float* __restrict__ xm, \
-             const uint8_t* __restrict__ w, float* __restrict__ y, int N, int K, int T, int kparts) {   \
-        i8::gemm_dense<FORMAT>(xq, xs, xm, w, y, N, K, T, kparts);                                   \
+             const uint8_t* __restrict__ w, float* __restrict__ y, int N, int K, int T, int kparts, size_t pstride) {   \
+        i8::gemm_dense<FORMAT>(xq, xs, xm, w, y, N, K, T, kparts, pstride);                                   \
     }
 
 QWEN4_I8D(qwen4_i8d_iq3s, i8::Iq3s)

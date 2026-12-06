@@ -25,7 +25,7 @@ constexpr int ROWS = 64, SLOTS = 128, KS = 64, PAD = KS + 8;
 template <class Q>
 __device__ __forceinline__ void gemm(const __half* __restrict__ x, const uint8_t* __restrict__ w,
                                      const int* __restrict__ lists, float* __restrict__ y, int N, int K,
-                                     int TOP_K, int list, int kparts, int dense) {
+                                     int TOP_K, int list, int kparts, int dense, size_t pstride) {
     __shared__ __align__(32) __half sw[ROWS][PAD];
     __shared__ __align__(32) __half sx[SLOTS][PAD];
     __shared__ int slot[SLOTS];
@@ -108,8 +108,9 @@ __device__ __forceinline__ void gemm(const __half* __restrict__ x, const uint8_t
                 const int n = n0 + wr + 16 * a + r;
                 if (sl >= 0 && n < N) {
                     float* d = y + size_t(sl) * N + n;
-                    if (kparts > 1) atomicAdd(d, out[warp][r][c]);
-                    else *d = out[warp][r][c];
+                    // Each K part into its own copy of y (qwen4_tc_reduce adds them in
+                    // order): an atomic sum's order, and so its rounding, varies by run.
+                    d[size_t(kp) * pstride] = out[warp][r][c];
                 }
             }
             __syncwarp();
@@ -124,6 +125,16 @@ extern "C" __global__ void qwen4_tc_zero(float* __restrict__ y, int n) {
     if (i < n) y[i] = 0.f;
 }
 
+// y [n] = the sum of `parts` K parts' copies, pstride apart, in order.
+extern "C" __global__ void qwen4_tc_reduce(const float* __restrict__ part, float* __restrict__ y, int n,
+                                           long long pstride, int parts) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float a = part[i];
+    for (int p = 1; p < parts; ++p) a += part[size_t(p) * pstride + i];
+    y[i] = a;
+}
+
 // x [n] f32 to f16.
 extern "C" __global__ void qwen4_tc_half(const float* __restrict__ x, __half* __restrict__ y, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -133,8 +144,8 @@ extern "C" __global__ void qwen4_tc_half(const float* __restrict__ x, __half* __
 #define QWEN4_TC(NAME, FORMAT)                                                                           \
     extern "C" __global__ void __launch_bounds__(256)                                                    \
         NAME(const __half* __restrict__ x, const uint8_t* __restrict__ w, const int* __restrict__ lists, \
-             float* __restrict__ y, int N, int K, int TOP_K, int list, int kparts, int dense) {                     \
-        tc::gemm<FORMAT>(x, w, lists, y, N, K, TOP_K, list, kparts, dense);                                   \
+             float* __restrict__ y, int N, int K, int TOP_K, int list, int kparts, int dense, size_t pstride) {                     \
+        tc::gemm<FORMAT>(x, w, lists, y, N, K, TOP_K, list, kparts, dense, pstride);                                   \
     }
 
 QWEN4_TC(qwen4_tc_iq3s, iq::Iq3s)
