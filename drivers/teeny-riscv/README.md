@@ -12,13 +12,21 @@ lowered to LLVM IR, compiled with LLVM's RISC-V `TargetMachine` and linked into 
 library with `ld.lld`. Built for a `riscv64` host, `RiscvDevice` loads that library and runs the
 kernel natively; on any other host it runs it under `qemu-riscv64` with the `qemu` feature.
 
-There is no chip-name-to-LLVM-cpu mapping yet: `Capability` values are passed to the compiler as
-the target cpu, but every one currently gets generic RV64 codegen with the vector extension, not
-chip-specific tuning.
+Each `Capability` maps to the LLVM target features of its chip's cores (`target_features`): the
+RVA22 or RVA23 profile, the vector width (`zvl256b`, `zvl1024b`), half and bfloat16 support, and a
+matrix extension where every core has the same one. The chip name is also passed as the target
+cpu, but `teenyc` compiles every chip for LLVM's generic RV64 cpu, so there is no chip-specific
+scheduling yet.
+
+The SpacemiT K3 has two capabilities. `spacemit-k3` is what its X100 and A100 cores share
+(256-bit vectors, no matrix extension), so its kernels run on any core. `spacemit-k3-ai` is the
+A100 "AI" cores alone (1024-bit vectors, IME2); its kernels give wrong results on an X100, so a
+process using it must run on the A100 cores only.
 
 On a riscv64 host, `host::detect` (and the capability name `host`) finds the chip it runs on:
 it requires the V extension (`AT_HWCAP`), picks `spacemit-k3` for X100/A100 cores and
-`spacemit-k1` for X60 cores from `/proc/cpuinfo`, `generic-rvv1.0` for anything else, and refuses
+`spacemit-k1` for X60 cores from `/proc/cpuinfo` (never `spacemit-k3-ai`), `generic-rvv1.0` for
+anything else, and refuses
 a CPU whose vectors (`vlenb`) are narrower than that choice assumes. teeny-runtime's `host`
 backend uses it.
 
