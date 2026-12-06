@@ -14,55 +14,11 @@
     any(feature = "cuda", riscv_backend, x86_backend)
 ))]
 
+mod testing;
+
+use crate::testing::{compile, device_and_target};
 use teeny_core::graph::{DtypeRepr, Graph, Op};
 use teeny_core::model::LoweringMode;
-use teeny_kernels::graph::TritonLowering;
-use teeny_runtime::Target;
-use teeny_runtime::model::RuntimeModel;
-
-#[cfg(feature = "cuda")]
-fn device_and_target<'a>() -> (teeny_runtime::Device<'a>, Target) {
-    let env = teeny_test::cuda::setup_cuda_env().expect("cuda env");
-    let target = Target::new(env.capability);
-    (env.device, target)
-}
-
-#[cfg(all(riscv_backend, not(feature = "cuda")))]
-fn device_and_target<'a>() -> (teeny_runtime::Device<'a>, Target) {
-    use teeny_riscv::compiler::target::Capability;
-    (
-        teeny_runtime::Device::new(Default::default()),
-        Target::new(Capability::SpacemitK3),
-    )
-}
-
-#[cfg(all(x86_backend, not(any(feature = "cuda", riscv_backend))))]
-fn device_and_target<'a>() -> (teeny_runtime::Device<'a>, Target) {
-    use teeny_x86::compiler::target::Capability;
-    (
-        teeny_runtime::Device::new(Default::default()),
-        Target::new(Capability::Native),
-    )
-}
-
-fn compile<'a>(
-    device: &teeny_runtime::Device<'a>,
-    target: &Target,
-    graph: &Graph,
-    mode: LoweringMode,
-    rows: usize,
-) -> RuntimeModel<'a> {
-    RuntimeModel::compile(
-        device,
-        graph,
-        &TritonLowering::new(),
-        mode,
-        target,
-        rows,
-        false,
-    )
-    .expect("compile")
-}
 
 /// `concat(relu(a), b)`, where `a` is empty: one node with nothing to compute, then one
 /// whose first launch is empty and whose second is not. Returns the graph and the
@@ -89,7 +45,7 @@ fn test_empty_node_feeding_a_concat() {
     dotenv::dotenv().ok();
     let (device, target) = device_and_target();
     let (g, concat) = relu_concat_graph();
-    let mut model = compile(&device, &target, &g, LoweringMode::Inference, 1);
+    let mut model = compile(&device, &target, &g, 1, LoweringMode::Inference);
     let concat = model.graph_to_dag()[concat];
 
     let out = model.run(&device, &[&[], &B], &[concat]).expect("run");
@@ -102,7 +58,7 @@ fn test_captured_run_with_an_empty_node() {
     dotenv::dotenv().ok();
     let (device, target) = device_and_target();
     let (g, concat) = relu_concat_graph();
-    let mut model = compile(&device, &target, &g, LoweringMode::Inference, 1);
+    let mut model = compile(&device, &target, &g, 1, LoweringMode::Inference);
     let concat = model.graph_to_dag()[concat];
 
     let capture = model.capture(&device, &[concat]).expect("capture");
@@ -123,7 +79,7 @@ fn test_training_on_an_empty_batch() {
     let mut g = Graph::new();
     let x = g.add_node(Op::Input, vec![], DtypeRepr::F32, vec![None, Some(8)]);
     let silu = g.add_node(Op::Silu, vec![x], DtypeRepr::F32, vec![None, Some(8)]);
-    let mut model = compile(&device, &target, &g, LoweringMode::Training, 0);
+    let mut model = compile(&device, &target, &g, 0, LoweringMode::Training);
     let silu = model.graph_to_dag()[silu];
 
     model.zero_grad().expect("zero_grad");

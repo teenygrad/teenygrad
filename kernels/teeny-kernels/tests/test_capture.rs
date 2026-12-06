@@ -16,59 +16,17 @@
     any(feature = "cuda", riscv_backend, x86_backend)
 ))]
 
+mod testing;
+
 use std::collections::BTreeMap;
 
+use crate::testing::{compile, device_and_target};
 use teeny_core::graph::{DtypeRepr, Graph, Op};
 use teeny_core::model::LoweringMode;
-use teeny_kernels::graph::TritonLowering;
 use teeny_onnx::{Onnx, TensorData};
-use teeny_runtime::Target;
 use teeny_runtime::model::{GraphModel, RuntimeModel};
 
 const ONNX_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/onnx_operands");
-
-#[cfg(feature = "cuda")]
-fn device_and_target<'a>() -> (teeny_runtime::Device<'a>, Target) {
-    let env = teeny_test::cuda::setup_cuda_env().expect("cuda env");
-    let target = Target::new(env.capability);
-    (env.device, target)
-}
-
-#[cfg(all(riscv_backend, not(feature = "cuda")))]
-fn device_and_target<'a>() -> (teeny_runtime::Device<'a>, Target) {
-    use teeny_riscv::compiler::target::Capability;
-    (
-        teeny_runtime::Device::new(Default::default()),
-        Target::new(Capability::SpacemitK3),
-    )
-}
-
-#[cfg(all(x86_backend, not(any(feature = "cuda", riscv_backend))))]
-fn device_and_target<'a>() -> (teeny_runtime::Device<'a>, Target) {
-    use teeny_x86::compiler::target::Capability;
-    (
-        teeny_runtime::Device::new(Default::default()),
-        Target::new(Capability::Native),
-    )
-}
-
-fn compile<'a>(
-    device: &teeny_runtime::Device<'a>,
-    target: &Target,
-    graph: &Graph,
-    rows: usize,
-) -> RuntimeModel<'a> {
-    RuntimeModel::compile(
-        device,
-        graph,
-        &TritonLowering::new(),
-        LoweringMode::Inference,
-        target,
-        rows,
-        false,
-    )
-    .expect("compile")
-}
 
 /// Distinct values, exact in TF32, so a wrong index or a stale buffer shows.
 fn vals(n: usize, salt: usize) -> Vec<f32> {
@@ -148,7 +106,7 @@ fn test_a_captured_run_matches_an_ordinary_run() {
     dotenv::dotenv().ok();
     let (graph, nodes) = hand_built();
     let (device, target) = device_and_target();
-    let mut model = compile(&device, &target, &graph, ROWS);
+    let mut model = compile(&device, &target, &graph, ROWS, LoweringMode::Inference);
     load_params(&mut model);
     let outputs: Vec<usize> = nodes.iter().map(|&g| model.graph_to_dag()[g]).collect();
 
@@ -191,7 +149,7 @@ fn test_a_capture_reuses_buffers_within_the_pass() {
         last = g.add_node(Op::Relu, vec![last], DtypeRepr::F32, vec![Some(elements)]);
     }
     let (device, target) = device_and_target();
-    let mut model = compile(&device, &target, &g, 1);
+    let mut model = compile(&device, &target, &g, 1, LoweringMode::Inference);
     let end = model.graph_to_dag()[last];
 
     let capture = model.capture(&device, &[end]).expect("capture");
@@ -229,7 +187,7 @@ fn test_graph_model_captures_through_the_trait() {
     dotenv::dotenv().ok();
     let (graph, nodes) = hand_built();
     let (device, target) = device_and_target();
-    let mut model = compile(&device, &target, &graph, ROWS);
+    let mut model = compile(&device, &target, &graph, ROWS, LoweringMode::Inference);
     load_params(&mut model);
     let c = model.graph_to_dag()[nodes[2]];
     assert_eq!(GraphModel::feed_names(&model), vec!["#0".to_string()]);
@@ -256,7 +214,7 @@ fn test_a_captured_onnx_model_matches_onnxruntime() {
     let (graph, tensors): (Graph, BTreeMap<usize, TensorData>) =
         Onnx::from_path_with_tensors(format!("{ONNX_DIR}/model.onnx")).expect("import");
     let (device, target) = device_and_target();
-    let mut model = compile(&device, &target, &graph, 1);
+    let mut model = compile(&device, &target, &graph, 1, LoweringMode::Inference);
     let y = model.graph_to_dag()[graph.nodes.len() - 1];
 
     // Weights not loaded yet: capturing is refused as running is.
@@ -292,7 +250,7 @@ fn test_a_captured_run_checks_its_feeds() {
     dotenv::dotenv().ok();
     let (graph, nodes) = hand_built();
     let (device, target) = device_and_target();
-    let mut model = compile(&device, &target, &graph, ROWS);
+    let mut model = compile(&device, &target, &graph, ROWS, LoweringMode::Inference);
     load_params(&mut model);
     let c = model.graph_to_dag()[nodes[2]];
     let capture = model.capture(&device, &[c]).expect("capture");
@@ -320,7 +278,7 @@ fn test_a_capture_is_stale_at_another_row_count() {
     let a = g.add_node(Op::Relu, vec![x], DtypeRepr::F32, vec![None, Some(width)]);
     let b = g.add_node(Op::Add, vec![a, x], DtypeRepr::F32, vec![None, Some(width)]);
     let (device, target) = device_and_target();
-    let mut model = compile(&device, &target, &g, 4);
+    let mut model = compile(&device, &target, &g, 4, LoweringMode::Inference);
     let out = model.graph_to_dag()[b];
 
     let at4 = model.capture(&device, &[out]).expect("capture at 4");
@@ -359,8 +317,8 @@ fn test_a_capture_belongs_to_its_model() {
     dotenv::dotenv().ok();
     let (graph, nodes) = hand_built();
     let (device, target) = device_and_target();
-    let mut one = compile(&device, &target, &graph, ROWS);
-    let mut other = compile(&device, &target, &graph, ROWS);
+    let mut one = compile(&device, &target, &graph, ROWS, LoweringMode::Inference);
+    let mut other = compile(&device, &target, &graph, ROWS, LoweringMode::Inference);
     load_params(&mut one);
     load_params(&mut other);
     let c = one.graph_to_dag()[nodes[2]];
@@ -410,7 +368,7 @@ fn test_a_replay_is_faster_than_a_run() {
     let (device, target) = device_and_target();
     let x = vals(BATCH * FEATURES, 0);
 
-    let mut model = compile(&device, &target, &g, BATCH);
+    let mut model = compile(&device, &target, &g, BATCH, LoweringMode::Inference);
     let end = model.graph_to_dag()[last];
     let capture = model.capture(&device, &[end]).expect("capture");
     let replayed = model.run_captured(&device, &capture, &[&x]).expect("warm");

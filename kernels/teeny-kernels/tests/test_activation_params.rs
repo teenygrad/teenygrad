@@ -16,37 +16,12 @@
     any(feature = "cuda", riscv_backend, x86_backend)
 ))]
 
+mod testing;
+
+use crate::testing::{compile, device_and_target};
 use teeny_core::graph::{DtypeRepr, Graph, Op};
 use teeny_core::model::LoweringMode;
-use teeny_kernels::graph::TritonLowering;
-use teeny_runtime::Target;
-use teeny_runtime::model::RuntimeModel;
 use teeny_test::load_fixture;
-
-#[cfg(feature = "cuda")]
-fn device_and_target<'a>() -> (teeny_runtime::Device<'a>, Target) {
-    let env = teeny_test::cuda::setup_cuda_env().expect("cuda env");
-    let target = Target::new(env.capability);
-    (env.device, target)
-}
-
-#[cfg(all(riscv_backend, not(feature = "cuda")))]
-fn device_and_target<'a>() -> (teeny_runtime::Device<'a>, Target) {
-    use teeny_riscv::compiler::target::Capability;
-    (
-        teeny_runtime::Device::new(Default::default()),
-        Target::new(Capability::SpacemitK3),
-    )
-}
-
-#[cfg(all(x86_backend, not(any(feature = "cuda", riscv_backend))))]
-fn device_and_target<'a>() -> (teeny_runtime::Device<'a>, Target) {
-    use teeny_x86::compiler::target::Capability;
-    (
-        teeny_runtime::Device::new(Default::default()),
-        Target::new(Capability::Native),
-    )
-}
 
 /// The fixtures' 1024 values as a `[ROWS, COLS]` batch.
 const ROWS: usize = 32;
@@ -57,24 +32,6 @@ fn fixture(op: &str, file: &str) -> Vec<f32> {
         env!("CARGO_MANIFEST_DIR"),
         &format!("act_params/{op}/{file}.bin"),
     )
-}
-
-fn compile<'a>(
-    device: &teeny_runtime::Device<'a>,
-    target: &Target,
-    graph: &Graph,
-    mode: LoweringMode,
-) -> RuntimeModel<'a> {
-    RuntimeModel::compile(
-        device,
-        graph,
-        &TritonLowering::new(),
-        mode,
-        target,
-        ROWS,
-        false,
-    )
-    .expect("compile")
 }
 
 fn assert_matches(got: &[f32], want: &[f32], what: &str) {
@@ -95,7 +52,7 @@ fn check_forward(op: Op, name: &str) {
     let x = g.add_node(Op::Input, vec![], DtypeRepr::F32, shape.clone());
     let y = g.add_node(op, vec![x], DtypeRepr::F32, shape);
     let (device, target) = device_and_target();
-    let mut model = compile(&device, &target, &g, LoweringMode::Inference);
+    let mut model = compile(&device, &target, &g, ROWS, LoweringMode::Inference);
     let y = model.graph_to_dag()[y];
     let got = model
         .run(&device, &[&fixture(name, "x")], &[y])
@@ -124,7 +81,7 @@ fn check_backward(op: Op, name: &str) {
     );
     let y = g.add_node(op, vec![l], DtypeRepr::F32, shape);
     let (device, target) = device_and_target();
-    let mut model = compile(&device, &target, &g, LoweringMode::Training);
+    let mut model = compile(&device, &target, &g, ROWS, LoweringMode::Training);
     let (l, y) = (model.graph_to_dag()[l], model.graph_to_dag()[y]);
     let mut identity = vec![0.0f32; COLS * COLS];
     for i in 0..COLS {

@@ -20,6 +20,8 @@
 //   cargo test -p teeny-kernels --no-default-features --features qemu,hardware \
 //       --test test_onnx_operands
 
+mod testing;
+
 use std::collections::BTreeMap;
 
 use teeny_core::graph::Graph;
@@ -131,33 +133,9 @@ fn test_a_split_conv_binds_its_bias_to_the_bias_add() {
 ))]
 mod execution {
     use super::*;
-    use teeny_runtime::Target;
     use teeny_runtime::model::RuntimeModel;
 
-    #[cfg(feature = "cuda")]
-    fn device_and_target<'a>() -> (teeny_runtime::Device<'a>, Target) {
-        let env = teeny_test::cuda::setup_cuda_env().expect("cuda env");
-        let target = Target::new(env.capability);
-        (env.device, target)
-    }
-
-    #[cfg(all(riscv_backend, not(feature = "cuda")))]
-    fn device_and_target<'a>() -> (teeny_runtime::Device<'a>, Target) {
-        use teeny_riscv::compiler::target::Capability;
-        (
-            teeny_runtime::Device::new(Default::default()),
-            Target::new(Capability::SpacemitK3),
-        )
-    }
-
-    #[cfg(all(x86_backend, not(any(feature = "cuda", riscv_backend))))]
-    fn device_and_target<'a>() -> (teeny_runtime::Device<'a>, Target) {
-        use teeny_x86::compiler::target::Capability;
-        (
-            teeny_runtime::Device::new(Default::default()),
-            Target::new(Capability::Native),
-        )
-    }
+    use crate::testing::{compile, device_and_target};
 
     fn floats(bytes: &[u8]) -> Vec<f32> {
         bytes
@@ -170,23 +148,6 @@ mod execution {
 
     fn fixture(name: &str) -> Vec<f32> {
         floats(&std::fs::read(format!("{DIR}/{name}")).expect("fixture"))
-    }
-
-    fn compile<'a>(
-        device: &teeny_runtime::Device<'a>,
-        target: &Target,
-        graph: &Graph,
-    ) -> RuntimeModel<'a> {
-        RuntimeModel::compile(
-            device,
-            graph,
-            &TritonLowering::new(),
-            LoweringMode::Inference,
-            target,
-            1,
-            false,
-        )
-        .expect("compile")
     }
 
     /// Loads every initializer into the slots that read it.
@@ -215,7 +176,7 @@ mod execution {
         dotenv::dotenv().ok();
         let (graph, tensors) = import();
         let (device, target) = device_and_target();
-        let mut model = compile(&device, &target, &graph);
+        let mut model = compile(&device, &target, &graph, 1, LoweringMode::Inference);
         assert_eq!(model.feed_names(), vec!["x".to_string()]);
         assert_eq!(model.operand_inputs().count(), tensors.len());
         load_operands(&mut model, &graph, &tensors);
@@ -244,7 +205,7 @@ mod execution {
         dotenv::dotenv().ok();
         let (graph, tensors) = import();
         let (device, target) = device_and_target();
-        let mut model = compile(&device, &target, &graph);
+        let mut model = compile(&device, &target, &graph, 1, LoweringMode::Inference);
         let x = fixture("x.bin");
         let y = model.graph_to_dag()[graph.nodes.len() - 1];
 
@@ -269,7 +230,7 @@ mod execution {
         dotenv::dotenv().ok();
         let (graph, tensors) = import();
         let (device, target) = device_and_target();
-        let mut model = compile(&device, &target, &graph);
+        let mut model = compile(&device, &target, &graph, 1, LoweringMode::Inference);
         load_operands(&mut model, &graph, &tensors);
         let x = fixture("x.bin");
         let y = model.graph_to_dag()[graph.nodes.len() - 1];
@@ -292,7 +253,7 @@ mod execution {
         dotenv::dotenv().ok();
         let (graph, _) = import();
         let (device, target) = device_and_target();
-        let model = compile(&device, &target, &graph);
+        let model = compile(&device, &target, &graph, 1, LoweringMode::Inference);
         let keys: Vec<String> = model.param_info_named().map(|(k, _, _)| k).collect();
         assert_eq!(keys.len(), 9, "{keys:?}");
         assert!(

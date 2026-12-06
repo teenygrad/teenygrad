@@ -6,6 +6,8 @@
 //
 //   cargo test -p teeny-kernels --test test_cast
 
+mod testing;
+
 use teeny_core::graph::{DtypeRepr, Graph, Op};
 use teeny_core::model::{Lowering, LoweringMode};
 use teeny_kernels::graph::TritonLowering;
@@ -85,33 +87,9 @@ fn test_a_node_dtype_that_disagrees_with_the_target_is_refused() {
 ))]
 mod execution {
     use super::*;
-    use teeny_runtime::Target;
     use teeny_runtime::model::RuntimeModel;
 
-    #[cfg(feature = "cuda")]
-    fn device_and_target<'a>() -> (teeny_runtime::Device<'a>, Target) {
-        let env = teeny_test::cuda::setup_cuda_env().expect("cuda env");
-        let target = Target::new(env.capability);
-        (env.device, target)
-    }
-
-    #[cfg(all(riscv_backend, not(feature = "cuda")))]
-    fn device_and_target<'a>() -> (teeny_runtime::Device<'a>, Target) {
-        use teeny_riscv::compiler::target::Capability;
-        (
-            teeny_runtime::Device::new(Default::default()),
-            Target::new(Capability::SpacemitK3),
-        )
-    }
-
-    #[cfg(all(x86_backend, not(any(feature = "cuda", riscv_backend))))]
-    fn device_and_target<'a>() -> (teeny_runtime::Device<'a>, Target) {
-        use teeny_x86::compiler::target::Capability;
-        (
-            teeny_runtime::Device::new(Default::default()),
-            Target::new(Capability::Native),
-        )
-    }
+    use crate::testing::device_and_target;
 
     /// Bytes as the f32 words the executor feeds and returns.
     fn words(bytes: &[u8]) -> Vec<f32> {
