@@ -151,6 +151,7 @@ struct Kernels {
     ple_gate: Function,
     ple_conv: Function,
     tc_half: Function,
+    tc_zero: Function,
     tc_iq3s: Function,
     tc_q4k: Function,
     tc_q6k: Function,
@@ -201,6 +202,7 @@ impl Kernels {
             ple_gate: q("ple_gate")?,
             ple_conv: q("ple_conv")?,
             tc_half: t("half")?,
+            tc_zero: t("zero")?,
             tc_iq3s: t("iq3s")?,
             tc_q4k: t("q4k")?,
             tc_q6k: t("q6k")?,
@@ -247,9 +249,32 @@ impl Kernels {
             256,
             &[A::P(x), A::P(s.half), A::I(len as i32)],
         )?;
+        // A dense projection with few rows splits K until the blocks cover the GPU
+        // (~2 per SM); the parts add into y.
+        let sblocks = CHUNK.div_ceil(128);
+        let mut kparts = 1;
+        if experts == 1 {
+            let blocks = n.div_ceil(64) * rows.div_ceil(128);
+            while blocks * kparts < 340 && (k / 256).is_multiple_of(kparts * 2) {
+                kparts *= 2;
+            }
+        }
+        if kparts > 1 {
+            let len = rows * n;
+            run(
+                self.tc_zero,
+                [len.div_ceil(256) as u32, 1, 1],
+                256,
+                &[A::P(y), A::I(len as i32)],
+            )?;
+        }
         run(
             f,
-            [(n / 64) as u32, experts as u32, CHUNK.div_ceil(128) as u32],
+            [
+                n.div_ceil(64) as u32,
+                experts as u32,
+                (sblocks * kparts) as u32,
+            ],
             256,
             &[
                 A::P(s.half),
@@ -260,6 +285,7 @@ impl Kernels {
                 A::I(k as i32),
                 A::I(top as i32),
                 A::I(CHUNK as i32),
+                A::I(kparts as i32),
             ],
         )
     }
@@ -277,6 +303,8 @@ impl Kernels {
 /// A projection `[n][k]`: as the GGUF stores it, or re-quantised to Q8_0.
 enum Proj {
     Q8 {
+        /// The weight as stored, for qwen4_tc over a chunk, when it has a decoder.
+        raw: Option<(Ptr, Kind)>,
         q: Ptr,
         s: Ptr,
         n: usize,
@@ -307,7 +335,13 @@ impl Proj {
         let mut rows = Vec::with_capacity(n * k);
         g.rows(name, 0, n, &mut rows)?;
         let (q, s) = quantize_q8(&rows);
+        let raw = if Self::raw(info.kind, k) {
+            Some((upload(g.raw(name)?)?, info.kind))
+        } else {
+            None
+        };
         Ok(Self::Q8 {
+            raw,
             q: upload(&q)?,
             s: upload(&s)?,
             n,
@@ -322,16 +356,25 @@ impl Proj {
         Ok(if Self::native(info.kind, n, k) {
             g.raw(name)?.len()
         } else {
-            n * k + n * k / 8
+            n * k
+                + n * k / 8
+                + if Self::raw(info.kind, k) {
+                    g.raw(name)?.len()
+                } else {
+                    0
+                }
         })
     }
 
     /// Whether a kernel reads the weight as stored: its slot pass takes 8 rows a block
     /// and whole 256-element blocks.
     fn native(kind: Kind, n: usize, k: usize) -> bool {
-        matches!(kind, Kind::IQ3S | Kind::Q4K | Kind::Q6K)
-            && n.is_multiple_of(8)
-            && k.is_multiple_of(256)
+        Self::raw(kind, k) && n.is_multiple_of(8)
+    }
+
+    /// Whether qwen4_tc can read the weight as stored (any number of rows).
+    fn raw(kind: Kind, k: usize) -> bool {
+        matches!(kind, Kind::IQ3S | Kind::Q4K | Kind::Q6K) && k.is_multiple_of(256)
     }
 
     fn n(&self) -> usize {
@@ -343,7 +386,20 @@ impl Proj {
     /// `y [t][n] = x [t][k] W^T`.
     fn apply(&self, k: &Kernels, s: &Scratch, x: Ptr, y: Ptr, t: usize) -> anyhow::Result<()> {
         match *self {
-            Self::Q8 { q, s: sc, n, k: kk } => {
+            Self::Q8 {
+                q,
+                s: sc,
+                n,
+                k: kk,
+                raw,
+            } => {
+                if t >= TC_FROM
+                    && let Some((w, kind)) = raw
+                    && let Some(tc) = k.tc(kind)
+                {
+                    put(s.identity, &[t as i32])?;
+                    return k.run_tc(tc, s, x, t, w, s.identity, y, 1, n, kk, 1);
+                }
                 if t >= TC_FROM && n >= 256 {
                     return run(
                         k.gemm_q8,
@@ -378,7 +434,6 @@ impl Proj {
             Self::Native { w, kind, n, k: kk } => {
                 let f = k.native(kind)?;
                 if t >= TC_FROM
-                    && n.is_multiple_of(64)
                     && let Some(tc) = k.tc(kind)
                 {
                     put(s.identity, &[t as i32])?;
@@ -463,10 +518,7 @@ impl Experts {
         grouped: bool,
     ) -> anyhow::Result<()> {
         let f = k.native(self.kind)?;
-        if grouped
-            && self.n.is_multiple_of(64)
-            && let Some(tc) = k.tc(self.kind)
-        {
+        if grouped && let Some(tc) = k.tc(self.kind) {
             // Slot s reads x row s / top: a per-slot x (top = 1) has a row per slot.
             let rows = if top == 1 { t * s.top } else { t };
             return k.run_tc(

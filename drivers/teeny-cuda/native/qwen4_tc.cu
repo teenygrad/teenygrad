@@ -12,8 +12,9 @@
 // per projection by qwen4_tc_half (llama.cpp's own kernels round them to 8 bits).
 //
 // lists: per expert, a count then up to `list` slot numbers. Slot s reads x row
-// s / TOP_K and writes y row s. Grid: x = N / 64, y = experts, z = list / 128;
-// 256 threads. K is a multiple of 256, N of 64. `qwen4_tc_native` is the build's entry.
+// s / TOP_K and writes y row s. Grid: x = ceil(N / 64), y = experts,
+// z = ceil(list / 128) * kparts (kparts divides K / 256);
+// 256 threads. K is a multiple of 256. `qwen4_tc_native` is the build's entry.
 
 #include "iq_gemv.cuh"
 
@@ -24,14 +25,18 @@ constexpr int ROWS = 64, SLOTS = 128, KS = 64, PAD = KS + 8;
 template <class Q>
 __device__ __forceinline__ void gemm(const __half* __restrict__ x, const uint8_t* __restrict__ w,
                                      const int* __restrict__ lists, float* __restrict__ y, int N, int K,
-                                     int TOP_K, int list) {
+                                     int TOP_K, int list, int kparts) {
     __shared__ __align__(32) __half sw[ROWS][PAD];
     __shared__ __align__(32) __half sx[SLOTS][PAD];
     __shared__ int slot[SLOTS];
     const int expert = blockIdx.y;
     const int* mine = lists + size_t(expert) * (list + 1);
     const int count = mine[0];
-    const int s0 = blockIdx.z * SLOTS;
+    // z: the slot block, then (split-K) the part of K; parts add into a zeroed y.
+    const int sblocks = (list + SLOTS - 1) / SLOTS;
+    const int kp = blockIdx.z / sblocks;
+    const int kn = K / kparts, kbeg = kp * kn;
+    const int s0 = (blockIdx.z % sblocks) * SLOTS;
     if (s0 >= count) return;
     const int sn = min(SLOTS, count - s0);
     const int tid = threadIdx.x, warp = tid >> 5;
@@ -47,14 +52,14 @@ __device__ __forceinline__ void gemm(const __half* __restrict__ x, const uint8_t
 #pragma unroll
         for (int b = 0; b < 2; ++b) wm::fill_fragment(acc[a][b], 0.f);
     __syncthreads();
-    for (int k0 = 0; k0 < K; k0 += KS) {
+    for (int k0 = kbeg; k0 < kbeg + kn; k0 += KS) {
         const int blk = k0 / iq::QK, piece0 = (k0 % iq::QK) / 8;
         // 64 rows x 8 eight-element pieces, two per thread.
 #pragma unroll
         for (int i = tid; i < ROWS * (KS / 8); i += 256) {
             const int r = i / (KS / 8), p = i % (KS / 8);
-            float v[8];
-            Q::decode(rows + size_t(r) * row_bytes + size_t(blk) * Q::BYTES, piece0 + p, v);
+            float v[8] = {};
+            if (n0 + r < N) Q::decode(rows + size_t(r) * row_bytes + size_t(blk) * Q::BYTES, piece0 + p, v);
             __half2* d = reinterpret_cast<__half2*>(&sw[r][p * 8]);
 #pragma unroll
             for (int j = 0; j < 4; ++j) d[j] = __floats2half2_rn(v[2 * j], v[2 * j + 1]);
@@ -69,6 +74,8 @@ __device__ __forceinline__ void gemm(const __half* __restrict__ x, const uint8_t
             *reinterpret_cast<uint4*>(&sx[si][p * 8]) = v;
         }
         __syncthreads();
+        // An expert's slots rarely fill the tile: warps past them skip their MMAs.
+        if (ws < sn)
 #pragma unroll
         for (int kk = 0; kk < KS; kk += 16) {
             wm::fragment<wm::matrix_a, 16, 16, 16, __half, wm::row_major> fa[2];
@@ -97,7 +104,12 @@ __device__ __forceinline__ void gemm(const __half* __restrict__ x, const uint8_t
             for (int i = lane; i < 256; i += 32) {
                 const int r = i >> 4, c = i & 15;
                 const int sl = slot[ws + 16 * b + c];
-                if (sl >= 0) y[size_t(sl) * N + n0 + wr + 16 * a + r] = out[warp][r][c];
+                const int n = n0 + wr + 16 * a + r;
+                if (sl >= 0 && n < N) {
+                    float* d = y + size_t(sl) * N + n;
+                    if (kparts > 1) atomicAdd(d, out[warp][r][c]);
+                    else *d = out[warp][r][c];
+                }
             }
             __syncwarp();
         }
@@ -105,6 +117,11 @@ __device__ __forceinline__ void gemm(const __half* __restrict__ x, const uint8_t
 }  // namespace tc
 
 extern "C" __global__ void qwen4_tc_native() {}
+
+extern "C" __global__ void qwen4_tc_zero(float* __restrict__ y, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] = 0.f;
+}
 
 // x [n] f32 to f16.
 extern "C" __global__ void qwen4_tc_half(const float* __restrict__ x, __half* __restrict__ y, int n) {
@@ -115,8 +132,8 @@ extern "C" __global__ void qwen4_tc_half(const float* __restrict__ x, __half* __
 #define QWEN4_TC(NAME, FORMAT)                                                                           \
     extern "C" __global__ void __launch_bounds__(256)                                                    \
         NAME(const __half* __restrict__ x, const uint8_t* __restrict__ w, const int* __restrict__ lists, \
-             float* __restrict__ y, int N, int K, int TOP_K, int list) {                                 \
-        tc::gemm<FORMAT>(x, w, lists, y, N, K, TOP_K, list);                                             \
+             float* __restrict__ y, int N, int K, int TOP_K, int list, int kparts) {                     \
+        tc::gemm<FORMAT>(x, w, lists, y, N, K, TOP_K, list, kparts);                                     \
     }
 
 QWEN4_TC(qwen4_tc_iq3s, iq::Iq3s)
