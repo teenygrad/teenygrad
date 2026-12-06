@@ -100,6 +100,26 @@ pub(crate) trait ServeEngine: Sized + 'static {
     fn decode_batch(&mut self, _rows: &[(usize, u32)]) -> anyhow::Result<Vec<u32>> {
         anyhow::bail!("this engine holds one sequence")
     }
+    /// Whether [`Self::draft_batch`] and [`Self::verify_batch`] work, so concurrent
+    /// requests draft too.
+    fn batch_drafts(&self) -> bool {
+        false
+    }
+    /// A greedy guess at the token after each `(slot, next)`, the slot having read
+    /// every token before `next`.
+    fn draft_batch(&mut self, _rows: &[(usize, u32)]) -> anyhow::Result<Vec<u32>> {
+        anyhow::bail!("this engine does not draft in batches")
+    }
+    /// Each `(slot, tokens)` reads its next token and drafts; the greedy pick after
+    /// each token, per slot.
+    fn verify_batch(&mut self, _rows: &[(usize, Vec<u32>)]) -> anyhow::Result<Vec<Vec<u32>>> {
+        anyhow::bail!("this engine does not draft in batches")
+    }
+    /// Forgets the last `n` drafts slot `slot`'s last verify read.
+    fn rollback_slot(&mut self, slot: usize, n: usize) -> anyhow::Result<()> {
+        self.select(slot)?;
+        self.rollback(n)
+    }
 }
 
 mod batch;

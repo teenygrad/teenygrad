@@ -126,6 +126,64 @@ fn batched(gpu: &mut Engine, tokens: &[u32], n: usize, decode: usize) -> anyhow:
         "alone, one after another (with their prompts): {:.1} tokens/s",
         (n * decode) as f32 / s
     );
+    if gpu.can_draft() {
+        // Drafting in batches must give each slot the ids it decodes to alone.
+        let mut next = Vec::new();
+        for (slot, p) in prompts.iter().enumerate() {
+            gpu.select(slot)?;
+            gpu.reset()?;
+            next.push(argmax(&gpu.forward(p)?));
+        }
+        let start = Instant::now();
+        let (mut outs, mut taken, mut steps) = (vec![Vec::new(); n], 0, 0);
+        let (mut td, mut tv) = (0f32, 0f32);
+        while outs.iter().any(|o: &Vec<u32>| o.len() < decode) {
+            let rows: Vec<(usize, u32)> = next.iter().copied().enumerate().collect();
+            let t0 = Instant::now();
+            let drafts = gpu.draft_batch(&rows)?;
+            let t1 = Instant::now();
+            td += (t1 - t0).as_secs_f32();
+            let feeds: Vec<(usize, Vec<u32>)> = rows
+                .iter()
+                .zip(&drafts)
+                .map(|(&(slot, t), &d)| (slot, vec![t, d]))
+                .collect();
+            let picks = gpu.verify_batch(&feeds)?;
+            tv += t1.elapsed().as_secs_f32();
+            for (slot, (p, &d)) in picks.iter().zip(&drafts).enumerate() {
+                if p[0] == d {
+                    taken += 1;
+                    outs[slot].extend_from_slice(&p[..2]);
+                    next[slot] = p[1];
+                } else {
+                    gpu.rollback_slot(slot, 1)?;
+                    outs[slot].push(p[0]);
+                    next[slot] = p[0];
+                }
+            }
+            steps += 1;
+        }
+        let s = start.elapsed().as_secs_f32();
+        let made: usize = outs.iter().map(Vec::len).sum();
+        println!(
+            "drafting in a batch of {n}: {steps} steps in {s:.2} s, {taken} drafts taken: \
+             {:.1} tokens/s in all",
+            made as f32 / s
+        );
+        println!(
+            "  drafts {:.1} ms a step, verifies {:.1} ms",
+            1e3 * td / steps as f32,
+            1e3 * tv / steps as f32
+        );
+        for (slot, o) in outs.iter().enumerate() {
+            let same = o
+                .iter()
+                .zip(&together[slot])
+                .take_while(|(a, b)| a == b)
+                .count();
+            println!("slot {slot}: first {same} of {decode} drafted ids match the plain batch");
+        }
+    }
     {
         // Drafting after the batch must go as after decoding the same tokens alone.
         let read = |gpu: &mut Engine, batch: bool, k: usize| -> anyhow::Result<(Vec<u32>, usize)> {

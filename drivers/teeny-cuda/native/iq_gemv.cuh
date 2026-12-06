@@ -409,8 +409,8 @@ __device__ __forceinline__ void expert_gemm_tc(const float* __restrict__ x, cons
 
 // Per format, the build's `<file stem>_native` for a decoded token,
 // `<file stem>_native_grouped` and `<file stem>_native_tc` (tensor cores) for a chunk
-// of prompt, and `<file stem>_native_dense2` / `_dense3` for a dense projection of two
-// or three tokens.
+// of prompt, and `<file stem>_native_dense2` to `_dense8` for a dense projection of two
+// to eight tokens.
 #define IQ_EXPERT_GEMV(NAME, FORMAT)                                                                         \
     extern "C" __global__ void __launch_bounds__(iq::THREADS)                                                \
         NAME(const float* __restrict__ x, const uint8_t* __restrict__ w, const float* __restrict__ ids,       \
@@ -445,6 +445,26 @@ __device__ __forceinline__ void expert_gemm_tc(const float* __restrict__ x, cons
         NAME##_dense4(const float* __restrict__ x, const uint8_t* __restrict__ w, float* __restrict__ y,      \
                       int N, int K) {                                                                        \
         iq::dense_gemv<FORMAT, 4>(x, w, y, N, K);                                                            \
+    }                                                                                                        \
+    extern "C" __global__ void __launch_bounds__(iq::THREADS)                                                \
+        NAME##_dense5(const float* __restrict__ x, const uint8_t* __restrict__ w, float* __restrict__ y,      \
+                      int N, int K) {                                                                        \
+        iq::dense_gemv<FORMAT, 5>(x, w, y, N, K);                                                            \
+    }                                                                                                        \
+    extern "C" __global__ void __launch_bounds__(iq::THREADS)                                                \
+        NAME##_dense6(const float* __restrict__ x, const uint8_t* __restrict__ w, float* __restrict__ y,      \
+                      int N, int K) {                                                                        \
+        iq::dense_gemv<FORMAT, 6>(x, w, y, N, K);                                                            \
+    }                                                                                                        \
+    extern "C" __global__ void __launch_bounds__(iq::THREADS)                                                \
+        NAME##_dense7(const float* __restrict__ x, const uint8_t* __restrict__ w, float* __restrict__ y,      \
+                      int N, int K) {                                                                        \
+        iq::dense_gemv<FORMAT, 7>(x, w, y, N, K);                                                            \
+    }                                                                                                        \
+    extern "C" __global__ void __launch_bounds__(iq::THREADS)                                                \
+        NAME##_dense8(const float* __restrict__ x, const uint8_t* __restrict__ w, float* __restrict__ y,      \
+                      int N, int K) {                                                                        \
+        iq::dense_gemv<FORMAT, 8>(x, w, y, N, K);                                                            \
     }                                                                                                        \
     extern "C" __global__ void __launch_bounds__(iq::THREADS)                                                \
         NAME##_gateup(const float* __restrict__ x, const uint8_t* __restrict__ wg,                            \

@@ -231,15 +231,36 @@ fn prefill<E: ServeEngine>(
 /// One decode step of every replying request: each emits its pick, and those going on
 /// read their next token, together or (alone) with drafts.
 fn step<E: ServeEngine>(w: &mut Worker<E>, lanes: &mut [Lane], reqs: &mut [Req]) {
+    let drafting = w.engine().batch_drafts();
     let mut feeds: Vec<(usize, Feed)> = Vec::new();
     for (i, r) in reqs.iter_mut().enumerate() {
-        let Some(next) = r.next.take() else {
+        let Some(mut next) = r.next.take() else {
             continue;
         };
-        match emit(w, r, next) {
-            Ok(Some(feed)) => feeds.push((i, feed)),
-            Ok(None) => finish(w, lanes, r),
-            Err(e) => end_with(lanes, r, &e),
+        loop {
+            match emit(w, r, next) {
+                // A right draft the batch's verify read: taken now, so the request
+                // joins this step's batch rather than sitting it out.
+                Ok(Some(Feed::One(t)))
+                    if drafting && r.queued.front().is_some_and(|&(d, _)| d == t) =>
+                {
+                    let (_, after) = r.queued.pop_front().expect("checked above");
+                    lanes[r.lane].cached.push(t);
+                    next = after;
+                }
+                Ok(Some(feed)) => {
+                    feeds.push((i, feed));
+                    break;
+                }
+                Ok(None) => {
+                    finish(w, lanes, r);
+                    break;
+                }
+                Err(e) => {
+                    end_with(lanes, r, &e);
+                    break;
+                }
+            }
         }
     }
     // Alone: no other reply and no prompt waiting for the engine.
@@ -253,7 +274,9 @@ fn step<E: ServeEngine>(w: &mut Worker<E>, lanes: &mut [Lane], reqs: &mut [Req])
         let r = &mut reqs[i];
         let lane = &mut lanes[r.lane];
         let ran = match feed {
-            Feed::One(t) if r.queued.front().is_some_and(|&(d, _)| d == t) && alone => {
+            Feed::One(t)
+                if r.queued.front().is_some_and(|&(d, _)| d == t) && (alone || drafting) =>
+            {
                 // Read already, by the last verify.
                 let (_, after) = r.queued.pop_front().expect("checked above");
                 lane.cached.push(t);
@@ -295,6 +318,15 @@ fn step<E: ServeEngine>(w: &mut Worker<E>, lanes: &mut [Lane], reqs: &mut [Req])
         return;
     }
     let rows: Vec<(usize, u32)> = batch.iter().map(|&(i, t)| (reqs[i].lane, t)).collect();
+    if drafting {
+        if let Err(e) = speculate(w, lanes, reqs, &batch) {
+            let e = Error::Inference(format!("{e:#}"));
+            for &(i, _) in &batch {
+                end_with(lanes, &mut reqs[i], &e);
+            }
+        }
+        return;
+    }
     match w.engine().decode_batch(&rows) {
         Ok(picks) => {
             for (&(i, t), p) in batch.iter().zip(picks) {
@@ -309,6 +341,62 @@ fn step<E: ServeEngine>(w: &mut Worker<E>, lanes: &mut [Lane], reqs: &mut [Req])
             }
         }
     }
+}
+
+/// The batch's `(request, next token)`s with a draft each (where its context has
+/// room): one pass of the drafter for all, then one verify of every next token and
+/// draft; a right draft is queued as a lone request's are.
+fn speculate<E: ServeEngine>(
+    w: &mut Worker<E>,
+    lanes: &mut [Lane],
+    reqs: &mut [Req],
+    batch: &[(usize, u32)],
+) -> anyhow::Result<()> {
+    let e = w.engine();
+    let ctx = e.context();
+    let room: Vec<bool> = batch
+        .iter()
+        .map(|&(i, _)| lanes[reqs[i].lane].cached.len() + 2 <= ctx)
+        .collect();
+    let asks: Vec<(usize, u32)> = batch
+        .iter()
+        .zip(&room)
+        .filter(|(_, room)| **room)
+        .map(|(&(i, t), _)| (reqs[i].lane, t))
+        .collect();
+    let mut drafts = if asks.is_empty() {
+        Vec::new()
+    } else {
+        e.draft_batch(&asks)?
+    }
+    .into_iter();
+    let rows: Vec<(usize, Vec<u32>)> = batch
+        .iter()
+        .zip(&room)
+        .map(|(&(i, t), &room)| {
+            let mut toks = vec![t];
+            toks.extend(room.then(|| drafts.next()).flatten());
+            (reqs[i].lane, toks)
+        })
+        .collect();
+    let picks = e.verify_batch(&rows)?;
+    for ((&(i, t), (lane, toks)), picks) in batch.iter().zip(&rows).zip(picks) {
+        let r = &mut reqs[i];
+        lanes[*lane].cached.push(t);
+        let drafted = &toks[1..];
+        let right = drafted
+            .iter()
+            .zip(&picks)
+            .take_while(|(d, p)| d == p)
+            .count();
+        if right < drafted.len() {
+            e.rollback_slot(*lane, drafted.len() - right)?;
+        }
+        r.queued
+            .extend((0..right).map(|j| (drafted[j], picks[j + 1])));
+        r.next = Some(picks[0]);
+    }
+    Ok(())
 }
 
 /// A lone request's next token with drafts, as [`Worker::generate`] reads it.

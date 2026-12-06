@@ -127,6 +127,24 @@ extern "C" __global__ void __launch_bounds__(128) gigachat4_gemv_q8(
     if (T == 2) return gemv_q8_wide<2>(qr, sr, x, y, N, K, n, lane);
     if (T == 3) return gemv_q8_wide<3>(qr, sr, x, y, N, K, n, lane);
     if (T == 4) return gemv_q8_wide<4>(qr, sr, x, y, N, K, n, lane);
+    // Batched speculative steps: up to eight tokens at a time, each summed as alone.
+    if (T <= 4 * 8) {
+        for (int t0 = 0; t0 < T; t0 += 8) {
+            const float* xt = x + size_t(t0) * K;
+            float* yt = y + size_t(t0) * N;
+            switch (min(8, T - t0)) {
+                case 1: gemv_q8_wide<1>(qr, sr, xt, yt, N, K, n, lane); break;
+                case 2: gemv_q8_wide<2>(qr, sr, xt, yt, N, K, n, lane); break;
+                case 3: gemv_q8_wide<3>(qr, sr, xt, yt, N, K, n, lane); break;
+                case 4: gemv_q8_wide<4>(qr, sr, xt, yt, N, K, n, lane); break;
+                case 5: gemv_q8_wide<5>(qr, sr, xt, yt, N, K, n, lane); break;
+                case 6: gemv_q8_wide<6>(qr, sr, xt, yt, N, K, n, lane); break;
+                case 7: gemv_q8_wide<7>(qr, sr, xt, yt, N, K, n, lane); break;
+                default: gemv_q8_wide<8>(qr, sr, xt, yt, N, K, n, lane); break;
+            }
+        }
+        return;
+    }
     for (int t0 = 0; t0 < T; t0 += TT) {
         const int tn = min(TT, T - t0);
         float acc[TT];

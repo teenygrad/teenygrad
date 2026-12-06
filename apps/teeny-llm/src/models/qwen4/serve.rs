@@ -74,6 +74,21 @@ impl ServeEngine for Engine<'static> {
     fn decode_batch(&mut self, rows: &[(usize, u32)]) -> anyhow::Result<Vec<u32>> {
         Engine::decode_batch(self, rows)
     }
+    fn batch_drafts(&self) -> bool {
+        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            std::env::var("TEENY_QWEN4_BATCH_DRAFTS").as_deref() != Ok("0")
+        });
+        self.can_draft() && *ON
+    }
+    fn draft_batch(&mut self, rows: &[(usize, u32)]) -> anyhow::Result<Vec<u32>> {
+        Engine::draft_batch(self, rows)
+    }
+    fn verify_batch(&mut self, rows: &[(usize, Vec<u32>)]) -> anyhow::Result<Vec<Vec<u32>>> {
+        Engine::verify_batch(self, rows)
+    }
+    fn rollback_slot(&mut self, slot: usize, n: usize) -> anyhow::Result<()> {
+        Engine::rollback_slot(self, slot, n)
+    }
 }
 
 /// Requests the server runs at once, each in a slot with a share of the context:

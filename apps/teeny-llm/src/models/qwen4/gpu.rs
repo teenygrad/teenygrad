@@ -207,12 +207,9 @@ fn draft_vocab() -> usize {
 struct Native {
     slot: Function,
     tc: Function,
-    /// A dense projection of two or three tokens, the weights decoded once (a
-    /// speculative step).
-    dense2: Function,
-    dense3: Function,
-    /// Four tokens: a batch of four sequences.
-    dense4: Function,
+    /// A dense projection of two to eight tokens (`dense[t - 2]`), the weights decoded
+    /// once: a speculative step, a batch, or a batch's speculative step.
+    dense: [Function; 7],
     /// The routed gate and up projections with their SwiGLU, for a decoded token.
     gateup: Function,
 }
@@ -278,9 +275,10 @@ impl Kernels {
             let k = Native {
                 slot: m.function(&format!("expert_gemv_{n}_native"))?,
                 tc: m.function(&format!("expert_gemv_{n}_native_tc"))?,
-                dense2: m.function(&format!("expert_gemv_{n}_native_dense2"))?,
-                dense3: m.function(&format!("expert_gemv_{n}_native_dense3"))?,
-                dense4: m.function(&format!("expert_gemv_{n}_native_dense4"))?,
+                dense: {
+                    let d = |t: usize| m.function(&format!("expert_gemv_{n}_native_dense{t}"));
+                    [d(2)?, d(3)?, d(4)?, d(5)?, d(6)?, d(7)?, d(8)?]
+                },
                 gateup: m.function(&format!("expert_gemv_{n}_native_gateup"))?,
             };
             Ok((m, k))
@@ -731,18 +729,45 @@ impl Proj {
                         ],
                     );
                 }
-                if (2..=4).contains(&t) {
-                    let dense = [f.dense2, f.dense3, f.dense4][t - 2];
-                    return run(
-                        dense,
-                        [(n / 8) as u32, 1, 1],
-                        128,
-                        &[A::P(x), A::P(w), A::P(y), A::I(n as i32), A::I(kk as i32)],
-                    );
+                if t >= 2 {
+                    // Eight tokens at a time (a batch's speculative step has up to
+                    // twelve), a lone last one as below.
+                    for t0 in (0..t).step_by(8) {
+                        let tn = 8.min(t - t0);
+                        let (xt, yt) = (x + (t0 * kk * 4) as Ptr, y + (t0 * n * 4) as Ptr);
+                        if tn == 1 {
+                            Self::native_one(f, xt, w, s, yt, n, kk)?;
+                            continue;
+                        }
+                        run(
+                            f.dense[tn - 2],
+                            [(n / 8) as u32, 1, 1],
+                            128,
+                            &[A::P(xt), A::P(w), A::P(yt), A::I(n as i32), A::I(kk as i32)],
+                        )?;
+                    }
+                    return Ok(());
                 }
+                Self::native_one(f, x, w, s, y, n, kk)
+            }
+        }
+    }
+
+    /// A native projection of one token.
+    fn native_one(
+        f: Native,
+        x: Ptr,
+        w: Ptr,
+        s: &Scratch,
+        y: Ptr,
+        n: usize,
+        kk: usize,
+    ) -> anyhow::Result<()> {
+        {
+            {
                 run(
                     f.slot,
-                    [(n / 8) as u32, t as u32, 1],
+                    [(n / 8) as u32, 1, 1],
                     128,
                     &[
                         A::P(x),
@@ -1018,7 +1043,7 @@ struct Gpu {
     /// small launches a token otherwise cost the host more than the GPUs' work.
     /// [0] the trunk's, [1] to [3] the MTP block's for one to three rows, [4] its
     /// chained draft's, each recorded with its own shapes.
-    graphs: [Option<StepGraph>; 6],
+    graphs: [Option<StepGraph>; 7],
     /// Whether this step has recorded on this GPU yet.
     started: bool,
     /// Marks of this GPU's queue for the prompt hand-offs between GPUs: `done` its work
@@ -1136,11 +1161,7 @@ pub const MAX_DRAFTS: usize = 2;
 pub const MAX_SLOTS: usize = 4;
 
 /// The rows the output head takes at once: a verify's or a batch's.
-const HEAD_ROWS: usize = if MAX_SLOTS > 1 + MAX_DRAFTS {
-    MAX_SLOTS
-} else {
-    1 + MAX_DRAFTS
-};
+const HEAD_ROWS: usize = MAX_SLOTS * (1 + MAX_DRAFTS);
 
 /// Tokens nextn.eh_proj takes at once: their `hc` rows each fill a chunk's projection.
 const MTP_ROWS: usize = CHUNK / 4;
@@ -1178,6 +1199,10 @@ struct LayerState {
     raw: Ptr,
     pooled: Ptr,
     hist: Ptr,
+    /// The recurrent states and n-gram history after each verified token but the last
+    /// (see the layer's own), for a rollback of this slot's drafts.
+    snap: Ptr,
+    psnap: Ptr,
 }
 
 /// The MTP block's pending trunk rows of a sequence (see [`Mtp`]).
@@ -1236,10 +1261,9 @@ pub struct Engine<'g> {
     slot: usize,
     /// Whether this chunk keeps the recurrent states after each token (a verify).
     snapping: bool,
-    /// The last verify's token count, for [`Engine::rollback`], and its slot: other
-    /// slots' work leaves its snapshots alone, so it may be taken back after that.
-    verified: usize,
-    verified_slot: usize,
+    /// Each slot's last verify's token count, for [`Engine::rollback`]: the snapshots
+    /// are the slot's own, so other slots' work leaves them alone.
+    verified: Vec<usize>,
     /// Every slot's parked state; the selected slot's entry is stale until it is
     /// deselected.
     seqs: Vec<Seq>,
@@ -1350,7 +1374,15 @@ impl<'g> Engine<'g> {
                     None
                 })
             };
-            let graphs = [graph()?, graph()?, graph()?, graph()?, graph()?, graph()?];
+            let graphs = [
+                graph()?,
+                graph()?,
+                graph()?,
+                graph()?,
+                graph()?,
+                graph()?,
+                graph()?,
+            ];
             // The largest upload: a chunk's residual rows.
             let stage_words = CHUNK * c.hc_dim().max(c.embd);
             gpus.push(Gpu {
@@ -1488,8 +1520,7 @@ impl<'g> Engine<'g> {
             use_graphs,
             slot: 0,
             snapping: false,
-            verified: 0,
-            verified_slot: 0,
+            verified: vec![0; slots],
             seqs,
             cur: 0,
             lag: vec![false; slots],
@@ -1499,18 +1530,21 @@ impl<'g> Engine<'g> {
 
     /// The bytes of one sequence's buffers on layer `l` ([`LayerState`]).
     fn state_bytes(c: &Config, l: usize, ctx: usize) -> usize {
-        if c.is_recurrent(l) {
-            4 * (c.ssm_v_heads * c.ssm_state * c.ssm_state + 2 * (c.conv_kernel - 1) * c.conv_dim())
+        let words = c.ssm_v_heads * c.ssm_state * c.ssm_state;
+        let ring = (c.conv_kernel - 1) * c.conv_dim();
+        let mut b = if c.is_recurrent(l) {
+            4 * (words + 2 * ring + MAX_DRAFTS * (words + ring))
         } else {
             let mut b = 2 * (ctx + KV_PAD) * c.kv_heads * c.head_dim * 2;
             if c.compress.get(l).is_some_and(|&r| r > 0) {
                 b += 4 * (ctx + ctx / KPOOL + 1) * c.idx_dim;
             }
-            if l == c.ple_layer {
-                b += 4 * (c.ple_conv - 1) * c.ple_ngram * c.hc_dim();
-            }
             b
+        };
+        if l == c.ple_layer {
+            b += 4 * (1 + MAX_DRAFTS) * (c.ple_conv - 1) * c.ple_ngram * c.hc_dim();
         }
+        b
     }
 
     /// A new sequence's zeroed buffers on `layer` (its GPU current).
@@ -1519,8 +1553,10 @@ impl<'g> Engine<'g> {
         match &layer.mixer {
             Mixer::Gdn { .. } => {
                 let ring = (c.conv_kernel - 1) * c.conv_dim();
+                let words = c.ssm_v_heads * c.ssm_state * c.ssm_state;
                 st.rings = [zeros(ring)?, zeros(ring)?];
-                st.state = zeros(c.ssm_v_heads * c.ssm_state * c.ssm_state)?;
+                st.state = zeros(words)?;
+                st.snap = zeros(MAX_DRAFTS * (words + ring))?;
             }
             Mixer::Attn { idx, .. } => {
                 let kv = (ctx + KV_PAD) * c.kv_heads * c.head_dim;
@@ -1533,7 +1569,9 @@ impl<'g> Engine<'g> {
             }
         }
         if layer.ple.is_some() {
-            st.hist = zeros((c.ple_conv - 1) * c.ple_ngram * c.hc_dim())?;
+            let hist = (c.ple_conv - 1) * c.ple_ngram * c.hc_dim();
+            st.hist = zeros(hist)?;
+            st.psnap = zeros(MAX_DRAFTS * hist)?;
         }
         Ok(st)
     }
@@ -1555,9 +1593,12 @@ impl<'g> Engine<'g> {
         let l = self.layer_at(li);
         let mut st = LayerState::default();
         match &l.mixer {
-            Mixer::Gdn { rings, state, .. } => {
+            Mixer::Gdn {
+                rings, state, snap, ..
+            } => {
                 st.rings = *rings;
                 st.state = *state;
+                st.snap = *snap;
             }
             Mixer::Attn { kc, vc, idx, .. } => {
                 st.kc = *kc;
@@ -1570,6 +1611,7 @@ impl<'g> Engine<'g> {
         }
         if let Some(p) = &l.ple {
             st.hist = p.hist;
+            st.psnap = p.snap;
         }
         st
     }
@@ -1580,9 +1622,12 @@ impl<'g> Engine<'g> {
             None => &mut self.mtp.as_mut().expect("an MTP layer index").layer,
         };
         match &mut l.mixer {
-            Mixer::Gdn { rings, state, .. } => {
+            Mixer::Gdn {
+                rings, state, snap, ..
+            } => {
                 *rings = st.rings;
                 *state = st.state;
+                *snap = st.snap;
             }
             Mixer::Attn { kc, vc, idx, .. } => {
                 *kc = st.kc;
@@ -1595,6 +1640,7 @@ impl<'g> Engine<'g> {
         }
         if let Some(p) = &mut l.ple {
             p.hist = st.hist;
+            p.snap = st.psnap;
         }
     }
 
@@ -2074,8 +2120,130 @@ impl<'g> Engine<'g> {
     /// token, and the greedy pick after each comes back in order. The weights are read
     /// once for all the rows, which is what makes concurrent requests cheaper than
     /// their turns. The MTP block is skipped; each slot keeps its trunk rows, which
-    /// [`Self::settle`] runs it over once the slot is alone again.
+    /// [`Self::draft_batch`] or [`Self::settle`] runs it over later.
     pub fn decode_batch(&mut self, rows: &[(usize, u32)]) -> anyhow::Result<Vec<u32>> {
+        let feeds: Vec<(usize, &[u32])> = rows
+            .iter()
+            .map(|(slot, tok)| (*slot, std::slice::from_ref(tok)))
+            .collect();
+        self.feed_batch(&feeds, false)
+    }
+
+    /// [`Self::verify_picks`] for several slots in one pass: each `(slot, tokens)`
+    /// reads its next token and its drafts (none, perhaps), and the greedy picks after
+    /// each come back per slot. Wrong drafts are taken back by [`Self::rollback_slot`].
+    pub fn verify_batch(&mut self, rows: &[(usize, Vec<u32>)]) -> anyhow::Result<Vec<Vec<u32>>> {
+        for (slot, toks) in rows {
+            anyhow::ensure!(
+                (1..=1 + MAX_DRAFTS).contains(&toks.len()),
+                "slot {slot} verifies {} tokens",
+                toks.len()
+            );
+        }
+        let feeds: Vec<(usize, &[u32])> = rows.iter().map(|(s, t)| (*s, t.as_slice())).collect();
+        let mut picks = self.feed_batch(&feeds, true)?.into_iter();
+        Ok(rows
+            .iter()
+            .map(|(_, t)| picks.by_ref().take(t.len()).collect())
+            .collect())
+    }
+
+    /// Feeds each `(slot, tokens)` in one pass over the weights, returning the greedy
+    /// pick after every token; `snapping` keeps the recurrent states for a rollback.
+    fn feed_batch(
+        &mut self,
+        feeds: &[(usize, &[u32])],
+        snapping: bool,
+    ) -> anyhow::Result<Vec<u32>> {
+        let b = feeds.len();
+        anyhow::ensure!(
+            (1..=self.seqs.len()).contains(&b),
+            "a batch of {b} rows with {} slots",
+            self.seqs.len()
+        );
+        let total: usize = feeds.iter().map(|(_, t)| t.len()).sum();
+        anyhow::ensure!(total <= HEAD_ROWS, "a batch of {total} tokens");
+        for (i, &(slot, toks)) in feeds.iter().enumerate() {
+            anyhow::ensure!(slot < self.seqs.len(), "no slot {slot}");
+            anyhow::ensure!(!toks.is_empty(), "slot {slot} feeds no tokens");
+            anyhow::ensure!(
+                feeds[..i].iter().all(|&(o, _)| o != slot),
+                "slot {slot} twice in a batch"
+            );
+            let len = self.slot_tokens(slot).len();
+            anyhow::ensure!(
+                len + toks.len() <= self.ctx,
+                "slot {slot}'s context is full"
+            );
+        }
+        if self.mtp.is_some() {
+            // A slot whose kept rows would outgrow their buffer runs the block now.
+            let full: Vec<usize> = feeds
+                .iter()
+                .filter(|&&(slot, t)| self.lag[slot] && self.slot_mtp(slot).len + t.len() > CHUNK)
+                .map(|&(slot, _)| slot)
+                .collect();
+            if !full.is_empty() {
+                let back = self.cur;
+                for slot in full {
+                    self.select(slot)?;
+                    self.settle()?;
+                }
+                self.select(back)?;
+            }
+            for &(slot, toks) in feeds {
+                let pos0 = self.slot_tokens(slot).len();
+                let mut m = self.slot_mtp(slot);
+                if m.done > pos0 && toks.first() != Some(&m.drafted) {
+                    // The last draft's row paired a token the trunk is not reading.
+                    m.done = pos0;
+                    self.set_slot_mtp(slot, m);
+                }
+            }
+        }
+        let c = self.cfg.clone();
+        let mut at = Vec::with_capacity(b);
+        for &(slot, toks) in feeds {
+            let all = if slot == self.cur {
+                &mut self.tokens
+            } else {
+                &mut self.seqs[slot].tokens
+            };
+            at.push((slot, all.len(), toks.len()));
+            all.extend_from_slice(toks);
+        }
+        self.snapping = snapping;
+        let ran = self.batch_pass(&c, &at);
+        self.snapping = false;
+        if ran.is_err() {
+            for &(slot, pos0, _) in &at {
+                let all = if slot == self.cur {
+                    &mut self.tokens
+                } else {
+                    &mut self.seqs[slot].tokens
+                };
+                all.truncate(pos0);
+            }
+        }
+        let picks = ran?;
+        for &(slot, _, t) in &at {
+            if slot == self.cur {
+                self.parity ^= 1;
+            } else {
+                self.seqs[slot].parity ^= 1;
+            }
+            self.lag[slot] |= self.mtp.is_some();
+            self.verified[slot] = if snapping { t } else { 0 };
+        }
+        Ok(picks)
+    }
+
+    /// [`Self::draft_picks`] of one token for several slots in one pass of the MTP
+    /// block: each `(slot, next)` drafts the token after `next`, which the slot reads
+    /// next (as [`Self::verify_batch`]'s first). Each slot's pass also covers the rows
+    /// its batched steps left the block.
+    pub fn draft_batch(&mut self, rows: &[(usize, u32)]) -> anyhow::Result<Vec<u32>> {
+        anyhow::ensure!(self.mtp_live(), "no MTP block loaded");
         let b = rows.len();
         anyhow::ensure!(
             (1..=self.seqs.len()).contains(&b),
@@ -2088,58 +2256,140 @@ impl<'g> Engine<'g> {
                 rows[..i].iter().all(|&(o, _)| o != slot),
                 "slot {slot} twice in a batch"
             );
-            let len = self.slot_tokens(slot).len();
-            anyhow::ensure!(len < self.ctx, "slot {slot}'s context is full");
         }
-        // A slot whose kept rows would outgrow their buffer runs the block now.
-        let full: Vec<usize> = rows
-            .iter()
-            .map(|&(slot, _)| slot)
-            .filter(|&slot| self.lag[slot] && self.slot_mtp(slot).len >= CHUNK)
-            .collect();
-        if !full.is_empty() {
+        let pending = |e: &Self| -> usize {
+            rows.iter()
+                .map(|&(slot, _)| e.slot_tokens(slot).len() + 1 - e.slot_mtp(slot).done)
+                .sum()
+        };
+        if pending(self) > CHUNK {
+            // Long-skipped slots catch up alone, a chunk at a time.
             let back = self.cur;
-            for slot in full {
+            for &(slot, _) in rows {
                 self.select(slot)?;
                 self.settle()?;
             }
             self.select(back)?;
         }
+        let total = pending(self);
         let c = self.cfg.clone();
-        let mut at = Vec::with_capacity(b);
-        for &(slot, tok) in rows {
-            let toks = if slot == self.cur {
-                &mut self.tokens
-            } else {
-                &mut self.seqs[slot].tokens
-            };
-            at.push((slot, toks.len()));
-            toks.push(tok);
+        let hcd = c.hc_dim();
+        // Each slot's rows from its first not done, then `next`'s, with its first
+        // trunk row (the one before).
+        let mut segs = Vec::with_capacity(b);
+        let mut emb = Vec::with_capacity(total * c.embd);
+        for &(slot, next) in rows {
+            let m = self.slot_mtp(slot);
+            let toks = self.slot_tokens(slot);
+            let (first, p) = (m.done, toks.len());
+            anyhow::ensure!(first <= p, "slot {slot}'s MTP block is ahead of it");
+            let at = first as isize - 1 - m.base;
+            anyhow::ensure!(
+                at >= 0 && at as usize + p + 1 - first <= m.len,
+                "slot {slot}'s MTP block lost its trunk rows"
+            );
+            for &tok in toks[first..].iter().chain([&next]) {
+                self.g
+                    .rows("token_embd.weight", tok as usize, 1, &mut emb)?;
+            }
+            let h = m.h + (at as usize * hcd * 4) as Ptr;
+            segs.push((slot, first, p + 1 - first, h));
         }
-        let ran = self.batch_pass(&c, rows, &at);
+        let mg = self.mtp.as_ref().expect("checked above").layer.gpu;
+        self.graphing = self.use_graphs && total <= HEAD_ROWS;
+        self.slot = Self::MTP_BATCH_SLOT;
+        for g in &mut self.gpus {
+            g.started = false;
+        }
+        let mut ran = self.record(mg);
+        if ran.is_ok() {
+            ran = self.mtp_batch_pass(&segs, &emb, total);
+        }
         if ran.is_err() {
-            for &(slot, _) in rows {
-                let toks = if slot == self.cur {
-                    &mut self.tokens
-                } else {
-                    &mut self.seqs[slot].tokens
-                };
-                toks.pop();
-            }
+            self.abort_graphs();
+            self.slot = 0;
+            ran?;
         }
-        let picks = ran?;
-        for &(slot, _) in rows {
-            if slot == self.cur {
-                self.parity ^= 1;
-            } else {
-                self.seqs[slot].parity ^= 1;
+        let ran = self.launch(mg).and_then(|()| {
+            // Each slot's last row (its draft's) to the front, in order: row i comes
+            // from a row at or after i, so no source is overwritten before it is read.
+            let s = &self.gpus[mg].s;
+            let mut row = 0;
+            for (i, &(_, _, t, _)) in segs.iter().enumerate() {
+                row += t;
+                if row - 1 != i {
+                    // Safety: both rows are inside the residual's CHUNK rows.
+                    unsafe {
+                        mem::copy_d_to_d::<f32>(
+                            s.r + (i * hcd * 4) as Ptr,
+                            s.r + ((row - 1) * hcd * 4) as Ptr,
+                            hcd,
+                        )?
+                    };
+                }
             }
-            self.lag[slot] |= self.mtp.is_some();
-            if slot == self.verified_slot {
-                self.verified = 0;
+            if mg != self.out_gpu {
+                self.cross(mg, self.out_gpu, b)?;
             }
+            Ok(())
+        });
+        if ran.is_err() {
+            self.slot = 0;
+            ran?;
+        }
+        let head = self.head(true, 0, b, true);
+        self.slot = 0;
+        let picks = head?.picks();
+        for &(slot, next) in rows {
+            let mut m = self.slot_mtp(slot);
+            m.done = self.slot_tokens(slot).len() + 1;
+            m.drafted = next;
+            self.set_slot_mtp(slot, m);
+            self.lag[slot] = false;
         }
         Ok(picks)
+    }
+
+    /// The MTP block over each `(slot, pos0, t, h)` segment's rows, into its GPU's
+    /// residual one after the other; `emb` holds every row's token embedding.
+    fn mtp_batch_pass(
+        &self,
+        segs: &[(usize, usize, usize, Ptr)],
+        emb: &[f32],
+        total: usize,
+    ) -> anyhow::Result<()> {
+        let c = &self.cfg;
+        let m = self.mtp.as_ref().expect("callers check");
+        let gpu = &self.gpus[m.layer.gpu];
+        gpu.dev.make_current()?;
+        let (k, s) = (&gpu.k, &gpu.s);
+        self.upload(m.layer.gpu, s.emb, emb)?;
+        let hcd = c.hc_dim();
+        let li = self.layers.len();
+        let mut row0 = 0;
+        let mut rows = Vec::with_capacity(segs.len());
+        for &(slot, pos0, t, h) in segs {
+            for j in (0..t).step_by(MTP_ROWS) {
+                let n = MTP_ROWS.min(t - j);
+                run(
+                    k.mtp_in,
+                    [n as u32, 1, 1],
+                    256,
+                    &[
+                        A::P(h + (j * hcd * 4) as Ptr),
+                        A::P(s.emb + ((row0 + j) * c.embd * 4) as Ptr),
+                        A::P(m.hnorm),
+                        A::P(m.enorm),
+                        A::P(m.input),
+                        A::F(c.eps),
+                    ],
+                )?;
+                m.eh.apply(k, s, m.input, s.r + ((row0 + j) * hcd * 4) as Ptr, n * c.hc)?;
+            }
+            rows.push(self.slot_rows(slot, li, row0, pos0, t));
+            row0 += t;
+        }
+        self.layer(li, &rows, total, &[])
     }
 
     /// Slot `slot`'s MTP rows, wherever they live (the block must be loaded).
@@ -2167,36 +2417,44 @@ impl<'g> Engine<'g> {
         }
     }
 
-    /// Keeps each batched row's trunk residual (on GPU `at`) for its slot's MTP block,
-    /// dropping the rows its block no longer needs. [`Self::decode_batch`] made room.
-    fn stash_batch(&mut self, at: usize, rows: &[(usize, u32)]) -> anyhow::Result<()> {
+    /// Keeps each batched `(slot, pos0, t)` segment's trunk residuals (on GPU `at`, one
+    /// segment after another) for its slot's MTP block, dropping the rows its block no
+    /// longer needs. [`Self::feed_batch`] made room.
+    fn stash_batch(&mut self, at: usize, segs: &[(usize, usize, usize)]) -> anyhow::Result<()> {
         let hcd = self.cfg.hc_dim();
         let mg = self.mtp.as_ref().expect("callers check").layer.gpu;
+        let total = segs.iter().map(|s| s.2).sum();
         if at != mg {
-            self.cross(at, mg, rows.len())?;
+            self.cross(at, mg, total)?;
         }
         self.gpus[mg].dev.make_current()?;
         let src = self.gpus[mg].s.r;
-        for (i, &(slot, _)) in rows.iter().enumerate() {
+        let mut from = 0;
+        for &(slot, _, t) in segs {
             let mut r = self.slot_mtp(slot);
             let row = |j: usize| r.h + (j * hcd * 4) as Ptr;
-            // The block's next pass starts at `done`, pairing it with h[done - 1].
+            // The block's next pass starts at `done`, pairing it with h[done - 1]; a
+            // rollback of this segment's drafts goes back to the two rows before it.
             let keep = (r.done as isize - 1 - r.base).max(0) as usize;
             let drop = keep.min(r.len.saturating_sub(2));
-            anyhow::ensure!(r.len - drop < CHUNK + 2, "slot {slot}'s MTP rows are full");
+            anyhow::ensure!(
+                r.len - drop + t <= CHUNK + 2,
+                "slot {slot}'s MTP rows are full"
+            );
             // Safety: h holds CHUNK + 2 rows; each row moves down after the one before
             // it, so no source is overwritten before it is read.
             unsafe {
-                for j in 0..r.len - drop {
-                    if drop > 0 {
+                if drop > 0 {
+                    for j in 0..r.len - drop {
                         mem::copy_d_to_d::<f32>(row(j), row(j + drop), hcd)?;
                     }
                 }
-                mem::copy_d_to_d::<f32>(row(r.len - drop), src + (i * hcd * 4) as Ptr, hcd)?;
+                mem::copy_d_to_d::<f32>(row(r.len - drop), src + (from * hcd * 4) as Ptr, t * hcd)?;
             }
             r.base += drop as isize;
-            r.len += 1 - drop;
+            r.len += t - drop;
             self.set_slot_mtp(slot, r);
+            from += t;
         }
         Ok(())
     }
@@ -2209,34 +2467,33 @@ impl<'g> Engine<'g> {
         }
     }
 
-    /// [`Self::decode_batch`]'s work, the tokens already appended; `at` the rows'
-    /// (slot, position).
-    fn batch_pass(
-        &mut self,
-        c: &Config,
-        rows: &[(usize, u32)],
-        at: &[(usize, usize)],
-    ) -> anyhow::Result<Vec<u32>> {
-        let b = rows.len();
-        let mut emb = Vec::with_capacity(b * c.embd);
-        for &(_, tok) in rows {
-            self.g
-                .rows("token_embd.weight", tok as usize, 1, &mut emb)?;
+    /// [`Self::feed_batch`]'s work, the tokens already appended; `at` each slot's
+    /// (slot, first position, tokens).
+    fn batch_pass(&mut self, c: &Config, at: &[(usize, usize, usize)]) -> anyhow::Result<Vec<u32>> {
+        let total: usize = at.iter().map(|a| a.2).sum();
+        let mut emb = Vec::with_capacity(total * c.embd);
+        for &(slot, pos0, t) in at {
+            for &tok in &self.slot_tokens(slot)[pos0..pos0 + t] {
+                self.g
+                    .rows("token_embd.weight", tok as usize, 1, &mut emb)?;
+            }
         }
-        let mut r = Vec::with_capacity(b * c.hc_dim());
+        let mut r = Vec::with_capacity(total * c.hc_dim());
         for row in emb.chunks_exact(c.embd) {
             for _ in 0..c.hc {
                 r.extend_from_slice(row);
             }
         }
-        let mut ple = Vec::with_capacity(b * c.embd);
+        let mut ple = Vec::with_capacity(total * c.embd);
         let mut ids = Vec::new();
-        for &(slot, pos) in at {
-            ids.clear();
-            self.ple_rows(self.slot_tokens(slot), pos, &mut ids);
-            for &row in &ids {
-                self.g
-                    .rows("per_layer_token_embd.weight", row, 1, &mut ple)?;
+        for &(slot, pos0, t) in at {
+            for pos in pos0..pos0 + t {
+                ids.clear();
+                self.ple_rows(self.slot_tokens(slot), pos, &mut ids);
+                for &row in &ids {
+                    self.g
+                        .rows("per_layer_token_embd.weight", row, 1, &mut ple)?;
+                }
             }
         }
         let mut cur = self.layers[0].gpu;
@@ -2247,19 +2504,19 @@ impl<'g> Engine<'g> {
         for g in &mut self.gpus {
             g.started = false;
         }
-        let mut ran = self.run_layers_of(b, 0, Some(at), &ple, &mut cur);
+        let mut ran = self.run_layers_of(total, 0, Some(at), &ple, &mut cur);
         if ran.is_ok() && self.mtp.is_some() {
-            ran = self.stash_batch(cur, rows);
+            ran = self.stash_batch(cur, at);
         }
         if ran.is_ok() && cur != self.out_gpu {
-            ran = self.cross(cur, self.out_gpu, b);
+            ran = self.cross(cur, self.out_gpu, total);
         }
         if ran.is_err() {
             self.abort_graphs();
             self.slot = 0;
             ran?;
         }
-        let head = self.head(false, 0, b, true);
+        let head = self.head(false, 0, total, true);
         self.slot = 0;
         Ok(head?.picks())
     }
@@ -2282,8 +2539,7 @@ impl<'g> Engine<'g> {
         let at = self.chunk(tokens);
         self.snapping = false;
         let at = at?;
-        self.verified = t;
-        self.verified_slot = self.cur;
+        self.verified[self.cur] = t;
         self.stash(at, t)?;
         if at != self.out_gpu {
             self.cross(at, self.out_gpu, t)?;
@@ -2295,48 +2551,68 @@ impl<'g> Engine<'g> {
     /// and n-gram history go back to their copies after the token kept last. The
     /// attention and indexer caches are by position, so later tokens overwrite them.
     pub fn rollback(&mut self, n: usize) -> anyhow::Result<()> {
+        self.rollback_slot(self.cur, n)
+    }
+
+    /// [`Self::rollback`] of slot `slot`'s last verify, batched or not.
+    pub fn rollback_slot(&mut self, slot: usize, n: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(slot < self.seqs.len(), "no slot {slot}");
+        let verified = self.verified[slot];
         anyhow::ensure!(
-            self.verified_slot == self.cur || self.verified == 0,
-            "the last verify was slot {}'s",
-            self.verified_slot
+            (1..verified).contains(&n),
+            "slot {slot}'s last verify read {verified} tokens; cannot take back {n}"
         );
-        anyhow::ensure!(
-            (1..self.verified).contains(&n),
-            "the last verify read {} tokens; cannot take back {n}",
-            self.verified
-        );
-        let keep = self.verified - n;
+        let keep = verified - n;
         // A later rollback (more of the same drafts) still has its snapshots.
-        self.verified = keep;
+        self.verified[slot] = keep;
         let c = &self.cfg;
         let words = c.ssm_v_heads * c.ssm_state * c.ssm_state;
         let ring = (c.conv_kernel - 1) * c.conv_dim();
         let hist = (c.ple_conv - 1) * c.ple_ngram * c.hc_dim();
-        for l in &self.layers {
+        let parity = if slot == self.cur {
+            self.parity
+        } else {
+            self.seqs[slot].parity
+        };
+        for (li, l) in self.layers.iter().enumerate() {
+            let st = if slot == self.cur {
+                self.live(li)
+            } else {
+                self.seqs[slot].layers[li]
+            };
             self.gpus[l.gpu].dev.make_current()?;
-            if let Mixer::Gdn {
-                rings, state, snap, ..
-            } = &l.mixer
-            {
+            if matches!(l.mixer, Mixer::Gdn { .. }) {
                 // Safety: snap holds a state then a ring per token but the last; the
-                // verify wrote ring rings[parity] (chunk() flipped the parity after).
-                let at = *snap + (4 * (keep - 1) * (words + ring)) as Ptr;
+                // verify wrote ring rings[parity] (it flipped the parity after).
+                let at = st.snap + (4 * (keep - 1) * (words + ring)) as Ptr;
                 unsafe {
-                    mem::copy_d_to_d::<f32>(*state, at, words)?;
-                    mem::copy_d_to_d::<f32>(rings[self.parity], at + (4 * words) as Ptr, ring)?;
+                    mem::copy_d_to_d::<f32>(st.state, at, words)?;
+                    mem::copy_d_to_d::<f32>(st.rings[parity], at + (4 * words) as Ptr, ring)?;
                 }
             }
-            if let Some(p) = &l.ple {
-                // Safety: snap holds a history per token but the last.
+            if l.ple.is_some() {
+                // Safety: psnap holds a history per token but the last.
                 unsafe {
-                    mem::copy_d_to_d::<f32>(p.hist, p.snap + (4 * (keep - 1) * hist) as Ptr, hist)?
+                    mem::copy_d_to_d::<f32>(
+                        st.hist,
+                        st.psnap + (4 * (keep - 1) * hist) as Ptr,
+                        hist,
+                    )?
                 };
             }
         }
-        self.tokens.truncate(self.tokens.len() - n);
-        if let Some(m) = &mut self.mtp {
+        let toks = if slot == self.cur {
+            &mut self.tokens
+        } else {
+            &mut self.seqs[slot].tokens
+        };
+        toks.truncate(toks.len() - n);
+        let len = toks.len();
+        if self.mtp.is_some() {
+            let mut m = self.slot_mtp(slot);
             m.len -= n;
-            m.done = m.done.min(self.tokens.len());
+            m.done = m.done.min(len);
+            self.set_slot_mtp(slot, m);
         }
         Ok(())
     }
@@ -2391,6 +2667,8 @@ impl<'g> Engine<'g> {
     const CHAIN_SLOT: usize = 2 + MAX_DRAFTS;
     /// The graph slot of a batched step over several slots.
     const BATCH_SLOT: usize = 3 + MAX_DRAFTS;
+    /// The graph slot of a batched MTP pass over several slots.
+    const MTP_BATCH_SLOT: usize = 4 + MAX_DRAFTS;
 
     /// The MTP block over `tokens` at `pos0`, pairing them with pending rows `at..`,
     /// into its GPU's residual.
@@ -2447,18 +2725,18 @@ impl<'g> Engine<'g> {
         self.layer(li, &[self.whole(li, t, pos0)], t, &[])
     }
 
-    /// Slot `slot`'s one row (`row` of the step) at `pos` on layer `li`.
-    fn slot_rows(&self, slot: usize, li: usize, row: usize, pos: usize) -> SeqRows {
+    /// Slot `slot`'s `t` rows (from `row` of the step) at `pos` on layer `li`.
+    fn slot_rows(&self, slot: usize, li: usize, row: usize, pos: usize, t: usize) -> SeqRows {
         if slot == self.cur {
             return SeqRows {
                 row,
-                ..self.whole(li, 1, pos)
+                ..self.whole(li, t, pos)
             };
         }
         let q = &self.seqs[slot];
         SeqRows {
             row,
-            t: 1,
+            t,
             pos0: pos,
             st: q.layers[li],
             parity: q.parity,
@@ -2563,12 +2841,12 @@ impl<'g> Engine<'g> {
     }
 
     /// [`Self::run_layers`] over the selected sequence's `t` rows at `pos0`, or a
-    /// batch's rows, one per `(slot, position)`.
+    /// batch's rows, `n` per `(slot, position, n)`.
     fn run_layers_of(
         &mut self,
         t: usize,
         pos0: usize,
-        batch: Option<&[(usize, usize)]>,
+        batch: Option<&[(usize, usize, usize)]>,
         ple: &[f32],
         cur: &mut usize,
     ) -> anyhow::Result<()> {
@@ -2593,10 +2871,13 @@ impl<'g> Engine<'g> {
             match batch {
                 None => self.layer(l, &[self.whole(l, t, pos0)], t, ple)?,
                 Some(rows) => {
+                    let mut row = 0;
                     let segs: Vec<SeqRows> = rows
                         .iter()
-                        .enumerate()
-                        .map(|(i, &(slot, pos))| self.slot_rows(slot, l, i, pos))
+                        .map(|&(slot, pos, n)| {
+                            row += n;
+                            self.slot_rows(slot, l, row - n, pos, n)
+                        })
                         .collect();
                     self.layer(l, &segs, t, ple)?;
                 }
@@ -2860,7 +3141,7 @@ impl<'g> Engine<'g> {
                         A::P(g.st.hist),
                         A::P(p.conv),
                         A::I(g.t as i32),
-                        A::P(if self.snapping { p.snap } else { 0 }),
+                        A::P(if self.snapping { g.st.psnap } else { 0 }),
                     ],
                 )?;
             }
@@ -2875,7 +3156,6 @@ impl<'g> Engine<'g> {
                 a,
                 norm,
                 out,
-                snap,
                 ..
             } => {
                 qkvz.apply(k, s, s.h, s.big, t)?;
@@ -2936,7 +3216,7 @@ impl<'g> Engine<'g> {
                                 A::P(off(s.raw, g.row, vd)),
                                 A::I(g.t as i32),
                                 A::F(c.eps),
-                                A::P(if self.snapping { *snap } else { 0 }),
+                                A::P(if self.snapping { g.st.snap } else { 0 }),
                             ],
                         )?;
                     }
