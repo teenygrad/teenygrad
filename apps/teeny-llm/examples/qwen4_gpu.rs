@@ -126,7 +126,89 @@ fn batched(gpu: &mut Engine, tokens: &[u32], n: usize, decode: usize) -> anyhow:
         "alone, one after another (with their prompts): {:.1} tokens/s",
         (n * decode) as f32 / s
     );
+    {
+        // Drafting after the batch must go as after decoding the same tokens alone.
+        let read = |gpu: &mut Engine, batch: bool, k: usize| -> anyhow::Result<(Vec<u32>, usize)> {
+            let p = &prompts[0];
+            let last = *together[0].last().expect("decode > 0");
+            if batch {
+                gpu.select(0)?;
+                gpu.reset()?;
+                let first = argmax(&gpu.forward(p)?);
+                gpu.select(1)?;
+                gpu.reset()?;
+                let mut next = vec![first, argmax(&gpu.forward(&prompts[1])?)];
+                for _ in 0..decode {
+                    let rows: Vec<(usize, u32)> = next.iter().copied().enumerate().collect();
+                    next = gpu.decode_batch(&rows)?;
+                }
+                gpu.select(0)?;
+            } else {
+                gpu.select(0)?;
+                gpu.reset()?;
+                let mut read = vec![argmax(&gpu.forward(p)?)];
+                read.extend_from_slice(&together[0][..decode - 1]);
+                // One at a time, as the batch read them (a chunk sums in another order).
+                for t in read {
+                    gpu.forward(&[t])?;
+                }
+            }
+            speculate(gpu, last, k, 128)
+        };
+        let (plain, _) = read(gpu, false, 0)?;
+        let (c, _) = read(gpu, true, 0)?;
+        println!(
+            "plain after the batch: ids {}",
+            if c == plain { "match" } else { "differ" }
+        );
+        if !gpu.can_draft() {
+            return Ok(());
+        }
+        let (a, ra) = read(gpu, false, 2)?;
+        let (b, rb) = read(gpu, true, 2)?;
+        let ok = |x: &[u32]| if x == plain { "match" } else { "differ" };
+        println!(
+            "drafting after: alone {ra}, after the batch {rb} drafts taken; ids {} and {} \
+             plain decoding",
+            ok(&a),
+            ok(&b)
+        );
+    }
     Ok(())
+}
+
+/// `n` greedy ids after `next` with `k` drafts a step, and how many drafts were right.
+fn speculate(
+    gpu: &mut Engine,
+    mut next: u32,
+    k: usize,
+    n: usize,
+) -> anyhow::Result<(Vec<u32>, usize)> {
+    let (mut out, mut taken) = (Vec::new(), 0);
+    while out.len() < n {
+        if k == 0 {
+            next = argmax(&gpu.forward(&[next])?);
+            out.push(next);
+            continue;
+        }
+        let drafts = gpu.draft_picks(next, k)?;
+        let mut feed = vec![next];
+        feed.extend_from_slice(&drafts);
+        let picks = gpu.verify_picks(&feed)?;
+        let right = drafts
+            .iter()
+            .zip(&picks)
+            .take_while(|(d, p)| d == p)
+            .count();
+        if right < k {
+            gpu.rollback(k - right)?;
+        }
+        taken += right;
+        out.extend_from_slice(&picks[..=right]);
+        next = picks[right];
+    }
+    out.truncate(n);
+    Ok((out, taken))
 }
 
 fn main() -> anyhow::Result<()> {

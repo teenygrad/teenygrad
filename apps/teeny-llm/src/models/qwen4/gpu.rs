@@ -1197,7 +1197,7 @@ pub struct Engine<'g> {
     /// The selected slot.
     cur: usize,
     /// Slots whose MTP block missed rows (they decoded in a batch, which skips it):
-    /// they cannot draft until [`Self::reset`].
+    /// [`Self::settle`] runs it over them before the slot's next single-sequence call.
     lag: Vec<bool>,
     _cuda: Cuda<'static>,
 }
@@ -1865,6 +1865,7 @@ impl<'g> Engine<'g> {
     /// Feeds `tokens` and returns the logits after the last.
     pub fn forward(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<f32>> {
         anyhow::ensure!(!tokens.is_empty(), "no tokens to feed");
+        self.settle()?;
         anyhow::ensure!(
             self.tokens.len() + tokens.len() <= self.ctx,
             "the context holds {} positions",
@@ -1902,10 +1903,29 @@ impl<'g> Engine<'g> {
         self.mtp_live()
     }
 
-    /// Whether the selected slot keeps the MTP block's rows: it has one, and has not
-    /// decoded in a batch since its last reset.
+    /// Whether the MTP block is loaded, so the selected slot keeps its rows.
     fn mtp_live(&self) -> bool {
-        self.mtp.is_some() && !self.lag[self.cur]
+        self.mtp.is_some()
+    }
+
+    /// Runs the MTP block over the rows the selected slot's batched steps left it
+    /// (their trunk residuals were kept), so it can draft again. Batches skip the block
+    /// so that each step's weights are read once for all the slots.
+    fn settle(&mut self) -> anyhow::Result<()> {
+        if !self.lag[self.cur] {
+            return Ok(());
+        }
+        let done = self
+            .mtp
+            .as_ref()
+            .expect("lag is only set with a block")
+            .done;
+        if done < self.tokens.len() {
+            let part = self.tokens[done..].to_vec();
+            self.catch_up(done, &part)?;
+        }
+        self.lag[self.cur] = false;
+        Ok(())
     }
 
     /// The MTP block's logits for the token after `next`, the trunk having read every
@@ -1945,11 +1965,9 @@ impl<'g> Engine<'g> {
     }
 
     fn draft_head(&mut self, next: u32, pick: bool) -> anyhow::Result<Head> {
+        anyhow::ensure!(self.mtp_live(), "no MTP block loaded");
+        self.settle()?;
         let p = self.tokens.len();
-        anyhow::ensure!(
-            self.mtp_live(),
-            "this slot decoded in a batch since its reset; it cannot draft"
-        );
         let m = self.mtp.as_ref().context("no MTP block loaded")?;
         // The rows since the last done, then `next`'s: one after wrong drafts, one
         // more for each right one (its row the verify left, or a chained draft made
@@ -2002,7 +2020,8 @@ impl<'g> Engine<'g> {
     /// One decode step of several sequences at once: each `(slot, token)` reads its
     /// token, and the greedy pick after each comes back in order. The weights are read
     /// once for all the rows, which is what makes concurrent requests cheaper than
-    /// their turns. The MTP block is skipped, so these slots stop drafting until reset.
+    /// their turns. The MTP block is skipped; each slot keeps its trunk rows, which
+    /// [`Self::settle`] runs it over once the slot is alone again.
     pub fn decode_batch(&mut self, rows: &[(usize, u32)]) -> anyhow::Result<Vec<u32>> {
         let b = rows.len();
         anyhow::ensure!(
@@ -2018,6 +2037,20 @@ impl<'g> Engine<'g> {
             );
             let len = self.slot_tokens(slot).len();
             anyhow::ensure!(len < self.ctx, "slot {slot}'s context is full");
+        }
+        // A slot whose kept rows would outgrow their buffer runs the block now.
+        let full: Vec<usize> = rows
+            .iter()
+            .map(|&(slot, _)| slot)
+            .filter(|&slot| self.lag[slot] && self.slot_mtp(slot).len >= CHUNK)
+            .collect();
+        if !full.is_empty() {
+            let back = self.cur;
+            for slot in full {
+                self.select(slot)?;
+                self.settle()?;
+            }
+            self.select(back)?;
         }
         let c = self.cfg.clone();
         let mut at = Vec::with_capacity(b);
@@ -2054,6 +2087,65 @@ impl<'g> Engine<'g> {
             }
         }
         Ok(picks)
+    }
+
+    /// Slot `slot`'s MTP rows, wherever they live (the block must be loaded).
+    fn slot_mtp(&self, slot: usize) -> MtpRows {
+        if slot == self.cur {
+            let m = self.mtp.as_ref().expect("callers check");
+            MtpRows {
+                h: m.h,
+                base: m.base,
+                len: m.len,
+                done: m.done,
+                drafted: m.drafted,
+            }
+        } else {
+            self.seqs[slot].mtp
+        }
+    }
+
+    fn set_slot_mtp(&mut self, slot: usize, r: MtpRows) {
+        if slot == self.cur {
+            let m = self.mtp.as_mut().expect("callers check");
+            (m.h, m.base, m.len, m.done, m.drafted) = (r.h, r.base, r.len, r.done, r.drafted);
+        } else {
+            self.seqs[slot].mtp = r;
+        }
+    }
+
+    /// Keeps each batched row's trunk residual (on GPU `at`) for its slot's MTP block,
+    /// dropping the rows its block no longer needs. [`Self::decode_batch`] made room.
+    fn stash_batch(&mut self, at: usize, rows: &[(usize, u32)]) -> anyhow::Result<()> {
+        let hcd = self.cfg.hc_dim();
+        let mg = self.mtp.as_ref().expect("callers check").layer.gpu;
+        if at != mg {
+            self.cross(at, mg, rows.len())?;
+        }
+        self.gpus[mg].dev.make_current()?;
+        let src = self.gpus[mg].s.r;
+        for (i, &(slot, _)) in rows.iter().enumerate() {
+            let mut r = self.slot_mtp(slot);
+            let row = |j: usize| r.h + (j * hcd * 4) as Ptr;
+            // The block's next pass starts at `done`, pairing it with h[done - 1].
+            let keep = (r.done as isize - 1 - r.base).max(0) as usize;
+            let drop = keep.min(r.len.saturating_sub(2));
+            anyhow::ensure!(r.len - drop < CHUNK + 2, "slot {slot}'s MTP rows are full");
+            // Safety: h holds CHUNK + 2 rows; each row moves down after the one before
+            // it, so no source is overwritten before it is read.
+            unsafe {
+                for j in 0..r.len - drop {
+                    if drop > 0 {
+                        mem::copy_d_to_d::<f32>(row(j), row(j + drop), hcd)?;
+                    }
+                }
+                mem::copy_d_to_d::<f32>(row(r.len - drop), src + (i * hcd * 4) as Ptr, hcd)?;
+            }
+            r.base += drop as isize;
+            r.len += 1 - drop;
+            self.set_slot_mtp(slot, r);
+        }
+        Ok(())
     }
 
     fn slot_tokens(&self, slot: usize) -> &[u32] {
@@ -2103,6 +2195,9 @@ impl<'g> Engine<'g> {
             g.started = false;
         }
         let mut ran = self.run_layers_of(b, 0, Some(at), &ple, &mut cur);
+        if ran.is_ok() && self.mtp.is_some() {
+            ran = self.stash_batch(cur, rows);
+        }
         if ran.is_ok() && cur != self.out_gpu {
             ran = self.cross(cur, self.out_gpu, b);
         }
@@ -2118,7 +2213,8 @@ impl<'g> Engine<'g> {
 
     fn verify_head(&mut self, tokens: &[u32], pick: bool) -> anyhow::Result<Head> {
         let t = tokens.len();
-        anyhow::ensure!(self.mtp_live(), "this slot cannot draft");
+        anyhow::ensure!(self.mtp_live(), "no MTP block loaded");
+        self.settle()?;
         anyhow::ensure!(
             (2..=1 + MAX_DRAFTS).contains(&t),
             "a verify reads 2 to {} tokens",
