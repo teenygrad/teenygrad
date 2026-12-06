@@ -17,20 +17,30 @@
 #include "iq_gemv.cuh"
 
 namespace i8 {
-constexpr int ROWS = 64, SLOTS = 128, KS = 128, G = KS / 32;
+constexpr int SLOTS = 128, KS = 128, G = KS / 32;
 constexpr int STRIDE = KS / 4 + 4;  // words a row: conflict-free fragment loads
 
 struct Iq3s {
     static constexpr int BYTES = 110;
     static constexpr bool MIN = false;
-    // The 8 values of piece `lane` (0..31) as int8, and its group's scale and min.
-    __device__ static void piece(const uint8_t* b, int lane, uint32_t* q) {
+    // A piece's raw bytes, fetched in one pass so a thread's pieces load in parallel.
+    struct Raw {
+        uint32_t h, q0, q1, bits;
+    };
+    __device__ static void fetch(const uint8_t* b, int lane, Raw& r) {
         const int ib32 = lane >> 2, l = lane & 3;
-        const uint32_t h = b[66 + ib32];
-        const uint8_t* qs = b + 2 + 8 * ib32 + 2 * l;
-        const uint32_t g1 = iq3s_grid[qs[0] | ((h << (8 - 2 * l)) & 256u)];
-        const uint32_t g2 = iq3s_grid[qs[1] | ((h << (7 - 2 * l)) & 256u)];
-        const uint32_t bits = b[74 + 4 * ib32 + l];
+        r.h = b[66 + ib32];
+        r.q0 = b[2 + 8 * ib32 + 2 * l];
+        r.q1 = b[3 + 8 * ib32 + 2 * l];
+        r.bits = b[74 + 4 * ib32 + l];
+    }
+    // The 8 values of piece `lane` (0..31) as int8.
+    __device__ static void decode(const Raw& r, int lane, uint32_t* q) {
+        const int l = lane & 3;
+        const uint32_t h = r.h;
+        const uint32_t g1 = iq3s_grid[r.q0 | ((h << (8 - 2 * l)) & 256u)];
+        const uint32_t g2 = iq3s_grid[r.q1 | ((h << (7 - 2 * l)) & 256u)];
+        const uint32_t bits = r.bits;
         // Negate the bytes whose sign bit is set: (g ^ m) - m per byte, m = 0xFF where set.
         auto neg = [](uint32_t g, uint32_t s4) {
             uint32_t m = 0;
@@ -51,13 +61,19 @@ struct Iq3s {
 struct Q4k {
     static constexpr int BYTES = 144;
     static constexpr bool MIN = true;
-    __device__ static void piece(const uint8_t* b, int lane, uint32_t* q) {
+    struct Raw {
+        uint32_t w0, w1;
+    };
+    __device__ static void fetch(const uint8_t* b, int lane, Raw& r) {
         const int ib = lane >> 2, l = lane & 3;
         const uint8_t* qs = b + 16 + 32 * (ib >> 1) + 8 * l;
-        const int shift = (ib & 1) * 4;
-        const uint32_t w0 = *reinterpret_cast<const uint32_t*>(qs), w1 = *reinterpret_cast<const uint32_t*>(qs + 4);
-        q[0] = (w0 >> shift) & 0x0F0F0F0Fu;
-        q[1] = (w1 >> shift) & 0x0F0F0F0Fu;
+        r.w0 = *reinterpret_cast<const uint32_t*>(qs);
+        r.w1 = *reinterpret_cast<const uint32_t*>(qs + 4);
+    }
+    __device__ static void decode(const Raw& r, int lane, uint32_t* q) {
+        const int shift = ((lane >> 2) & 1) * 4;
+        q[0] = (r.w0 >> shift) & 0x0F0F0F0Fu;
+        q[1] = (r.w1 >> shift) & 0x0F0F0F0Fu;
     }
     __device__ static void scale(const uint8_t* b, int ib, float& s, float& m) {
         const uint8_t* sc = b + 4;
@@ -82,7 +98,8 @@ __device__ __forceinline__ void mma(int* c, const uint32_t* a, const uint32_t* b
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
 }
 
-template <class Q>
+// A block takes ROWS rows by 128 slots; each warp 16 MT rows by 8 NT slots.
+template <class Q, int ROWS, int MT, int NT>
 __device__ __forceinline__ void gemm(const int8_t* __restrict__ xq, const float* __restrict__ xs,
                                      const float* __restrict__ xm, const uint8_t* __restrict__ w,
                                      const int* __restrict__ lists, float* __restrict__ y, int N, int K, int TOP_K,
@@ -107,28 +124,45 @@ __device__ __forceinline__ void gemm(const int8_t* __restrict__ xq, const float*
     const int n0 = blockIdx.x * ROWS;
     const size_t row_bytes = size_t(K / iq::QK) * Q::BYTES;
     const uint8_t* rows = w + (size_t(expert) * N + n0) * row_bytes;
-    const int wr = (warp & 1) * 32, ws = (warp >> 1) * 32;
+    constexpr int RW = ROWS / (16 * MT);
+    static_assert(RW * (SLOTS / (8 * NT)) == 8, "8 warps cover the tile");
+    const int wr = (warp % RW) * 16 * MT, ws = (warp / RW) * 8 * NT;
     const bool live = ws < sn;
-    float acc[2][4][4] = {};
+    float acc[MT][NT][4] = {};
     __syncthreads();
     for (int k0 = kbeg; k0 < kbeg + kn; k0 += KS) {
         const int blk = k0 / iq::QK, piece0 = (k0 % iq::QK) / 8;
-        // Weights: 64 rows x 16 pieces of 8, four per thread; a piece 0 of a group brings
-        // its scales.
-#pragma unroll 1
-        for (int i = tid; i < ROWS * (KS / 8); i += 256) {
-            const int r = i / (KS / 8), p = i % (KS / 8);
-            uint32_t q[2] = {0, 0};
-            const bool ok = n0 + r < N;
-            const uint8_t* b = rows + size_t(r) * row_bytes + size_t(blk) * Q::BYTES;
-            if (ok) Q::piece(b, piece0 + p, q);
-            sw[r][2 * p] = q[0];
-            sw[r][2 * p + 1] = q[1];
-            if ((p & 3) == 0) {
-                float s = 0.f, m = 0.f;
-                if (ok) Q::scale(b, (piece0 + p) >> 2, s, m);
-                wsc[r][p >> 2] = s;
-                wmn[r][p >> 2] = m;
+        // Weights: ROWS rows x 16 pieces of 8. All of a thread's raw bytes are fetched
+        // first, so its loads are in flight together, then decoded. A thread's piece
+        // number is the same for each of its rows (256 is a multiple of 16).
+        {
+            constexpr int PER = ROWS * (KS / 8) / 256;
+            const int p = tid % (KS / 8);
+            typename Q::Raw raw[PER];
+            float s[PER], m[PER];
+#pragma unroll
+            for (int u = 0; u < PER; ++u) {
+                const int r = (tid + 256 * u) / (KS / 8);
+                const uint8_t* b = rows + size_t(r) * row_bytes + size_t(blk) * Q::BYTES;
+                raw[u] = {};
+                s[u] = m[u] = 0.f;
+                if (n0 + r < N) {
+                    Q::fetch(b, piece0 + p, raw[u]);
+                    if ((p & 3) == 0) Q::scale(b, (piece0 + p) >> 2, s[u], m[u]);
+                }
+            }
+#pragma unroll
+            for (int u = 0; u < PER; ++u) {
+                const int r = (tid + 256 * u) / (KS / 8);
+                uint32_t q[2];
+                Q::decode(raw[u], piece0 + p, q);
+                if (n0 + r >= N) q[0] = q[1] = 0;
+                sw[r][2 * p] = q[0];
+                sw[r][2 * p + 1] = q[1];
+                if ((p & 3) == 0) {
+                    wsc[r][p >> 2] = s[u];
+                    wmn[r][p >> 2] = m[u];
+                }
             }
         }
         // Activations: 128 slots x 128 bytes as 16-byte pieces, four per thread.
@@ -156,42 +190,49 @@ __device__ __forceinline__ void gemm(const int8_t* __restrict__ xq, const float*
         if (live) {
 #pragma unroll
             for (int gi = 0; gi < G; ++gi) {
-                uint32_t a[2][4], bf[4][2];
+                // The warp's weight fragments and row scales, then the slot tiles one at a
+                // time: each B fragment and its column scales are loaded just before use.
+                uint32_t a[MT][4];
+                float s0r[MT], s1r[MT], m0r[MT], m1r[MT];
 #pragma unroll
-                for (int mt = 0; mt < 2; ++mt) {
+                for (int mt = 0; mt < MT; ++mt) {
                     const int r = wr + 16 * mt + g;
                     a[mt][0] = sw[r][8 * gi + tig];
                     a[mt][1] = sw[r + 8][8 * gi + tig];
                     a[mt][2] = sw[r][8 * gi + 4 + tig];
                     a[mt][3] = sw[r + 8][8 * gi + 4 + tig];
+                    s0r[mt] = wsc[r][gi];
+                    s1r[mt] = wsc[r + 8][gi];
+                    if constexpr (Q::MIN) {
+                        m0r[mt] = wmn[r][gi];
+                        m1r[mt] = wmn[r + 8][gi];
+                    }
                 }
 #pragma unroll
-                for (int nt = 0; nt < 4; ++nt) {
-                    const int c = ws + 8 * nt + g;
-                    bf[nt][0] = sx[c][8 * gi + tig];
-                    bf[nt][1] = sx[c][8 * gi + 4 + tig];
-                }
+                for (int nt = 0; nt < NT; ++nt) {
+                    if (ws + 8 * nt >= sn) break;  // warp-uniform: an expert's slots end early
+                    const int c = ws + 8 * nt + g, col = ws + 8 * nt + 2 * tig;
+                    const uint32_t bf[2] = {sx[c][8 * gi + tig], sx[c][8 * gi + 4 + tig]};
+                    const float x0 = xsc[col][gi], x1 = xsc[col + 1][gi];
+                    float n0s = 0.f, n1s = 0.f;
+                    if constexpr (Q::MIN) {
+                        n0s = xsm[col][gi];
+                        n1s = xsm[col + 1][gi];
+                    }
 #pragma unroll
-                for (int mt = 0; mt < 2; ++mt) {
-                    const int r = wr + 16 * mt + g;
-                    const float s0r = wsc[r][gi], s1r = wsc[r + 8][gi];
-#pragma unroll
-                    for (int nt = 0; nt < 4; ++nt) {
-                        int c[4] = {0, 0, 0, 0};
-                        mma(c, a[mt], bf[nt]);
-                        const int col = ws + 8 * nt + 2 * tig;
-                        const float x0 = xsc[col][gi], x1 = xsc[col + 1][gi];
-                        acc[mt][nt][0] = fmaf(float(c[0]), s0r * x0, acc[mt][nt][0]);
-                        acc[mt][nt][1] = fmaf(float(c[1]), s0r * x1, acc[mt][nt][1]);
-                        acc[mt][nt][2] = fmaf(float(c[2]), s1r * x0, acc[mt][nt][2]);
-                        acc[mt][nt][3] = fmaf(float(c[3]), s1r * x1, acc[mt][nt][3]);
+                    for (int mt = 0; mt < MT; ++mt) {
+                        int cc[4] = {0, 0, 0, 0};
+                        mma(cc, a[mt], bf);
+                        float* o = acc[mt][nt];
+                        o[0] = fmaf(float(cc[0]), s0r[mt] * x0, o[0]);
+                        o[1] = fmaf(float(cc[1]), s0r[mt] * x1, o[1]);
+                        o[2] = fmaf(float(cc[2]), s1r[mt] * x0, o[2]);
+                        o[3] = fmaf(float(cc[3]), s1r[mt] * x1, o[3]);
                         if constexpr (Q::MIN) {
-                            const float m0r = wmn[r][gi], m1r = wmn[r + 8][gi];
-                            const float n0s = xsm[col][gi], n1s = xsm[col + 1][gi];
-                            acc[mt][nt][0] -= m0r * n0s;
-                            acc[mt][nt][1] -= m0r * n1s;
-                            acc[mt][nt][2] -= m1r * n0s;
-                            acc[mt][nt][3] -= m1r * n1s;
+                            o[0] = fmaf(-m0r[mt], n0s, o[0]);
+                            o[1] = fmaf(-m0r[mt], n1s, o[1]);
+                            o[2] = fmaf(-m1r[mt], n0s, o[2]);
+                            o[3] = fmaf(-m1r[mt], n1s, o[3]);
                         }
                     }
                 }
@@ -201,9 +242,9 @@ __device__ __forceinline__ void gemm(const int8_t* __restrict__ xq, const float*
     }
     if (!live) return;
 #pragma unroll
-    for (int mt = 0; mt < 2; ++mt)
+    for (int mt = 0; mt < MT; ++mt)
 #pragma unroll
-        for (int nt = 0; nt < 4; ++nt)
+        for (int nt = 0; nt < NT; ++nt)
 #pragma unroll
             for (int e = 0; e < 4; ++e) {
                 const int n = n0 + wr + 16 * mt + g + 8 * (e >> 1);
@@ -241,13 +282,13 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_i8_quant(const float* __
     }
 }
 
-#define QWEN4_I8(NAME, FORMAT)                                                                                 \
+#define QWEN4_I8(NAME, FORMAT, ROWS, MT, NT)                                                                                 \
     extern "C" __global__ void __launch_bounds__(256, 2)                                                       \
         NAME(const int8_t* __restrict__ xq, const float* __restrict__ xs, const float* __restrict__ xm,       \
              const uint8_t* __restrict__ w, const int* __restrict__ lists, float* __restrict__ y, int N, int K, \
              int TOP_K, int list, int kparts, int dense) {                                                                \
-        i8::gemm<FORMAT>(xq, xs, xm, w, lists, y, N, K, TOP_K, list, kparts, dense);                               \
+        i8::gemm<FORMAT, ROWS, MT, NT>(xq, xs, xm, w, lists, y, N, K, TOP_K, list, kparts, dense);                               \
     }
 
-QWEN4_I8(qwen4_i8_iq3s, i8::Iq3s)
-QWEN4_I8(qwen4_i8_q4k, i8::Q4k)
+QWEN4_I8(qwen4_i8_iq3s, i8::Iq3s, 64, 2, 4)
+QWEN4_I8(qwen4_i8_q4k, i8::Q4k, 64, 2, 4)
