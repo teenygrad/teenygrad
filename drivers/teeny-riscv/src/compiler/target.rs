@@ -14,23 +14,33 @@
  * limitations under the License.
  */
 
-/// RISC-V chip identifier passed to `teenyc` as `-C target-cpu` when compiling for the
-/// `riscv64-generic` target (see `rustc_target::spec::targets::riscv64_generic` and
-/// `rustc_codegen_llvm::mlir::target::resolve` in the `teeny` compiler fork).
+/// The RISC-V chip kernels are compiled for: passed to `teenyc` as `-C target-cpu` when
+/// compiling for the `riscv64-generic` target, and mapped to LLVM target features by
+/// [`Capability::target_features`].
 ///
-/// Unlike [`teeny_cuda::compiler::target::Capability`]'s `sm_NN` values, these are **not** LLVM
-/// `-mcpu` names: the RISC-V backend (`RiscvBackend`) doesn't yet map them to real LLVM
-/// cpu/feature strings, so codegen currently always targets a fixed generic RV64GC baseline
-/// regardless of which variant is requested here. Once that mapping exists, this is the type
-/// that should carry it.
+/// These are chip names, not LLVM `-mcpu` names. teenyc's RISC-V backend compiles every
+/// chip for LLVM's `generic-rv64` CPU, so a chip's extensions and vector width reach LLVM
+/// only through its target features.
+///
+/// The SpacemiT K3 has two core types, and two capabilities. Its eight X100 cores have
+/// 256-bit vectors and the IME1 matrix extension; its eight A100 "AI" cores have 1024-bit
+/// vectors and IME2. [`Self::SpacemitK3`] is what both have in common, so its kernels run
+/// on either. [`Self::SpacemitK3Ai`] is the A100 alone: its kernels compute wrong results on
+/// an X100, whose vectors are narrower than they assume, so they must run on the A100
+/// cores only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Capability {
     /// Generic RVV 1.0-capable core: no specific chip, just "has the V extension".
     GenericRvv1_0,
-    /// SpacemiT K1 (e.g. Milk-V Duo, early SpacemiT boards).
+    /// SpacemiT K1 (e.g. Banana Pi BPI-F3, Milk-V Jupiter): eight X60 cores, LLVM's
+    /// `spacemit-x60`.
     SpacemitK1,
-    /// SpacemiT K3 (e.g. Milk-V Jupiter, Banana Pi BPI-F3).
+    /// SpacemiT K3, any of its cores: what its X100 (LLVM's `spacemit-x100`) and A100
+    /// (`spacemit-a100`) cores have in common, without either matrix extension.
     SpacemitK3,
+    /// SpacemiT K3's A100 "AI" cores only (LLVM's `spacemit-a100`): 1024-bit vectors and
+    /// the IME2 matrix extension.
+    SpacemitK3Ai,
 }
 
 impl std::fmt::Display for Capability {
@@ -39,6 +49,7 @@ impl std::fmt::Display for Capability {
             Self::GenericRvv1_0 => "generic-rvv1.0",
             Self::SpacemitK1 => "spacemit-k1",
             Self::SpacemitK3 => "spacemit-k3",
+            Self::SpacemitK3Ai => "spacemit-k3-ai",
         };
         f.write_str(s)
     }
@@ -55,8 +66,9 @@ impl std::str::FromStr for Capability {
             "generic-rvv1.0" | "generic-rvv1_0" => Ok(Self::GenericRvv1_0),
             "spacemit-k1" => Ok(Self::SpacemitK1),
             "spacemit-k3" => Ok(Self::SpacemitK3),
+            "spacemit-k3-ai" => Ok(Self::SpacemitK3Ai),
             other => Err(format!(
-                "unknown RISC-V capability '{other}'; expected one of generic-rvv1.0, spacemit-k1, spacemit-k3, host"
+                "unknown RISC-V capability '{other}'; expected one of generic-rvv1.0, spacemit-k1, spacemit-k3, spacemit-k3-ai, host"
             )),
         }
     }
@@ -101,19 +113,49 @@ impl teeny_elf::CpuArch for RiscvArch {
     }
 }
 
+/// What the K3's X100 and A100 cores share, beyond RVA23 (which brings V, Zba/Zbb/Zbs,
+/// Zicond, Zfa, Zvfhmin and Zvbb): half and bfloat16 scalar and vector arithmetic.
+/// LLVM's `spacemit-x100` and `spacemit-a100` both list these.
+macro_rules! k3_common {
+    ($($extra:literal),*) => {
+        &["rva23u64", "zfh", "zfbfmin", "zvfh", "zvfbfwma", $($extra),*]
+    };
+}
+
 impl Capability {
-    /// LLVM target features for this chip, beyond what the base triple implies.
+    /// LLVM target features for this chip, beyond what the `riscv64-generic` target spec
+    /// enables (`+m,+a,+f,+d,+c,+v,+zicsr,+zifencei`).
     ///
-    /// RVV's ISA string does not carry the vector width, so without `zvl###b` LLVM has
-    /// to assume the 128-bit minimum the spec guarantees and halves every vector
-    /// operation on a wider part. Both Spacemit parts here are 256-bit (`vlenb` reads
-    /// 32 on a K3/X100), which is worth telling the backend.
+    /// Taken from LLVM's processor definition for each chip's cores (`RISCVProcessors.td`),
+    /// keeping what kernels can use: the profile, the vector width, half and bfloat16
+    /// support, and the matrix extension of chips where every core has the same one.
+    ///
+    /// RVV's ISA string does not carry the vector width, so without `zvl###b` LLVM has to
+    /// assume the 128-bit minimum the spec guarantees and halves every vector operation on
+    /// a wider part.
     pub fn target_features(&self) -> &'static [&'static str] {
         match self {
             // Conservative: a generic RVV 1.0 target may be any width at all.
             Self::GenericRvv1_0 => &[],
-            Self::SpacemitK1 | Self::SpacemitK3 => &["zvl256b"],
+            // IME1 (`xsmtvdot`) is on every X60 core.
+            Self::SpacemitK1 => &[
+                "rva22u64", "v", "zvl256b", "zfh", "zvfh", "zicond", "xsmtvdot",
+            ],
+            // The X100's 256-bit vectors are the narrower of the two core types. Neither
+            // matrix extension: the X100 has IME1 and the A100 IME2.
+            Self::SpacemitK3 => k3_common!("zvl256b"),
+            Self::SpacemitK3Ai => k3_common!("zvl1024b", "xsmtvdotii"),
         }
+    }
+
+    /// The narrowest vector register, in bits, this chip's kernels assume: its `zvl###b`
+    /// feature, or the 128 bits RVV 1.0 guarantees without one.
+    pub fn min_vlen_bits(&self) -> usize {
+        self.target_features()
+            .iter()
+            .filter_map(|f| f.strip_prefix("zvl")?.strip_suffix('b')?.parse().ok())
+            .max()
+            .unwrap_or(128)
     }
 }
 
@@ -143,11 +185,41 @@ mod tests {
     }
 
     #[test]
+    fn test_k3_ai_parses_and_is_its_own_capability() {
+        assert_eq!(
+            "spacemit-k3-ai".parse::<Capability>().unwrap(),
+            Capability::SpacemitK3Ai
+        );
+    }
+
+    #[test]
+    fn test_min_vlen_follows_the_zvl_feature() {
+        assert_eq!(Capability::GenericRvv1_0.min_vlen_bits(), 128);
+        assert_eq!(Capability::SpacemitK1.min_vlen_bits(), 256);
+        assert_eq!(Capability::SpacemitK3.min_vlen_bits(), 256);
+        assert_eq!(Capability::SpacemitK3Ai.min_vlen_bits(), 1024);
+    }
+
+    #[test]
+    fn test_k3_kernels_use_neither_matrix_extension() {
+        // A K3 kernel runs on X100 (IME1) and A100 (IME2) cores alike, so it can use
+        // neither; only the A100-only capability has IME2.
+        let k3 = Capability::SpacemitK3.target_features();
+        assert!(!k3.iter().any(|f| f.starts_with("xsmt")), "{k3:?}");
+        assert!(
+            Capability::SpacemitK3Ai
+                .target_features()
+                .contains(&"xsmtvdotii")
+        );
+    }
+
+    #[test]
     fn test_display_round_trips_through_from_str() {
         for cap in [
             Capability::GenericRvv1_0,
             Capability::SpacemitK1,
             Capability::SpacemitK3,
+            Capability::SpacemitK3Ai,
         ] {
             assert_eq!(cap.to_string().parse::<Capability>().unwrap(), cap);
         }

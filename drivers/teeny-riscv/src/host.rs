@@ -54,7 +54,8 @@ pub fn detect() -> Result<Capability, String> {
 
 /// The chip `/proc/cpuinfo` describes: a SpacemiT part by its cores' model name (X60 cores
 /// are a K1; X100 and A100 cores are a K3), and [`Capability::GenericRvv1_0`] for anything
-/// else.
+/// else. Never [`Capability::SpacemitK3Ai`]: `host` kernels run on whichever cores the
+/// launcher's threads land on, and that capability's run on the A100 cores only.
 pub(crate) fn capability_from_cpuinfo(cpuinfo: &str) -> Capability {
     let field = |name: &str| {
         cpuinfo.lines().find_map(|line| {
@@ -75,19 +76,10 @@ pub(crate) fn capability_from_cpuinfo(cpuinfo: &str) -> Capability {
     }
 }
 
-/// The narrowest vector register, in bits, kernels compiled for `capability` assume.
-fn min_vlen_bits(capability: Capability) -> usize {
-    if capability.target_features().contains(&"zvl256b") {
-        256
-    } else {
-        128
-    }
-}
-
 /// Fails when this CPU's vectors (`vlen` bits) are narrower than `capability` assumes, so a
 /// kernel would compute with lanes that don't exist.
 fn check_vlen(capability: Capability, vlen: usize) -> Result<(), String> {
-    let min = min_vlen_bits(capability);
+    let min = capability.min_vlen_bits();
     if vlen < min {
         return Err(format!(
             "this RISC-V CPU is not supported by the `host` target: it looks like a \
