@@ -40,6 +40,10 @@
 //! forward pass once and replaying it: a CUDA graph on CUDA, through the [`capture`] hook, and
 //! an ordinary run with its buffers fixed on RISC-V and x86.
 //!
+//! With the `training` feature (on by default), a model compiled in
+//! `LoweringMode::Training` also trains, on every backend: `forward_train`, `backward`,
+//! `zero_grad` and `adamw_step` on [`model::RuntimeModel`].
+//!
 //! `teeny-riscv`'s `Device::launch` runs kernels natively when built for a `riscv64` host;
 //! elsewhere it runs them under `qemu-riscv64` with this crate's `qemu` feature, and panics
 //! without it. `teeny-x86`'s runs them natively on an `x86_64` host.
@@ -183,6 +187,8 @@ pub mod capture;
 mod exec_kernel;
 pub mod model;
 
+#[cfg(feature = "training")]
+pub use exec_kernel::ExecBackwardKernel;
 pub use exec_kernel::ExecKernel;
 
 /// Opens the compiled-in backend's [`Context`], and opens its first listed device.

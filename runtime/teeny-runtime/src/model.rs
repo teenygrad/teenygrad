@@ -511,6 +511,16 @@ struct NodeOp<'a> {
     params: Vec<Buffer<'a, f32>>,
     param_shapes: Vec<Vec<usize>>,
     padded: Option<Padded<'a>>,
+    /// The backward kernel, in a model compiled for training, when the op has one.
+    #[cfg(feature = "training")]
+    backward: Option<Rc<Program<'static, PackedKernel>>>,
+    /// One gradient per parameter slot, in a model compiled for training.
+    #[cfg(feature = "training")]
+    grads: Vec<Buffer<'a, f32>>,
+    /// AdamW's first and second moments per parameter slot, allocated by the first
+    /// [`RuntimeModel::adamw_step`].
+    #[cfg(feature = "training")]
+    moments: Vec<(Buffer<'a, f32>, Buffer<'a, f32>)>,
 }
 
 /// A lowered graph compiled for, and loaded onto, this crate's backend, with every
@@ -550,6 +560,19 @@ pub struct RuntimeModel<'a> {
     /// Unique to this model, so a [`Capture`] is only ever replayed by the model that
     /// recorded it: its kernels read this model's inputs and weights.
     id: u64,
+    /// Compiled in [`LoweringMode::Training`], with backward kernels and gradients.
+    #[cfg(feature = "training")]
+    training: bool,
+    /// Every activation of the last run is still held: that run was
+    /// [`Self::forward_train`], so [`Self::backward`] can read them.
+    #[cfg(feature = "training")]
+    kept: bool,
+    /// AdamW steps taken, for its bias correction.
+    #[cfg(feature = "training")]
+    optim_step: u32,
+    /// Where backward sums gradients and copies padded ones, made on first use.
+    #[cfg(feature = "training")]
+    train_stream: Option<crate::capture::Stream<'a>>,
 }
 
 /// Where each model's [`RuntimeModel::id`] comes from.
@@ -705,6 +728,27 @@ impl<'a> RuntimeModel<'a> {
                 None
             };
 
+            #[cfg(feature = "training")]
+            let (backward, grads) = if matches!(mode, LoweringMode::Training) {
+                let backward = if op.backward_kernel_source().is_empty() {
+                    None
+                } else {
+                    let path =
+                        crate::compile_kernel(&crate::ExecBackwardKernel(op), target, force, false)
+                            .with_context(|| {
+                                format!("compiling node {idx}'s backward ({})", op.name())
+                            })?;
+                    Some(loaded_program(&path)?)
+                };
+                let grads = param_shapes
+                    .iter()
+                    .map(|ps| zeroed_buffer(device, ps.iter().product(), dtype))
+                    .collect::<Result<Vec<_>>>()?;
+                (backward, grads)
+            } else {
+                (None, Vec::new())
+            };
+
             shapes[idx] = output_shape.clone();
             nodes[idx] = Some(Node {
                 op: Some(NodeOp {
@@ -713,6 +757,12 @@ impl<'a> RuntimeModel<'a> {
                     params,
                     param_shapes,
                     padded,
+                    #[cfg(feature = "training")]
+                    backward,
+                    #[cfg(feature = "training")]
+                    grads,
+                    #[cfg(feature = "training")]
+                    moments: Vec::new(),
                 }),
                 output_shape,
                 graph_shape: op.output_shape().clone(),
@@ -801,6 +851,14 @@ impl<'a> RuntimeModel<'a> {
             operands,
             unloaded,
             id: NEXT_MODEL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            #[cfg(feature = "training")]
+            training: matches!(mode, LoweringMode::Training),
+            #[cfg(feature = "training")]
+            kept: false,
+            #[cfg(feature = "training")]
+            optim_step: 0,
+            #[cfg(feature = "training")]
+            train_stream: None,
         })
     }
 
@@ -950,6 +1008,11 @@ impl<'a> RuntimeModel<'a> {
             self.nodes[idx].words = words[idx];
         }
         self.rows = rows;
+        // The activations a forward_train kept are at the old shapes.
+        #[cfg(feature = "training")]
+        {
+            self.kept = false;
+        }
         Ok(())
     }
 
@@ -1299,6 +1362,18 @@ impl<'a> RuntimeModel<'a> {
         inputs: &[Feed<'_>],
         outputs: &[usize],
     ) -> Result<Vec<Vec<f32>>> {
+        self.run_inner(device, inputs, outputs, false)
+    }
+
+    /// [`Self::run_feeds`], holding every op's output afterwards when `keep_all`, as
+    /// [`Self::backward`] needs.
+    fn run_inner(
+        &mut self,
+        device: &Device<'a>,
+        inputs: &[Feed<'_>],
+        outputs: &[usize],
+        keep_all: bool,
+    ) -> Result<Vec<Vec<f32>>> {
         let run_started = Instant::now();
         self.check_runnable(inputs)?;
         self.borrowed.clear();
@@ -1325,7 +1400,17 @@ impl<'a> RuntimeModel<'a> {
         }
         // Anything the caller asks for is kept, whatever reads it; everything else goes
         // back in the pool once the last node that reads it has run.
-        let pinned: BTreeSet<usize> = outputs.iter().copied().collect();
+        let pinned: BTreeSet<usize> = if keep_all {
+            (0..self.nodes.len()).collect()
+        } else {
+            outputs.iter().copied().collect()
+        };
+        #[cfg(feature = "training")]
+        {
+            self.kept = keep_all;
+        }
+        #[cfg(not(feature = "training"))]
+        let _ = keep_all;
         let mut pool = std::mem::take(&mut self.pool);
         pool.begin_run();
         // What the last run kept for its caller goes back first: its outputs were read
@@ -2054,5 +2139,396 @@ impl<'a> GraphModel<'a> for RuntimeModel<'a> {
         inputs: &[&[f32]],
     ) -> Result<Vec<Vec<f32>>> {
         RuntimeModel::run_captured(self, device, captured, inputs)
+    }
+}
+
+/// AdamW's hyperparameters, as PyTorch's `torch.optim.AdamW` takes them. The default
+/// is PyTorch's.
+#[cfg(feature = "training")]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AdamW {
+    /// Learning rate.
+    pub lr: f32,
+    /// Decay rate of the first moment.
+    pub beta1: f32,
+    /// Decay rate of the second moment.
+    pub beta2: f32,
+    /// Added to the second moment's square root, for stability.
+    pub eps: f32,
+    /// Decoupled weight decay.
+    pub weight_decay: f32,
+}
+
+#[cfg(feature = "training")]
+impl Default for AdamW {
+    fn default() -> Self {
+        Self {
+            lr: 1e-3,
+            beta1: 0.9,
+            beta2: 0.999,
+            eps: 1e-8,
+            weight_decay: 1e-2,
+        }
+    }
+}
+
+/// teeny-kernels' `AdamwStep` kernel, compiled and loaded for [`RuntimeModel::adamw_step`].
+#[cfg(feature = "training")]
+pub struct AdamwProgram {
+    program: Program<'static, PackedKernel>,
+    block_size: usize,
+}
+
+#[cfg(feature = "training")]
+impl AdamwProgram {
+    /// Loads the kernel at `path`, as [`crate::compile_kernel`] returned it for
+    /// `AdamwStep::new(block_size)`. `block_size` must be the one it was built with,
+    /// since each program instance updates that many elements.
+    pub fn load(path: &str, block_size: usize) -> Result<Self> {
+        ensure!(block_size > 0, "an AdamW block size of 0 updates nothing");
+        Ok(Self {
+            program: crate::load_program::<PackedKernel>(path)
+                .with_context(|| format!("loading the AdamW kernel at {path}"))?,
+            block_size,
+        })
+    }
+}
+
+#[cfg(feature = "training")]
+impl<'a> RuntimeModel<'a> {
+    /// Whether the model was compiled for training ([`LoweringMode::Training`]), with a
+    /// backward kernel per op that has one and a gradient per parameter slot.
+    pub fn is_trainable(&self) -> bool {
+        self.training
+    }
+
+    fn ensure_trainable(&self, what: &str) -> Result<()> {
+        ensure!(
+            self.training,
+            "{what} needs a model compiled for training; this one was compiled for \
+             inference. Compile it with `LoweringMode::Training`"
+        );
+        Ok(())
+    }
+
+    /// Runs one forward pass, as [`Self::run`] does, and holds every activation
+    /// afterwards for [`Self::backward`]. Any other run, or [`Self::set_rows`],
+    /// releases them.
+    pub fn forward_train(
+        &mut self,
+        device: &Device<'a>,
+        inputs: &[&[f32]],
+        outputs: &[usize],
+    ) -> Result<Vec<Vec<f32>>> {
+        self.ensure_trainable("forward_train")?;
+        let feeds: Vec<Feed<'_>> = inputs.iter().map(|d| Feed::Copy(d)).collect();
+        self.run_inner(device, &feeds, outputs, true)
+    }
+
+    /// Clears every parameter gradient. Call it before each [`Self::backward`], as
+    /// with teeny-cuda's `LoadedModel`: whether a backward kernel adds into its slot
+    /// or overwrites it is the kernel's to decide.
+    pub fn zero_grad(&mut self) -> Result<()> {
+        self.ensure_trainable("zero_grad")?;
+        for node in &mut self.nodes {
+            let dtype = node.dtype;
+            let Some(op) = node.op.as_mut() else {
+                continue;
+            };
+            for (grad, shape) in op.grads.iter_mut().zip(&op.param_shapes) {
+                let words = buffer_words(shape.iter().product(), dtype);
+                grad.to_device(&vec![0.0; words])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The gradient of parameter slot `param_idx` of node `node_idx`, as the last
+    /// [`Self::backward`] calls left it.
+    pub fn read_param_grad_f32(&self, node_idx: usize, param_idx: usize) -> Result<Vec<f32>> {
+        self.ensure_trainable("read_param_grad_f32")?;
+        let node = self
+            .nodes
+            .get(node_idx)
+            .ok_or_else(|| anyhow!("node {node_idx} is not in this model"))?;
+        let op = node
+            .op
+            .as_ref()
+            .ok_or_else(|| anyhow!("node {node_idx} is an Input placeholder"))?;
+        let (grad, shape) = op
+            .grads
+            .get(param_idx)
+            .zip(op.param_shapes.get(param_idx))
+            .ok_or_else(|| {
+                anyhow!(
+                    "node {node_idx} has {} parameter slot(s), not {}",
+                    op.grads.len(),
+                    param_idx + 1
+                )
+            })?;
+        let mut out = vec![0.0f32; buffer_words(shape.iter().product(), node.dtype)];
+        grad.to_host(&mut out)?;
+        Ok(out)
+    }
+
+    /// Propagates gradients back from `seeds`, each an output node and the gradient
+    /// of the loss with respect to it, and writes each parameter's gradient to its
+    /// slot ([`Self::read_param_grad_f32`]). A node whose output reaches the loss
+    /// along several paths gets their sum.
+    ///
+    /// Reads the activations of the last [`Self::forward_train`], and fails if they
+    /// are gone or if a seed is not the size of its node's output.
+    pub fn backward(&mut self, device: &Device<'a>, seeds: &[(usize, &[f32])]) -> Result<()> {
+        self.ensure_trainable("backward")?;
+        ensure!(
+            self.kept,
+            "backward reads the activations of a forward_train, and none are held: call \
+             forward_train first (any other run, or set_rows, releases them)"
+        );
+        let mut grads: Vec<Option<Buffer<'a, f32>>> = (0..self.nodes.len()).map(|_| None).collect();
+        for &(idx, data) in seeds {
+            let node = self
+                .nodes
+                .get(idx)
+                .ok_or_else(|| anyhow!("seed node {idx} is not in this model"))?;
+            let elems: usize = node.output_shape.iter().product();
+            let words = buffer_words(elems, node.dtype);
+            ensure!(
+                data.len() == words,
+                "the seed gradient for node {idx} ({}) has {} words, but its output holds \
+                 {words} (shape {:?})",
+                self.display_name(idx),
+                data.len(),
+                node.output_shape
+            );
+            ensure!(grads[idx].is_none(), "node {idx} is seeded twice");
+            let mut buffer = zeroed_buffer(device, elems, node.dtype)?;
+            buffer.to_device(data)?;
+            grads[idx] = Some(buffer);
+        }
+
+        let stream = match self.train_stream.take() {
+            Some(stream) => stream,
+            None => crate::capture::Stream::new(device)?,
+        };
+        let result = self.propagate(device, &stream, &mut grads);
+        self.train_stream = Some(stream);
+        result
+    }
+
+    /// Walks the graph backwards from the nodes `grads` holds a gradient for.
+    fn propagate(
+        &self,
+        device: &Device<'a>,
+        stream: &crate::capture::Stream,
+        grads: &mut [Option<Buffer<'a, f32>>],
+    ) -> Result<()> {
+        for &idx in self.topo.iter().rev() {
+            let Some(grad_ptr) = grads[idx].as_ref().map(ptr) else {
+                continue;
+            };
+            let node = &self.nodes[idx];
+            let Some(op) = node.op.as_ref() else {
+                continue;
+            };
+            let Some(backward) = op.backward.as_ref() else {
+                continue;
+            };
+            let output_shape = node.output_shape.as_slice();
+            let out_ptr = ptr(node
+                .output
+                .as_ref()
+                .ok_or_else(|| anyhow!("node {idx} holds no activation for backward to read"))?);
+            let parents = &self.parents[idx];
+            let act_inputs: Vec<(RawPtr, &[usize])> = parents
+                .iter()
+                .map(|&p| {
+                    let parent = &self.nodes[p];
+                    (
+                        parent.output.as_ref().map_or(core::ptr::null_mut(), ptr),
+                        parent.output_shape.as_slice(),
+                    )
+                })
+                .collect();
+            let input_shapes: Vec<&[usize]> = act_inputs.iter().map(|(_, s)| *s).collect();
+            op.runtime_op
+                .check_backward_shapes(&input_shapes, output_shape)
+                .map_err(|e| anyhow!("node {idx} ({}) backward: {e}", self.display_name(idx)))?;
+
+            let input_grads: Vec<Buffer<'a, f32>> = parents
+                .iter()
+                .map(|&p| {
+                    let parent = &self.nodes[p];
+                    zeroed_buffer(device, parent.output_shape.iter().product(), parent.dtype)
+                })
+                .collect::<Result<_>>()?;
+            let input_grad_ptrs: Vec<RawPtr> = input_grads.iter().map(ptr).collect();
+            let param_ptrs: Vec<RawPtr> = op.params.iter().map(ptr).collect();
+            let param_grad_ptrs: Vec<RawPtr> = op.grads.iter().map(ptr).collect();
+
+            // A kernel that reads dy through TMA needs its rows 16-byte aligned: give
+            // it a padded copy when the natural stride falls short.
+            let natural = output_shape.last().copied().unwrap_or(1);
+            let required = op.runtime_op.backward_grad_output_row_stride(output_shape);
+            let n_rows = output_shape.iter().product::<usize>() / natural.max(1);
+            let padded_dy = if required > natural && n_rows > 0 {
+                let padded = zeroed_buffer(device, n_rows * required, node.dtype)?;
+                stream.copy_2d(
+                    grad_ptr,
+                    natural * 4,
+                    ptr(&padded),
+                    required * 4,
+                    natural * 4,
+                    n_rows,
+                )?;
+                stream.synchronize()?;
+                Some(padded)
+            } else {
+                None
+            };
+            let dy = padded_dy.as_ref().map_or(grad_ptr, ptr);
+
+            // An output with no elements adds nothing to any gradient.
+            if !output_shape.contains(&0) {
+                let n_launches = op.runtime_op.n_backward_launches();
+                for launch_idx in 0..n_launches {
+                    let mut args = PackedArgs::default();
+                    let grid = if n_launches == 1 {
+                        op.runtime_op.pack_backward_args(
+                            &act_inputs,
+                            &param_ptrs,
+                            out_ptr,
+                            output_shape,
+                            dy,
+                            required as i32,
+                            &input_grad_ptrs,
+                            &param_grad_ptrs,
+                            &mut args,
+                        );
+                        op.runtime_op.backward_grid(&input_shapes, output_shape)
+                    } else {
+                        op.runtime_op.pack_backward_args_for_launch(
+                            launch_idx,
+                            &act_inputs,
+                            &param_ptrs,
+                            out_ptr,
+                            output_shape,
+                            dy,
+                            required as i32,
+                            &input_grad_ptrs,
+                            &param_grad_ptrs,
+                            &mut args,
+                        );
+                        op.runtime_op.backward_grid_for_launch(
+                            launch_idx,
+                            &input_shapes,
+                            output_shape,
+                        )
+                    };
+                    // An empty input has no gradient to write; its buffer stays zero.
+                    if grid.contains(&0) {
+                        continue;
+                    }
+                    let cfg = crate::launch_config_grid(grid, backward);
+                    device.launch(backward, &cfg, args).with_context(|| {
+                        format!(
+                            "backward launch {launch_idx}/{n_launches} failed at node {idx} \
+                             ({}, grid={grid:?}, shape={output_shape:?})",
+                            self.display_name(idx)
+                        )
+                    })?;
+                }
+            }
+
+            // Hand each parent its gradient, or add it to the one another path gave it.
+            let mut summed = Vec::new();
+            for (&p, grad) in parents.iter().zip(input_grads) {
+                match grads[p].as_ref() {
+                    Some(existing) => {
+                        let parent = &self.nodes[p];
+                        let words =
+                            buffer_words(parent.output_shape.iter().product(), parent.dtype);
+                        stream.add_f32(ptr(existing), ptr(&grad), words)?;
+                        summed.push(grad);
+                    }
+                    None => grads[p] = Some(grad),
+                }
+            }
+            if !summed.is_empty() {
+                // The sums read these buffers, so they live until the sums are done.
+                stream.synchronize()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Updates every parameter by one AdamW step from its gradient, with `kernel`
+    /// (teeny-kernels' `AdamwStep`). The moments start at zero on the first step, and
+    /// the step count, for bias correction, is the model's.
+    pub fn adamw_step(
+        &mut self,
+        device: &Device<'a>,
+        kernel: &AdamwProgram,
+        hyper: &AdamW,
+    ) -> Result<()> {
+        self.ensure_trainable("adamw_step")?;
+        self.optim_step += 1;
+        let t = self.optim_step as i32;
+        let bias_correction1 = 1.0 - hyper.beta1.powi(t);
+        let bias_correction2 = 1.0 - hyper.beta2.powi(t);
+        let step_size = hyper.lr / bias_correction1;
+        let bias_corr2_sqrt = bias_correction2.sqrt();
+
+        for (idx, node) in self.nodes.iter_mut().enumerate() {
+            let dtype = node.dtype;
+            let Some(op) = node.op.as_mut() else {
+                continue;
+            };
+            if op.params.is_empty() {
+                continue;
+            }
+            ensure!(
+                matches!(dtype, DtypeRepr::F32),
+                "adamw_step updates f32 parameters, and node {idx}'s are {dtype:?}"
+            );
+            if op.moments.len() < op.params.len() {
+                op.moments = op
+                    .param_shapes
+                    .iter()
+                    .map(|ps| {
+                        let n: usize = ps.iter().product();
+                        Ok((
+                            zeroed_buffer(device, n, dtype)?,
+                            zeroed_buffer(device, n, dtype)?,
+                        ))
+                    })
+                    .collect::<Result<_>>()?;
+            }
+            for i in 0..op.params.len() {
+                let n: usize = op.param_shapes[i].iter().product();
+                if n == 0 {
+                    continue;
+                }
+                let mut args = PackedArgs::default();
+                args.visit_ptr(ptr(&op.params[i]));
+                args.visit_ptr(ptr(&op.grads[i]));
+                args.visit_ptr(ptr(&op.moments[i].0));
+                args.visit_ptr(ptr(&op.moments[i].1));
+                args.visit_i32(n as i32);
+                args.visit_f32(step_size);
+                args.visit_f32(bias_corr2_sqrt);
+                args.visit_f32(hyper.beta1);
+                args.visit_f32(hyper.beta2);
+                args.visit_f32(hyper.eps);
+                args.visit_f32(hyper.weight_decay);
+                args.visit_f32(hyper.lr);
+                let grid = [n.div_ceil(kernel.block_size) as u32, 1, 1];
+                let cfg = crate::launch_config_grid(grid, &kernel.program);
+                device
+                    .launch(&kernel.program, &cfg, args)
+                    .with_context(|| format!("AdamW step failed at node {idx}, slot {i}"))?;
+            }
+        }
+        Ok(())
     }
 }
