@@ -17,7 +17,7 @@
 //! Runs Qwen4 on the GPUs: checks a prompt token by token, and as one chunk, against
 //! the CPU reference's top tokens, then times decoding.
 //!
-//! `cargo run --release --example qwen4_gpu --features qwen4-cuda -- <model.gguf> <id,id,...> [--ctx N] [--decode N] [--prompt N] [--no-ref]`
+//! `cargo run --release --example qwen4_gpu --features qwen4-cuda -- <model.gguf> <id,id,...|@ids-file> [--ctx N] [--decode N] [--prompt N] [--no-ref]`
 
 use std::path::Path;
 use std::time::Instant;
@@ -55,7 +55,7 @@ fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     anyhow::ensure!(
         args.len() >= 3,
-        "usage: qwen4_gpu <model.gguf> <id,id,...> [options]"
+        "usage: qwen4_gpu <model.gguf> <id,id,...|@ids-file> [options]"
     );
     let opt = |name: &str, default: usize| -> anyhow::Result<usize> {
         match args.iter().position(|a| a == name) {
@@ -64,7 +64,12 @@ fn main() -> anyhow::Result<()> {
         }
     };
     let g = Gguf::open(Path::new(&args[1]))?;
-    let tokens: Vec<u32> = args[2]
+    // `@file` reads the ids from a file (a long prompt outgrows one argument).
+    let ids = match args[2].strip_prefix('@') {
+        Some(path) => std::fs::read_to_string(path)?,
+        None => args[2].clone(),
+    };
+    let tokens: Vec<u32> = ids
         .split(',')
         .map(|t| t.trim().parse())
         .collect::<Result<_, _>>()?;
