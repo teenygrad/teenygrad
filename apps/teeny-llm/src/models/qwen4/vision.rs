@@ -195,7 +195,8 @@ struct Kernels {
     gemm: Function,
     layernorm: Function,
     rope: Function,
-    attn: Function,
+    /// The attention kernel and the queries each block takes.
+    attn: (Function, usize),
 }
 
 /// The tower, on one GPU.
@@ -294,7 +295,12 @@ impl Vision {
             gemm: gemm_m.function("vision_gemm_native")?,
             layernorm: m.function("qwen4v_layernorm")?,
             rope: m.function("qwen4v_rope")?,
-            attn: m.function("qwen4v_attn")?,
+            // TEENY_QWEN4_VISION_ATTN=simple keeps the f32 CUDA-core kernel, to compare against.
+            attn: if std::env::var("TEENY_QWEN4_VISION_ATTN").as_deref() == Ok("simple") {
+                (m.function("qwen4v_attn")?, 32)
+            } else {
+                (m.function("qwen4v_attn_tc")?, 64)
+            },
             _gemm_m: gemm_m,
             _m: m,
         };
@@ -552,8 +558,8 @@ impl Vision {
                 &[A::P(qkv), A::P(pos), A::F(10_000.0)],
             )?;
             run(
-                self.k.attn,
-                [t.div_ceil(32) as u32, HEADS as u32, 1],
+                self.k.attn.0,
+                [t.div_ceil(self.k.attn.1) as u32, HEADS as u32, 1],
                 128,
                 &[A::P(qkv), A::P(h), A::I(t as i32), A::F(scale)],
             )?;
