@@ -56,6 +56,8 @@ const SPLIT_ROWS: usize = 256 * MAX_SPLITS;
 /// Below this many tokens a native projection runs a pass per token; at or above it,
 /// on tensor cores once for all of them.
 const TC_FROM: usize = 16;
+/// Cache rows past the context, for qwen4_attn_prefill's 64-key tiles.
+const KV_PAD: usize = 64;
 
 /// One kernel argument.
 #[derive(Clone, Copy)]
@@ -127,6 +129,7 @@ struct Kernels {
     gemv_q8: Function,
     gemm_q8: Function,
     gemv_f32: Function,
+    gemm_f32: Function,
     swiglu: Function,
     moe_combine: Function,
     expert_lists: Function,
@@ -143,6 +146,7 @@ struct Kernels {
     scale_sigmoid: Function,
     attn_prep: Function,
     attn_split: Function,
+    attn_prefill: Function,
     attn_combine: Function,
     ple_gate: Function,
     ple_conv: Function,
@@ -175,6 +179,7 @@ impl Kernels {
             gemv_q8: g("gemv_q8")?,
             gemm_q8: g("gemm_q8")?,
             gemv_f32: g("gemv_f32")?,
+            gemm_f32: q("gemm_f32")?,
             swiglu: g("swiglu")?,
             moe_combine: g("moe_combine")?,
             expert_lists: g("expert_lists")?,
@@ -191,6 +196,7 @@ impl Kernels {
             scale_sigmoid: q("scale_sigmoid")?,
             attn_prep: q("attn_prep")?,
             attn_split: q("attn_split")?,
+            attn_prefill: q("attn_prefill")?,
             attn_combine: q("attn_combine")?,
             ple_gate: q("ple_gate")?,
             ple_conv: q("ple_conv")?,
@@ -511,6 +517,36 @@ impl Experts {
     }
 }
 
+/// `y [t][n] = x [t][k] W^T` for an f32 weight: tiled over a chunk, a gemv per token
+/// otherwise.
+fn f32_proj(
+    k: &Kernels,
+    w: Ptr,
+    x: Ptr,
+    y: Ptr,
+    n: usize,
+    kk: usize,
+    t: usize,
+) -> anyhow::Result<()> {
+    let args = [
+        A::P(w),
+        A::P(x),
+        A::P(y),
+        A::I(n as i32),
+        A::I(kk as i32),
+        A::I(t as i32),
+    ];
+    if t >= TC_FROM && kk.is_multiple_of(16) {
+        return run(
+            k.gemm_f32,
+            [n.div_ceil(64) as u32, t.div_ceil(64) as u32, 1],
+            256,
+            &args,
+        );
+    }
+    run(k.gemv_f32, [n.div_ceil(4) as u32, 1, 1], 128, &args)
+}
+
 /// Per-GPU scratch, for up to [`CHUNK`] tokens.
 struct Scratch {
     experts: usize,
@@ -819,7 +855,7 @@ impl<'g> Engine<'g> {
             };
         }
         if !c.is_recurrent(l) {
-            total += 2 * ctx * c.kv_heads * c.head_dim * 2;
+            total += 2 * (ctx + KV_PAD) * c.kv_heads * c.head_dim * 2;
         }
         Ok(total + (16 << 20))
     }
@@ -850,7 +886,8 @@ impl<'g> Engine<'g> {
                 state: zeros(c.ssm_v_heads * c.ssm_state * c.ssm_state)?,
             }
         } else {
-            let kv = ctx * c.kv_heads * c.head_dim;
+            // KV_PAD spare rows: qwen4_attn_prefill's last key tile may run past ctx.
+            let kv = (ctx + KV_PAD) * c.kv_heads * c.head_dim;
             Mixer::Attn {
                 q: Proj::load(g, &p("attn_q.weight"))?,
                 k: Proj::load(g, &p("attn_k.weight"))?,
@@ -1117,6 +1154,14 @@ impl<'g> Engine<'g> {
         )
     }
 
+    /// The mixer's output into the residual, then the FFN block.
+    fn finish(&self, k: &Kernels, s: &Scratch, layer: &Layer, t: usize) -> anyhow::Result<()> {
+        self.combine(k, s, &layer.attn_mix, t)?;
+        self.mix(k, s, &layer.ffn_mix, s.r, t)?;
+        self.ffn(k, s, &layer.ffn, t)?;
+        self.combine(k, s, &layer.ffn_mix, t)
+    }
+
     fn layer(&self, l: usize, t: usize, pos0: usize, ple: &[f32]) -> anyhow::Result<()> {
         let c = &self.cfg;
         let layer = &self.layers[l];
@@ -1236,6 +1281,37 @@ impl<'g> Engine<'g> {
                     ],
                 )?;
                 let n = pos0 + t;
+                if t >= TC_FROM {
+                    let len = t * c.heads * c.head_dim;
+                    run(
+                        k.tc_half,
+                        [len.div_ceil(256) as u32, 1, 1],
+                        256,
+                        &[A::P(s.q), A::P(s.half), A::I(len as i32)],
+                    )?;
+                    run(
+                        k.attn_prefill,
+                        [c.heads as u32, t.div_ceil(32) as u32, 1],
+                        128,
+                        &[
+                            A::P(s.half),
+                            A::P(*kc),
+                            A::P(*vc),
+                            A::P(s.part),
+                            A::I(pos0 as i32),
+                            A::I(t as i32),
+                            A::F(1.0 / (c.head_dim as f32).sqrt()),
+                        ],
+                    )?;
+                    run(
+                        k.attn_combine,
+                        [c.heads as u32, t as u32, 1],
+                        c.head_dim as u32,
+                        &[A::P(s.part), A::P(s.ag), A::P(s.o), A::I(1)],
+                    )?;
+                    out.apply(k, s, s.o, s.y, t)?;
+                    return self.finish(k, s, layer, t);
+                }
                 let splits = (n / 512).clamp(1, MAX_SPLITS).min((SPLIT_ROWS / t).max(1));
                 let per = n.div_ceil(splits);
                 run(
@@ -1261,29 +1337,14 @@ impl<'g> Engine<'g> {
                 out.apply(k, s, s.o, s.y, t)?;
             }
         }
-        self.combine(k, s, &layer.attn_mix, t)?;
-        self.mix(k, s, &layer.ffn_mix, s.r, t)?;
-        self.ffn(k, s, &layer.ffn, t)?;
-        self.combine(k, s, &layer.ffn_mix, t)
+        self.finish(k, s, layer, t)
     }
 
     fn ffn(&self, k: &Kernels, s: &Scratch, f: &Ffn, t: usize) -> anyhow::Result<()> {
         let c = &self.cfg;
         let top = c.experts_used;
         let ff = f.gate.n;
-        run(
-            k.gemv_f32,
-            [c.experts.div_ceil(4) as u32, 1, 1],
-            128,
-            &[
-                A::P(f.router),
-                A::P(s.h),
-                A::P(s.router),
-                A::I(c.experts as i32),
-                A::I(c.embd as i32),
-                A::I(t as i32),
-            ],
-        )?;
+        f32_proj(k, f.router, s.h, s.router, c.experts, c.embd, t)?;
         run(
             k.route,
             [t as u32, 1, 1],
@@ -1338,19 +1399,7 @@ impl<'g> Engine<'g> {
             ],
         )?;
         f.sh_down.apply(k, s, s.sa, s.y, t)?;
-        run(
-            k.gemv_f32,
-            [1, 1, 1],
-            128,
-            &[
-                A::P(f.sh_g),
-                A::P(s.h),
-                A::P(s.shg),
-                A::I(1),
-                A::I(c.embd as i32),
-                A::I(t as i32),
-            ],
-        )?;
+        f32_proj(k, f.sh_g, s.h, s.shg, 1, c.embd, t)?;
         run(
             k.scale_sigmoid,
             [(c.embd / 256) as u32, t as u32, 1],

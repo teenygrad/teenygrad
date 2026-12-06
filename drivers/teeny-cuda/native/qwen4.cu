@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <cuda_fp16.h>
+#include <mma.h>
 
 namespace {
 constexpr int E = 2048;          // embedding
@@ -534,4 +535,152 @@ extern "C" __global__ void qwen4_ple_conv(float* __restrict__ r, const float* __
     for (int i = 0; i < PLE_HIST; ++i) keep[i] = at(T - PLE_HIST + i);
 #pragma unroll
     for (int i = 0; i < PLE_HIST; ++i) hist[i * HCD + ch] = keep[i];
+}
+
+// Y [T][N] = X [T][K] W^T for an f32 weight [N][K], over a chunk of prompt: 64 x 64
+// tiles of Y, 4 x 4 per thread, so each weight is read once per 64 tokens (the
+// router's gemv rereads it per token and fills only N / 4 blocks). K is a multiple of 16.
+extern "C" __global__ void __launch_bounds__(256) qwen4_gemm_f32(
+    const float* __restrict__ w, const float* __restrict__ x, float* __restrict__ y, int N, int K, int T) {
+    __shared__ float sx[16][64 + 4];
+    __shared__ float sw[16][64 + 4];
+    const int t0 = blockIdx.y * 64, n0 = blockIdx.x * 64;
+    const int tid = threadIdx.x, tr = (tid >> 4) * 4, nc = (tid & 15) * 4;
+    float acc[4][4] = {};
+    for (int k0 = 0; k0 < K; k0 += 16) {
+        // 64 rows x 16 of each, as float4: one per thread.
+        const int r = tid >> 2, c = (tid & 3) * 4;
+        float4 a = make_float4(0, 0, 0, 0), b = a;
+        if (t0 + r < T) a = *reinterpret_cast<const float4*>(x + size_t(t0 + r) * K + k0 + c);
+        if (n0 + r < N) b = *reinterpret_cast<const float4*>(w + size_t(n0 + r) * K + k0 + c);
+        sx[c][r] = a.x; sx[c + 1][r] = a.y; sx[c + 2][r] = a.z; sx[c + 3][r] = a.w;
+        sw[c][r] = b.x; sw[c + 1][r] = b.y; sw[c + 2][r] = b.z; sw[c + 3][r] = b.w;
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < 16; ++kk) {
+            float xv[4], wv[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) xv[i] = sx[kk][tr + i], wv[i] = sw[kk][nc + i];
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) acc[i][j] = fmaf(xv[i], wv[j], acc[i][j]);
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+            if (t0 + tr + i < T && n0 + nc + j < N) y[size_t(t0 + tr + i) * N + n0 + nc + j] = acc[i][j];
+}
+
+// Causal attention of a chunk of prompt on tensor cores (flash style): a block takes 32
+// queries of one head and walks the cache 64 keys at a time. Q (f16, [T][HEADS D]) and
+// the cache tiles feed the MMAs straight from global memory; the scores, the running
+// output and the row statistics live in shared memory, since a WMMA fragment's rows
+// cannot be rescaled in registers. Writes qwen4_attn_combine's part with one split:
+// [m, l, unnormalised o]. The caches have 64 spare rows past ctx, so a key tile may run
+// over the last position (masked). Grid (HEADS, T / 32), 128 threads.
+namespace fa {
+namespace wm = nvcuda::wmma;
+constexpr int QR = 32, KT = 64;
+}
+extern "C" __global__ void __launch_bounds__(128) qwen4_attn_prefill(
+    const __half* __restrict__ q, const __half* __restrict__ kc, const __half* __restrict__ vc,
+    float* __restrict__ part, int pos0, int T, float scale) {
+    using namespace fa;
+    __shared__ __align__(32) float so[QR][D];
+    __shared__ __align__(32) float ss[QR][KT];
+    __shared__ __align__(32) __half sp[QR][KT];
+    __shared__ float sm[QR], sl[QR];
+    const int h = blockIdx.x, t0 = blockIdx.y * QR;
+    const int kvh = h / (HEADS / KV_HEADS);
+    const int tid = threadIdx.x, warp = tid >> 5;
+    for (int i = tid; i < QR * D; i += 128) (&so[0][0])[i] = 0.f;
+    if (tid < QR) { sm[tid] = -INFINITY; sl[tid] = 0.f; }
+    const int tn = min(QR, T - t0);
+    const int last = pos0 + t0 + tn - 1;  // the block's last key
+    const __half* qb = q + size_t(t0) * HEADS * D + h * D;
+    const int ldk = KV_HEADS * D;
+    __syncthreads();
+    for (int p0 = 0; p0 <= last; p0 += KT) {
+        const __half* kb = kc + size_t(p0) * ldk + kvh * D;
+        const __half* vb = vc + size_t(p0) * ldk + kvh * D;
+        // S [32][64]: 2 x 4 tiles, 2 per warp (row warp & 1, columns 2 (warp >> 1) + j).
+        {
+            const int r = (warp & 1) * 16;
+            wm::fragment<wm::accumulator, 16, 16, 16, float> acc[2];
+            wm::fill_fragment(acc[0], 0.f);
+            wm::fill_fragment(acc[1], 0.f);
+            for (int d = 0; d < D; d += 16) {
+                wm::fragment<wm::matrix_a, 16, 16, 16, __half, wm::row_major> a;
+                wm::load_matrix_sync(a, qb + size_t(r) * HEADS * D + d, HEADS * D);
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    wm::fragment<wm::matrix_b, 16, 16, 16, __half, wm::col_major> b;
+                    wm::load_matrix_sync(b, kb + size_t(16 * (2 * (warp >> 1) + j)) * ldk + d, ldk);
+                    wm::mma_sync(acc[j], a, b, acc[j]);
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < 2; ++j)
+                wm::store_matrix_sync(&ss[r][16 * (2 * (warp >> 1) + j)], acc[j], KT, wm::mem_row_major);
+        }
+        __syncthreads();
+        // Online softmax: 4 threads a row, 16 keys each.
+        {
+            const int r = tid >> 2, c0 = (tid & 3) * 16;
+            const int qpos = pos0 + t0 + r;
+            float v[16], mx = -INFINITY;
+#pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                const int p = p0 + c0 + i;
+                v[i] = p <= qpos ? ss[r][c0 + i] * scale : -INFINITY;
+                mx = fmaxf(mx, v[i]);
+            }
+            mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 1));
+            mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 2));
+            const float mo = sm[r], mn = fmaxf(mo, mx);
+            const float c = mn == -INFINITY ? 1.f : expf(mo - mn);
+            float sum = 0.f;
+#pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                const float e = v[i] == -INFINITY ? 0.f : expf(v[i] - mn);
+                sum += e;
+                sp[r][c0 + i] = __float2half(e);
+            }
+            sum += __shfl_xor_sync(0xffffffff, sum, 1);
+            sum += __shfl_xor_sync(0xffffffff, sum, 2);
+            for (int j = c0 * 4; j < c0 * 4 + 64; ++j) so[r][j] *= c;
+            __syncwarp();
+            if ((tid & 3) == 0) { sm[r] = mn; sl[r] = sl[r] * c + sum; }
+        }
+        __syncthreads();
+        // O [32][256] += P V: 2 x 16 tiles, 8 per warp (row warp & 1, columns 8 (warp >> 1) + j).
+        {
+            const int r = (warp & 1) * 16;
+            wm::fragment<wm::matrix_a, 16, 16, 16, __half, wm::row_major> a[KT / 16];
+#pragma unroll
+            for (int kk = 0; kk < KT / 16; ++kk) wm::load_matrix_sync(a[kk], &sp[r][16 * kk], KT);
+            for (int j = 0; j < 8; ++j) {
+                const int c = 16 * (8 * (warp >> 1) + j);
+                wm::fragment<wm::accumulator, 16, 16, 16, float> acc;
+                wm::load_matrix_sync(acc, &so[r][c], D, wm::mem_row_major);
+#pragma unroll
+                for (int kk = 0; kk < KT / 16; ++kk) {
+                    wm::fragment<wm::matrix_b, 16, 16, 16, __half, wm::row_major> b;
+                    wm::load_matrix_sync(b, vb + size_t(16 * kk) * ldk + c, ldk);
+                    wm::mma_sync(acc, a[kk], b, acc);
+                }
+                wm::store_matrix_sync(&so[r][c], acc, D, wm::mem_row_major);
+            }
+        }
+        __syncthreads();
+    }
+    for (int r = 0; r < tn; ++r) {
+        float* out = part + (size_t(t0 + r) * HEADS + h) * (2 + D);
+        for (int j = tid; j < D; j += 128) out[2 + j] = so[r][j];
+        if (tid == 0) { out[0] = sm[r]; out[1] = sl[r]; }
+    }
 }
