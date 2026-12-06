@@ -151,6 +151,11 @@ struct Kernels {
     attn_split: Function,
     attn_prefill: Function,
     attn_combine: Function,
+    attn_sparse: Function,
+    idx_prep: Function,
+    idx_pool: Function,
+    idx_score: Function,
+    idx_topk: Function,
     ple_gate: Function,
     ple_conv: Function,
     tc_half: Function,
@@ -209,6 +214,11 @@ impl Kernels {
             attn_split: q("attn_split")?,
             attn_prefill: q("attn_prefill")?,
             attn_combine: q("attn_combine")?,
+            attn_sparse: q("attn_sparse")?,
+            idx_prep: q("idx_prep")?,
+            idx_pool: q("idx_pool")?,
+            idx_score: q("idx_score")?,
+            idx_topk: q("idx_topk")?,
             ple_gate: q("ple_gate")?,
             ple_conv: q("ple_conv")?,
             tc_half: t("half")?,
@@ -709,6 +719,11 @@ struct Scratch {
     /// One zero, the expert id of a native projection's slots.
     zero: Ptr,
     logits: Ptr,
+    /// The indexer's queries and keys, scores and selections.
+    iq: Ptr,
+    ik: Ptr,
+    score: Ptr,
+    sel: Ptr,
     /// The chunked GDN's working set (qwen4.cu's gdc::Bufs).
     gdc: Ptr,
     /// qwen4_i8's activation scales then group sums, `xs_len` each (int8 values in `half`).
@@ -763,6 +778,10 @@ impl Scratch {
             pval: zeros(t * c.embd)?,
             pgated: zeros(t * c.hc_dim())?,
             pxn: zeros(t * c.hc_dim())?,
+            iq: zeros(t * c.idx_heads * c.idx_dim)?,
+            ik: zeros(t * c.idx_dim)?,
+            score: zeros(SCORE_WORDS)?,
+            sel: zeros(t * IDX_TOP)?,
             gdc: zeros({
                 let (key, value, vh) = (
                     c.ssm_k_heads * c.ssm_state,
@@ -825,8 +844,28 @@ enum Mixer {
         out: Proj,
         kc: Ptr,
         vc: Ptr,
+        /// The QSA indexer, on layers with a compress ratio.
+        idx: Option<Idx>,
     },
 }
+
+/// A QSA layer's indexer (spec 4.3): f32 projections, as the selection hangs on close
+/// scores, and its caches.
+struct Idx {
+    q: Ptr,
+    k: Ptr,
+    q_norm: Ptr,
+    k_norm: Ptr,
+    /// Raw keys [ctx][idx_dim] and pooled block keys [ctx / 4][idx_dim].
+    raw: Ptr,
+    pooled: Ptr,
+}
+
+/// Scores the indexer holds at once: a chunk's tokens go through in batches of this
+/// many over the cache's blocks.
+const SCORE_WORDS: usize = 16 << 20;
+const KPOOL: usize = 4;
+const IDX_TOP: usize = 512;
 
 struct Ple {
     key: Proj,
@@ -996,6 +1035,11 @@ impl<'g> Engine<'g> {
         }
         if !c.is_recurrent(l) {
             total += 2 * (ctx + KV_PAD) * c.kv_heads * c.head_dim * 2;
+            if c.compress[l] > 0 {
+                // f32 indexer weights over their Q8 estimate, and the indexer caches.
+                total += 3 * c.embd * (c.idx_heads + 1) * c.idx_dim
+                    + 4 * (ctx + ctx / KPOOL + 1) * c.idx_dim;
+            }
         }
         Ok(total + (16 << 20))
     }
@@ -1037,6 +1081,25 @@ impl<'g> Engine<'g> {
                 out: Proj::load(g, &p("attn_output.weight"))?,
                 kc: zeros(kv / 2)?,
                 vc: zeros(kv / 2)?,
+                idx: if c.compress[l] > 0 {
+                    anyhow::ensure!(
+                        c.compress[l] == KPOOL
+                            && c.idx_top_k / KPOOL == IDX_TOP
+                            && c.idx_heads == 4
+                            && c.idx_dim == 128,
+                        "layer {l}: the indexer kernels take 4 heads of 128, blocks of 4, top 512"
+                    );
+                    Some(Idx {
+                        q: f32s(g, &p("indexer.q_proj.weight"))?,
+                        k: f32s(g, &p("indexer.k_proj.weight"))?,
+                        q_norm: f32s(g, &p("indexer.q_norm.weight"))?,
+                        k_norm: f32s(g, &p("indexer.k_norm.weight"))?,
+                        raw: zeros(ctx * c.idx_dim)?,
+                        pooled: zeros((ctx / KPOOL + 1) * c.idx_dim)?,
+                    })
+                } else {
+                    None
+                },
             }
         };
         let ple = if l == c.ple_layer {
@@ -1312,6 +1375,88 @@ impl<'g> Engine<'g> {
         )
     }
 
+    /// The indexer's caches for the chunk's tokens; then, once some token sees more than
+    /// IDX_TOP blocks, each token's selection into `s.sel` and true. Until then the
+    /// selection is every earlier token, which dense attention does.
+    fn index(
+        &self,
+        k: &Kernels,
+        s: &Scratch,
+        ix: &Idx,
+        t: usize,
+        pos0: usize,
+    ) -> anyhow::Result<bool> {
+        let c = &self.cfg;
+        f32_proj(k, ix.q, s.h, s.iq, c.idx_heads * c.idx_dim, c.embd, t)?;
+        f32_proj(k, ix.k, s.h, s.ik, c.idx_dim, c.embd, t)?;
+        run(
+            k.idx_prep,
+            [(c.idx_heads + 1) as u32, t as u32, 1],
+            c.idx_dim as u32,
+            &[
+                A::P(s.iq),
+                A::P(s.ik),
+                A::P(ix.q_norm),
+                A::P(ix.raw),
+                A::I(pos0 as i32),
+                A::F(c.rope_base),
+                A::F(c.eps),
+            ],
+        )?;
+        let (b0, nb) = (pos0 / KPOOL, (pos0 + t) / KPOOL);
+        if nb > b0 {
+            run(
+                k.idx_pool,
+                [(nb - b0) as u32, 1, 1],
+                c.idx_dim as u32,
+                &[
+                    A::P(ix.raw),
+                    A::P(ix.k_norm),
+                    A::P(ix.pooled),
+                    A::I(b0 as i32),
+                    A::F(c.rope_base),
+                    A::F(c.eps),
+                ],
+            )?;
+        }
+        static QSA: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| std::env::var("TEENY_QWEN4_QSA").as_deref() != Ok("0"));
+        if nb <= IDX_TOP || !*QSA {
+            return Ok(false);
+        }
+        let batch = (SCORE_WORDS / nb).clamp(1, t);
+        for t0 in (0..t).step_by(batch) {
+            let tt = batch.min(t - t0);
+            run(
+                k.idx_score,
+                [nb.div_ceil(64) as u32, tt.div_ceil(64) as u32, 1],
+                256,
+                &[
+                    A::P(s.iq),
+                    A::P(ix.pooled),
+                    A::P(s.score),
+                    A::I(pos0 as i32),
+                    A::I(t0 as i32),
+                    A::I(tt as i32),
+                    A::I(nb as i32),
+                ],
+            )?;
+            run(
+                k.idx_topk,
+                [tt as u32, 1, 1],
+                256,
+                &[
+                    A::P(s.score),
+                    A::P(s.sel),
+                    A::I(pos0 as i32),
+                    A::I(t0 as i32),
+                    A::I(nb as i32),
+                ],
+            )?;
+        }
+        Ok(true)
+    }
+
     /// The mixer's output into the residual, then the FFN block.
     fn finish(&self, k: &Kernels, s: &Scratch, layer: &Layer, t: usize) -> anyhow::Result<()> {
         self.combine(k, s, &layer.attn_mix, t)?;
@@ -1448,6 +1593,7 @@ impl<'g> Engine<'g> {
                 out,
                 kc,
                 vc,
+                idx,
             } => {
                 q.apply(k, s, s.h, s.big, t)?;
                 kp.apply(k, s, s.h, s.k, t)?;
@@ -1472,6 +1618,36 @@ impl<'g> Engine<'g> {
                     ],
                 )?;
                 let n = pos0 + t;
+                if let Some(ix) = idx
+                    && self.index(k, s, ix, t, pos0)?
+                {
+                    let lk = IDX_TOP * KPOOL + KPOOL;
+                    let splits = (lk / 512).min((SPLIT_ROWS / t).max(1));
+                    let per = lk.div_ceil(splits);
+                    run(
+                        k.attn_sparse,
+                        [c.heads as u32, t as u32, splits as u32],
+                        256,
+                        &[
+                            A::P(s.q),
+                            A::P(*kc),
+                            A::P(*vc),
+                            A::P(s.sel),
+                            A::P(s.part),
+                            A::I(pos0 as i32),
+                            A::I(per as i32),
+                            A::F(1.0 / (c.head_dim as f32).sqrt()),
+                        ],
+                    )?;
+                    run(
+                        k.attn_combine,
+                        [c.heads as u32, t as u32, 1],
+                        c.head_dim as u32,
+                        &[A::P(s.part), A::P(s.ag), A::P(s.o), A::I(splits as i32)],
+                    )?;
+                    out.apply(k, s, s.o, s.y, t)?;
+                    return self.finish(k, s, layer, t);
+                }
                 if t >= TC_FROM {
                     let len = t * c.heads * c.head_dim;
                     run(

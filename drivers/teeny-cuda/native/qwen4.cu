@@ -903,3 +903,248 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_gdc_carry(
     }
     for (int e = tid; e < SV * CW; e += 256) st[(e / CW) * SV + c0 + e % CW] = S[e / CW][e % CW];
 }
+
+// ---- QSA (spec 4.3): the indexer picks, per token, the top IDX_TOP 4-token blocks of
+// the cache by sum_h relu(q_h . K_b) / sqrt(IDX_D), K_b the block's pooled key; the
+// token attends to those blocks and its unfinished tail block. With IDX_TOP or fewer
+// finished blocks that is every earlier token, so dense attention serves until then.
+constexpr int IDX_H = 4, IDX_D = 128, KPOOL = 4, IDX_TOP = 512;
+
+// The indexer's queries (normed, rotated, in place in iq [T][IDX_H IDX_D]) and raw keys
+// into the cache (raw [ctx][IDX_D], unnormed and unrotated). Grid (IDX_H + 1, T), IDX_D threads.
+extern "C" __global__ void __launch_bounds__(IDX_D) qwen4_idx_prep(
+    float* __restrict__ iq, const float* __restrict__ ik, const float* __restrict__ q_norm,
+    float* __restrict__ raw, int pos0, float base, float eps) {
+    __shared__ float red[4];
+    __shared__ float row[IDX_D];
+    const int b = blockIdx.x, t = blockIdx.y, j = threadIdx.x, pos = pos0 + t;
+    if (b == IDX_H) {
+        raw[size_t(pos) * IDX_D + j] = ik[size_t(t) * IDX_D + j];
+        return;
+    }
+    float* q = iq + size_t(t) * IDX_H * IDX_D + b * IDX_D;
+    const float x = q[j];
+    float s = warp_sum(x * x);
+    if ((j & 31) == 0) red[j >> 5] = s;
+    __syncthreads();
+    s = red[0] + red[1] + red[2] + red[3];
+    row[j] = x * rsqrtf(s / float(IDX_D) + eps) * q_norm[j];
+    __syncthreads();
+    float out = row[j];
+    if (j < ROPE) {
+        const int i = j % (ROPE / 2);
+        const float theta = float(pos) * powf(base, -2.f * float(i) / float(ROPE));
+        float sn, cs;
+        sincosf(theta, &sn, &cs);
+        out = j < ROPE / 2 ? row[j] * cs - row[j + ROPE / 2] * sn : row[j - ROPE / 2] * sn + row[j] * cs;
+    }
+    q[j] = out;
+}
+
+// The pooled keys of blocks b0 .. b0 + gridDim.x - 1: the mean of their raw keys, normed,
+// rotated to the first member's position. IDX_D threads.
+extern "C" __global__ void __launch_bounds__(IDX_D) qwen4_idx_pool(
+    const float* __restrict__ raw, const float* __restrict__ k_norm, float* __restrict__ pooled, int b0,
+    float base, float eps) {
+    __shared__ float red[4];
+    __shared__ float row[IDX_D];
+    const int b = b0 + blockIdx.x, j = threadIdx.x;
+    float x = 0.f;
+#pragma unroll
+    for (int m = 0; m < KPOOL; ++m) x += raw[size_t(b * KPOOL + m) * IDX_D + j];
+    x /= float(KPOOL);
+    float s = warp_sum(x * x);
+    if ((j & 31) == 0) red[j >> 5] = s;
+    __syncthreads();
+    s = red[0] + red[1] + red[2] + red[3];
+    row[j] = x * rsqrtf(s / float(IDX_D) + eps) * k_norm[j];
+    __syncthreads();
+    float out = row[j];
+    if (j < ROPE) {
+        const int i = j % (ROPE / 2);
+        const float theta = float(b * KPOOL) * powf(base, -2.f * float(i) / float(ROPE));
+        float sn, cs;
+        sincosf(theta, &sn, &cs);
+        out = j < ROPE / 2 ? row[j] * cs - row[j + ROPE / 2] * sn : row[j - ROPE / 2] * sn + row[j] * cs;
+    }
+    pooled[size_t(b) * IDX_D + j] = out;
+}
+
+// score [T][NB] for tokens t0 .. t0 + T - 1 of the chunk: the indexer score of each
+// finished block, -inf for blocks the token cannot see yet. 64 x 64 tiles, 4 x 4 a
+// thread, one ReLU per head. Grid (ceil(NB / 64), ceil(T / 64)), 256 threads.
+extern "C" __global__ void __launch_bounds__(256) qwen4_idx_score(
+    const float* __restrict__ iq, const float* __restrict__ pooled, float* __restrict__ score, int pos0, int t0,
+    int T, int NB) {
+    __shared__ float sq[16][64 + 4];
+    __shared__ float sk[16][64 + 4];
+    const int r0 = blockIdx.y * 64, b0 = blockIdx.x * 64;
+    const int tid = threadIdx.x, tr = (tid >> 4) * 4, bc = (tid & 15) * 4;
+    float tot[4][4] = {};
+    for (int h = 0; h < IDX_H; ++h) {
+        float acc[4][4] = {};
+        for (int d0 = 0; d0 < IDX_D; d0 += 16) {
+            const int r = tid >> 2, c = (tid & 3) * 4;
+            float4 a = make_float4(0, 0, 0, 0), b = a;
+            if (r0 + r < T)
+                a = *reinterpret_cast<const float4*>(iq + size_t(t0 + r0 + r) * IDX_H * IDX_D + h * IDX_D + d0 + c);
+            if (b0 + r < NB) b = *reinterpret_cast<const float4*>(pooled + size_t(b0 + r) * IDX_D + d0 + c);
+            sq[c][r] = a.x; sq[c + 1][r] = a.y; sq[c + 2][r] = a.z; sq[c + 3][r] = a.w;
+            sk[c][r] = b.x; sk[c + 1][r] = b.y; sk[c + 2][r] = b.z; sk[c + 3][r] = b.w;
+            __syncthreads();
+#pragma unroll
+            for (int kk = 0; kk < 16; ++kk) {
+                float qv[4], kv[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) qv[i] = sq[kk][tr + i], kv[i] = sk[kk][bc + i];
+#pragma unroll
+                for (int i = 0; i < 4; ++i)
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) acc[i][j] = fmaf(qv[i], kv[j], acc[i][j]);
+            }
+            __syncthreads();
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+#pragma unroll
+            for (int j = 0; j < 4; ++j) tot[i][j] += fmaxf(acc[i][j], 0.f);
+    }
+    const float scale = rsqrtf(float(IDX_D));
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int r = r0 + tr + i;
+        if (r >= T) continue;
+        const int vis = (pos0 + t0 + r + 1) / KPOOL;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int b = b0 + bc + j;
+            if (b < NB) score[size_t(r) * NB + b] = b < vis ? tot[i][j] * scale : -INFINITY;
+        }
+    }
+}
+
+// Each token's top IDX_TOP visible blocks into sel [T][IDX_TOP] (unordered; all of
+// them when it sees no more), by a radix select over the scores' bits (non-negative
+// floats order as their bits). Ties at the threshold go to the lowest blocks.
+// Grid T, 256 threads; sel rows are of tokens t0 ..
+extern "C" __global__ void __launch_bounds__(256) qwen4_idx_topk(const float* __restrict__ score,
+                                                                int* __restrict__ sel, int pos0, int t0, int NB) {
+    __shared__ int hist[256];
+    __shared__ int fill;
+    __shared__ uint32_t prefix_s, need_s;
+    const int r = blockIdx.x, tid = threadIdx.x;
+    const int vis = min((pos0 + t0 + r + 1) / KPOOL, NB);
+    int* out = sel + size_t(t0 + r) * IDX_TOP;
+    if (vis <= IDX_TOP) {
+        for (int b = tid; b < IDX_TOP; b += 256) out[b] = b < vis ? b : -1;
+        return;
+    }
+    const uint32_t* bits = reinterpret_cast<const uint32_t*>(score + size_t(r) * NB);
+    // Find the IDX_TOP-th largest bit pattern, 8 bits at a time from the top.
+    uint32_t prefix = 0, mask = 0, need = IDX_TOP;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        hist[tid] = 0;
+        __syncthreads();
+        for (int b = tid; b < vis; b += 256) {
+            const uint32_t v = bits[b];
+            if ((v & mask) == prefix) atomicAdd(&hist[(v >> shift) & 255], 1);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int acc = 0, d = 255;
+            for (; d > 0; --d) {
+                if (acc + hist[d] >= int(need)) break;
+                acc += hist[d];
+            }
+            prefix_s = prefix | (uint32_t(d) << shift);
+            need_s = need - acc;
+        }
+        __syncthreads();
+        prefix = prefix_s;
+        need = need_s;
+        mask |= 255u << shift;
+        __syncthreads();
+    }
+    // prefix is the threshold: take all above it, then `need` of those equal, lowest first.
+    if (tid == 0) fill = 0;
+    __syncthreads();
+    for (int b = tid; b < vis; b += 256)
+        if (bits[b] > prefix) out[atomicAdd(&fill, 1)] = b;
+    __syncthreads();
+    if (tid == 0) {
+        int f = fill, left = int(need);
+        for (int b = 0; b < vis && left > 0; ++b)
+            if (bits[b] == prefix) out[f++] = b, --left;
+    }
+}
+
+// Attention over each token's selected blocks and tail: as qwen4_attn_split, the keys
+// being the IDX_TOP blocks of sel (-1: none) then the last (pos + 1) % KPOOL positions.
+// Grid (HEADS, T, splits), 256 threads; `per` keys a split, of IDX_TOP KPOOL + KPOOL.
+extern "C" __global__ void __launch_bounds__(256) qwen4_attn_sparse(
+    const float* __restrict__ q, const __half* __restrict__ kc, const __half* __restrict__ vc,
+    const int* __restrict__ sel, float* __restrict__ part, int pos0, int per, float scale) {
+    __shared__ float wm[8], wl[8];
+    __shared__ float wo[8][D];
+    const int h = blockIdx.x, t = blockIdx.y, s = blockIdx.z, splits = gridDim.z;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int kvh = h / (HEADS / KV_HEADS);
+    const int pos = pos0 + t;
+    const int tail0 = (pos + 1) / KPOOL * KPOOL;  // the unfinished block's first position
+    const int* mine = sel + size_t(t) * IDX_TOP;
+    constexpr int L = IDX_TOP * KPOOL + KPOOL;
+    const int from = s * per, to = min(from + per, L);
+    float qv[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) qv[i] = q[size_t(t) * HEADS * D + h * D + 8 * lane + i] * scale;
+    float mx = -INFINITY, sum = 0.f, acc[8] = {};
+    for (int e = from + warp; e < to; e += 8) {
+        int p;
+        if (e < IDX_TOP * KPOOL) {
+            const int b = mine[e / KPOOL];
+            if (b < 0) continue;
+            p = b * KPOOL + e % KPOOL;
+        } else {
+            p = tail0 + (e - IDX_TOP * KPOOL);
+            if (p > pos) continue;
+        }
+        const __half* kr = kc + size_t(p) * KV_HEADS * D + kvh * D + 8 * lane;
+        const uint4 kraw = *reinterpret_cast<const uint4*>(kr);
+        const __half2* k2 = reinterpret_cast<const __half2*>(&kraw);
+        float dotp = 0.f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float2 kf = __half22float2(k2[i]);
+            dotp += qv[2 * i] * kf.x + qv[2 * i + 1] * kf.y;
+        }
+        dotp = warp_sum(dotp);
+        const float nm = fmaxf(mx, dotp);
+        const float c = expf(mx - nm), ex = expf(dotp - nm);
+        sum = sum * c + ex;
+        const uint4 vraw = *reinterpret_cast<const uint4*>(vc + size_t(p) * KV_HEADS * D + kvh * D + 8 * lane);
+        const __half2* v2 = reinterpret_cast<const __half2*>(&vraw);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float2 vf = __half22float2(v2[i]);
+            acc[2 * i] = acc[2 * i] * c + ex * vf.x;
+            acc[2 * i + 1] = acc[2 * i + 1] * c + ex * vf.y;
+        }
+        mx = nm;
+    }
+    if (lane == 0) { wm[warp] = mx; wl[warp] = sum; }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) wo[warp][8 * lane + i] = acc[i];
+    __syncthreads();
+    float m = -INFINITY;
+    for (int w = 0; w < 8; ++w) m = fmaxf(m, wm[w]);
+    float* out = part + ((size_t(t) * HEADS + h) * splits + s) * (2 + D);
+    const int j = threadIdx.x;
+    float o = 0.f, l = 0.f;
+    for (int w = 0; w < 8; ++w) {
+        const float c = wm[w] == -INFINITY ? 0.f : expf(wm[w] - m);
+        o += wo[w][j] * c;
+        l += wl[w] * c;
+    }
+    out[2 + j] = o;
+    if (j == 0) { out[0] = m; out[1] = l; }
+}

@@ -109,11 +109,34 @@ fn main() -> anyhow::Result<()> {
             "read {prompt} tokens in {s:.2} s: {:.0} tokens/s",
             prompt as f32 / s
         );
-    } else {
-        gpu.reset()?;
-        gpu.forward(&tokens)?;
     }
-    let mut next = argmax(&gpu.forward(&[tokens[tokens.len() - 1]])?);
+    let mut next = if prompt > 0 {
+        argmax(&gpu.forward(&[tokens[tokens.len() - 1]])?)
+    } else {
+        // The given tokens as the prompt: the next token's top 5, then greedy from there.
+        gpu.reset()?;
+        let start = Instant::now();
+        let logits = gpu.forward(&tokens)?;
+        let s = start.elapsed().as_secs_f32();
+        println!(
+            "read {} tokens in {s:.2} s: {:.0} tokens/s",
+            tokens.len(),
+            tokens.len() as f32 / s
+        );
+        let mx = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let z: f32 = logits.iter().map(|&l| (l - mx).exp()).sum();
+        let mut top: Vec<usize> = (0..logits.len()).collect();
+        top.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]));
+        let shown: Vec<String> = top[..5]
+            .iter()
+            .map(|&i| format!("{i}:{:.4}", (logits[i] - mx).exp() / z))
+            .collect();
+        println!("next {}", shown.join(" "));
+        argmax(&logits)
+    };
+    if prompt == 0 {
+        print!("first {next} ");
+    }
     let start = Instant::now();
     let mut out = Vec::new();
     for _ in 0..decode {
