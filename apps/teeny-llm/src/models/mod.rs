@@ -27,6 +27,8 @@ use crate::{Error, Result};
 pub mod functiongemma;
 #[cfg(feature = "gigachat4")]
 pub mod gigachat4;
+#[cfg(feature = "qwen4")]
+pub mod qwen4;
 #[cfg(feature = "inkling2")]
 pub mod inkling2;
 mod load;

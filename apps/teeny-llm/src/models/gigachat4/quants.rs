@@ -42,6 +42,7 @@ pub enum Kind {
     IQ3XXS,
     IQ3S,
     IQ4XS,
+    IQ4NL,
 }
 
 impl Kind {
@@ -57,6 +58,7 @@ impl Kind {
             18 => Self::IQ3XXS,
             21 => Self::IQ3S,
             22 => Self::IQ2S,
+            20 => Self::IQ4NL,
             23 => Self::IQ4XS,
             30 => Self::BF16,
             other => anyhow::bail!("GGML type {other} is not supported"),
@@ -77,6 +79,7 @@ impl Kind {
             Self::IQ3XXS => (QK_K, 98),
             Self::IQ3S => (QK_K, 110),
             Self::IQ4XS => (QK_K, 136),
+            Self::IQ4NL => (32, 18),
         }
     }
 
@@ -129,6 +132,7 @@ pub fn decode(kind: Kind, raw: &[u8], out: &mut Vec<f32>) {
                 Kind::IQ3XXS => iq3_xxs,
                 Kind::IQ3S => iq3_s,
                 Kind::IQ4XS => iq4_xs,
+                Kind::IQ4NL => iq4_nl,
                 Kind::F32 | Kind::F16 | Kind::BF16 => unreachable!(),
             };
             let start = out.len();
@@ -317,6 +321,16 @@ fn iq3_s(x: &[u8], y: &mut [f32]) {
 }
 
 /// `x`: d (f16), scales_h (u16), scales_l[4], qs[128].
+/// A block of 32: an f16 scale and 16 bytes of 4-bit indices into the IQ4 non-linear grid.
+fn iq4_nl(x: &[u8], y: &mut [f32]) {
+    let d = half(x, 0);
+    let qs = &x[2..18];
+    for j in 0..16 {
+        y[j] = d * f32::from(KVALUES_IQ4NL[usize::from(qs[j] & 0x0f)]);
+        y[j + 16] = d * f32::from(KVALUES_IQ4NL[usize::from(qs[j] >> 4)]);
+    }
+}
+
 fn iq4_xs(x: &[u8], y: &mut [f32]) {
     let d = half(x, 0);
     let scales_h = u16::from_le_bytes([x[2], x[3]]);
