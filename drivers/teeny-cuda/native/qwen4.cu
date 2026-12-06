@@ -575,116 +575,6 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_gemm_f32(
             if (t0 + tr + i < T && n0 + nc + j < N) y[size_t(t0 + tr + i) * N + n0 + nc + j] = acc[i][j];
 }
 
-// Causal attention of a chunk of prompt on tensor cores (flash style): a block takes 32
-// queries of one head and walks the cache 64 keys at a time. Q (f16, [T][HEADS D]) and
-// the cache tiles feed the MMAs straight from global memory; the scores, the running
-// output and the row statistics live in shared memory, since a WMMA fragment's rows
-// cannot be rescaled in registers. Writes qwen4_attn_combine's part with one split:
-// [m, l, unnormalised o]. The caches have 64 spare rows past ctx, so a key tile may run
-// over the last position (masked). Grid (HEADS, T / 32), 128 threads.
-namespace fa {
-namespace wm = nvcuda::wmma;
-constexpr int QR = 32, KT = 64;
-}
-extern "C" __global__ void __launch_bounds__(128) qwen4_attn_prefill(
-    const __half* __restrict__ q, const __half* __restrict__ kc, const __half* __restrict__ vc,
-    float* __restrict__ part, int pos0, int T, float scale) {
-    using namespace fa;
-    __shared__ __align__(32) float so[QR][D];
-    __shared__ __align__(32) float ss[QR][KT];
-    __shared__ __align__(32) __half sp[QR][KT];
-    __shared__ float sm[QR], sl[QR];
-    const int h = blockIdx.x, t0 = blockIdx.y * QR;
-    const int kvh = h / (HEADS / KV_HEADS);
-    const int tid = threadIdx.x, warp = tid >> 5;
-    for (int i = tid; i < QR * D; i += 128) (&so[0][0])[i] = 0.f;
-    if (tid < QR) { sm[tid] = -INFINITY; sl[tid] = 0.f; }
-    const int tn = min(QR, T - t0);
-    const int last = pos0 + t0 + tn - 1;  // the block's last key
-    const __half* qb = q + size_t(t0) * HEADS * D + h * D;
-    const int ldk = KV_HEADS * D;
-    __syncthreads();
-    for (int p0 = 0; p0 <= last; p0 += KT) {
-        const __half* kb = kc + size_t(p0) * ldk + kvh * D;
-        const __half* vb = vc + size_t(p0) * ldk + kvh * D;
-        // S [32][64]: 2 x 4 tiles, 2 per warp (row warp & 1, columns 2 (warp >> 1) + j).
-        {
-            const int r = (warp & 1) * 16;
-            wm::fragment<wm::accumulator, 16, 16, 16, float> acc[2];
-            wm::fill_fragment(acc[0], 0.f);
-            wm::fill_fragment(acc[1], 0.f);
-            for (int d = 0; d < D; d += 16) {
-                wm::fragment<wm::matrix_a, 16, 16, 16, __half, wm::row_major> a;
-                wm::load_matrix_sync(a, qb + size_t(r) * HEADS * D + d, HEADS * D);
-#pragma unroll
-                for (int j = 0; j < 2; ++j) {
-                    wm::fragment<wm::matrix_b, 16, 16, 16, __half, wm::col_major> b;
-                    wm::load_matrix_sync(b, kb + size_t(16 * (2 * (warp >> 1) + j)) * ldk + d, ldk);
-                    wm::mma_sync(acc[j], a, b, acc[j]);
-                }
-            }
-#pragma unroll
-            for (int j = 0; j < 2; ++j)
-                wm::store_matrix_sync(&ss[r][16 * (2 * (warp >> 1) + j)], acc[j], KT, wm::mem_row_major);
-        }
-        __syncthreads();
-        // Online softmax: 4 threads a row, 16 keys each.
-        {
-            const int r = tid >> 2, c0 = (tid & 3) * 16;
-            const int qpos = pos0 + t0 + r;
-            float v[16], mx = -INFINITY;
-#pragma unroll
-            for (int i = 0; i < 16; ++i) {
-                const int p = p0 + c0 + i;
-                v[i] = p <= qpos ? ss[r][c0 + i] * scale : -INFINITY;
-                mx = fmaxf(mx, v[i]);
-            }
-            mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 1));
-            mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 2));
-            const float mo = sm[r], mn = fmaxf(mo, mx);
-            const float c = mn == -INFINITY ? 1.f : expf(mo - mn);
-            float sum = 0.f;
-#pragma unroll
-            for (int i = 0; i < 16; ++i) {
-                const float e = v[i] == -INFINITY ? 0.f : expf(v[i] - mn);
-                sum += e;
-                sp[r][c0 + i] = __float2half(e);
-            }
-            sum += __shfl_xor_sync(0xffffffff, sum, 1);
-            sum += __shfl_xor_sync(0xffffffff, sum, 2);
-            for (int j = c0 * 4; j < c0 * 4 + 64; ++j) so[r][j] *= c;
-            __syncwarp();
-            if ((tid & 3) == 0) { sm[r] = mn; sl[r] = sl[r] * c + sum; }
-        }
-        __syncthreads();
-        // O [32][256] += P V: 2 x 16 tiles, 8 per warp (row warp & 1, columns 8 (warp >> 1) + j).
-        {
-            const int r = (warp & 1) * 16;
-            wm::fragment<wm::matrix_a, 16, 16, 16, __half, wm::row_major> a[KT / 16];
-#pragma unroll
-            for (int kk = 0; kk < KT / 16; ++kk) wm::load_matrix_sync(a[kk], &sp[r][16 * kk], KT);
-            for (int j = 0; j < 8; ++j) {
-                const int c = 16 * (8 * (warp >> 1) + j);
-                wm::fragment<wm::accumulator, 16, 16, 16, float> acc;
-                wm::load_matrix_sync(acc, &so[r][c], D, wm::mem_row_major);
-#pragma unroll
-                for (int kk = 0; kk < KT / 16; ++kk) {
-                    wm::fragment<wm::matrix_b, 16, 16, 16, __half, wm::row_major> b;
-                    wm::load_matrix_sync(b, vb + size_t(16 * kk) * ldk + c, ldk);
-                    wm::mma_sync(acc, a[kk], b, acc);
-                }
-                wm::store_matrix_sync(&so[r][c], acc, D, wm::mem_row_major);
-            }
-        }
-        __syncthreads();
-    }
-    for (int r = 0; r < tn; ++r) {
-        float* out = part + (size_t(t0 + r) * HEADS + h) * (2 + D);
-        for (int j = tid; j < D; j += 128) out[2 + j] = so[r][j];
-        if (tid == 0) { out[0] = sm[r]; out[1] = sl[r]; }
-    }
-}
-
 // ---- The Gated DeltaNet over a chunk of prompt, in 64-token pieces (the chunked delta
 // rule). qwen4_gdn_cols walks the tokens one by one with 256 warps; here only the carry of
 // the state between pieces is sequential, and it is matrix products:
@@ -1149,4 +1039,209 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_attn_sparse(
     }
     out[2 + j] = o;
     if (j == 0) { out[0] = m; out[1] = l; }
+}
+
+// ---- Flash attention of a chunk of prompt on mma.sync m16n8k16 (f16 in, f32 sums), the
+// running output in registers. A block takes 16 queries and the 8 heads that share a KV
+// head, a warp each, so each K/V tile in shared memory serves 8 heads; tiles of 16 keys,
+// double-buffered with cp.async. mask (null: every earlier key): per token, `words`
+// words holding a bit per KPOOL-key block it may see (QSA's selection, qwen4_sel_mask);
+// its unfinished block is always seen. Writes qwen4_attn_combine's part with one split.
+// Grid (KV_HEADS, ceil(T / 16)), 256 threads.
+namespace fa2 {
+constexpr int QT = 16, KT = 16;  // 4 K/V tiles of 16 keys fit the 48 KB static limit
+constexpr int LD = D + 8;  // a padded row: the fragment loads hit 32 distinct banks
+constexpr float LOG2E = 1.4426950408889634f;
+__device__ __forceinline__ void mma(float* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+        "{%0,%1,%2,%3};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ uint32_t pack(float x, float y) {
+    __half2 h = __floats2half2_rn(x, y);
+    return *reinterpret_cast<uint32_t*>(&h);
+}
+__device__ __forceinline__ void cp16(void* dst, const void* src) {
+    const unsigned s = static_cast<unsigned>(__cvta_generic_to_shared(dst));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(s), "l"(src));
+}
+}  // namespace fa2
+
+extern "C" __global__ void __launch_bounds__(256, 1) qwen4_attn_fa(
+    const __half* __restrict__ q, const __half* __restrict__ kc, const __half* __restrict__ vc,
+    const uint32_t* __restrict__ mask, int words, float* __restrict__ part, int pos0, int T,
+    float scale) {
+    using namespace fa2;
+    __shared__ __align__(16) __half sk[2][KT][LD];
+    __shared__ __align__(16) __half sv[2][KT][LD];
+    const int kvh = blockIdx.x, t0 = blockIdx.y * QT;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int g = lane >> 2, c = lane & 3;
+    const int h = kvh * (HEADS / KV_HEADS) + warp;
+    const int tn = min(QT, T - t0);
+    const int last = pos0 + t0 + tn - 1;
+    const int ldk = KV_HEADS * D;
+    const float sc = scale * LOG2E;  // exp2 below
+
+    // This thread's rows: g and g + 8 of the block's 16 tokens.
+    const int r[2] = {t0 + g, t0 + g + 8};
+    uint32_t qa[D / 16][4];
+#pragma unroll
+    for (int ks = 0; ks < D / 16; ++ks)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int row = r[i & 1], col = 16 * ks + 2 * c + 8 * (i >> 1);
+            qa[ks][i] = row < T ? *reinterpret_cast<const uint32_t*>(q + size_t(row) * HEADS * D + h * D + col)
+                                : 0u;
+        }
+
+    // Whether tile j has a key some token sees (block-uniform).
+    auto needed = [&](int j) {
+        const int p0 = j * KT;
+        bool any = false;
+        if (tid < tn) {
+            const int pos = pos0 + t0 + tid;
+            const int tail0 = (pos + 1) / KPOOL * KPOOL;
+            if (p0 <= pos) {
+                if (!mask || (tail0 < p0 + KT && pos >= p0)) any = true;
+                else any = (mask[size_t(t0 + tid) * words + p0 / KPOOL / 32] >> (p0 / KPOOL % 32)) & ((1u << (KT / KPOOL)) - 1);
+            }
+        }
+        return __syncthreads_or(any) != 0;
+    };
+    const int tiles = last / KT + 1;
+    auto next = [&](int j) {
+        for (++j; j < tiles; ++j)
+            if (!mask || needed(j)) return j;
+        return -1;
+    };
+    auto load = [&](int buf, int j) {
+        const int p0 = j * KT;
+        for (int i = tid; i < KT * D / 8; i += 256) {
+            const int row = i / (D / 8), col = (i % (D / 8)) * 8;
+            const size_t off = size_t(p0 + row) * ldk + kvh * D + col;
+            cp16(&sk[buf][row][col], kc + off);
+            cp16(&sv[buf][row][col], vc + off);
+        }
+        asm volatile("cp.async.commit_group;\n");
+    };
+
+    float o[D / 8][4];
+#pragma unroll
+    for (int n = 0; n < D / 8; ++n) o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.f;
+    float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f};
+    int j = (!mask || needed(0)) ? 0 : next(0), buf = 0;
+    if (j >= 0) load(0, j);
+    while (j >= 0) {
+        const int jn = next(j);
+        if (jn >= 0) {
+            load(buf ^ 1, jn);
+            asm volatile("cp.async.wait_group 1;\n");
+        } else {
+            asm volatile("cp.async.wait_group 0;\n");
+        }
+        __syncthreads();
+        const int p0 = j * KT;
+        // S [16][KT] = Q K^T.
+        float s[KT / 8][4];
+#pragma unroll
+        for (int n = 0; n < KT / 8; ++n) s[n][0] = s[n][1] = s[n][2] = s[n][3] = 0.f;
+#pragma unroll
+        for (int ks = 0; ks < D / 16; ++ks)
+#pragma unroll
+            for (int n = 0; n < KT / 8; ++n) {
+                const __half* kr = &sk[buf][8 * n + g][16 * ks + 2 * c];
+                mma(s[n], qa[ks], *reinterpret_cast<const uint32_t*>(kr),
+                    *reinterpret_cast<const uint32_t*>(kr + 8));
+            }
+        // Mask, then the online softmax of each row (4 lanes share a row).
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int pos = pos0 + r[i];
+            const int tail0 = (pos + 1) / KPOOL * KPOOL;
+            uint32_t bits = ~0u;
+            if (mask && r[i] < T)
+                bits = mask[size_t(r[i]) * words + p0 / KPOOL / 32] >> (p0 / KPOOL % 32);
+            float mx = -INFINITY;
+#pragma unroll
+            for (int n = 0; n < KT / 8; ++n)
+#pragma unroll
+                for (int e = 0; e < 2; ++e) {
+                    const int p = p0 + 8 * n + 2 * c + e;
+                    const bool see = p <= pos && (p >= tail0 || ((bits >> ((p - p0) / KPOOL)) & 1u));
+                    float& v = s[n][2 * i + e];
+                    v = see ? v * sc : -INFINITY;
+                    mx = fmaxf(mx, v);
+                }
+            mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 1));
+            mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 2));
+            const float mn = fmaxf(m[i], mx);
+            const float corr = mn == -INFINITY ? 1.f : exp2f(m[i] - mn);
+            float sum = 0.f;
+#pragma unroll
+            for (int n = 0; n < KT / 8; ++n)
+#pragma unroll
+                for (int e = 0; e < 2; ++e) {
+                    float& v = s[n][2 * i + e];
+                    v = mn == -INFINITY ? 0.f : exp2f(v - mn);
+                    sum += v;
+                }
+            l[i] = l[i] * corr + sum;
+            m[i] = mn;
+#pragma unroll
+            for (int n = 0; n < D / 8; ++n) {
+                o[n][2 * i] *= corr;
+                o[n][2 * i + 1] *= corr;
+            }
+        }
+        // O += P V: P's accumulator layout is the A operand's; V through ldmatrix.trans.
+#pragma unroll
+        for (int kk = 0; kk < KT / 16; ++kk) {
+            const uint32_t pa[4] = {pack(s[2 * kk][0], s[2 * kk][1]), pack(s[2 * kk][2], s[2 * kk][3]),
+                                    pack(s[2 * kk + 1][0], s[2 * kk + 1][1]),
+                                    pack(s[2 * kk + 1][2], s[2 * kk + 1][3])};
+#pragma unroll
+            for (int n2 = 0; n2 < D / 16; ++n2) {
+                const __half* vr = &sv[buf][16 * kk + (lane & 15)][16 * n2 + (lane >> 4) * 8];
+                const unsigned addr = static_cast<unsigned>(__cvta_generic_to_shared(vr));
+                uint32_t b0, b1, b2, b3;
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                             : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3)
+                             : "r"(addr));
+                mma(o[2 * n2], pa, b0, b1);
+                mma(o[2 * n2 + 1], pa, b2, b3);
+            }
+        }
+        __syncthreads();
+        buf ^= 1;
+        j = jn;
+    }
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        l[i] += __shfl_xor_sync(0xffffffff, l[i], 1);
+        l[i] += __shfl_xor_sync(0xffffffff, l[i], 2);
+        if (r[i] >= T) continue;
+        float* out = part + (size_t(r[i]) * HEADS + h) * (2 + D);
+#pragma unroll
+        for (int n = 0; n < D / 8; ++n) {
+            out[2 + 8 * n + 2 * c] = o[n][2 * i];
+            out[2 + 8 * n + 2 * c + 1] = o[n][2 * i + 1];
+        }
+        if (c == 0) { out[0] = m[i] / LOG2E; out[1] = l[i]; }
+    }
+}
+
+// Each token's QSA selection (sel: IDX_TOP blocks, -1 none) as qwen4_attn_fa's bitmap.
+// Grid T, 256 threads.
+extern "C" __global__ void qwen4_sel_mask(const int* __restrict__ sel, uint32_t* __restrict__ mask,
+                                          int words) {
+    uint32_t* mine = mask + size_t(blockIdx.x) * words;
+    for (int i = threadIdx.x; i < words; i += blockDim.x) mine[i] = 0u;
+    __syncthreads();
+    for (int i = threadIdx.x; i < IDX_TOP; i += blockDim.x) {
+        const int b = sel[size_t(blockIdx.x) * IDX_TOP + i];
+        if (b >= 0) atomicOr(&mine[b >> 5], 1u << (b & 31));
+    }
 }

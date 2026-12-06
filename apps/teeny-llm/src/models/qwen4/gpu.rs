@@ -56,7 +56,7 @@ const SPLIT_ROWS: usize = 256 * MAX_SPLITS;
 /// Below this many tokens a native projection runs a pass per token; at or above it,
 /// on tensor cores once for all of them.
 const TC_FROM: usize = 16;
-/// Cache rows past the context, for qwen4_attn_prefill's 64-key tiles.
+/// Cache rows past the context, for qwen4_attn_fa's key tiles.
 const KV_PAD: usize = 64;
 
 /// One kernel argument.
@@ -149,9 +149,10 @@ struct Kernels {
     scale_sigmoid: Function,
     attn_prep: Function,
     attn_split: Function,
-    attn_prefill: Function,
     attn_combine: Function,
     attn_sparse: Function,
+    attn_fa: Function,
+    sel_mask: Function,
     idx_prep: Function,
     idx_pool: Function,
     idx_score: Function,
@@ -212,9 +213,10 @@ impl Kernels {
             scale_sigmoid: q("scale_sigmoid")?,
             attn_prep: q("attn_prep")?,
             attn_split: q("attn_split")?,
-            attn_prefill: q("attn_prefill")?,
             attn_combine: q("attn_combine")?,
             attn_sparse: q("attn_sparse")?,
+            attn_fa: q("attn_fa")?,
+            sel_mask: q("sel_mask")?,
             idx_prep: q("idx_prep")?,
             idx_pool: q("idx_pool")?,
             idx_score: q("idx_score")?,
@@ -1086,7 +1088,7 @@ impl<'g> Engine<'g> {
                 state: zeros(c.ssm_v_heads * c.ssm_state * c.ssm_state)?,
             }
         } else {
-            // KV_PAD spare rows: qwen4_attn_prefill's last key tile may run past ctx.
+            // KV_PAD spare rows: qwen4_attn_fa's last key tile may run past ctx.
             let kv = (ctx + KV_PAD) * c.kv_heads * c.head_dim;
             Mixer::Attn {
                 q: Proj::load(g, &p("attn_q.weight"))?,
@@ -1714,9 +1716,58 @@ impl<'g> Engine<'g> {
                     ],
                 )?;
                 let n = pos0 + t;
-                if let Some(ix) = idx
-                    && self.index(k, s, ix, t, pos0)?
-                {
+                let sparse = match idx {
+                    Some(ix) => self.index(k, s, ix, t, pos0)?,
+                    None => false,
+                };
+                if t >= TC_FROM {
+                    // Each token's selection as a bitmap, in the indexer's spent scores.
+                    let words = n / KPOOL / 32 + 1;
+                    if sparse {
+                        anyhow::ensure!(
+                            t * words <= SCORE_WORDS,
+                            "the QSA bitmap outgrows its buffer"
+                        );
+                        run(
+                            k.sel_mask,
+                            [t as u32, 1, 1],
+                            256,
+                            &[A::P(s.sel), A::P(s.score), A::I(words as i32)],
+                        )?;
+                    }
+                    let len = t * c.heads * c.head_dim;
+                    run(
+                        k.tc_half,
+                        [len.div_ceil(256) as u32, 1, 1],
+                        256,
+                        &[A::P(s.q), A::P(s.half), A::I(len as i32)],
+                    )?;
+                    run(
+                        k.attn_fa,
+                        [c.kv_heads as u32, t.div_ceil(16) as u32, 1],
+                        256,
+                        &[
+                            A::P(s.half),
+                            A::P(*kc),
+                            A::P(*vc),
+                            A::P(if sparse { s.score } else { 0 }),
+                            A::I(words as i32),
+                            A::P(s.part),
+                            A::I(pos0 as i32),
+                            A::I(t as i32),
+                            A::F(1.0 / (c.head_dim as f32).sqrt()),
+                        ],
+                    )?;
+                    run(
+                        k.attn_combine,
+                        [c.heads as u32, t as u32, 1],
+                        c.head_dim as u32,
+                        &[A::P(s.part), A::P(s.ag), A::P(s.o), A::I(1)],
+                    )?;
+                    out.apply(k, s, s.o, s.y, t)?;
+                    return self.finish(k, s, layer, t);
+                }
+                if sparse {
                     let lk = IDX_TOP * KPOOL + KPOOL;
                     let splits = (lk / 512).min((SPLIT_ROWS / t).max(1));
                     let per = lk.div_ceil(splits);
@@ -1740,37 +1791,6 @@ impl<'g> Engine<'g> {
                         [c.heads as u32, t as u32, 1],
                         c.head_dim as u32,
                         &[A::P(s.part), A::P(s.ag), A::P(s.o), A::I(splits as i32)],
-                    )?;
-                    out.apply(k, s, s.o, s.y, t)?;
-                    return self.finish(k, s, layer, t);
-                }
-                if t >= TC_FROM {
-                    let len = t * c.heads * c.head_dim;
-                    run(
-                        k.tc_half,
-                        [len.div_ceil(256) as u32, 1, 1],
-                        256,
-                        &[A::P(s.q), A::P(s.half), A::I(len as i32)],
-                    )?;
-                    run(
-                        k.attn_prefill,
-                        [c.heads as u32, t.div_ceil(32) as u32, 1],
-                        128,
-                        &[
-                            A::P(s.half),
-                            A::P(*kc),
-                            A::P(*vc),
-                            A::P(s.part),
-                            A::I(pos0 as i32),
-                            A::I(t as i32),
-                            A::F(1.0 / (c.head_dim as f32).sqrt()),
-                        ],
-                    )?;
-                    run(
-                        k.attn_combine,
-                        [c.heads as u32, t as u32, 1],
-                        c.head_dim as u32,
-                        &[A::P(s.part), A::P(s.ag), A::P(s.o), A::I(1)],
                     )?;
                     out.apply(k, s, s.o, s.y, t)?;
                     return self.finish(k, s, layer, t);
