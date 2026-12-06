@@ -255,6 +255,170 @@ __device__ __forceinline__ void gemm(const int8_t* __restrict__ xq, const float*
                 else *d = acc[mt][nt][e];
             }
 }
+
+// Dense projections (a slot per token, all 128 of a block's slots full): one block an
+// SM (a thread may hold 255 registers), 128 rows by 128 slots, a warp 16 rows by all 128
+// slots so its fragment and row scales serve 16 independent accumulator tiles. Nothing
+// waits on global memory outside the MMAs: each GGUF block's raw bytes (a 4-byte aligned
+// window a row) and each k-step's activations and their scales arrive by cp.async while
+// the tensor cores work on the previous step, the activations double-buffered. Dynamic
+// shared memory: DENSE_SMEM<Q> bytes. Grid x = ceil(N / 128), z = ceil(T / 128) * kparts.
+constexpr int DR = 128, DS = 128;
+template <class Q>
+struct DenseSmem {
+    static constexpr int RAWW = (Q::BYTES + 3) / 4 + 1;
+    uint32_t sw[DR][STRIDE];
+    uint32_t sx[2][DS][STRIDE];
+    uint32_t raw[DR][RAWW];
+    float wsc[DR][G], wmn[DR][G], xsc[2][DS][G], xsm[2][DS][G];
+};
+__device__ __forceinline__ void cp4(void* dst, const void* src) {
+    const unsigned d = static_cast<unsigned>(__cvta_generic_to_shared(dst));
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"(d), "l"(src));
+}
+__device__ __forceinline__ void cp16(void* dst, const void* src) {
+    const unsigned d = static_cast<unsigned>(__cvta_generic_to_shared(dst));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(d), "l"(src));
+}
+template <class Q>
+__device__ __forceinline__ void gemm_dense(const int8_t* __restrict__ xq, const float* __restrict__ xs,
+                                           const float* __restrict__ xm, const uint8_t* __restrict__ w,
+                                           float* __restrict__ y, int N, int K, int T, int kparts) {
+    constexpr int NT = DS / 8, RAWW = DenseSmem<Q>::RAWW;
+    extern __shared__ __align__(16) unsigned char smem_raw[];
+    DenseSmem<Q>& sm = *reinterpret_cast<DenseSmem<Q>*>(smem_raw);
+    const int sblocks = (T + DS - 1) / DS;
+    const int kp = blockIdx.z / sblocks;
+    const int kn = K / kparts, kbeg = kp * kn;
+    const int s0 = (blockIdx.z % sblocks) * DS;
+    const int sn = min(DS, T - s0);
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int g = lane >> 2, tig = lane & 3;
+    const int n0 = blockIdx.x * DR;
+    const size_t row_bytes = size_t(K / iq::QK) * Q::BYTES;
+    const size_t wbase = reinterpret_cast<size_t>(w) + size_t(n0) * row_bytes;
+    const int wr = warp * 16;
+    // Raw bytes of GGUF block `blk` of every row; words that start past the block's end
+    // are skipped (the last row's window would run off the tensor).
+    auto fetch_raw = [&](int blk) {
+        for (int i = tid; i < DR * RAWW; i += 256) {
+            const int r = i / RAWW, ww = i % RAWW;
+            const size_t start = wbase + size_t(r) * row_bytes + size_t(blk) * Q::BYTES;
+            const size_t at = (start & ~size_t(3)) + 4 * ww;
+            if (n0 + r < N && at < start + Q::BYTES) cp4(&sm.raw[r][ww], reinterpret_cast<const void*>(at));
+        }
+    };
+    // Activations of k-step k0 into buffer `buf`; rows past T are zero (written once).
+    auto fetch_x = [&](int buf, int k0) {
+#pragma unroll
+        for (int i = tid; i < DS * (KS / 16); i += 256) {
+            const int si = i / (KS / 16), pp = i % (KS / 16);
+            if (si < sn) cp16(&sm.sx[buf][si][4 * pp], xq + size_t(s0 + si) * K + k0 + 16 * pp);
+        }
+        for (int i = tid; i < DS * G; i += 256) {
+            const int si = i / G, gi = i % G;
+            if (si < sn) {
+                const size_t o = size_t(s0 + si) * (K / 32) + k0 / 32 + gi;
+                cp4(&sm.xsc[buf][si][gi], xs + o);
+                cp4(&sm.xsm[buf][si][gi], xm + o);
+            }
+        }
+    };
+    for (int i = tid; i < 2 * DS * STRIDE; i += 256) {
+        const int b = i / (DS * STRIDE), si = (i / STRIDE) % DS;
+        if (si >= sn) (&sm.sx[b][0][0])[i % (DS * STRIDE)] = 0u;
+    }
+    for (int i = tid; i < 2 * DS * G; i += 256) {
+        const int b = i / (DS * G), si = (i / G) % DS;
+        if (si >= sn) { sm.xsc[b][si][i % G] = 0.f; sm.xsm[b][si][i % G] = 0.f; }
+    }
+    for (int i = tid; i < DR * RAWW; i += 256) sm.raw[i / RAWW][i % RAWW] = 0u;
+    __syncthreads();
+    float acc[NT][4] = {};
+    constexpr int PER = DR * (KS / 8) / 256;
+    const int p = tid % (KS / 8);
+    fetch_raw(kbeg / iq::QK);
+    fetch_x(0, kbeg);
+    asm volatile("cp.async.commit_group;\n");
+    int buf = 0;
+    for (int k0 = kbeg; k0 < kbeg + kn; k0 += KS) {
+        const int piece0 = (k0 % iq::QK) / 8;
+        asm volatile("cp.async.wait_group 0;\n");
+        __syncthreads();
+        // Decode this k-step's half of the raw block.
+#pragma unroll
+        for (int u = 0; u < PER; ++u) {
+            const int r = (tid + 256 * u) / (KS / 8);
+            const uint8_t* b = reinterpret_cast<const uint8_t*>(&sm.raw[r][0]) +
+                               ((wbase + size_t(r) * row_bytes + size_t(k0 / iq::QK) * Q::BYTES) & 3);
+            typename Q::Raw rw;
+            Q::fetch(b, piece0 + p, rw);
+            uint32_t q[2];
+            Q::decode(rw, piece0 + p, q);
+            sm.sw[r][2 * p] = q[0];
+            sm.sw[r][2 * p + 1] = q[1];
+            if ((p & 3) == 0) {
+                float sc, mn;
+                Q::scale(b, (piece0 + p) >> 2, sc, mn);
+                sm.wsc[r][p >> 2] = sc;
+                sm.wmn[r][p >> 2] = mn;
+            }
+        }
+        __syncthreads();
+        // The next step's data, in flight during this step's MMAs: its activations, and
+        // after a block's second half its next block's raw bytes.
+        const bool more = k0 + KS < kbeg + kn;
+        if (more) {
+            if (piece0 + KS / 8 == iq::QK / 8) fetch_raw((k0 + KS) / iq::QK);
+            fetch_x(buf ^ 1, k0 + KS);
+        }
+        asm volatile("cp.async.commit_group;\n");
+#pragma unroll 1
+        for (int gi = 0; gi < G; ++gi) {
+            const int r = wr + g;
+            const uint32_t a[4] = {sm.sw[r][8 * gi + tig], sm.sw[r + 8][8 * gi + tig], sm.sw[r][8 * gi + 4 + tig],
+                                   sm.sw[r + 8][8 * gi + 4 + tig]};
+            const float s0r = sm.wsc[r][gi], s1r = sm.wsc[r + 8][gi];
+            float m0r = 0.f, m1r = 0.f;
+            if constexpr (Q::MIN) {
+                m0r = sm.wmn[r][gi];
+                m1r = sm.wmn[r + 8][gi];
+            }
+#pragma unroll
+            for (int nt = 0; nt < NT; ++nt) {
+                const int c = 8 * nt + g, col = 8 * nt + 2 * tig;
+                const uint32_t bf[2] = {sm.sx[buf][c][8 * gi + tig], sm.sx[buf][c][8 * gi + 4 + tig]};
+                int cc[4] = {0, 0, 0, 0};
+                mma(cc, a, bf);
+                const float x0 = sm.xsc[buf][col][gi], x1 = sm.xsc[buf][col + 1][gi];
+                float* o = acc[nt];
+                o[0] = fmaf(float(cc[0]), s0r * x0, o[0]);
+                o[1] = fmaf(float(cc[1]), s0r * x1, o[1]);
+                o[2] = fmaf(float(cc[2]), s1r * x0, o[2]);
+                o[3] = fmaf(float(cc[3]), s1r * x1, o[3]);
+                if constexpr (Q::MIN) {
+                    const float n0s = sm.xsm[buf][col][gi], n1s = sm.xsm[buf][col + 1][gi];
+                    o[0] = fmaf(-m0r, n0s, o[0]);
+                    o[1] = fmaf(-m0r, n1s, o[1]);
+                    o[2] = fmaf(-m1r, n0s, o[2]);
+                    o[3] = fmaf(-m1r, n1s, o[3]);
+                }
+            }
+        }
+        buf ^= 1;
+    }
+#pragma unroll
+    for (int nt = 0; nt < NT; ++nt)
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const int n = n0 + wr + g + 8 * (e >> 1);
+            const int sl = 8 * nt + 2 * tig + (e & 1);
+            if (sl >= sn || n >= N) continue;
+            float* d = y + size_t(s0 + sl) * N + n;
+            if (kparts > 1) atomicAdd(d, acc[nt][e]);
+            else *d = acc[nt][e];
+        }
+}
 }  // namespace i8
 
 extern "C" __global__ void qwen4_i8_native() {}
@@ -292,3 +456,16 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_i8_quant(const float* __
 
 QWEN4_I8(qwen4_i8_iq3s, i8::Iq3s, 64, 2, 4)
 QWEN4_I8(qwen4_i8_q4k, i8::Q4k, 64, 2, 4)
+
+#define QWEN4_I8D(NAME, FORMAT)                                                                         \
+    extern "C" __global__ void __launch_bounds__(256, 1)                                               \
+        NAME(const int8_t* __restrict__ xq, const float* __restrict__ xs, const float* __restrict__ xm, \
+             const uint8_t* __restrict__ w, float* __restrict__ y, int N, int K, int T, int kparts) {   \
+        i8::gemm_dense<FORMAT>(xq, xs, xm, w, y, N, K, T, kparts);                                   \
+    }
+
+QWEN4_I8D(qwen4_i8d_iq3s, i8::Iq3s)
+QWEN4_I8D(qwen4_i8d_q4k, i8::Q4k)
+// The host launches these with this much dynamic shared memory (gpu.rs I8D_SMEM_*).
+static_assert(sizeof(i8::DenseSmem<i8::Iq3s>) == 82432, "update I8D_SMEM_IQ3S");
+static_assert(sizeof(i8::DenseSmem<i8::Q4k>) == 86528, "update I8D_SMEM_Q4K");

@@ -33,7 +33,7 @@
 use teeny_core::device::context::Context;
 use teeny_cuda::device::graph::{Event, StepGraph};
 use teeny_cuda::device::{CudaDevice, context::Cuda, mem, synchronize};
-use teeny_cuda::native::{Function, Module, launch_bytes};
+use teeny_cuda::native::{Function, Module, launch_bytes, launch_bytes_shared};
 
 use super::config::Config;
 use crate::models::gigachat4::gguf::Gguf;
@@ -56,6 +56,12 @@ const SPLIT_ROWS: usize = 256 * MAX_SPLITS;
 /// Below this many tokens a native projection runs a pass per token; at or above it,
 /// on tensor cores once for all of them.
 const TC_FROM: usize = 16;
+/// Dynamic shared memory of qwen4_i8.cu's dense kernels (asserted there).
+const I8D_SMEM_IQ3S: u32 = 82432;
+const I8D_SMEM_Q4K: u32 = 86528;
+/// Blocks a dense int8 projection aims for (split-K fills up to it): about two waves on
+/// the larger GPU at one block an SM.
+const DENSE_BLOCKS: usize = 140;
 /// Cache rows past the context, for qwen4_attn_fa's key tiles.
 const KV_PAD: usize = 64;
 
@@ -80,6 +86,32 @@ fn run(f: Function, grid: [u32; 3], block: u32, args: &[A]) -> anyhow::Result<()
         })
         .collect();
     launch_bytes(f, grid, block, bytes)
+}
+
+/// `run` with `shared` bytes of dynamic shared memory.
+fn run_shared(
+    f: Function,
+    grid: [u32; 3],
+    block: u32,
+    shared: u32,
+    args: &[A],
+) -> anyhow::Result<()> {
+    let bytes = args
+        .iter()
+        .map(|a| match a {
+            A::P(p) => p.to_ne_bytes().to_vec(),
+            A::I(i) => i.to_ne_bytes().to_vec(),
+            A::F(f) => f.to_ne_bytes().to_vec(),
+        })
+        .collect();
+    launch_bytes_shared(f, grid, block, shared, bytes)
+}
+
+/// A dense int8 kernel, allowed the dynamic shared memory it launches with.
+fn dense_i8(m: &Module, name: &str, shared: u32) -> anyhow::Result<Function> {
+    let f = m.function(name)?;
+    f.set_max_shared(shared)?;
+    Ok(f)
 }
 
 fn upload<T: Copy>(v: &[T]) -> anyhow::Result<Ptr> {
@@ -164,6 +196,8 @@ struct Kernels {
     i8_quant: Function,
     i8_iq3s: Function,
     i8_q4k: Function,
+    i8d_iq3s: Function,
+    i8d_q4k: Function,
     tc_iq3s: Function,
     tc_q4k: Function,
     tc_q6k: Function,
@@ -228,6 +262,8 @@ impl Kernels {
             i8_quant: i8m.function("qwen4_i8_quant")?,
             i8_iq3s: i8m.function("qwen4_i8_iq3s")?,
             i8_q4k: i8m.function("qwen4_i8_q4k")?,
+            i8d_iq3s: dense_i8(&i8m, "qwen4_i8d_iq3s", I8D_SMEM_IQ3S)?,
+            i8d_q4k: dense_i8(&i8m, "qwen4_i8d_q4k", I8D_SMEM_Q4K)?,
             tc_iq3s: t("iq3s")?,
             tc_q4k: t("q4k")?,
             tc_q6k: t("q6k")?,
@@ -294,6 +330,49 @@ impl Kernels {
                 256,
                 &[A::P(x), A::P(s.half), A::I(len as i32)],
             )?;
+        }
+        // A dense projection on the dense int8 kernel: 128 x 128 tiles, one block an SM,
+        // K split until the blocks fill about two waves.
+        if experts == 1 && top == 1 && i8f.is_some() {
+            let (f, shared) = match kind {
+                Kind::Q4K => (self.i8d_q4k, I8D_SMEM_Q4K),
+                _ => (self.i8d_iq3s, I8D_SMEM_IQ3S),
+            };
+            let tiles = n.div_ceil(128) * rows.div_ceil(128);
+            let mut kparts = 1;
+            while tiles * kparts < DENSE_BLOCKS && (k / 256).is_multiple_of(kparts * 2) {
+                kparts *= 2;
+            }
+            if kparts > 1 {
+                let len = rows * n;
+                run(
+                    self.tc_zero,
+                    [len.div_ceil(256) as u32, 1, 1],
+                    256,
+                    &[A::P(y), A::I(len as i32)],
+                )?;
+            }
+            return run_shared(
+                f,
+                [
+                    n.div_ceil(128) as u32,
+                    1,
+                    (rows.div_ceil(128) * kparts) as u32,
+                ],
+                256,
+                shared,
+                &[
+                    A::P(s.half),
+                    A::P(s.xs),
+                    A::P(s.xs + 4 * (s.xs_len as u64)),
+                    A::P(w),
+                    A::P(y),
+                    A::I(n as i32),
+                    A::I(k as i32),
+                    A::I(rows as i32),
+                    A::I(kparts as i32),
+                ],
+            );
         }
         // A dense projection with few rows splits K until the blocks cover the GPU
         // (~2 per SM); the parts add into y.

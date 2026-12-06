@@ -74,6 +74,20 @@ impl Module {
     }
 }
 
+impl Function {
+    /// Lets the kernel launch with up to `bytes` of dynamic shared memory (past the
+    /// default 48 KB a block).
+    pub fn set_max_shared(&self, bytes: u32) -> anyhow::Result<()> {
+        check(unsafe {
+            crate::cuda::cuFuncSetAttribute(
+                self.0,
+                crate::cuda::CUfunction_attribute_enum_CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                bytes as i32,
+            )
+        })
+    }
+}
+
 impl Drop for Module {
     fn drop(&mut self) {
         unsafe { crate::cuda::cuModuleUnload(self.0) };
@@ -117,13 +131,25 @@ pub fn launch_bytes(
     block: u32,
     args: Vec<Vec<u8>>,
 ) -> anyhow::Result<()> {
+    launch_bytes_shared(f, grid, block, 0, args)
+}
+
+/// [`launch_bytes`] with `shared` bytes of dynamic shared memory (see
+/// [`Function::set_max_shared`] past 48 KB).
+pub fn launch_bytes_shared(
+    f: Function,
+    grid: [u32; 3],
+    block: u32,
+    shared: u32,
+    args: Vec<Vec<u8>>,
+) -> anyhow::Result<()> {
     use crate::device::graph;
     if graph::recording() {
         graph::record(graph::Work::Kernel {
             func: f.0 as usize,
             grid,
             block: [block, 1, 1],
-            shared: 0,
+            shared,
             args,
         });
         return Ok(());
@@ -140,7 +166,7 @@ pub fn launch_bytes(
             block,
             1,
             1,
-            0,
+            shared,
             graph::current_stream(),
             ptrs.as_mut_ptr(),
             std::ptr::null_mut(),
