@@ -150,6 +150,22 @@ fn quantize_q8(v: &[f32]) -> (Vec<i8>, Vec<f32>) {
     (q, s)
 }
 
+/// The token ids a draft's head scores by default: on the bench prompts, as many drafts
+/// were accepted as with every id, for about half the head's weight reads.
+const DRAFT_VOCAB: usize = 131_072;
+
+/// The token ids a draft's head scores: `TEENY_QWEN4_DRAFT_VOCAB` (rounded down to the
+/// projection's row tile), [`DRAFT_VOCAB`] otherwise.
+fn draft_vocab() -> usize {
+    static N: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+        std::env::var("TEENY_QWEN4_DRAFT_VOCAB")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map_or(DRAFT_VOCAB, |n| (n / 8 * 8).max(8))
+    });
+    *N
+}
+
 /// An i-quant / K-quant projection kernel pair: one pass per routed slot, and the
 /// tensor-core one for a chunk's slots grouped by expert.
 #[derive(Clone, Copy)]
@@ -2508,7 +2524,23 @@ impl<'g> Engine<'g> {
             _ => &self.head,
         };
         self.mix(k, s, head, r, t)?;
-        self.out.apply(k, s, s.h, s.logits, t)?;
+        // A draft only has to guess: its argmax over the vocabulary's first ids (BPE's
+        // earliest, most common merges) costs a fraction of the head's weight reads,
+        // and the verify that follows reads the full head.
+        let mut vocab = c.vocab;
+        match self.out {
+            Proj::Native { w, kind, k: kk, .. } if mtp && pick && draft_vocab() < c.vocab => {
+                vocab = draft_vocab();
+                Proj::Native {
+                    w,
+                    kind,
+                    n: vocab,
+                    k: kk,
+                }
+                .apply(k, s, s.h, s.logits, t)?;
+            }
+            _ => self.out.apply(k, s, s.h, s.logits, t)?,
+        }
         if pick {
             for i in 0..t {
                 run(
@@ -2516,8 +2548,8 @@ impl<'g> Engine<'g> {
                     [64, 1, 1],
                     128,
                     &[
-                        A::P(s.logits + (i * c.vocab * 4) as Ptr),
-                        A::I(c.vocab as i32),
+                        A::P(s.logits + (i * vocab * 4) as Ptr),
+                        A::I(vocab as i32),
                         A::P(s.picks + (i * 8) as Ptr),
                         A::P(0),
                         A::P(0),
