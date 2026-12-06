@@ -51,6 +51,10 @@ pub const CHUNK: usize = 1024;
 
 /// The most splits one token's attention is spread over.
 const MAX_SPLITS: usize = 32;
+/// The fewest keys a decoded token's attention split takes (qwen4_attn_split): a
+/// context of a thousand tokens then fills 8 splits rather than 2, as each split's
+/// keys are a chain of dependent steps.
+const SPLIT_KEYS: usize = 128;
 
 /// Token-splits the attention scratch holds: a chunk of many tokens takes fewer splits.
 const SPLIT_ROWS: usize = 256 * MAX_SPLITS;
@@ -688,9 +692,13 @@ impl Proj {
                         ],
                     );
                 }
+                // Each token its own blocks once there are several: these projections
+                // are narrow (a few hundred outputs), so one row of blocks would leave
+                // most of the GPU idle while its warps work through every token.
+                let split = t >= 2;
                 run(
                     k.gemv_q8,
-                    [n.div_ceil(4) as u32, 1, 1],
+                    [n.div_ceil(4) as u32, if split { t as u32 } else { 1 }, 1],
                     128,
                     &[
                         A::P(q),
@@ -3362,8 +3370,14 @@ impl<'g> Engine<'g> {
             let splits = (lk / 512).min((SPLIT_ROWS / t).max(1));
             (k.attn_sparse, splits, lk.div_ceil(splits), s.sel)
         } else {
-            let splits = (n / 512).clamp(1, MAX_SPLITS).min((SPLIT_ROWS / t).max(1));
-            (k.attn_split, splits, n.div_ceil(splits), 0)
+            // The kernel sizes each token's splits from its own position (at least
+            // SPLIT_KEYS keys, at most 32 splits); enough splits for the last token.
+            anyhow::ensure!(
+                MAX_SPLITS == 32 && SPLIT_ROWS / t >= MAX_SPLITS,
+                "attn_split takes 32 splits"
+            );
+            let splits = n.div_ceil(SPLIT_KEYS).clamp(1, MAX_SPLITS);
+            (k.attn_split, splits, SPLIT_KEYS, 0)
         };
         let mut args = vec![A::P(sq), A::P(g.st.kc), A::P(g.st.vc)];
         if sparse {

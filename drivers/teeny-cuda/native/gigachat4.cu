@@ -118,6 +118,13 @@ extern "C" __global__ void __launch_bounds__(128) gigachat4_gemv_q8(
     const int lane = threadIdx.x & 31;
     const int n = blockIdx.x * 4 + (threadIdx.x >> 5);
     if (n >= N) return;
+    if (gridDim.y > 1) {
+        // A token per block row (grid y = T): a small N gives too few warps to carry
+        // several tokens each, and the weights come from L2 after the first.
+        x += size_t(blockIdx.y) * K;
+        y += size_t(blockIdx.y) * N;
+        T = 1;
+    }
     const int* qr = reinterpret_cast<const int*>(q + size_t(n) * K);
     const float* sr = s + size_t(n) * (K / 32);
     if (T == 1) return gemv_q8_wide<1>(qr, sr, x, y, N, K, n, lane);

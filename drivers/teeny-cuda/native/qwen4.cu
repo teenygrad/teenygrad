@@ -427,16 +427,19 @@ extern "C" __global__ void __launch_bounds__(D) qwen4_attn_prep(
 // A split of token t's attention for head h over cache positions [s * per, ...), up to
 // pos0 + t: its running max, sum and unnormalised output, part [T][HEADS][splits][2 + D].
 // Grid (HEADS, T, splits), 256 threads: warp w takes keys w, w + 8, ...; lane l holds
-// dims 8l .. 8l + 7.
+// dims 8l .. 8l + 7. A split takes `min_per` keys, or more so that 32 splits cover the
+// token's keys: each token's splits hang on its own position only, so a token sums the
+// same alone, in a verify or in a batch (splits past its keys are empty and skipped).
 extern "C" __global__ void __launch_bounds__(256) qwen4_attn_split(
     const float* __restrict__ q, const __half* __restrict__ kc, const __half* __restrict__ vc,
-    float* __restrict__ part, int pos0, int per, float scale) {
+    float* __restrict__ part, int pos0, int min_per, float scale) {
     __shared__ float wm[8], wl[8];
     __shared__ float wo[8][D];
     const int h = blockIdx.x, t = blockIdx.y, s = blockIdx.z, splits = gridDim.z;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int kvh = h / (HEADS / KV_HEADS);
     const int last = pos0 + t;
+    const int per = max(min_per, (last + 32) / 32);
     const int from = s * per, to = min(from + per, last + 1);
     float qv[8];
 #pragma unroll
