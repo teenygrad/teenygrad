@@ -318,13 +318,10 @@ pub(crate) fn load_gguf<E: ServeEngine>(
     std::thread::Builder::new()
         .name(format!("{model}"))
         .spawn(move || {
-            // The caches start small, where they fit on the GPUs beside the weights,
-            // and grow with the conversation up to `context`.
-            let first = (DEFAULT_CONTEXT as usize).min(context as usize);
             let loaded = if slots > 1 {
                 E::load_slots(g, context as usize, slots)
             } else {
-                E::load(g, first)
+                load_start(context as usize, |ctx| E::load(g, ctx))
             };
             let mut engine = match loaded {
                 Ok(e) => e,
@@ -1643,6 +1640,24 @@ fn parse_qwen_calls(
     calls
 }
 
+/// The engine a single-sequence server starts with: caches for the whole `context`
+/// when they fit beside the weights, since growing later reloads the engine and reads
+/// the conversation again (seconds, mid-request); else caches for
+/// [`DEFAULT_CONTEXT`], which grow with the conversation.
+fn load_start<E>(context: usize, load: impl Fn(usize) -> anyhow::Result<E>) -> anyhow::Result<E> {
+    let first = (DEFAULT_CONTEXT as usize).min(context);
+    if context <= first {
+        return load(context);
+    }
+    match load(context) {
+        Ok(e) => Ok(e),
+        Err(e) => {
+            eprintln!("caches for {context} positions do not fit ({e:#}); starting at {first}");
+            load(first)
+        }
+    }
+}
+
 /// Before a request whose prompt does not continue the cached conversation: puts
 /// back the conversation set aside when the prompt continues that one, or sets the
 /// cached one aside when it is long and the request (`room` for its reply) short.
@@ -1746,6 +1761,23 @@ mod tests {
             self.held.clone_from(&snap.held);
             Ok(())
         }
+    }
+
+    #[test]
+    fn the_engine_starts_with_the_whole_context_when_it_fits() {
+        let fits = |limit: usize| {
+            move |ctx: usize| -> anyhow::Result<usize> {
+                anyhow::ensure!(ctx <= limit, "out of memory");
+                Ok(ctx)
+            }
+        };
+        assert_eq!(load_start(65_536, fits(usize::MAX)).unwrap(), 65_536);
+        assert_eq!(
+            load_start(65_536, fits(40_000)).unwrap(),
+            DEFAULT_CONTEXT as usize
+        );
+        assert_eq!(load_start(8_192, fits(usize::MAX)).unwrap(), 8_192);
+        assert!(load_start(65_536, fits(1_000)).is_err());
     }
 
     #[test]
