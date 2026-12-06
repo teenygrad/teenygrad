@@ -31,7 +31,7 @@
 //!   ([`Engine::draft`], [`Engine::verify`], [`Engine::rollback`]).
 
 use teeny_core::device::context::Context;
-use teeny_cuda::device::graph::{Event, StepGraph};
+use teeny_cuda::device::graph::{self, Event, StepGraph};
 use teeny_cuda::device::{CudaDevice, context::Cuda, mem, synchronize};
 use teeny_cuda::native::{Function, Module, launch_bytes, launch_bytes_shared};
 
@@ -1051,7 +1051,10 @@ struct Gpu {
     /// small launches a token otherwise cost the host more than the GPUs' work.
     /// [0] the trunk's, [1] to [3] the MTP block's for one to three rows, [4] its
     /// chained draft's, each recorded with its own shapes.
-    graphs: [Option<StepGraph>; 7],
+    graphs: [Option<StepGraph>; 8],
+    /// The stream all this GPU's work goes to (graphs, copies, events), so it runs in
+    /// the order it is queued, without the default stream's waits on other GPUs.
+    stream: graph::Stream,
     /// Whether this step has recorded on this GPU yet.
     started: bool,
     /// Marks of this GPU's queue for the prompt hand-offs between GPUs: `done` its work
@@ -1066,11 +1069,24 @@ struct Gpu {
     dev: CudaDevice<'static>,
 }
 
+impl Gpu {
+    /// Makes this GPU current, its work going to its stream.
+    fn enter(&self) -> anyhow::Result<()> {
+        self.dev.make_current()?;
+        graph::use_stream(self.stream);
+        Ok(())
+    }
+}
+
 impl Drop for Gpu {
     fn drop(&mut self) {
         // The fields' destructors run next, in this GPU's context rather than
         // whichever GPU was current last.
         let _ = self.dev.make_current();
+        let _ = synchronize();
+        graph::use_stream(std::ptr::null_mut());
+        // Safety: the stream's work is done, and its graphs launch nothing more.
+        unsafe { graph::destroy_stream(self.stream) };
     }
 }
 
@@ -1257,6 +1273,10 @@ pub struct Engine<'g> {
     head: Mix,
     out: Proj,
     out_gpu: usize,
+    /// A copy of the output head on the last layers' GPU (see [`Side`]).
+    side: Option<Side>,
+    /// The two-group pipeline's groups in flight (see [`Self::group_feed`]).
+    groups: [Option<Group>; 2],
     ctx: usize,
     /// Every token fed so far, for the n-gram hashes.
     tokens: Vec<u32>,
@@ -1281,6 +1301,28 @@ pub struct Engine<'g> {
     /// [`Self::settle`] runs it over them before the slot's next single-sequence call.
     lag: Vec<bool>,
     _cuda: Cuda<'static>,
+}
+
+/// The output head again on the GPU of the last layers and the MTP block: batched
+/// steps end there without waiting on the first GPU, which meanwhile works on the
+/// other group's layers.
+struct Side {
+    gpu: usize,
+    out: Proj,
+    head: Mix,
+    mtp_head: Option<Mix>,
+    /// Each group's picks, copied back without the host waiting.
+    picks: [Staging; 2],
+}
+
+/// A batch fed to the first GPU's layers and not yet collected.
+struct Group {
+    /// (slot, first position, tokens) per sequence.
+    at: Vec<(usize, usize, usize)>,
+    ple: Vec<f32>,
+    snapping: bool,
+    /// Whether the last layers and the head are queued, the picks on their way back.
+    finished: bool,
 }
 
 /// A head's output: the logits rows, or only their greedy picks (made on the GPU, so
@@ -1372,12 +1414,14 @@ impl<'g> Engine<'g> {
         for id in 0..count {
             let dev = CudaDevice::try_new(id)?;
             dev.make_current()?;
+            graph::use_stream(std::ptr::null_mut());
+            let stream = graph::new_stream()?;
             let k = Kernels::load()?;
             let s = Scratch::new(&c, down_n, ff)?;
             free.push(mem::mem_info()?.0.saturating_sub(RESERVE));
             let graph = || -> anyhow::Result<Option<StepGraph>> {
                 Ok(if use_graphs {
-                    Some(StepGraph::new()?)
+                    Some(StepGraph::on(stream))
                 } else {
                     None
                 })
@@ -1390,10 +1434,12 @@ impl<'g> Engine<'g> {
                 graph()?,
                 graph()?,
                 graph()?,
+                graph()?,
             ];
             // The largest upload: a chunk's residual rows.
             let stage_words = CHUNK * c.hc_dim().max(c.embd);
             gpus.push(Gpu {
+                stream,
                 dev,
                 k,
                 s,
@@ -1425,7 +1471,7 @@ impl<'g> Engine<'g> {
             }
             used += need;
             let gpu = order[at];
-            gpus[gpu].dev.make_current()?;
+            gpus[gpu].enter()?;
             layers.push(Self::load_layer(g, &c, l, gpu, ctx)?);
             eprint!("\rloaded layer {}/{} on GPU {gpu}", l + 1, c.layers);
         }
@@ -1444,7 +1490,7 @@ impl<'g> Engine<'g> {
                 anyhow::ensure!(at < order.len(), "the model does not fit the GPUs (MTP)");
             }
             let gpu = order[at];
-            gpus[gpu].dev.make_current()?;
+            gpus[gpu].enter()?;
             let p = |n: &str| format!("blk.{l}.nextn.{n}");
             let layer = Self::load_layer(g, &c, l, gpu, ctx)?;
             eprint!(" and the MTP block on GPU {gpu}");
@@ -1461,7 +1507,7 @@ impl<'g> Engine<'g> {
         };
         eprintln!();
         let out_gpu = order[0];
-        gpus[out_gpu].dev.make_current()?;
+        gpus[out_gpu].enter()?;
         let mtp = match mtp_layer {
             Some((layer, eh, enorm, hnorm, input, h)) => {
                 let p = |n: &str| format!("blk.{}.nextn.{n}", c.layers);
@@ -1496,11 +1542,11 @@ impl<'g> Engine<'g> {
         for _ in 1..slots {
             let mut seq = Seq::default();
             for l in layers.iter().chain(mtp.as_ref().map(|m| &m.layer)) {
-                gpus[l.gpu].dev.make_current()?;
+                gpus[l.gpu].enter()?;
                 seq.layers.push(Self::alloc_state(&c, l, ctx)?);
             }
             if let Some(m) = &mtp {
-                gpus[m.layer.gpu].dev.make_current()?;
+                gpus[m.layer.gpu].enter()?;
                 seq.mtp = MtpRows {
                     h: zeros((CHUNK + 2) * c.hc_dim())?,
                     base: -2,
@@ -1511,6 +1557,7 @@ impl<'g> Engine<'g> {
             }
             seqs.push(seq);
         }
+        let side = Self::load_side(g, &c, &gpus, &layers, mtp.as_ref(), out_gpu, out_bytes)?;
         Ok(Self {
             g,
             cfg: c,
@@ -1521,6 +1568,8 @@ impl<'g> Engine<'g> {
             head,
             out,
             out_gpu,
+            side,
+            groups: [None, None],
             ctx,
             tokens: Vec::new(),
             parity: 0,
@@ -1534,6 +1583,58 @@ impl<'g> Engine<'g> {
             lag: vec![false; slots],
             _cuda: cuda,
         })
+    }
+
+    /// The [`Side`] head, where the last layers are on another GPU with room for it
+    /// (unless TEENY_QWEN4_PIPELINE=0).
+    fn load_side(
+        g: &Gguf,
+        c: &Config,
+        gpus: &[Gpu],
+        layers: &[Layer],
+        mtp: Option<&Mtp>,
+        out_gpu: usize,
+        out_bytes: usize,
+    ) -> anyhow::Result<Option<Side>> {
+        if std::env::var("TEENY_QWEN4_PIPELINE").as_deref() == Ok("0") {
+            return Ok(None);
+        }
+        let Some(last) = layers.last() else {
+            return Ok(None);
+        };
+        let gpu = mtp.map_or(last.gpu, |m| m.layer.gpu);
+        // Two GPUs, the first layers on the head's: the pipeline's shape.
+        if gpu == out_gpu || layers[0].gpu != out_gpu || last.gpu != gpu {
+            return Ok(None);
+        }
+        gpus[gpu].enter()?;
+        if mem::mem_info()?.0 < out_bytes + (256 << 20) {
+            eprintln!("no room for a second output head on GPU {gpu}");
+            return Ok(None);
+        }
+        let mix = |p: &str| -> anyhow::Result<Mix> {
+            Ok(Mix {
+                norm: f32s(g, &format!("{p}hc_head_norm.weight"))?,
+                down: Proj::load(g, &format!("{p}hc_head_down.weight"))?,
+                up: Proj::load(g, &format!("{p}hc_head_up.weight"))?,
+            })
+        };
+        let head = Mix {
+            norm: f32s(g, "output_hc_norm.weight")?,
+            down: Proj::load(g, "output_hc_down.weight")?,
+            up: Proj::load(g, "output_hc_up.weight")?,
+        };
+        let mtp_head = match mtp {
+            Some(_) => Some(mix(&format!("blk.{}.nextn.", c.layers))?),
+            None => None,
+        };
+        Ok(Some(Side {
+            gpu,
+            out: Proj::load(g, "output.weight")?,
+            head,
+            mtp_head,
+            picks: [Staging::new(2 * HEAD_ROWS)?, Staging::new(2 * HEAD_ROWS)?],
+        }))
     }
 
     /// The bytes of one sequence's buffers on layer `l` ([`LayerState`]).
@@ -1834,9 +1935,10 @@ impl<'g> Engine<'g> {
 
     /// Forgets the conversation: zeroes every recurrent state.
     pub fn reset(&mut self) -> anyhow::Result<()> {
+        self.flush()?;
         let c = &self.cfg;
         for l in &self.layers {
-            self.gpus[l.gpu].dev.make_current()?;
+            self.gpus[l.gpu].enter()?;
             if let Mixer::Gdn { rings, state, .. } = &l.mixer {
                 for r in rings {
                     // Safety: the rings and state hold these many words.
@@ -1849,7 +1951,7 @@ impl<'g> Engine<'g> {
             }
         }
         if let Some(m) = &mut self.mtp {
-            self.gpus[m.layer.gpu].dev.make_current()?;
+            self.gpus[m.layer.gpu].enter()?;
             // Safety: h holds CHUNK + 2 rows.
             unsafe { mem::zero_words(m.h, 2 * c.hc_dim())? };
             m.base = -2;
@@ -1873,14 +1975,18 @@ impl<'g> Engine<'g> {
     /// caches. A short unrelated request can then run, and [`Self::restore`] put back
     /// the longer conversation without reading it again.
     pub fn save(&self, n: usize) -> anyhow::Result<Snapshot> {
+        anyhow::ensure!(
+            self.groups.iter().flatten().all(|g| g.finished),
+            "a pipeline group is half done (flush first)"
+        );
         let n = n.min(self.tokens.len());
         for gpu in &self.gpus {
-            gpu.dev.make_current()?;
+            gpu.enter()?;
             synchronize()?;
         }
         let mut bufs = Vec::new();
         for (gpu, dev, len) in self.regions(n) {
-            self.gpus[gpu].dev.make_current()?;
+            self.gpus[gpu].enter()?;
             let mut b = vec![0u8; len];
             // Safety: regions() gives spans inside the buffers' allocations.
             unsafe { mem::copy_d_to_h(b.as_mut_ptr(), dev, len)? };
@@ -1888,7 +1994,7 @@ impl<'g> Engine<'g> {
         }
         let (mut mtp_h, mut mtp_base, mut mtp_done) = (Vec::new(), 0, (0, 0));
         if let Some(m) = &self.mtp {
-            self.gpus[m.layer.gpu].dev.make_current()?;
+            self.gpus[m.layer.gpu].enter()?;
             mtp_h = vec![0f32; m.len * self.cfg.hc_dim()];
             // Safety: h holds `len` rows.
             unsafe { mem::copy_d_to_h(mtp_h.as_mut_ptr(), m.h, mtp_h.len())? };
@@ -1910,15 +2016,16 @@ impl<'g> Engine<'g> {
     /// Puts back what [`Self::save`] saved. The caller makes sure that since then no
     /// conversation went past the snapshot's `n` tokens, nor did the engine reload.
     pub fn restore(&mut self, snap: &Snapshot) -> anyhow::Result<()> {
+        self.flush()?;
         for ((gpu, dev, len), b) in self.regions(snap.n).into_iter().zip(&snap.bufs) {
-            self.gpus[gpu].dev.make_current()?;
+            self.gpus[gpu].enter()?;
             anyhow::ensure!(b.len() == len, "a snapshot of another engine");
             // Safety: as in save().
             unsafe { mem::copy_h_to_d(dev, b.as_ptr(), len)? };
         }
         let hcd = self.cfg.hc_dim();
         if let Some(m) = &mut self.mtp {
-            self.gpus[m.layer.gpu].dev.make_current()?;
+            self.gpus[m.layer.gpu].enter()?;
             // Safety: at most CHUNK + 2 rows were saved.
             unsafe { mem::copy_h_to_d(m.h, snap.mtp_h.as_ptr(), snap.mtp_h.len())? };
             m.len = snap.mtp_h.len() / hcd;
@@ -1926,7 +2033,7 @@ impl<'g> Engine<'g> {
             (m.done, m.drafted) = snap.mtp_done;
         }
         for gpu in &self.gpus {
-            gpu.dev.make_current()?;
+            gpu.enter()?;
             synchronize()?;
         }
         self.tokens.clone_from(&snap.tokens);
@@ -1972,6 +2079,7 @@ impl<'g> Engine<'g> {
     /// Feeds `tokens` and returns the logits after the last.
     pub fn forward(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<f32>> {
         anyhow::ensure!(!tokens.is_empty(), "no tokens to feed");
+        self.flush()?;
         self.settle()?;
         anyhow::ensure!(
             self.tokens.len() + tokens.len() <= self.ctx,
@@ -2073,6 +2181,7 @@ impl<'g> Engine<'g> {
 
     fn draft_head(&mut self, next: u32, pick: bool) -> anyhow::Result<Head> {
         anyhow::ensure!(self.mtp_live(), "no MTP block loaded");
+        self.flush()?;
         self.settle()?;
         let p = self.tokens.len();
         let m = self.mtp.as_ref().context("no MTP block loaded")?;
@@ -2163,6 +2272,26 @@ impl<'g> Engine<'g> {
         feeds: &[(usize, &[u32])],
         snapping: bool,
     ) -> anyhow::Result<Vec<u32>> {
+        self.flush()?;
+        let c = self.cfg.clone();
+        let at = self.begin_feeds(feeds)?;
+        self.snapping = snapping;
+        let ran = self.batch_pass(&c, &at);
+        self.snapping = false;
+        if ran.is_err() {
+            self.drop_feeds(&at);
+        }
+        let picks = ran?;
+        self.end_feeds(&at, snapping);
+        Ok(picks)
+    }
+
+    /// Checks a batch's feeds, readies its slots' MTP rows and appends its tokens,
+    /// returning each slot's (slot, first position, tokens).
+    fn begin_feeds(
+        &mut self,
+        feeds: &[(usize, &[u32])],
+    ) -> anyhow::Result<Vec<(usize, usize, usize)>> {
         let b = feeds.len();
         anyhow::ensure!(
             (1..=self.seqs.len()).contains(&b),
@@ -2192,6 +2321,7 @@ impl<'g> Engine<'g> {
                 .map(|&(slot, _)| slot)
                 .collect();
             if !full.is_empty() {
+                self.flush()?;
                 let back = self.cur;
                 for slot in full {
                     self.select(slot)?;
@@ -2209,7 +2339,6 @@ impl<'g> Engine<'g> {
                 }
             }
         }
-        let c = self.cfg.clone();
         let mut at = Vec::with_capacity(b);
         for &(slot, toks) in feeds {
             let all = if slot == self.cur {
@@ -2220,21 +2349,24 @@ impl<'g> Engine<'g> {
             at.push((slot, all.len(), toks.len()));
             all.extend_from_slice(toks);
         }
-        self.snapping = snapping;
-        let ran = self.batch_pass(&c, &at);
-        self.snapping = false;
-        if ran.is_err() {
-            for &(slot, pos0, _) in &at {
-                let all = if slot == self.cur {
-                    &mut self.tokens
-                } else {
-                    &mut self.seqs[slot].tokens
-                };
-                all.truncate(pos0);
-            }
+        Ok(at)
+    }
+
+    /// Takes back [`Self::begin_feeds`]'s tokens after a failed pass.
+    fn drop_feeds(&mut self, at: &[(usize, usize, usize)]) {
+        for &(slot, pos0, _) in at {
+            let all = if slot == self.cur {
+                &mut self.tokens
+            } else {
+                &mut self.seqs[slot].tokens
+            };
+            all.truncate(pos0);
         }
-        let picks = ran?;
-        for &(slot, _, t) in &at {
+    }
+
+    /// A batch's slots after its pass over every layer.
+    fn end_feeds(&mut self, at: &[(usize, usize, usize)], snapping: bool) {
+        for &(slot, _, t) in at {
             if slot == self.cur {
                 self.parity ^= 1;
             } else {
@@ -2243,7 +2375,203 @@ impl<'g> Engine<'g> {
             self.lag[slot] |= self.mtp.is_some();
             self.verified[slot] = if snapping { t } else { 0 };
         }
-        Ok(picks)
+    }
+
+    /// Whether [`Self::group_feed`] can run: the last layers on a second GPU with
+    /// room for the [`Side`] head.
+    pub fn can_pipeline(&self) -> bool {
+        self.side.is_some()
+    }
+
+    /// The first layer off the first GPU.
+    fn split(&self) -> usize {
+        let first = self.layers[0].gpu;
+        self.layers
+            .iter()
+            .position(|l| l.gpu != first)
+            .unwrap_or(self.layers.len())
+    }
+
+    const fn group_slot(g: usize) -> usize {
+        if g == 0 {
+            Self::BATCH_SLOT
+        } else {
+            Self::BATCH_B_SLOT
+        }
+    }
+
+    /// Starts batch `g` (0 or 1) of a two-group pipeline: [`Self::verify_batch`]'s
+    /// feeds (`snapping`) or [`Self::decode_batch`]'s, queued on the first GPU's layers
+    /// without waiting. The other group's last layers and head go to the second GPU
+    /// first, so each GPU works on one group while the other works on the other;
+    /// [`Self::group_collect`] returns the picks. Other calls finish both groups first
+    /// ([`Self::flush`]), except [`Self::draft_batch`] and [`Self::rollback_slot`] on
+    /// slots not in flight.
+    pub fn group_feed(
+        &mut self,
+        g: usize,
+        rows: &[(usize, Vec<u32>)],
+        snapping: bool,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(self.side.is_some(), "no pipeline on these GPUs");
+        anyhow::ensure!(g < 2 && self.groups[g].is_none(), "group {g} is in flight");
+        let other = 1 - g;
+        for (slot, toks) in rows {
+            anyhow::ensure!(!self.in_flight(*slot), "slot {slot} is in the other group");
+            anyhow::ensure!(
+                toks.len() <= 1 + MAX_DRAFTS,
+                "slot {slot} feeds {} tokens",
+                toks.len()
+            );
+        }
+        let feeds: Vec<(usize, &[u32])> = rows.iter().map(|(s, t)| (*s, t.as_slice())).collect();
+        let at = self.begin_feeds(&feeds)?;
+        let ran = self.group_start(other, &at, snapping);
+        self.snapping = false;
+        self.slot = 0;
+        match ran {
+            Ok(ple) => {
+                self.groups[g] = Some(Group {
+                    at,
+                    ple,
+                    snapping,
+                    finished: false,
+                });
+                Ok(())
+            }
+            Err(e) => {
+                self.abort_graphs();
+                self.drop_feeds(&at);
+                Err(e)
+            }
+        }
+    }
+
+    fn in_flight(&self, slot: usize) -> bool {
+        self.groups
+            .iter()
+            .flatten()
+            .any(|grp| grp.at.iter().any(|a| a.0 == slot))
+    }
+
+    /// [`Self::group_feed`]'s work after the tokens are in: the other group's end,
+    /// then this one's first GPU. Returns its n-gram rows, for the rest.
+    fn group_start(
+        &mut self,
+        other: usize,
+        at: &[(usize, usize, usize)],
+        snapping: bool,
+    ) -> anyhow::Result<Vec<f32>> {
+        if self.groups[other].as_ref().is_some_and(|o| !o.finished) {
+            self.finish_group(other)?;
+        }
+        let c = self.cfg.clone();
+        let total = at.iter().map(|a| a.2).sum();
+        let (r, ple) = self.batch_inputs(&c, at)?;
+        let g0 = self.layers[0].gpu;
+        self.gpus[g0].enter()?;
+        // Queued: a waited copy would hold the host until the first GPU's queue, the
+        // other group's layers among it, drained.
+        self.stage(g0, self.gpus[g0].s.r, &r)?;
+        self.graphing = self.use_graphs;
+        self.slot = Self::group_slot(1 - other);
+        self.gpus[g0].started = false;
+        self.snapping = snapping;
+        let mut cur = g0;
+        self.run_layers_of(0..self.split(), total, 0, Some(at), &ple, &mut cur)?;
+        Ok(ple)
+    }
+
+    /// Queues group `g`'s last layers and head on the second GPU, its picks copied
+    /// back behind them.
+    fn finish_group(&mut self, g: usize) -> anyhow::Result<()> {
+        let mut grp = self.groups[g].take().expect("callers check");
+        let ran = self.finish_pass(g, &grp);
+        self.snapping = false;
+        self.slot = 0;
+        if let Err(e) = ran {
+            self.abort_graphs();
+            self.drop_feeds(&grp.at);
+            return Err(e);
+        }
+        self.end_feeds(&grp.at, grp.snapping);
+        grp.finished = true;
+        self.groups[g] = Some(grp);
+        Ok(())
+    }
+
+    fn finish_pass(&mut self, g: usize, grp: &Group) -> anyhow::Result<()> {
+        let total: usize = grp.at.iter().map(|a| a.2).sum();
+        let sg = self.side.as_ref().expect("callers check").gpu;
+        self.graphing = self.use_graphs;
+        self.slot = Self::group_slot(g);
+        self.gpus[sg].started = false;
+        self.snapping = grp.snapping;
+        self.cross(self.layers[0].gpu, sg, total)?;
+        let mut cur = sg;
+        let (from, to) = (self.split(), self.layers.len());
+        self.run_layers_of(from..to, total, 0, Some(&grp.at), &grp.ple, &mut cur)?;
+        self.snapping = false;
+        if self.mtp.is_some() {
+            self.stash_batch(cur, &grp.at)?;
+        }
+        self.record(sg)?;
+        self.head_pass(sg, false, 0, total, true)?;
+        self.launch(sg)?;
+        self.gpus[sg].enter()?;
+        let st = &self.side.as_ref().expect("callers check").picks[g];
+        // Safety: the staging holds 2 * HEAD_ROWS words and picks two per row; the
+        // host reads it only after `copied`.
+        unsafe {
+            mem::copy_d_to_h_queued(st.host.cast::<u32>(), self.gpus[sg].s.picks, 2 * total)?
+        };
+        st.copied.record()?;
+        Ok(())
+    }
+
+    /// Group `g`'s greedy picks, per slot as fed, once its head has run.
+    pub fn group_collect(&mut self, g: usize) -> anyhow::Result<Vec<Vec<u32>>> {
+        anyhow::ensure!(g < 2, "no group {g}");
+        let Some(grp) = &self.groups[g] else {
+            anyhow::bail!("group {g} is not in flight");
+        };
+        if !grp.finished {
+            self.finish_group(g)?;
+        }
+        let grp = self.groups[g].take().expect("finished above");
+        let st = &self
+            .side
+            .as_ref()
+            .expect("a group implies the side head")
+            .picks[g];
+        st.copied.synchronize()?;
+        let mut at = 0;
+        Ok(grp
+            .at
+            .iter()
+            .map(|&(_, _, t)| {
+                // Safety: the copy above wrote 2 * total words, which `copied` waited for.
+                let rows =
+                    unsafe { std::slice::from_raw_parts(st.host.cast::<u32>(), 2 * HEAD_ROWS) };
+                let picks = rows[2 * at..2 * (at + t)]
+                    .iter()
+                    .step_by(2)
+                    .copied()
+                    .collect();
+                at += t;
+                picks
+            })
+            .collect())
+    }
+
+    /// Queues the end of every group in flight, so other work sees their slots whole.
+    pub fn flush(&mut self) -> anyhow::Result<()> {
+        for g in 0..2 {
+            if self.groups[g].as_ref().is_some_and(|grp| !grp.finished) {
+                self.finish_group(g)?;
+            }
+        }
+        Ok(())
     }
 
     /// [`Self::draft_picks`] of one token for several slots in one pass of the MTP
@@ -2260,6 +2588,7 @@ impl<'g> Engine<'g> {
         );
         for (i, &(slot, _)) in rows.iter().enumerate() {
             anyhow::ensure!(slot < self.seqs.len(), "no slot {slot}");
+            anyhow::ensure!(!self.in_flight(slot), "slot {slot} is in flight");
             anyhow::ensure!(
                 rows[..i].iter().all(|&(o, _)| o != slot),
                 "slot {slot} twice in a batch"
@@ -2272,6 +2601,7 @@ impl<'g> Engine<'g> {
         };
         if pending(self) > CHUNK {
             // Long-skipped slots catch up alone, a chunk at a time.
+            self.flush()?;
             let back = self.cur;
             for &(slot, _) in rows {
                 self.select(slot)?;
@@ -2304,6 +2634,8 @@ impl<'g> Engine<'g> {
             segs.push((slot, first, p + 1 - first, h));
         }
         let mg = self.mtp.as_ref().expect("checked above").layer.gpu;
+        // The side head is on the block's GPU when there is one.
+        let hg = self.side.as_ref().map_or(self.out_gpu, |s| s.gpu);
         self.graphing = self.use_graphs && total <= HEAD_ROWS;
         self.slot = Self::MTP_BATCH_SLOT;
         for g in &mut self.gpus {
@@ -2336,8 +2668,8 @@ impl<'g> Engine<'g> {
                     };
                 }
             }
-            if mg != self.out_gpu {
-                self.cross(mg, self.out_gpu, b)?;
+            if mg != hg {
+                self.cross(mg, hg, b)?;
             }
             Ok(())
         });
@@ -2345,7 +2677,7 @@ impl<'g> Engine<'g> {
             self.slot = 0;
             ran?;
         }
-        let head = self.head(true, 0, b, true);
+        let head = self.head_on(hg, true, 0, b, true);
         self.slot = 0;
         let picks = head?.picks();
         for &(slot, next) in rows {
@@ -2369,7 +2701,7 @@ impl<'g> Engine<'g> {
         let c = &self.cfg;
         let m = self.mtp.as_ref().expect("callers check");
         let gpu = &self.gpus[m.layer.gpu];
-        gpu.dev.make_current()?;
+        gpu.enter()?;
         let (k, s) = (&gpu.k, &gpu.s);
         self.upload(m.layer.gpu, s.emb, emb)?;
         let hcd = c.hc_dim();
@@ -2435,7 +2767,7 @@ impl<'g> Engine<'g> {
         if at != mg {
             self.cross(at, mg, total)?;
         }
-        self.gpus[mg].dev.make_current()?;
+        self.gpus[mg].enter()?;
         let src = self.gpus[mg].s.r;
         let mut from = 0;
         for &(slot, _, t) in segs {
@@ -2479,6 +2811,39 @@ impl<'g> Engine<'g> {
     /// (slot, first position, tokens).
     fn batch_pass(&mut self, c: &Config, at: &[(usize, usize, usize)]) -> anyhow::Result<Vec<u32>> {
         let total: usize = at.iter().map(|a| a.2).sum();
+        let (r, ple) = self.batch_inputs(c, at)?;
+        let mut cur = self.layers[0].gpu;
+        self.gpus[cur].enter()?;
+        put(self.gpus[cur].s.r, &r)?;
+        self.graphing = self.use_graphs;
+        self.slot = Self::BATCH_SLOT;
+        for g in &mut self.gpus {
+            g.started = false;
+        }
+        let mut ran = self.run_layers_of(0..self.layers.len(), total, 0, Some(at), &ple, &mut cur);
+        if ran.is_ok() && self.mtp.is_some() {
+            ran = self.stash_batch(cur, at);
+        }
+        if ran.is_ok() && cur != self.out_gpu {
+            ran = self.cross(cur, self.out_gpu, total);
+        }
+        if ran.is_err() {
+            self.abort_graphs();
+            self.slot = 0;
+            ran?;
+        }
+        let head = self.head(false, 0, total, true);
+        self.slot = 0;
+        Ok(head?.picks())
+    }
+
+    /// A batch's residual rows and n-gram embedding rows.
+    fn batch_inputs(
+        &self,
+        c: &Config,
+        at: &[(usize, usize, usize)],
+    ) -> anyhow::Result<(Vec<f32>, Vec<f32>)> {
+        let total: usize = at.iter().map(|a| a.2).sum();
         let mut emb = Vec::with_capacity(total * c.embd);
         for &(slot, pos0, t) in at {
             for &tok in &self.slot_tokens(slot)[pos0..pos0 + t] {
@@ -2504,34 +2869,13 @@ impl<'g> Engine<'g> {
                 }
             }
         }
-        let mut cur = self.layers[0].gpu;
-        self.gpus[cur].dev.make_current()?;
-        put(self.gpus[cur].s.r, &r)?;
-        self.graphing = self.use_graphs;
-        self.slot = Self::BATCH_SLOT;
-        for g in &mut self.gpus {
-            g.started = false;
-        }
-        let mut ran = self.run_layers_of(total, 0, Some(at), &ple, &mut cur);
-        if ran.is_ok() && self.mtp.is_some() {
-            ran = self.stash_batch(cur, at);
-        }
-        if ran.is_ok() && cur != self.out_gpu {
-            ran = self.cross(cur, self.out_gpu, total);
-        }
-        if ran.is_err() {
-            self.abort_graphs();
-            self.slot = 0;
-            ran?;
-        }
-        let head = self.head(false, 0, total, true);
-        self.slot = 0;
-        Ok(head?.picks())
+        Ok((r, ple))
     }
 
     fn verify_head(&mut self, tokens: &[u32], pick: bool) -> anyhow::Result<Head> {
         let t = tokens.len();
         anyhow::ensure!(self.mtp_live(), "no MTP block loaded");
+        self.flush()?;
         self.settle()?;
         anyhow::ensure!(
             (2..=1 + MAX_DRAFTS).contains(&t),
@@ -2565,6 +2909,7 @@ impl<'g> Engine<'g> {
     /// [`Self::rollback`] of slot `slot`'s last verify, batched or not.
     pub fn rollback_slot(&mut self, slot: usize, n: usize) -> anyhow::Result<()> {
         anyhow::ensure!(slot < self.seqs.len(), "no slot {slot}");
+        anyhow::ensure!(!self.in_flight(slot), "slot {slot} is in flight");
         let verified = self.verified[slot];
         anyhow::ensure!(
             (1..verified).contains(&n),
@@ -2588,7 +2933,7 @@ impl<'g> Engine<'g> {
             } else {
                 self.seqs[slot].layers[li]
             };
-            self.gpus[l.gpu].dev.make_current()?;
+            self.gpus[l.gpu].enter()?;
             if matches!(l.mixer, Mixer::Gdn { .. }) {
                 // Safety: snap holds a state then a ring per token but the last; the
                 // verify wrote ring rings[parity] (it flipped the parity after).
@@ -2637,7 +2982,7 @@ impl<'g> Engine<'g> {
         }
         let m = self.mtp.as_mut().expect("checked above");
         let s = &self.gpus[mg].s;
-        self.gpus[mg].dev.make_current()?;
+        self.gpus[mg].enter()?;
         let row = |i: usize| m.h + (i * hcd * 4) as Ptr;
         // Safety: h holds CHUNK + 2 rows, and the copies run in order (each source
         // after its destination).
@@ -2677,6 +3022,8 @@ impl<'g> Engine<'g> {
     const BATCH_SLOT: usize = 3 + MAX_DRAFTS;
     /// The graph slot of a batched MTP pass over several slots.
     const MTP_BATCH_SLOT: usize = 4 + MAX_DRAFTS;
+    /// The graph slot of a pipelined batch's second group ([`Self::group_feed`]).
+    const BATCH_B_SLOT: usize = 5 + MAX_DRAFTS;
 
     /// The MTP block over `tokens` at `pos0`, pairing them with pending rows `at..`,
     /// into its GPU's residual.
@@ -2708,7 +3055,7 @@ impl<'g> Engine<'g> {
         let c = &self.cfg;
         let m = self.mtp.as_ref().expect("callers check");
         let gpu = &self.gpus[m.layer.gpu];
-        gpu.dev.make_current()?;
+        gpu.enter()?;
         let (k, s) = (&gpu.k, &gpu.s);
         self.upload(m.layer.gpu, s.emb, emb)?;
         let hcd = c.hc_dim();
@@ -2823,7 +3170,7 @@ impl<'g> Engine<'g> {
             }
         }
         let mut cur = self.layers[0].gpu;
-        self.gpus[cur].dev.make_current()?;
+        self.gpus[cur].enter()?;
         self.graphing = self.use_graphs && t <= 1 + MAX_DRAFTS;
         self.upload(cur, self.gpus[cur].s.r, &r)?;
         for g in &mut self.gpus {
@@ -2845,13 +3192,14 @@ impl<'g> Engine<'g> {
         ple: &[f32],
         cur: &mut usize,
     ) -> anyhow::Result<()> {
-        self.run_layers_of(t, pos0, None, ple, cur)
+        self.run_layers_of(0..self.layers.len(), t, pos0, None, ple, cur)
     }
 
     /// [`Self::run_layers`] over the selected sequence's `t` rows at `pos0`, or a
     /// batch's rows, `n` per `(slot, position, n)`.
     fn run_layers_of(
         &mut self,
+        ls: std::ops::Range<usize>,
         t: usize,
         pos0: usize,
         batch: Option<&[(usize, usize, usize)]>,
@@ -2867,7 +3215,7 @@ impl<'g> Engine<'g> {
             e.upload(gpu, e.gpus[gpu].s.emb, ple)
         };
         ple_on(self, *cur)?;
-        for l in 0..self.layers.len() {
+        for l in ls {
             let gpu = self.layers[l].gpu;
             if gpu != *cur {
                 self.launch(*cur)?;
@@ -2906,7 +3254,7 @@ impl<'g> Engine<'g> {
             return Ok(());
         }
         let g = &mut self.gpus[gpu];
-        g.dev.make_current()?;
+        g.enter()?;
         let graph = g.graphs[self.slot]
             .as_mut()
             .expect("graphing implies the graphs exist");
@@ -2924,7 +3272,7 @@ impl<'g> Engine<'g> {
             return Ok(());
         }
         let g = &mut self.gpus[gpu];
-        g.dev.make_current()?;
+        g.enter()?;
         g.graphs[self.slot]
             .as_mut()
             .expect("graphing implies the graphs exist")
@@ -2948,6 +3296,12 @@ impl<'g> Engine<'g> {
         if self.graphing {
             return put(dst, v);
         }
+        self.stage(gpu, dst, v)
+    }
+
+    /// [`Self::upload`]'s queued copy, also while recording: it goes on `gpu`'s stream
+    /// at once, ahead of the piece being recorded and behind the ones launched.
+    fn stage(&self, gpu: usize, dst: Ptr, v: &[f32]) -> anyhow::Result<()> {
         let g = &self.gpus[gpu];
         let i = g.staged.get();
         g.staged.set(i ^ 1);
@@ -2971,14 +3325,14 @@ impl<'g> Engine<'g> {
         // step graphs launch on blocking streams, which the default stream's events
         // and copies order against.
         let (a, b) = (&self.gpus[from], &self.gpus[to]);
-        b.dev.make_current()?;
+        b.enter()?;
         b.done.record()?;
-        a.dev.make_current()?;
+        a.enter()?;
         b.done.wait()?;
         // Safety: both residual buffers hold CHUNK rows.
         unsafe { mem::copy_d_to_d::<f32>(b.s.r, a.s.r, n)? };
         a.sent.record()?;
-        b.dev.make_current()?;
+        b.enter()?;
         a.sent.wait()
     }
 
@@ -3115,9 +3469,10 @@ impl<'g> Engine<'g> {
         let off = |p: Ptr, row: usize, width: usize| p + (row * width * 4) as Ptr;
         let hcd = c.hc_dim();
         if let Some(p) = &layer.ple {
-            // Unrecorded, run_layers_of uploaded it on entering this GPU.
+            // Unrecorded, run_layers_of uploaded it on entering this GPU; recorded,
+            // it goes on this GPU's stream ahead of the piece being recorded.
             if self.graphing {
-                put(s.emb, ple)?;
+                self.stage(layer.gpu, s.emb, ple)?;
             }
             p.key.apply(k, s, s.emb, s.pkey, t)?;
             p.value.apply(k, s, s.emb, s.pval, t)?;
@@ -3513,15 +3868,27 @@ impl<'g> Engine<'g> {
     /// output, `mtp`), `t` at most 2.
     /// With `pick`, only each row's greedy pick.
     fn head(&mut self, mtp: bool, row: usize, t: usize, pick: bool) -> anyhow::Result<Head> {
-        self.record(self.out_gpu)?;
-        let head = self.head_pass(mtp, row, t, pick);
+        self.head_on(self.out_gpu, mtp, row, t, pick)
+    }
+
+    /// [`Self::head`] on `gpu`'s residual, the output head's or the [`Side`] one's.
+    fn head_on(
+        &mut self,
+        gpu: usize,
+        mtp: bool,
+        row: usize,
+        t: usize,
+        pick: bool,
+    ) -> anyhow::Result<Head> {
+        self.record(gpu)?;
+        let head = self.head_pass(gpu, mtp, row, t, pick);
         if head.is_err() {
             self.abort_graphs();
         }
         head?;
-        self.launch(self.out_gpu)?;
+        self.launch(gpu)?;
         let c = &self.cfg;
-        let s = &self.gpus[self.out_gpu].s;
+        let s = &self.gpus[gpu].s;
         synchronize()?;
         if pick {
             let mut out = vec![0u32; 2 * t];
@@ -3536,22 +3903,36 @@ impl<'g> Engine<'g> {
     }
 
     /// The output head on rows `row..row + t` of the residual, into the logits buffer.
-    fn head_pass(&self, mtp: bool, row: usize, t: usize, pick: bool) -> anyhow::Result<()> {
+    fn head_pass(
+        &self,
+        at: usize,
+        mtp: bool,
+        row: usize,
+        t: usize,
+        pick: bool,
+    ) -> anyhow::Result<()> {
         let c = &self.cfg;
-        let gpu = &self.gpus[self.out_gpu];
-        gpu.dev.make_current()?;
+        let gpu = &self.gpus[at];
+        gpu.enter()?;
         let (k, s) = (&gpu.k, &gpu.s);
         let r = s.r + (row * c.hc_dim() * 4) as Ptr;
-        let head = match (&self.mtp, mtp) {
-            (Some(m), true) => &m.head,
-            _ => &self.head,
+        let (out, head, mtp_head) = match &self.side {
+            Some(side) if at == side.gpu => (&side.out, &side.head, side.mtp_head.as_ref()),
+            _ => {
+                anyhow::ensure!(at == self.out_gpu, "no output head on GPU {at}");
+                (&self.out, &self.head, self.mtp.as_ref().map(|m| &m.head))
+            }
+        };
+        let head = match (mtp_head, mtp) {
+            (Some(m), true) => m,
+            _ => head,
         };
         self.mix(k, s, head, r, t)?;
         // A draft only has to guess: its argmax over the vocabulary's first ids (BPE's
         // earliest, most common merges) costs a fraction of the head's weight reads,
         // and the verify that follows reads the full head.
         let mut vocab = c.vocab;
-        match self.out {
+        match *out {
             Proj::Native { w, kind, k: kk, .. } if mtp && pick && draft_vocab() < c.vocab => {
                 vocab = draft_vocab();
                 Proj::Native {
@@ -3562,7 +3943,7 @@ impl<'g> Engine<'g> {
                 }
                 .apply(k, s, s.h, s.logits, t)?;
             }
-            _ => self.out.apply(k, s, s.h, s.logits, t)?,
+            _ => out.apply(k, s, s.h, s.logits, t)?,
         }
         if pick {
             for i in 0..t {

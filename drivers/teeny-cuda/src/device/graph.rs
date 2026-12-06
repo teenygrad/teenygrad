@@ -40,13 +40,44 @@ thread_local! {
     /// The stream this thread's launches, copies and fills go to: null, the default
     /// stream, unless a [`StepGraph`] is recording.
     static STREAM: Cell<cuda::CUstream> = const { Cell::new(std::ptr::null_mut()) };
+    /// The stream work goes to outside a recording ([`use_stream`]): null, the default
+    /// stream, unless the caller chose its own.
+    static BASE: Cell<cuda::CUstream> = const { Cell::new(std::ptr::null_mut()) };
     /// The work a [`StepGraph`] is recording, if one is.
     static RECORD: RefCell<Option<Vec<Work>>> = const { RefCell::new(None) };
 }
 
+/// A CUDA stream handle, as [`new_stream`] makes.
+pub type Stream = cuda::CUstream;
+
 /// The stream this thread's work goes to now.
 pub fn current_stream() -> cuda::CUstream {
     STREAM.with(Cell::get)
+}
+
+/// Sends this thread's work outside recordings to `stream` (null: the default stream),
+/// which must be of the current context: a caller with a stream per device keeps each
+/// device's work in issue order without the default stream's implicit waits.
+pub fn use_stream(stream: cuda::CUstream) {
+    BASE.with(|b| b.set(stream));
+    if !recording() {
+        STREAM.with(|s| s.set(stream));
+    }
+}
+
+/// A new blocking stream (ordered with the default stream) in the current context.
+pub fn new_stream() -> Result<cuda::CUstream> {
+    let mut stream: cuda::CUstream = std::ptr::null_mut();
+    check(unsafe { cuda::cuStreamCreate(&mut stream, 0) })?;
+    Ok(stream)
+}
+
+/// Destroys a stream from [`new_stream`], its context current.
+///
+/// # Safety
+/// Nothing may use `stream` afterwards.
+pub unsafe fn destroy_stream(stream: cuda::CUstream) {
+    unsafe { cuda::cuStreamDestroy_v2(stream) };
 }
 
 /// Whether this thread's launches, copies and fills are being recorded by a
@@ -294,6 +325,8 @@ const VARIANTS: usize = 8;
 /// step. Create, use and drop it with that context current.
 pub struct StepGraph {
     stream: cuda::CUstream,
+    /// Whether the stream is this graph's own, to destroy with it.
+    owned: bool,
     /// The kept graphs of each segment of a step: a step may be launched in pieces
     /// ([`Self::cut`], [`Self::resume`]), each with graphs of its own, all on the one stream.
     segments: Vec<Vec<Built>>,
@@ -314,14 +347,23 @@ impl StepGraph {
         let mut stream: cuda::CUstream = std::ptr::null_mut();
         // Flags 0: a blocking stream, ordered with the default stream.
         check(unsafe { cuda::cuStreamCreate(&mut stream, 0) })?;
-        Ok(Self {
+        let mut g = Self::on(stream);
+        g.owned = true;
+        Ok(g)
+    }
+
+    /// A step graph launching on `stream` (of the current context), which the caller
+    /// keeps: graphs sharing a stream run in the order they are launched.
+    pub fn on(stream: cuda::CUstream) -> Self {
+        Self {
             stream,
+            owned: false,
             segments: Vec::new(),
             segment: 0,
             event: std::ptr::null_mut(),
             instantiated: 0,
             patched: 0,
-        })
+        }
     }
 
     /// Starts recording a step's work on this thread, which from now on is kept
@@ -420,7 +462,7 @@ impl StepGraph {
     }
 
     fn take(&mut self) -> Result<Vec<Work>> {
-        STREAM.with(|s| s.set(std::ptr::null_mut()));
+        STREAM.with(|s| s.set(BASE.with(Cell::get)));
         RECORD
             .with(|r| r.borrow_mut().take())
             .ok_or_else(|| anyhow::anyhow!("no recording to end"))
@@ -574,7 +616,9 @@ impl Drop for StepGraph {
         if !self.event.is_null() {
             unsafe { cuda::cuEventDestroy_v2(self.event) };
         }
-        unsafe { cuda::cuStreamDestroy_v2(self.stream) };
+        if self.owned {
+            unsafe { cuda::cuStreamDestroy_v2(self.stream) };
+        }
     }
 }
 

@@ -89,6 +89,20 @@ impl ServeEngine for Engine<'static> {
     fn rollback_slot(&mut self, slot: usize, n: usize) -> anyhow::Result<()> {
         Engine::rollback_slot(self, slot, n)
     }
+    fn pipelines(&self) -> bool {
+        self.can_pipeline()
+    }
+    fn group_feed(
+        &mut self,
+        g: usize,
+        rows: &[(usize, Vec<u32>)],
+        drafted: bool,
+    ) -> anyhow::Result<()> {
+        Engine::group_feed(self, g, rows, drafted)
+    }
+    fn group_collect(&mut self, g: usize) -> anyhow::Result<Vec<Vec<u32>>> {
+        Engine::group_collect(self, g)
+    }
 }
 
 /// Requests the server runs at once, each in a slot with a share of the context:

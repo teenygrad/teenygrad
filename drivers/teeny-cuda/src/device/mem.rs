@@ -96,6 +96,26 @@ pub unsafe fn copy_d_to_h<T>(dst: *mut T, src: DevicePtr, count: usize) -> Resul
 ///
 /// # Safety
 /// `src` and `dst` must be valid device allocations of at least
+/// [`copy_d_to_h`] queued on the current stream: into pinned memory the host goes on
+/// at once, and the copy is done once the stream gets past it.
+///
+/// # Safety
+/// `dst` must be pinned host memory holding `count` elements, left alone until then.
+pub unsafe fn copy_d_to_h_queued<T>(dst: *mut T, src: DevicePtr, count: usize) -> Result<()> {
+    let status = unsafe {
+        cuda::cuMemcpyDtoHAsync_v2(
+            dst.cast(),
+            src,
+            count * std::mem::size_of::<T>(),
+            super::graph::current_stream(),
+        )
+    };
+    if status != cuda::cudaError_enum_CUDA_SUCCESS {
+        return Err(Error::from_cuda_error(status).into());
+    }
+    Ok(())
+}
+
 /// `count * size_of::<T>()` bytes, and must not overlap.
 pub unsafe fn copy_d_to_d<T>(dst: DevicePtr, src: DevicePtr, count: usize) -> Result<()> {
     if super::graph::recording() {

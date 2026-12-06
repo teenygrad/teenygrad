@@ -115,6 +115,25 @@ pub(crate) trait ServeEngine: Sized + 'static {
     fn verify_batch(&mut self, _rows: &[(usize, Vec<u32>)]) -> anyhow::Result<Vec<Vec<u32>>> {
         anyhow::bail!("this engine does not draft in batches")
     }
+    /// Whether [`Self::group_feed`] and [`Self::group_collect`] work: two batches in
+    /// flight at once, each GPU working on one.
+    fn pipelines(&self) -> bool {
+        false
+    }
+    /// Starts batch `g` (0 or 1): each `(slot, tokens)` reads its tokens, kept for
+    /// rollbacks when `drafted`; the picks come from [`Self::group_collect`].
+    fn group_feed(
+        &mut self,
+        _g: usize,
+        _rows: &[(usize, Vec<u32>)],
+        _drafted: bool,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("this engine does not pipeline")
+    }
+    /// Batch `g`'s greedy picks after each token, per slot as fed.
+    fn group_collect(&mut self, _g: usize) -> anyhow::Result<Vec<Vec<u32>>> {
+        anyhow::bail!("this engine does not pipeline")
+    }
     /// Forgets the last `n` drafts slot `slot`'s last verify read.
     fn rollback_slot(&mut self, slot: usize, n: usize) -> anyhow::Result<()> {
         self.select(slot)?;

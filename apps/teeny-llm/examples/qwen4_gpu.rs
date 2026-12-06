@@ -79,6 +79,85 @@ fn argmax(v: &[f32]) -> u32 {
     best as u32
 }
 
+/// Batched drafting as two groups (odd and even slots) taking turns: each GPU works
+/// on one group while the other works on the other.
+fn pipelined(
+    gpu: &mut Engine,
+    prompts: &[&[u32]],
+    together: &[Vec<u32>],
+    decode: usize,
+) -> anyhow::Result<()> {
+    let n = prompts.len();
+    let mut next = Vec::new();
+    for (slot, p) in prompts.iter().enumerate() {
+        gpu.select(slot)?;
+        gpu.reset()?;
+        next.push(argmax(&gpu.forward(p)?));
+    }
+    let start = Instant::now();
+    let mut outs: Vec<Vec<u32>> = vec![Vec::new(); n];
+    let mut fed: [Vec<(usize, u32)>; 2] = [Vec::new(), Vec::new()];
+    let (mut taken, mut turns) = (0, 0);
+    for turn in 0.. {
+        let g = turn % 2;
+        if !fed[g].is_empty() {
+            let picks = gpu.group_collect(g)?;
+            for (&(slot, d), p) in fed[g].iter().zip(&picks) {
+                if p[0] == d {
+                    taken += 1;
+                    outs[slot].extend_from_slice(&p[..2]);
+                    next[slot] = p[1];
+                } else {
+                    gpu.rollback_slot(slot, 1)?;
+                    outs[slot].push(p[0]);
+                    next[slot] = p[0];
+                }
+            }
+            fed[g].clear();
+        }
+        let rows: Vec<(usize, u32)> = (g..n)
+            .step_by(2)
+            .filter(|&slot| outs[slot].len() < decode)
+            .map(|slot| (slot, next[slot]))
+            .collect();
+        if rows.is_empty() {
+            if fed[1 - g].is_empty() {
+                break;
+            }
+            continue;
+        }
+        let drafts = gpu.draft_batch(&rows)?;
+        let feeds: Vec<(usize, Vec<u32>)> = rows
+            .iter()
+            .zip(&drafts)
+            .map(|(&(slot, t), &d)| (slot, vec![t, d]))
+            .collect();
+        gpu.group_feed(g, &feeds, true)?;
+        fed[g] = rows
+            .iter()
+            .zip(&drafts)
+            .map(|(&(slot, _), &d)| (slot, d))
+            .collect();
+        turns += 1;
+    }
+    let s = start.elapsed().as_secs_f32();
+    let made: usize = outs.iter().map(Vec::len).sum();
+    println!(
+        "pipelined drafting, two groups: {turns} turns in {s:.2} s, {taken} drafts taken: \
+         {:.1} tokens/s in all",
+        made as f32 / s
+    );
+    for (slot, o) in outs.iter().enumerate() {
+        let same = o
+            .iter()
+            .zip(&together[slot])
+            .take_while(|(a, b)| a == b)
+            .count();
+        println!("slot {slot}: first {same} of {decode} pipelined ids match the plain batch");
+    }
+    Ok(())
+}
+
 /// `--batch N`: N slots read the prompt cut at different lengths, decode together,
 /// and each slot's ids are checked against the same prompt decoded alone.
 fn batched(gpu: &mut Engine, tokens: &[u32], n: usize, decode: usize) -> anyhow::Result<()> {
@@ -182,6 +261,9 @@ fn batched(gpu: &mut Engine, tokens: &[u32], n: usize, decode: usize) -> anyhow:
                 .take_while(|(a, b)| a == b)
                 .count();
             println!("slot {slot}: first {same} of {decode} drafted ids match the plain batch");
+        }
+        if n >= 2 && gpu.can_pipeline() {
+            pipelined(gpu, &prompts, &together, decode)?;
         }
     }
     {

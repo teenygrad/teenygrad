@@ -62,7 +62,23 @@ struct Req {
     close: Vec<u32>,
     /// Drafts the last verify read and found right, each with the pick after it.
     queued: VecDeque<(u32, u32)>,
+    /// The pipeline group reading its token (and drafts) now.
+    flight: Option<Flight>,
     done: bool,
+}
+
+/// A request's step in a pipeline group, its picks not back yet.
+struct Flight {
+    group: usize,
+    token: u32,
+    drafts: Vec<u32>,
+}
+
+/// Turns of an engine that [pipelines](ServeEngine::pipelines): the replying
+/// requests split into two groups that take turns, each GPU working on one while
+/// the other works on the other.
+struct Pipe {
+    turn: usize,
 }
 
 /// What a replying request reads in a decode step.
@@ -86,6 +102,7 @@ pub(super) fn serve<E: ServeEngine>(mut w: Worker<E>, slots: usize, inbox: mpsc:
     let mut waiting: VecDeque<Job> = VecDeque::new();
     let mut reqs: Vec<Req> = Vec::new();
     let mut clock = 0u64;
+    let mut pipe = w.engine().pipelines().then_some(Pipe { turn: 0 });
     loop {
         // New requests: wait for one when there is nothing else to do.
         if reqs.is_empty() && waiting.is_empty() {
@@ -107,8 +124,11 @@ pub(super) fn serve<E: ServeEngine>(mut w: Worker<E>, slots: usize, inbox: mpsc:
             }
         }
         // A piece of one prompt, then a decode step of every replying request.
-        let replying = reqs.iter().any(|r| r.next.is_some());
-        if let Some(r) = reqs.iter_mut().find(|r| r.next.is_none()) {
+        let replying = reqs.iter().any(|r| r.next.is_some() || r.flight.is_some());
+        if let Some(r) = reqs
+            .iter_mut()
+            .find(|r| r.next.is_none() && r.flight.is_none())
+        {
             let piece = if replying {
                 SHARED_PIECE
             } else {
@@ -118,7 +138,7 @@ pub(super) fn serve<E: ServeEngine>(mut w: Worker<E>, slots: usize, inbox: mpsc:
                 end_with(&mut lanes, r, &Error::Inference(format!("{e:#}")));
             }
         }
-        step(&mut w, &mut lanes, &mut reqs);
+        step(&mut w, &mut lanes, &mut reqs, pipe.as_mut());
         reqs.retain(|r| !r.done);
     }
 }
@@ -189,6 +209,7 @@ fn admit<E: ServeEngine>(
         think_cap: job.think_cap.filter(|_| job.reasoning),
         close,
         queued: VecDeque::new(),
+        flight: None,
         done: false,
         prompt,
     })
@@ -230,10 +251,38 @@ fn prefill<E: ServeEngine>(
 
 /// One decode step of every replying request: each emits its pick, and those going on
 /// read their next token, together or (alone) with drafts.
-fn step<E: ServeEngine>(w: &mut Worker<E>, lanes: &mut [Lane], reqs: &mut [Req]) {
+fn step<E: ServeEngine>(
+    w: &mut Worker<E>,
+    lanes: &mut [Lane],
+    reqs: &mut [Req],
+    pipe: Option<&mut Pipe>,
+) {
     let drafting = w.engine().batch_drafts();
+    // This turn's group: its last step's picks come back, then it takes at most half
+    // the replying requests (the rest wait a turn), so the groups stay even.
+    let group = pipe.map(|p| {
+        let g = p.turn % 2;
+        p.turn += 1;
+        collect(w, lanes, reqs, g);
+        g
+    });
+    let mut cap = usize::MAX;
+    if group.is_some() {
+        let replying = reqs
+            .iter()
+            .filter(|r| !r.done && (r.next.is_some() || r.flight.is_some()))
+            .count();
+        cap = replying.div_ceil(2);
+    }
     let mut feeds: Vec<(usize, Feed)> = Vec::new();
     for (i, r) in reqs.iter_mut().enumerate() {
+        if r.next.is_none() {
+            continue;
+        }
+        if cap == 0 {
+            continue;
+        }
+        cap -= 1;
         let Some(mut next) = r.next.take() else {
             continue;
         };
@@ -318,6 +367,15 @@ fn step<E: ServeEngine>(w: &mut Worker<E>, lanes: &mut [Lane], reqs: &mut [Req])
         return;
     }
     let rows: Vec<(usize, u32)> = batch.iter().map(|&(i, t)| (reqs[i].lane, t)).collect();
+    if let Some(g) = group {
+        if let Err(e) = start_group(w, lanes, reqs, &batch, g, drafting) {
+            let e = Error::Inference(format!("{e:#}"));
+            for &(i, _) in &batch {
+                end_with(lanes, &mut reqs[i], &e);
+            }
+        }
+        return;
+    }
     if drafting {
         if let Err(e) = speculate(w, lanes, reqs, &batch) {
             let e = Error::Inference(format!("{e:#}"));
@@ -339,6 +397,93 @@ fn step<E: ServeEngine>(w: &mut Worker<E>, lanes: &mut [Lane], reqs: &mut [Req])
             for &(i, _) in &batch {
                 end_with(lanes, &mut reqs[i], &e);
             }
+        }
+    }
+}
+
+/// [`speculate`]'s drafts (or none, `drafting` off) for the batch's `(request, next
+/// token)`s, its verify started as pipeline group `g` without waiting for it.
+fn start_group<E: ServeEngine>(
+    w: &mut Worker<E>,
+    lanes: &[Lane],
+    reqs: &mut [Req],
+    batch: &[(usize, u32)],
+    g: usize,
+    drafting: bool,
+) -> anyhow::Result<()> {
+    let e = w.engine();
+    let ctx = e.context();
+    let room: Vec<bool> = batch
+        .iter()
+        .map(|&(i, _)| drafting && lanes[reqs[i].lane].cached.len() + 2 <= ctx)
+        .collect();
+    let asks: Vec<(usize, u32)> = batch
+        .iter()
+        .zip(&room)
+        .filter(|(_, room)| **room)
+        .map(|(&(i, t), _)| (reqs[i].lane, t))
+        .collect();
+    let mut drafts = if asks.is_empty() {
+        Vec::new()
+    } else {
+        e.draft_batch(&asks)?
+    }
+    .into_iter();
+    let rows: Vec<(usize, Vec<u32>)> = batch
+        .iter()
+        .zip(&room)
+        .map(|(&(i, t), &room)| {
+            let mut toks = vec![t];
+            toks.extend(room.then(|| drafts.next()).flatten());
+            (reqs[i].lane, toks)
+        })
+        .collect();
+    e.group_feed(g, &rows, drafting)?;
+    for (&(i, t), (_, toks)) in batch.iter().zip(rows) {
+        reqs[i].flight = Some(Flight {
+            group: g,
+            token: t,
+            drafts: toks[1..].to_vec(),
+        });
+    }
+    Ok(())
+}
+
+/// Pipeline group `g`'s picks, taken as [`speculate`] takes a verify's.
+fn collect<E: ServeEngine>(w: &mut Worker<E>, lanes: &mut [Lane], reqs: &mut [Req], g: usize) {
+    let fed: Vec<usize> = (0..reqs.len())
+        .filter(|&i| reqs[i].flight.as_ref().is_some_and(|f| f.group == g))
+        .collect();
+    if fed.is_empty() {
+        return;
+    }
+    let e = w.engine();
+    let ran = e.group_collect(g).and_then(|picks| {
+        anyhow::ensure!(picks.len() == fed.len(), "a group's picks went astray");
+        for (&i, picks) in fed.iter().zip(picks) {
+            let r = &mut reqs[i];
+            let f = r.flight.take().expect("filtered above");
+            lanes[r.lane].cached.push(f.token);
+            let right = f
+                .drafts
+                .iter()
+                .zip(&picks)
+                .take_while(|(d, p)| d == p)
+                .count();
+            if right < f.drafts.len() {
+                e.rollback_slot(r.lane, f.drafts.len() - right)?;
+            }
+            r.queued
+                .extend((0..right).map(|j| (f.drafts[j], picks[j + 1])));
+            r.next = Some(picks[0]);
+        }
+        Ok(())
+    });
+    if let Err(err) = ran {
+        let err = Error::Inference(format!("{err:#}"));
+        for i in fed {
+            reqs[i].flight = None;
+            end_with(lanes, &mut reqs[i], &err);
         }
     }
 }
