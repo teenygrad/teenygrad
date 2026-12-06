@@ -156,6 +156,8 @@ fn quantize_q8(v: &[f32]) -> (Vec<i8>, Vec<f32>) {
 struct Native {
     slot: Function,
     tc: Function,
+    /// A dense projection of two tokens, the weights decoded once (a speculative step).
+    dense2: Function,
 }
 
 struct Kernels {
@@ -194,6 +196,7 @@ struct Kernels {
     ple_gate: Function,
     ple_conv: Function,
     mtp_in: Function,
+    argmax: Function,
     tc_half: Function,
     tc_zero: Function,
     i8_quant: Function,
@@ -215,6 +218,7 @@ impl Kernels {
             let k = Native {
                 slot: m.function(&format!("expert_gemv_{n}_native"))?,
                 tc: m.function(&format!("expert_gemv_{n}_native_tc"))?,
+                dense2: m.function(&format!("expert_gemv_{n}_native_dense2"))?,
             };
             Ok((m, k))
         };
@@ -225,6 +229,7 @@ impl Kernels {
         let q = |n: &str| q4.function(&format!("qwen4_{n}"));
         let tcm = Module::load("qwen4_tc")?;
         let i8m = Module::load("qwen4_i8")?;
+        let am = Module::load("logits_argmax")?;
         let t = |n: &str| tcm.function(&format!("qwen4_tc_{n}"));
         Ok(Self {
             gemv_q8: g("gemv_q8")?,
@@ -261,6 +266,7 @@ impl Kernels {
             ple_gate: q("ple_gate")?,
             ple_conv: q("ple_conv")?,
             mtp_in: q("mtp_in")?,
+            argmax: am.function("logits_argmax_native")?,
             tc_half: t("half")?,
             tc_zero: t("zero")?,
             i8_quant: i8m.function("qwen4_i8_quant")?,
@@ -271,7 +277,7 @@ impl Kernels {
             tc_iq3s: t("iq3s")?,
             tc_q4k: t("q4k")?,
             tc_q6k: t("q6k")?,
-            _modules: vec![g4, q4, m1, m2, m3, tcm, i8m],
+            _modules: vec![g4, q4, m1, m2, m3, tcm, i8m, am],
         })
     }
 
@@ -619,6 +625,14 @@ impl Proj {
                         ],
                     );
                 }
+                if t == 2 {
+                    return run(
+                        f.dense2,
+                        [(n / 8) as u32, 1, 1],
+                        128,
+                        &[A::P(x), A::P(w), A::P(y), A::I(n as i32), A::I(kk as i32)],
+                    );
+                }
                 run(
                     f.slot,
                     [(n / 8) as u32, t as u32, 1],
@@ -804,6 +818,8 @@ struct Scratch {
     /// One zero, the expert id of a native projection's slots.
     zero: Ptr,
     logits: Ptr,
+    /// Greedy picks of the logits rows (logits_argmax.cu): an index and its value each.
+    picks: Ptr,
     /// The indexer's queries and keys, scores and selections.
     iq: Ptr,
     ik: Ptr,
@@ -882,6 +898,7 @@ impl Scratch {
             zero: zeros(1)?,
             // Two rows: a speculative step's verify reads both.
             logits: zeros(2 * c.vocab)?,
+            picks: zeros(4)?,
         })
     }
 }
@@ -892,8 +909,9 @@ struct Gpu {
     s: Scratch,
     /// A decoded token's work on this GPU, replayed as CUDA graphs: about a thousand
     /// small launches a token otherwise cost the host more than the GPUs' work.
-    /// [0] the trunk's, [1] the MTP block's, each recorded with its own shapes.
-    graphs: [Option<StepGraph>; 2],
+    /// [0] the trunk's, [1] and [2] the MTP block's for one and two rows, each
+    /// recorded with its own shapes.
+    graphs: [Option<StepGraph>; 3],
     /// Whether this step has recorded on this GPU yet.
     started: bool,
     /// Marks of this GPU's queue for the prompt hand-offs between GPUs: `done` its work
@@ -1009,6 +1027,9 @@ struct Mtp {
     h: Ptr,
     base: isize,
     len: usize,
+    /// Rows done (positions `..done`), the last perhaps a draft's, for token `drafted`.
+    done: usize,
+    drafted: u32,
 }
 
 pub struct Engine<'g> {
@@ -1035,6 +1056,29 @@ pub struct Engine<'g> {
     _cuda: Cuda<'static>,
 }
 
+/// A head's output: the logits rows, or only their greedy picks (made on the GPU, so
+/// a step copies two ids back rather than megabytes of logits).
+enum Head {
+    Logits(Vec<f32>),
+    Picks(Vec<u32>),
+}
+
+impl Head {
+    fn logits(self) -> Vec<f32> {
+        match self {
+            Self::Logits(l) => l,
+            Self::Picks(_) => unreachable!("asked for logits"),
+        }
+    }
+
+    fn picks(self) -> Vec<u32> {
+        match self {
+            Self::Picks(p) => p,
+            Self::Logits(_) => unreachable!("asked for picks"),
+        }
+    }
+}
+
 /// What [`Engine::save`] keeps.
 pub struct Snapshot {
     /// The cache rows kept.
@@ -1045,6 +1089,7 @@ pub struct Snapshot {
     /// The MTP block's pending trunk residuals and the position of the first.
     mtp_h: Vec<f32>,
     mtp_base: isize,
+    mtp_done: (usize, u32),
 }
 
 impl Snapshot {
@@ -1101,7 +1146,7 @@ impl<'g> Engine<'g> {
                     None
                 })
             };
-            let graphs = [graph()?, graph()?];
+            let graphs = [graph()?, graph()?, graph()?];
             gpus.push(Gpu {
                 dev,
                 k,
@@ -1184,6 +1229,8 @@ impl<'g> Engine<'g> {
                     h,
                     base: -2,
                     len: 2,
+                    done: 0,
+                    drafted: 0,
                 })
             }
             None => None,
@@ -1365,6 +1412,7 @@ impl<'g> Engine<'g> {
             unsafe { mem::zero_words(m.h, 2 * c.hc_dim())? };
             m.base = -2;
             m.len = 2;
+            m.done = 0;
         }
         self.tokens.clear();
         self.parity = 0;
@@ -1395,13 +1443,14 @@ impl<'g> Engine<'g> {
             unsafe { mem::copy_d_to_h(b.as_mut_ptr(), dev, len)? };
             bufs.push(b);
         }
-        let (mut mtp_h, mut mtp_base) = (Vec::new(), 0);
+        let (mut mtp_h, mut mtp_base, mut mtp_done) = (Vec::new(), 0, (0, 0));
         if let Some(m) = &self.mtp {
             self.gpus[m.layer.gpu].dev.make_current()?;
             mtp_h = vec![0f32; m.len * self.cfg.hc_dim()];
             // Safety: h holds `len` rows.
             unsafe { mem::copy_d_to_h(mtp_h.as_mut_ptr(), m.h, mtp_h.len())? };
             mtp_base = m.base;
+            mtp_done = (m.done, m.drafted);
         }
         Ok(Snapshot {
             n,
@@ -1410,6 +1459,7 @@ impl<'g> Engine<'g> {
             bufs,
             mtp_h,
             mtp_base,
+            mtp_done,
         })
     }
 
@@ -1429,6 +1479,7 @@ impl<'g> Engine<'g> {
             unsafe { mem::copy_h_to_d(m.h, snap.mtp_h.as_ptr(), snap.mtp_h.len())? };
             m.len = snap.mtp_h.len() / hcd;
             m.base = snap.mtp_base;
+            (m.done, m.drafted) = snap.mtp_done;
         }
         for gpu in &self.gpus {
             gpu.dev.make_current()?;
@@ -1499,7 +1550,7 @@ impl<'g> Engine<'g> {
         if at != self.out_gpu {
             self.cross(at, self.out_gpu, last)?;
         }
-        let logits = self.logits(false, last - 1, 1)?;
+        let logits = self.head(false, last - 1, 1, false)?.logits();
         if self.mtp.is_some() {
             let pos0 = self.tokens.len() - last;
             let part = self.tokens[pos0..].to_vec();
@@ -1516,30 +1567,62 @@ impl<'g> Engine<'g> {
     /// The MTP block's logits for the token after `next`, the trunk having read every
     /// token before `next`. The trunk must read `next` next (as [`Self::verify`]'s first).
     pub fn draft(&mut self, next: u32) -> anyhow::Result<Vec<f32>> {
+        Ok(self.draft_head(next, false)?.logits())
+    }
+
+    /// [`Self::draft`]'s greedy pick (the first of equal logits).
+    pub fn draft_pick(&mut self, next: u32) -> anyhow::Result<u32> {
+        Ok(self.draft_head(next, true)?.picks()[0])
+    }
+
+    fn draft_head(&mut self, next: u32, pick: bool) -> anyhow::Result<Head> {
         let p = self.tokens.len();
         let m = self.mtp.as_ref().context("no MTP block loaded")?;
-        anyhow::ensure!(p >= 1, "a draft needs a token read");
-        // Rows p - 1 and p, the first redone, so every step has the same shape (and
-        // graph) whether the last draft was taken or not.
-        let at = p as isize - 2 - m.base;
+        // The rows since the last done, then `next`'s: one after a wrong draft, two
+        // after a right one (the draft's own row, which the verify left).
+        let first = m.done;
         anyhow::ensure!(
-            at >= 0 && at as usize + 2 <= m.len,
+            first <= p && p - first < 2,
+            "the MTP block is {} rows behind",
+            p + 1 - first
+        );
+        let at = first as isize - 1 - m.base;
+        anyhow::ensure!(
+            at >= 0 && at as usize + p + 1 - first <= m.len,
             "the MTP block lost its trunk rows"
         );
         let mg = m.layer.gpu;
-        self.mtp_rows(p - 1, &[self.tokens[p - 1], next], at as usize)?;
+        let mut tokens = self.tokens[first..].to_vec();
+        tokens.push(next);
+        let t = tokens.len();
+        self.mtp_rows(first, &tokens, at as usize)?;
         if mg != self.out_gpu {
-            self.cross(mg, self.out_gpu, 2)?;
+            self.cross(mg, self.out_gpu, t)?;
         }
-        self.slot = 1;
-        let logits = self.logits(true, 1, 1);
+        self.slot = Self::mtp_slot(t);
+        let head = self.head(true, t - 1, 1, pick);
         self.slot = 0;
-        logits
+        let m = self.mtp.as_mut().expect("checked above");
+        m.done = p + 1;
+        m.drafted = next;
+        head
     }
 
     /// Reads `tokens` (the next token and a draft of the one after) and returns the
     /// logits after each. A wrong draft is then taken back by [`Self::rollback`].
     pub fn verify(&mut self, tokens: [u32; 2]) -> anyhow::Result<[Vec<f32>; 2]> {
+        let mut both = self.verify_head(tokens, false)?.logits();
+        let second = both.split_off(self.cfg.vocab);
+        Ok([both, second])
+    }
+
+    /// [`Self::verify`]'s greedy picks (the first of equal logits).
+    pub fn verify_picks(&mut self, tokens: [u32; 2]) -> anyhow::Result<[u32; 2]> {
+        let p = self.verify_head(tokens, true)?.picks();
+        Ok([p[0], p[1]])
+    }
+
+    fn verify_head(&mut self, tokens: [u32; 2], pick: bool) -> anyhow::Result<Head> {
         anyhow::ensure!(self.mtp.is_some(), "no MTP block loaded");
         anyhow::ensure!(
             self.tokens.len() + 2 <= self.ctx,
@@ -1554,9 +1637,7 @@ impl<'g> Engine<'g> {
         if at != self.out_gpu {
             self.cross(at, self.out_gpu, 2)?;
         }
-        let mut both = self.logits(false, 0, 2)?;
-        let second = both.split_off(self.cfg.vocab);
-        Ok([both, second])
+        self.head(false, 0, 2, pick)
     }
 
     /// Forgets the second token of the last [`Self::verify`]: the recurrent states and
@@ -1594,6 +1675,7 @@ impl<'g> Engine<'g> {
         self.tokens.pop();
         if let Some(m) = &mut self.mtp {
             m.len -= 1;
+            m.done = m.done.min(self.tokens.len());
         }
         Ok(())
     }
@@ -1633,7 +1715,14 @@ impl<'g> Engine<'g> {
         let m = self.mtp.as_ref().expect("callers check");
         let at = pos0 as isize - 1 - m.base;
         anyhow::ensure!(at >= 0, "the MTP block lost its trunk rows");
-        self.mtp_rows(pos0, tokens, at as usize)
+        self.mtp_rows(pos0, tokens, at as usize)?;
+        self.mtp.as_mut().expect("callers check").done = pos0 + tokens.len();
+        Ok(())
+    }
+
+    /// The graph slot of the MTP block over `t` rows.
+    fn mtp_slot(t: usize) -> usize {
+        t.clamp(1, 2)
     }
 
     /// The MTP block over `tokens` at `pos0`, pairing them with pending rows `at..`,
@@ -1647,7 +1736,7 @@ impl<'g> Engine<'g> {
         }
         let mg = self.mtp.as_ref().expect("callers check").layer.gpu;
         self.graphing = self.use_graphs && t <= 2;
-        self.slot = 1;
+        self.slot = Self::mtp_slot(t);
         for g in &mut self.gpus {
             g.started = false;
         }
@@ -1719,6 +1808,13 @@ impl<'g> Engine<'g> {
         let c = self.cfg.clone();
         let t = tokens.len();
         let pos0 = self.tokens.len();
+        if let Some(m) = &mut self.mtp
+            && m.done > pos0
+            && tokens.first() != Some(&m.drafted)
+        {
+            // The last draft's row paired a token the trunk is not reading.
+            m.done = pos0;
+        }
         self.tokens.extend_from_slice(tokens);
         // The embeddings, each as all the streams, and the n-gram rows.
         let mut emb = Vec::with_capacity(t * c.embd);
@@ -1775,6 +1871,12 @@ impl<'g> Engine<'g> {
                 self.record(gpu)?;
             }
             self.layer(&self.layers[l], t, pos0, ple)?;
+            // A recorded step goes to the GPU in pieces, the first small: patching a
+            // GPU's whole graph before launching it left the GPU idle meanwhile.
+            if self.graphing && matches!(l + 1, 2 | 8 | 16 | 24 | 32) {
+                self.launch(*cur)?;
+                self.record(*cur)?;
+            }
         }
         self.launch(*cur)
     }
@@ -1822,28 +1924,21 @@ impl<'g> Engine<'g> {
 
     fn cross(&self, from: usize, to: usize, t: usize) -> anyhow::Result<()> {
         let n = t * self.cfg.hc_dim();
-        if !self.graphing {
-            // Queued, not waited for: `from` copies once `to` has finished its earlier
-            // work (the residual it overwrites), and `to` goes on once the copy is done,
-            // so the host can start `from` on the next chunk while `to` works on this one.
-            let (a, b) = (&self.gpus[from], &self.gpus[to]);
-            b.dev.make_current()?;
-            b.done.record()?;
-            a.dev.make_current()?;
-            b.done.wait()?;
-            // Safety: both residual buffers hold CHUNK rows.
-            unsafe { mem::copy_d_to_d::<f32>(b.s.r, a.s.r, n)? };
-            a.sent.record()?;
-            b.dev.make_current()?;
-            return a.sent.wait();
-        }
-        let mut rows = vec![0f32; n];
-        self.gpus[from].dev.make_current()?;
-        synchronize()?;
+        // Queued, not waited for: `from` copies once `to` has finished its earlier work
+        // (the residual it overwrites), and `to` goes on once the copy is done, so the
+        // host can start `from` on the next chunk while `to` works on this one. The
+        // step graphs launch on blocking streams, which the default stream's events
+        // and copies order against.
+        let (a, b) = (&self.gpus[from], &self.gpus[to]);
+        b.dev.make_current()?;
+        b.done.record()?;
+        a.dev.make_current()?;
+        b.done.wait()?;
         // Safety: both residual buffers hold CHUNK rows.
-        unsafe { mem::copy_d_to_h(rows.as_mut_ptr(), self.gpus[from].s.r, n)? };
-        self.gpus[to].dev.make_current()?;
-        put(self.gpus[to].s.r, &rows)
+        unsafe { mem::copy_d_to_d::<f32>(b.s.r, a.s.r, n)? };
+        a.sent.record()?;
+        b.dev.make_current()?;
+        a.sent.wait()
     }
 
     /// A hyper-connection mix of the residual's `t` rows into `s.h` (and the
@@ -2316,9 +2411,10 @@ impl<'g> Engine<'g> {
 
     /// The logits after rows `row..row + t` of the last chunk (or of the MTP block's
     /// output, `mtp`), `t` at most 2.
-    fn logits(&mut self, mtp: bool, row: usize, t: usize) -> anyhow::Result<Vec<f32>> {
+    /// With `pick`, only each row's greedy pick.
+    fn head(&mut self, mtp: bool, row: usize, t: usize, pick: bool) -> anyhow::Result<Head> {
         self.record(self.out_gpu)?;
-        let head = self.head_pass(mtp, row, t);
+        let head = self.head_pass(mtp, row, t, pick);
         if head.is_err() {
             self.abort_graphs();
         }
@@ -2326,15 +2422,21 @@ impl<'g> Engine<'g> {
         self.launch(self.out_gpu)?;
         let c = &self.cfg;
         let s = &self.gpus[self.out_gpu].s;
-        let mut out = vec![0f32; t * c.vocab];
         synchronize()?;
+        if pick {
+            let mut out = vec![0u32; 2 * t];
+            // Safety: picks holds two (index, value) pairs.
+            unsafe { mem::copy_d_to_h(out.as_mut_ptr(), s.picks, 2 * t)? };
+            return Ok(Head::Picks(out.into_iter().step_by(2).collect()));
+        }
+        let mut out = vec![0f32; t * c.vocab];
         // Safety: logits holds two rows of `vocab` floats.
         unsafe { mem::copy_d_to_h(out.as_mut_ptr(), s.logits, t * c.vocab)? };
-        Ok(out)
+        Ok(Head::Logits(out))
     }
 
     /// The output head on rows `row..row + t` of the residual, into the logits buffer.
-    fn head_pass(&self, mtp: bool, row: usize, t: usize) -> anyhow::Result<()> {
+    fn head_pass(&self, mtp: bool, row: usize, t: usize, pick: bool) -> anyhow::Result<()> {
         let c = &self.cfg;
         let gpu = &self.gpus[self.out_gpu];
         gpu.dev.make_current()?;
@@ -2345,6 +2447,23 @@ impl<'g> Engine<'g> {
             _ => &self.head,
         };
         self.mix(k, s, head, r, t)?;
-        self.out.apply(k, s, s.h, s.logits, t)
+        self.out.apply(k, s, s.h, s.logits, t)?;
+        if pick {
+            for i in 0..t {
+                run(
+                    k.argmax,
+                    [64, 1, 1],
+                    128,
+                    &[
+                        A::P(s.logits + (i * c.vocab * 4) as Ptr),
+                        A::I(c.vocab as i32),
+                        A::P(s.picks + (i * 8) as Ptr),
+                        A::P(0),
+                        A::P(0),
+                    ],
+                )?;
+            }
+        }
+        Ok(())
     }
 }

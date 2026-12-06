@@ -53,16 +53,10 @@ impl ServeEngine for Engine<'static> {
         if !self.can_draft() {
             return Ok(None);
         }
-        let logits = Engine::draft(self, next)?;
-        let best = logits
-            .iter()
-            .enumerate()
-            .max_by(|a, b| a.1.total_cmp(b.1))
-            .map_or(0, |(i, _)| i as u32);
-        Ok(Some(best))
+        Ok(Some(Engine::draft_pick(self, next)?))
     }
-    fn verify(&mut self, tokens: [u32; 2]) -> anyhow::Result<[Vec<f32>; 2]> {
-        Engine::verify(self, tokens)
+    fn verify(&mut self, tokens: [u32; 2]) -> anyhow::Result<[u32; 2]> {
+        Engine::verify_picks(self, tokens)
     }
     fn rollback(&mut self) -> anyhow::Result<()> {
         Engine::rollback(self)

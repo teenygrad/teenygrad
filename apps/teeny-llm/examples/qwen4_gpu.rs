@@ -68,11 +68,15 @@ fn max_diff(a: &[f32], b: &[f32]) -> f32 {
         .fold(0f32, f32::max)
 }
 
+/// The first of the largest, as the GPU's greedy pick.
 fn argmax(v: &[f32]) -> u32 {
-    v.iter()
-        .enumerate()
-        .max_by(|a, b| a.1.total_cmp(b.1))
-        .map_or(0, |(i, _)| i as u32)
+    let mut best = 0;
+    for (i, &x) in v.iter().enumerate() {
+        if x > v[best] {
+            best = i;
+        }
+    }
+    best as u32
 }
 
 fn main() -> anyhow::Result<()> {
@@ -238,17 +242,16 @@ fn main() -> anyhow::Result<()> {
         let (mut t_draft, mut t_verify) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
         while spec.len() < decode {
             let t0 = Instant::now();
-            let d = argmax(&gpu.draft(next)?);
+            let d = gpu.draft_pick(next)?;
             let t1 = Instant::now();
-            let [a, b] = gpu.verify([next, d])?;
+            let [y, after] = gpu.verify_picks([next, d])?;
             t_draft += t1 - t0;
             t_verify += t1.elapsed();
             steps += 1;
-            let y = argmax(&a);
             if y == d {
                 taken += 1;
                 spec.push(y);
-                next = argmax(&b);
+                next = after;
                 spec.push(next);
             } else {
                 gpu.rollback()?;

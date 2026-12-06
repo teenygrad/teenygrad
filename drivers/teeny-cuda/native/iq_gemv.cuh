@@ -164,6 +164,45 @@ __device__ __forceinline__ void expert_gemv(const float* __restrict__ x, const u
     }
 }
 
+// A dense projection of TN decoded tokens (y [TN][N] = x [TN][K] W^T, one "expert"):
+// each block of weights decoded once for all of them, each token's sum taken in
+// expert_gemv's order, so its result matches a lone token's bit for bit. Grid: x = N / ROWS.
+template <class Q, int TN>
+__device__ __forceinline__ void dense_gemv(const float* __restrict__ x, const uint8_t* __restrict__ w,
+                                           float* __restrict__ y, int N, int K) {
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int blocks = K / QK;
+    const size_t row_bytes = size_t(blocks) * Q::BYTES;
+#pragma unroll
+    for (int r = 0; r < ROWS / 4; ++r) {
+        const int n = blockIdx.x * ROWS + warp * (ROWS / 4) + r;
+        const uint8_t* row = w + size_t(n) * row_bytes;
+        float acc[TN];
+#pragma unroll
+        for (int t = 0; t < TN; ++t) acc[t] = 0.f;
+        for (int b = 0; b < blocks; ++b) {
+            float v[8];
+            Q::decode(row + size_t(b) * Q::BYTES, lane, v);
+#pragma unroll
+            for (int t = 0; t < TN; ++t) {
+                const float* xr = x + size_t(t) * K + 8 * lane + b * QK;
+                const float4 x0 = *reinterpret_cast<const float4*>(xr);
+                const float4 x1 = *reinterpret_cast<const float4*>(xr + 4);
+                acc[t] += v[0] * x0.x + v[1] * x0.y + v[2] * x0.z + v[3] * x0.w + v[4] * x1.x + v[5] * x1.y +
+                          v[6] * x1.z + v[7] * x1.w;
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < TN; ++t) {
+            float a = acc[t];
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xFFFFFFFFu, a, o);
+            if (lane == 0) y[size_t(t) * N + n] = a;
+        }
+    }
+}
+
 // Slots a grouped program keeps sums for per pass over its weights.
 constexpr int SLOT_TILE = 8;
 
@@ -307,9 +346,9 @@ __device__ __forceinline__ void expert_gemm_tc(const float* __restrict__ x, cons
 }
 }  // namespace iq
 
-// Per format, the build's `<file stem>_native` for a decoded token and
+// Per format, the build's `<file stem>_native` for a decoded token,
 // `<file stem>_native_grouped` and `<file stem>_native_tc` (tensor cores) for a chunk
-// of prompt.
+// of prompt, and `<file stem>_native_dense2` for a dense projection of two tokens.
 #define IQ_EXPERT_GEMV(NAME, FORMAT)                                                                         \
     extern "C" __global__ void __launch_bounds__(iq::THREADS)                                                \
         NAME(const float* __restrict__ x, const uint8_t* __restrict__ w, const float* __restrict__ ids,       \
@@ -329,4 +368,9 @@ __device__ __forceinline__ void expert_gemm_tc(const float* __restrict__ x, cons
         NAME##_tc(const float* __restrict__ x, const uint8_t* __restrict__ w, const int* __restrict__ lists,  \
                   float* __restrict__ y, int N, int K, int TOP_K, int list) {                                \
         iq::expert_gemm_tc<FORMAT>(x, w, lists, y, N, K, TOP_K, list);                                       \
+    }                                                                                                        \
+    extern "C" __global__ void __launch_bounds__(iq::THREADS)                                                \
+        NAME##_dense2(const float* __restrict__ x, const uint8_t* __restrict__ w, float* __restrict__ y,      \
+                      int N, int K) {                                                                        \
+        iq::dense_gemv<FORMAT, 2>(x, w, y, N, K);                                                            \
     }
