@@ -54,22 +54,21 @@ impl<V> Dag<V> {
         idx
     }
 
-    /// Adds a directed edge from `from` to `to`.
+    /// Adds a directed edge from `from` to `to`, as `to`'s next parent.
     /// Panics if indices are out of bounds or would cause a self-loop.
-    /// Ignores duplicate edges.
+    ///
+    /// A node's parents are its operands, in order, so adding the same edge twice keeps
+    /// both: `a + a` reads `a` in both of its slots, and needs it listed twice. `from`'s
+    /// children list `to` once per edge too, which keeps the in-degrees of
+    /// [`Self::topological_sort`] right.
     pub fn add_edge(&mut self, from: usize, to: usize) {
         assert!(from != to, "self-loop detected");
         assert!(
             from < self.nodes.len() && to < self.nodes.len(),
             "invalid node index"
         );
-        // Check for duplicate edges
-        if !self.nodes[from].children.contains(&to) {
-            self.nodes[from].children.push(to);
-        }
-        if !self.nodes[to].parents.contains(&from) {
-            self.nodes[to].parents.push(from);
-        }
+        self.nodes[from].children.push(to);
+        self.nodes[to].parents.push(from);
         // NOT checking for cycles for no_std simplicity
     }
 
@@ -254,5 +253,23 @@ mod tests {
             nodes: vec![n0, n1, n2],
         };
         let _ = dag.topological_sort(); // Should panic
+    }
+
+    #[test]
+    fn test_an_edge_added_twice_is_kept_twice() {
+        // 0 -> 1, then `2 = op(1, 1)` and `3 = op(0, 2)`: node 2 reads node 1 in both
+        // of its operand slots (teenygrad#279).
+        let mut dag = Dag::new();
+        let n: Vec<usize> = (0..4).map(|v| dag.add_node(v)).collect();
+        dag.add_edge(n[0], n[1]);
+        dag.add_edge(n[1], n[2]);
+        dag.add_edge(n[1], n[2]);
+        dag.add_edge(n[0], n[3]);
+        dag.add_edge(n[2], n[3]);
+        assert_eq!(dag.node(n[2]).parents, vec![n[1], n[1]]);
+        assert_eq!(dag.node(n[1]).children, vec![n[2], n[2]]);
+        assert_eq!(dag.node(n[3]).parents, vec![n[0], n[2]]);
+        // Each repeated edge counts once towards the in-degree and is taken off once.
+        assert_eq!(dag.topological_sort(), vec![0, 1, 2, 3]);
     }
 }
