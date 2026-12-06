@@ -442,6 +442,11 @@ __device__ __forceinline__ void expert_gemm_tc(const float* __restrict__ x, cons
         iq::dense_gemv<FORMAT, 3>(x, w, y, N, K);                                                            \
     }                                                                                                        \
     extern "C" __global__ void __launch_bounds__(iq::THREADS)                                                \
+        NAME##_dense4(const float* __restrict__ x, const uint8_t* __restrict__ w, float* __restrict__ y,      \
+                      int N, int K) {                                                                        \
+        iq::dense_gemv<FORMAT, 4>(x, w, y, N, K);                                                            \
+    }                                                                                                        \
+    extern "C" __global__ void __launch_bounds__(iq::THREADS)                                                \
         NAME##_gateup(const float* __restrict__ x, const uint8_t* __restrict__ wg,                            \
                       const uint8_t* __restrict__ wu, const float* __restrict__ ids, float* __restrict__ act, \
                       int N, int K, int TOP_K, float limit) {                                                \

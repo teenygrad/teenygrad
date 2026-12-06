@@ -79,6 +79,56 @@ fn argmax(v: &[f32]) -> u32 {
     best as u32
 }
 
+/// `--batch N`: N slots read the prompt cut at different lengths, decode together,
+/// and each slot's ids are checked against the same prompt decoded alone.
+fn batched(gpu: &mut Engine, tokens: &[u32], n: usize, decode: usize) -> anyhow::Result<()> {
+    let prompts: Vec<&[u32]> = (0..n).map(|i| &tokens[..tokens.len() - 7 * i]).collect();
+    let mut next = Vec::new();
+    for (slot, p) in prompts.iter().enumerate() {
+        gpu.select(slot)?;
+        gpu.reset()?;
+        next.push(argmax(&gpu.forward(p)?));
+    }
+    let start = Instant::now();
+    let mut together: Vec<Vec<u32>> = vec![Vec::new(); n];
+    for _ in 0..decode {
+        let rows: Vec<(usize, u32)> = next.iter().copied().enumerate().collect();
+        next = gpu.decode_batch(&rows)?;
+        for (out, &t) in together.iter_mut().zip(&next) {
+            out.push(t);
+        }
+    }
+    let s = start.elapsed().as_secs_f32();
+    println!(
+        "batch of {n}: {decode} steps in {s:.2} s: {:.1} steps/s, {:.1} tokens/s in all",
+        decode as f32 / s,
+        (n * decode) as f32 / s
+    );
+    let start = Instant::now();
+    for (slot, p) in prompts.iter().enumerate() {
+        gpu.select(slot)?;
+        gpu.reset()?;
+        let mut t = argmax(&gpu.forward(p)?);
+        let mut alone = Vec::new();
+        for _ in 0..decode {
+            t = argmax(&gpu.forward(&[t])?);
+            alone.push(t);
+        }
+        let same = alone
+            .iter()
+            .zip(&together[slot])
+            .take_while(|(a, b)| a == b)
+            .count();
+        println!("slot {slot}: first {same} of {decode} ids match decoding alone");
+    }
+    let s = start.elapsed().as_secs_f32();
+    println!(
+        "alone, one after another (with their prompts): {:.1} tokens/s",
+        (n * decode) as f32 / s
+    );
+    Ok(())
+}
+
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     anyhow::ensure!(
@@ -105,8 +155,16 @@ fn main() -> anyhow::Result<()> {
     let decode = opt("--decode", 64)?;
     let prompt = opt("--prompt", 0)?;
     let start = Instant::now();
-    let mut gpu = Engine::load(&g, ctx)?;
+    let batch = opt("--batch", 0)?;
+    let mut gpu = if batch > 0 {
+        Engine::load_slots(&g, ctx, batch)?
+    } else {
+        Engine::load(&g, ctx)?
+    };
     eprintln!("loaded in {:.1} s", start.elapsed().as_secs_f32());
+    if batch > 0 {
+        return batched(&mut gpu, &tokens, batch, decode);
+    }
 
     if !args.iter().any(|a| a == "--no-ref") {
         let mut cpu = Reference::new(&g)?;

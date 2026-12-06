@@ -181,6 +181,8 @@ struct Native {
     /// speculative step).
     dense2: Function,
     dense3: Function,
+    /// Four tokens: a batch of four sequences.
+    dense4: Function,
     /// The routed gate and up projections with their SwiGLU, for a decoded token.
     gateup: Function,
 }
@@ -224,7 +226,6 @@ struct Kernels {
     argmax: Function,
     tc_half: Function,
     tc_reduce: Function,
-    tc_zero: Function,
     i8_quant: Function,
     i8_iq3s: Function,
     i8_q4k: Function,
@@ -246,6 +247,7 @@ impl Kernels {
                 tc: m.function(&format!("expert_gemv_{n}_native_tc"))?,
                 dense2: m.function(&format!("expert_gemv_{n}_native_dense2"))?,
                 dense3: m.function(&format!("expert_gemv_{n}_native_dense3"))?,
+                dense4: m.function(&format!("expert_gemv_{n}_native_dense4"))?,
                 gateup: m.function(&format!("expert_gemv_{n}_native_gateup"))?,
             };
             Ok((m, k))
@@ -297,7 +299,6 @@ impl Kernels {
             argmax: am.function("logits_argmax_native")?,
             tc_half: t("half")?,
             tc_reduce: t("reduce")?,
-            tc_zero: t("zero")?,
             i8_quant: i8m.function("qwen4_i8_quant")?,
             i8_iq3s: i8m.function("qwen4_i8_iq3s")?,
             i8_q4k: i8m.function("qwen4_i8_q4k")?,
@@ -684,9 +685,10 @@ impl Proj {
                         ],
                     );
                 }
-                if t == 2 || t == 3 {
+                if (2..=4).contains(&t) {
+                    let dense = [f.dense2, f.dense3, f.dense4][t - 2];
                     return run(
-                        if t == 2 { f.dense2 } else { f.dense3 },
+                        dense,
                         [(n / 8) as u32, 1, 1],
                         128,
                         &[A::P(x), A::P(w), A::P(y), A::I(n as i32), A::I(kk as i32)],
@@ -956,9 +958,9 @@ impl Scratch {
             splitk: zeros(SPLITK_LEN)?,
             identity: upload(&identity)?,
             zero: zeros(1)?,
-            // A speculative step's verify reads a row per token.
-            logits: zeros((1 + MAX_DRAFTS) * c.vocab)?,
-            picks: zeros(2 * (1 + MAX_DRAFTS))?,
+            // A row per verified token or batched sequence.
+            logits: zeros(HEAD_ROWS * c.vocab)?,
+            picks: zeros(2 * HEAD_ROWS)?,
         })
     }
 }
@@ -970,7 +972,7 @@ struct Gpu {
     /// small launches a token otherwise cost the host more than the GPUs' work.
     /// [0] the trunk's, [1] to [3] the MTP block's for one to three rows, [4] its
     /// chained draft's, each recorded with its own shapes.
-    graphs: [Option<StepGraph>; 5],
+    graphs: [Option<StepGraph>; 6],
     /// Whether this step has recorded on this GPU yet.
     started: bool,
     /// Marks of this GPU's queue for the prompt hand-offs between GPUs: `done` its work
@@ -1081,6 +1083,16 @@ struct Layer {
 /// The most tokens one speculative step drafts.
 pub const MAX_DRAFTS: usize = 2;
 
+/// The most sequences [`Engine::decode_batch`] steps together.
+pub const MAX_SLOTS: usize = 4;
+
+/// The rows the output head takes at once: a verify's or a batch's.
+const HEAD_ROWS: usize = if MAX_SLOTS > 1 + MAX_DRAFTS {
+    MAX_SLOTS
+} else {
+    1 + MAX_DRAFTS
+};
+
 /// Tokens nextn.eh_proj takes at once: their `hc` rows each fill a chunk's projection.
 const MTP_ROWS: usize = CHUNK / 4;
 
@@ -1106,6 +1118,52 @@ struct Mtp {
     drafted: u32,
 }
 
+/// One sequence's own buffers on a layer (zero where the layer has none): what a
+/// conversation writes, as opposed to the weights every slot shares.
+#[derive(Clone, Copy, Default)]
+struct LayerState {
+    rings: [Ptr; 2],
+    state: Ptr,
+    kc: Ptr,
+    vc: Ptr,
+    raw: Ptr,
+    pooled: Ptr,
+    hist: Ptr,
+}
+
+/// The MTP block's pending trunk rows of a sequence (see [`Mtp`]).
+#[derive(Clone, Copy, Default)]
+struct MtpRows {
+    h: Ptr,
+    base: isize,
+    len: usize,
+    done: usize,
+    drafted: u32,
+}
+
+/// A slot's conversation while another slot is selected: its buffers on each layer
+/// (the MTP block's last), its tokens, ring parity and MTP rows. The selected slot's
+/// live in the layers, [`Engine::tokens`] and [`Mtp`] instead, so the single-sequence
+/// paths read them as before; [`Engine::select`] swaps pointers, copying nothing.
+#[derive(Default)]
+struct Seq {
+    layers: Vec<LayerState>,
+    tokens: Vec<u32>,
+    parity: usize,
+    mtp: MtpRows,
+}
+
+/// One sequence's rows of a step: `t` rows from `row` of the scratch, at positions
+/// `pos0..`, with its layer buffers and ring parity.
+#[derive(Clone, Copy)]
+struct SeqRows {
+    row: usize,
+    t: usize,
+    pos0: usize,
+    st: LayerState,
+    parity: usize,
+}
+
 pub struct Engine<'g> {
     g: &'g Gguf,
     pub cfg: Config,
@@ -1129,8 +1187,18 @@ pub struct Engine<'g> {
     slot: usize,
     /// Whether this chunk keeps the recurrent states after each token (a verify).
     snapping: bool,
-    /// The last verify's token count, for [`Engine::rollback`].
+    /// The last verify's token count, for [`Engine::rollback`], and its slot: other
+    /// slots' work leaves its snapshots alone, so it may be taken back after that.
     verified: usize,
+    verified_slot: usize,
+    /// Every slot's parked state; the selected slot's entry is stale until it is
+    /// deselected.
+    seqs: Vec<Seq>,
+    /// The selected slot.
+    cur: usize,
+    /// Slots whose MTP block missed rows (they decoded in a batch, which skips it):
+    /// they cannot draft until [`Self::reset`].
+    lag: Vec<bool>,
     _cuda: Cuda<'static>,
 }
 
@@ -1168,6 +1236,8 @@ pub struct Snapshot {
     mtp_h: Vec<f32>,
     mtp_base: isize,
     mtp_done: (usize, u32),
+    /// Whether the slot had stopped keeping the MTP block's rows.
+    lag: bool,
 }
 
 impl Snapshot {
@@ -1185,6 +1255,13 @@ impl<'g> Engine<'g> {
     /// Opens every CUDA GPU and loads the model across them, with caches for `ctx`
     /// positions.
     pub fn load(g: &'g Gguf, ctx: usize) -> anyhow::Result<Self> {
+        Self::load_slots(g, ctx, 1)
+    }
+
+    /// [`Self::load`] with caches for `slots` sequences of `ctx` positions each, which
+    /// [`Self::decode_batch`] steps together.
+    pub fn load_slots(g: &'g Gguf, ctx: usize, slots: usize) -> anyhow::Result<Self> {
+        anyhow::ensure!((1..=MAX_SLOTS).contains(&slots), "1 to {MAX_SLOTS} slots");
         let c = Config::from_gguf(g)?;
         anyhow::ensure!(
             c.embd == 2048
@@ -1224,7 +1301,7 @@ impl<'g> Engine<'g> {
                     None
                 })
             };
-            let graphs = [graph()?, graph()?, graph()?, graph()?, graph()?];
+            let graphs = [graph()?, graph()?, graph()?, graph()?, graph()?, graph()?];
             gpus.push(Gpu {
                 dev,
                 k,
@@ -1243,7 +1320,8 @@ impl<'g> Engine<'g> {
         let (mut at, mut used) = (0, out_bytes);
         let mut layers = Vec::with_capacity(c.layers);
         for l in 0..c.layers {
-            let need = Self::layer_bytes(g, &c, l, ctx)?;
+            let need =
+                Self::layer_bytes(g, &c, l, ctx)? + (slots - 1) * Self::state_bytes(&c, l, ctx);
             while used + need > free[order[at]] {
                 at += 1;
                 used = 0;
@@ -1265,7 +1343,8 @@ impl<'g> Engine<'g> {
                 "the MTP block should be a sparse attention layer"
             );
             let need = Self::layer_bytes(g, &c, l, ctx)?
-                + 4 * ((CHUNK + 2) * c.hc_dim() + MTP_ROWS * c.hc * 2 * c.embd);
+                + (slots - 1) * Self::state_bytes(&c, l, ctx)
+                + 4 * ((CHUNK + 2) * c.hc_dim() * slots + MTP_ROWS * c.hc * 2 * c.embd);
             while used + need > free[order[at]] {
                 at += 1;
                 used = 0;
@@ -1319,6 +1398,26 @@ impl<'g> Engine<'g> {
             up: Proj::load(g, "output_hc_up.weight")?,
         };
         let out = Proj::load(g, "output.weight")?;
+        // The other slots' buffers, on their layers' GPUs.
+        let mut seqs = vec![Seq::default()];
+        for _ in 1..slots {
+            let mut seq = Seq::default();
+            for l in layers.iter().chain(mtp.as_ref().map(|m| &m.layer)) {
+                gpus[l.gpu].dev.make_current()?;
+                seq.layers.push(Self::alloc_state(&c, l, ctx)?);
+            }
+            if let Some(m) = &mtp {
+                gpus[m.layer.gpu].dev.make_current()?;
+                seq.mtp = MtpRows {
+                    h: zeros((CHUNK + 2) * c.hc_dim())?,
+                    base: -2,
+                    len: 2,
+                    done: 0,
+                    drafted: 0,
+                };
+            }
+            seqs.push(seq);
+        }
         Ok(Self {
             g,
             cfg: c,
@@ -1337,8 +1436,158 @@ impl<'g> Engine<'g> {
             slot: 0,
             snapping: false,
             verified: 0,
+            verified_slot: 0,
+            seqs,
+            cur: 0,
+            lag: vec![false; slots],
             _cuda: cuda,
         })
+    }
+
+    /// The bytes of one sequence's buffers on layer `l` ([`LayerState`]).
+    fn state_bytes(c: &Config, l: usize, ctx: usize) -> usize {
+        if c.is_recurrent(l) {
+            4 * (c.ssm_v_heads * c.ssm_state * c.ssm_state + 2 * (c.conv_kernel - 1) * c.conv_dim())
+        } else {
+            let mut b = 2 * (ctx + KV_PAD) * c.kv_heads * c.head_dim * 2;
+            if c.compress.get(l).is_some_and(|&r| r > 0) {
+                b += 4 * (ctx + ctx / KPOOL + 1) * c.idx_dim;
+            }
+            if l == c.ple_layer {
+                b += 4 * (c.ple_conv - 1) * c.ple_ngram * c.hc_dim();
+            }
+            b
+        }
+    }
+
+    /// A new sequence's zeroed buffers on `layer` (its GPU current).
+    fn alloc_state(c: &Config, layer: &Layer, ctx: usize) -> anyhow::Result<LayerState> {
+        let mut st = LayerState::default();
+        match &layer.mixer {
+            Mixer::Gdn { .. } => {
+                let ring = (c.conv_kernel - 1) * c.conv_dim();
+                st.rings = [zeros(ring)?, zeros(ring)?];
+                st.state = zeros(c.ssm_v_heads * c.ssm_state * c.ssm_state)?;
+            }
+            Mixer::Attn { idx, .. } => {
+                let kv = (ctx + KV_PAD) * c.kv_heads * c.head_dim;
+                st.kc = zeros(kv / 2)?;
+                st.vc = zeros(kv / 2)?;
+                if idx.is_some() {
+                    st.raw = zeros(ctx * c.idx_dim)?;
+                    st.pooled = zeros((ctx / KPOOL + 1) * c.idx_dim)?;
+                }
+            }
+        }
+        if layer.ple.is_some() {
+            st.hist = zeros((c.ple_conv - 1) * c.ple_ngram * c.hc_dim())?;
+        }
+        Ok(st)
+    }
+
+    /// Layer `li` (the MTP block's past the trunk's).
+    fn layer_at(&self, li: usize) -> &Layer {
+        match self.layers.get(li) {
+            Some(l) => l,
+            None => &self.mtp.as_ref().expect("an MTP layer index").layer,
+        }
+    }
+
+    fn layer_count(&self) -> usize {
+        self.layers.len() + usize::from(self.mtp.is_some())
+    }
+
+    /// The selected slot's buffers on layer `li`.
+    fn live(&self, li: usize) -> LayerState {
+        let l = self.layer_at(li);
+        let mut st = LayerState::default();
+        match &l.mixer {
+            Mixer::Gdn { rings, state, .. } => {
+                st.rings = *rings;
+                st.state = *state;
+            }
+            Mixer::Attn { kc, vc, idx, .. } => {
+                st.kc = *kc;
+                st.vc = *vc;
+                if let Some(ix) = idx {
+                    st.raw = ix.raw;
+                    st.pooled = ix.pooled;
+                }
+            }
+        }
+        if let Some(p) = &l.ple {
+            st.hist = p.hist;
+        }
+        st
+    }
+
+    fn set_live(&mut self, li: usize, st: LayerState) {
+        let l = match self.layers.get_mut(li) {
+            Some(l) => l,
+            None => &mut self.mtp.as_mut().expect("an MTP layer index").layer,
+        };
+        match &mut l.mixer {
+            Mixer::Gdn { rings, state, .. } => {
+                *rings = st.rings;
+                *state = st.state;
+            }
+            Mixer::Attn { kc, vc, idx, .. } => {
+                *kc = st.kc;
+                *vc = st.vc;
+                if let Some(ix) = idx {
+                    ix.raw = st.raw;
+                    ix.pooled = st.pooled;
+                }
+            }
+        }
+        if let Some(p) = &mut l.ple {
+            p.hist = st.hist;
+        }
+    }
+
+    /// The number of slots [`Self::load_slots`] made.
+    pub fn slots(&self) -> usize {
+        self.seqs.len()
+    }
+
+    /// The slot the single-sequence calls ([`Self::forward`], drafting, [`Self::save`]
+    /// ...) work on.
+    pub fn selected(&self) -> usize {
+        self.cur
+    }
+
+    /// Makes `slot` the one the single-sequence calls work on.
+    pub fn select(&mut self, slot: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(slot < self.seqs.len(), "slot {slot} of {}", self.seqs.len());
+        if slot == self.cur {
+            return Ok(());
+        }
+        let (old, n) = (self.cur, self.layer_count());
+        let mut parked = std::mem::take(&mut self.seqs[old]);
+        parked.layers = (0..n).map(|li| self.live(li)).collect();
+        parked.tokens = std::mem::take(&mut self.tokens);
+        parked.parity = self.parity;
+        let mut next = std::mem::take(&mut self.seqs[slot]);
+        for (li, st) in next.layers.iter().enumerate() {
+            self.set_live(li, *st);
+        }
+        self.tokens = std::mem::take(&mut next.tokens);
+        self.parity = next.parity;
+        if let Some(m) = &mut self.mtp {
+            parked.mtp = MtpRows {
+                h: m.h,
+                base: m.base,
+                len: m.len,
+                done: m.done,
+                drafted: m.drafted,
+            };
+            let r = next.mtp;
+            (m.h, m.base, m.len, m.done, m.drafted) = (r.h, r.base, r.len, r.done, r.drafted);
+        }
+        self.seqs[old] = parked;
+        self.seqs[slot] = next;
+        self.cur = slot;
+        Ok(())
     }
 
     fn layer_bytes(g: &Gguf, c: &Config, l: usize, ctx: usize) -> anyhow::Result<usize> {
@@ -1502,6 +1751,7 @@ impl<'g> Engine<'g> {
         }
         self.tokens.clear();
         self.parity = 0;
+        self.lag[self.cur] = false;
         Ok(())
     }
 
@@ -1546,6 +1796,7 @@ impl<'g> Engine<'g> {
             mtp_h,
             mtp_base,
             mtp_done,
+            lag: self.lag[self.cur],
         })
     }
 
@@ -1573,6 +1824,7 @@ impl<'g> Engine<'g> {
         }
         self.tokens.clone_from(&snap.tokens);
         self.parity = snap.parity;
+        self.lag[self.cur] = snap.lag;
         Ok(())
     }
 
@@ -1624,7 +1876,7 @@ impl<'g> Engine<'g> {
             let pos0 = self.tokens.len();
             at = self.chunk(part)?;
             last = part.len();
-            if self.mtp.is_some() {
+            if self.mtp_live() {
                 self.stash(at, last)?;
                 if i + 1 < parts {
                     self.catch_up(pos0, part)?;
@@ -1637,7 +1889,7 @@ impl<'g> Engine<'g> {
             self.cross(at, self.out_gpu, last)?;
         }
         let logits = self.head(false, last - 1, 1, false)?.logits();
-        if self.mtp.is_some() {
+        if self.mtp_live() {
             let pos0 = self.tokens.len() - last;
             let part = self.tokens[pos0..].to_vec();
             self.catch_up(pos0, &part)?;
@@ -1647,7 +1899,13 @@ impl<'g> Engine<'g> {
 
     /// Whether the MTP block is loaded, so [`Self::draft`] can be used.
     pub fn can_draft(&self) -> bool {
-        self.mtp.is_some()
+        self.mtp_live()
+    }
+
+    /// Whether the selected slot keeps the MTP block's rows: it has one, and has not
+    /// decoded in a batch since its last reset.
+    fn mtp_live(&self) -> bool {
+        self.mtp.is_some() && !self.lag[self.cur]
     }
 
     /// The MTP block's logits for the token after `next`, the trunk having read every
@@ -1688,6 +1946,10 @@ impl<'g> Engine<'g> {
 
     fn draft_head(&mut self, next: u32, pick: bool) -> anyhow::Result<Head> {
         let p = self.tokens.len();
+        anyhow::ensure!(
+            self.mtp_live(),
+            "this slot decoded in a batch since its reset; it cannot draft"
+        );
         let m = self.mtp.as_ref().context("no MTP block loaded")?;
         // The rows since the last done, then `next`'s: one after wrong drafts, one
         // more for each right one (its row the verify left, or a chained draft made
@@ -1737,9 +1999,126 @@ impl<'g> Engine<'g> {
         Ok(self.verify_head(tokens, true)?.picks())
     }
 
+    /// One decode step of several sequences at once: each `(slot, token)` reads its
+    /// token, and the greedy pick after each comes back in order. The weights are read
+    /// once for all the rows, which is what makes concurrent requests cheaper than
+    /// their turns. The MTP block is skipped, so these slots stop drafting until reset.
+    pub fn decode_batch(&mut self, rows: &[(usize, u32)]) -> anyhow::Result<Vec<u32>> {
+        let b = rows.len();
+        anyhow::ensure!(
+            (1..=self.seqs.len()).contains(&b),
+            "a batch of {b} rows with {} slots",
+            self.seqs.len()
+        );
+        for (i, &(slot, _)) in rows.iter().enumerate() {
+            anyhow::ensure!(slot < self.seqs.len(), "no slot {slot}");
+            anyhow::ensure!(
+                rows[..i].iter().all(|&(o, _)| o != slot),
+                "slot {slot} twice in a batch"
+            );
+            let len = self.slot_tokens(slot).len();
+            anyhow::ensure!(len < self.ctx, "slot {slot}'s context is full");
+        }
+        let c = self.cfg.clone();
+        let mut at = Vec::with_capacity(b);
+        for &(slot, tok) in rows {
+            let toks = if slot == self.cur {
+                &mut self.tokens
+            } else {
+                &mut self.seqs[slot].tokens
+            };
+            at.push((slot, toks.len()));
+            toks.push(tok);
+        }
+        let ran = self.batch_pass(&c, rows, &at);
+        if ran.is_err() {
+            for &(slot, _) in rows {
+                let toks = if slot == self.cur {
+                    &mut self.tokens
+                } else {
+                    &mut self.seqs[slot].tokens
+                };
+                toks.pop();
+            }
+        }
+        let picks = ran?;
+        for &(slot, _) in rows {
+            if slot == self.cur {
+                self.parity ^= 1;
+            } else {
+                self.seqs[slot].parity ^= 1;
+            }
+            self.lag[slot] |= self.mtp.is_some();
+            if slot == self.verified_slot {
+                self.verified = 0;
+            }
+        }
+        Ok(picks)
+    }
+
+    fn slot_tokens(&self, slot: usize) -> &[u32] {
+        if slot == self.cur {
+            &self.tokens
+        } else {
+            &self.seqs[slot].tokens
+        }
+    }
+
+    /// [`Self::decode_batch`]'s work, the tokens already appended; `at` the rows'
+    /// (slot, position).
+    fn batch_pass(
+        &mut self,
+        c: &Config,
+        rows: &[(usize, u32)],
+        at: &[(usize, usize)],
+    ) -> anyhow::Result<Vec<u32>> {
+        let b = rows.len();
+        let mut emb = Vec::with_capacity(b * c.embd);
+        for &(_, tok) in rows {
+            self.g
+                .rows("token_embd.weight", tok as usize, 1, &mut emb)?;
+        }
+        let mut r = Vec::with_capacity(b * c.hc_dim());
+        for row in emb.chunks_exact(c.embd) {
+            for _ in 0..c.hc {
+                r.extend_from_slice(row);
+            }
+        }
+        let mut ple = Vec::with_capacity(b * c.embd);
+        let mut ids = Vec::new();
+        for &(slot, pos) in at {
+            ids.clear();
+            self.ple_rows(self.slot_tokens(slot), pos, &mut ids);
+            for &row in &ids {
+                self.g
+                    .rows("per_layer_token_embd.weight", row, 1, &mut ple)?;
+            }
+        }
+        let mut cur = self.layers[0].gpu;
+        self.gpus[cur].dev.make_current()?;
+        put(self.gpus[cur].s.r, &r)?;
+        self.graphing = self.use_graphs;
+        self.slot = Self::BATCH_SLOT;
+        for g in &mut self.gpus {
+            g.started = false;
+        }
+        let mut ran = self.run_layers_of(b, 0, Some(at), &ple, &mut cur);
+        if ran.is_ok() && cur != self.out_gpu {
+            ran = self.cross(cur, self.out_gpu, b);
+        }
+        if ran.is_err() {
+            self.abort_graphs();
+            self.slot = 0;
+            ran?;
+        }
+        let head = self.head(false, 0, b, true);
+        self.slot = 0;
+        Ok(head?.picks())
+    }
+
     fn verify_head(&mut self, tokens: &[u32], pick: bool) -> anyhow::Result<Head> {
         let t = tokens.len();
-        anyhow::ensure!(self.mtp.is_some(), "no MTP block loaded");
+        anyhow::ensure!(self.mtp_live(), "this slot cannot draft");
         anyhow::ensure!(
             (2..=1 + MAX_DRAFTS).contains(&t),
             "a verify reads 2 to {} tokens",
@@ -1755,6 +2134,7 @@ impl<'g> Engine<'g> {
         self.snapping = false;
         let at = at?;
         self.verified = t;
+        self.verified_slot = self.cur;
         self.stash(at, t)?;
         if at != self.out_gpu {
             self.cross(at, self.out_gpu, t)?;
@@ -1766,6 +2146,11 @@ impl<'g> Engine<'g> {
     /// and n-gram history go back to their copies after the token kept last. The
     /// attention and indexer caches are by position, so later tokens overwrite them.
     pub fn rollback(&mut self, n: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.verified_slot == self.cur || self.verified == 0,
+            "the last verify was slot {}'s",
+            self.verified_slot
+        );
         anyhow::ensure!(
             (1..self.verified).contains(&n),
             "the last verify read {} tokens; cannot take back {n}",
@@ -1855,6 +2240,8 @@ impl<'g> Engine<'g> {
 
     /// The graph slot of the chained draft.
     const CHAIN_SLOT: usize = 2 + MAX_DRAFTS;
+    /// The graph slot of a batched step over several slots.
+    const BATCH_SLOT: usize = 3 + MAX_DRAFTS;
 
     /// The MTP block over `tokens` at `pos0`, pairing them with pending rows `at..`,
     /// into its GPU's residual.
@@ -1907,17 +2294,47 @@ impl<'g> Engine<'g> {
             )?;
             m.eh.apply(k, s, m.input, s.r + (j * hcd * 4) as Ptr, n * c.hc)?;
         }
-        self.layer(&m.layer, t, pos0, &[])
+        let li = self.layers.len();
+        self.layer(li, &[self.whole(li, t, pos0)], t, &[])
+    }
+
+    /// Slot `slot`'s one row (`row` of the step) at `pos` on layer `li`.
+    fn slot_rows(&self, slot: usize, li: usize, row: usize, pos: usize) -> SeqRows {
+        if slot == self.cur {
+            return SeqRows {
+                row,
+                ..self.whole(li, 1, pos)
+            };
+        }
+        let q = &self.seqs[slot];
+        SeqRows {
+            row,
+            t: 1,
+            pos0: pos,
+            st: q.layers[li],
+            parity: q.parity,
+        }
+    }
+
+    /// The selected sequence's `t` rows at `pos0` on layer `li`, as one segment.
+    fn whole(&self, li: usize, t: usize, pos0: usize) -> SeqRows {
+        SeqRows {
+            row: 0,
+            t,
+            pos0,
+            st: self.live(li),
+            parity: self.parity,
+        }
     }
 
     /// The n-gram table rows of token `i` of the conversation (spec 2.2).
-    fn ple_rows(&self, i: usize, rows: &mut Vec<usize>) {
+    fn ple_rows(&self, tokens: &[u32], i: usize, rows: &mut Vec<usize>) {
         let c = &self.cfg;
         let mut ctx = vec![c.ple_eos; c.ple_ngram];
-        ctx[0] = self.tokens[i];
+        ctx[0] = tokens[i];
         let mut cut = false;
         for (s, slot) in ctx.iter_mut().enumerate().skip(1) {
-            let t = i.checked_sub(s).map(|j| self.tokens[j]);
+            let t = i.checked_sub(s).map(|j| tokens[j]);
             cut |= t.is_none_or(|t| t == c.ple_eos);
             if !cut {
                 *slot = t.unwrap_or(c.ple_eos);
@@ -1964,7 +2381,7 @@ impl<'g> Engine<'g> {
         let mut rows = Vec::new();
         for i in pos0..pos0 + t {
             rows.clear();
-            self.ple_rows(i, &mut rows);
+            self.ple_rows(&self.tokens, i, &mut rows);
             for &row in &rows {
                 self.g
                     .rows("per_layer_token_embd.weight", row, 1, &mut ple)?;
@@ -1993,6 +2410,19 @@ impl<'g> Engine<'g> {
         ple: &[f32],
         cur: &mut usize,
     ) -> anyhow::Result<()> {
+        self.run_layers_of(t, pos0, None, ple, cur)
+    }
+
+    /// [`Self::run_layers`] over the selected sequence's `t` rows at `pos0`, or a
+    /// batch's rows, one per `(slot, position)`.
+    fn run_layers_of(
+        &mut self,
+        t: usize,
+        pos0: usize,
+        batch: Option<&[(usize, usize)]>,
+        ple: &[f32],
+        cur: &mut usize,
+    ) -> anyhow::Result<()> {
         self.record(*cur)?;
         for l in 0..self.layers.len() {
             let gpu = self.layers[l].gpu;
@@ -2002,7 +2432,17 @@ impl<'g> Engine<'g> {
                 *cur = gpu;
                 self.record(gpu)?;
             }
-            self.layer(&self.layers[l], t, pos0, ple)?;
+            match batch {
+                None => self.layer(l, &[self.whole(l, t, pos0)], t, ple)?,
+                Some(rows) => {
+                    let segs: Vec<SeqRows> = rows
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &(slot, pos))| self.slot_rows(slot, l, i, pos))
+                        .collect();
+                    self.layer(l, &segs, t, ple)?;
+                }
+            }
             // A recorded step goes to the GPU in pieces, the first small: patching a
             // GPU's whole graph before launching it left the GPU idle meanwhile.
             if self.graphing && matches!(l + 1, 2 | 8 | 16 | 24 | 32) {
@@ -2112,17 +2552,12 @@ impl<'g> Engine<'g> {
     /// The indexer's caches for the chunk's tokens; then, once some token sees more than
     /// IDX_TOP blocks, each token's selection into `s.sel` and true. Until then the
     /// selection is every earlier token, which dense attention does.
-    fn index(
-        &self,
-        k: &Kernels,
-        s: &Scratch,
-        ix: &Idx,
-        t: usize,
-        pos0: usize,
-    ) -> anyhow::Result<bool> {
+    fn index(&self, k: &Kernels, s: &Scratch, ix: &Idx, g: &SeqRows) -> anyhow::Result<bool> {
         let c = &self.cfg;
-        f32_proj(k, ix.q, s.h, s.iq, c.idx_heads * c.idx_dim, c.embd, t)?;
-        f32_proj(k, ix.k, s.h, s.ik, c.idx_dim, c.embd, t)?;
+        let (t, pos0) = (g.t, g.pos0);
+        let h = s.h + (g.row * c.embd * 4) as Ptr;
+        f32_proj(k, ix.q, h, s.iq, c.idx_heads * c.idx_dim, c.embd, t)?;
+        f32_proj(k, ix.k, h, s.ik, c.idx_dim, c.embd, t)?;
         run(
             k.idx_prep,
             [(c.idx_heads + 1) as u32, t as u32, 1],
@@ -2131,7 +2566,7 @@ impl<'g> Engine<'g> {
                 A::P(s.iq),
                 A::P(s.ik),
                 A::P(ix.q_norm),
-                A::P(ix.raw),
+                A::P(g.st.raw),
                 A::I(pos0 as i32),
                 A::F(c.rope_base),
                 A::F(c.eps),
@@ -2144,9 +2579,9 @@ impl<'g> Engine<'g> {
                 [(nb - b0) as u32, 1, 1],
                 c.idx_dim as u32,
                 &[
-                    A::P(ix.raw),
+                    A::P(g.st.raw),
                     A::P(ix.k_norm),
-                    A::P(ix.pooled),
+                    A::P(g.st.pooled),
                     A::I(b0 as i32),
                     A::F(c.rope_base),
                     A::F(c.eps),
@@ -2167,7 +2602,7 @@ impl<'g> Engine<'g> {
                 256,
                 &[
                     A::P(s.iq),
-                    A::P(ix.pooled),
+                    A::P(g.st.pooled),
                     A::P(s.score),
                     A::I(pos0 as i32),
                     A::I(t0 as i32),
@@ -2199,10 +2634,17 @@ impl<'g> Engine<'g> {
         self.combine(k, s, &layer.ffn_mix, t)
     }
 
-    fn layer(&self, layer: &Layer, t: usize, pos0: usize, ple: &[f32]) -> anyhow::Result<()> {
+    /// Layer `li` over the step's rows: each sequence's `segs` (one segment of every
+    /// row for a single sequence, a row each in a batch), `t` rows in all. Projections,
+    /// norms and the FFN take every row at once; the attention, the recurrence and the
+    /// n-gram convolution go a segment at a time, each with its sequence's buffers.
+    fn layer(&self, li: usize, segs: &[SeqRows], t: usize, ple: &[f32]) -> anyhow::Result<()> {
         let c = &self.cfg;
+        let layer = self.layer_at(li);
         let gpu = &self.gpus[layer.gpu];
         let (k, s) = (&gpu.k, &gpu.s);
+        let off = |p: Ptr, row: usize, width: usize| p + (row * width * 4) as Ptr;
+        let hcd = c.hc_dim();
         if let Some(p) = &layer.ple {
             put(s.emb, ple)?;
             p.key.apply(k, s, s.emb, s.pkey, t)?;
@@ -2223,20 +2665,22 @@ impl<'g> Engine<'g> {
                     A::F(c.eps),
                 ],
             )?;
-            run(
-                k.ple_conv,
-                [c.hc_dim().div_ceil(256) as u32, 1, 1],
-                256,
-                &[
-                    A::P(s.r),
-                    A::P(s.pgated),
-                    A::P(s.pxn),
-                    A::P(p.hist),
-                    A::P(p.conv),
-                    A::I(t as i32),
-                    A::P(if self.snapping { p.snap } else { 0 }),
-                ],
-            )?;
+            for g in segs {
+                run(
+                    k.ple_conv,
+                    [hcd.div_ceil(256) as u32, 1, 1],
+                    256,
+                    &[
+                        A::P(off(s.r, g.row, hcd)),
+                        A::P(off(s.pgated, g.row, hcd)),
+                        A::P(off(s.pxn, g.row, hcd)),
+                        A::P(g.st.hist),
+                        A::P(p.conv),
+                        A::I(g.t as i32),
+                        A::P(if self.snapping { p.snap } else { 0 }),
+                    ],
+                )?;
+            }
         }
         self.mix(k, s, &layer.attn_mix, s.r, t)?;
         match &layer.mixer {
@@ -2248,63 +2692,71 @@ impl<'g> Engine<'g> {
                 a,
                 norm,
                 out,
-                rings,
-                state,
                 snap,
+                ..
             } => {
                 qkvz.apply(k, s, s.h, s.big, t)?;
                 ba.apply(k, s, s.h, s.ba, t)?;
-                if t >= TC_FROM {
-                    let vh = c.ssm_v_heads as u32;
-                    run(
-                        k.gdc_prep,
-                        [t as u32, (2 * c.ssm_k_heads) as u32 + vh, 1],
-                        c.ssm_state as u32,
-                        &[
-                            A::P(s.big),
-                            A::P(s.ba),
-                            A::P(*dt),
-                            A::P(*a),
-                            A::P(*conv),
-                            A::P(rings[self.parity]),
-                            A::P(rings[self.parity ^ 1]),
-                            A::P(s.gdc),
-                            A::I(t as i32),
-                            A::F(c.eps),
-                        ],
-                    )?;
-                    run(
-                        k.gdc_piece,
-                        [vh, t.div_ceil(64) as u32, 1],
-                        256,
-                        &[A::P(s.gdc), A::I(t as i32)],
-                    )?;
-                    run(
-                        k.gdc_carry,
-                        [vh, (c.ssm_state / 32) as u32, 1],
-                        256,
-                        &[A::P(s.gdc), A::P(*state), A::P(s.raw), A::I(t as i32)],
-                    )?;
-                } else {
-                    run(
-                        k.gdn_cols,
-                        [c.ssm_v_heads as u32, (c.ssm_state / 16) as u32, 1],
-                        32,
-                        &[
-                            A::P(s.big),
-                            A::P(s.ba),
-                            A::P(*dt),
-                            A::P(*a),
-                            A::P(*conv),
-                            A::P(rings[self.parity]),
-                            A::P(rings[self.parity ^ 1]),
-                            A::P(*state),
-                            A::P(s.raw),
-                            A::I(t as i32),
-                            A::F(c.eps),
-                            A::P(if self.snapping { *snap } else { 0 }),
-                        ],
-                    )?;
+                let vd = c.ssm_v_heads * c.ssm_state;
+                for g in segs {
+                    let (rin, rout) = (g.st.rings[g.parity], g.st.rings[g.parity ^ 1]);
+                    if g.t >= TC_FROM {
+                        let vh = c.ssm_v_heads as u32;
+                        run(
+                            k.gdc_prep,
+                            [g.t as u32, (2 * c.ssm_k_heads) as u32 + vh, 1],
+                            c.ssm_state as u32,
+                            &[
+                                A::P(off(s.big, g.row, qkvz.n())),
+                                A::P(off(s.ba, g.row, ba.n())),
+                                A::P(*dt),
+                                A::P(*a),
+                                A::P(*conv),
+                                A::P(rin),
+                                A::P(rout),
+                                A::P(s.gdc),
+                                A::I(g.t as i32),
+                                A::F(c.eps),
+                            ],
+                        )?;
+                        run(
+                            k.gdc_piece,
+                            [vh, g.t.div_ceil(64) as u32, 1],
+                            256,
+                            &[A::P(s.gdc), A::I(g.t as i32)],
+                        )?;
+                        run(
+                            k.gdc_carry,
+                            [vh, (c.ssm_state / 32) as u32, 1],
+                            256,
+                            &[
+                                A::P(s.gdc),
+                                A::P(g.st.state),
+                                A::P(off(s.raw, g.row, vd)),
+                                A::I(g.t as i32),
+                            ],
+                        )?;
+                    } else {
+                        run(
+                            k.gdn_cols,
+                            [c.ssm_v_heads as u32, (c.ssm_state / 16) as u32, 1],
+                            32,
+                            &[
+                                A::P(off(s.big, g.row, qkvz.n())),
+                                A::P(off(s.ba, g.row, ba.n())),
+                                A::P(*dt),
+                                A::P(*a),
+                                A::P(*conv),
+                                A::P(rin),
+                                A::P(rout),
+                                A::P(g.st.state),
+                                A::P(off(s.raw, g.row, vd)),
+                                A::I(g.t as i32),
+                                A::F(c.eps),
+                                A::P(if self.snapping { *snap } else { 0 }),
+                            ],
+                        )?;
+                    }
                 }
                 run(
                     k.gdn_norm,
@@ -2327,138 +2779,146 @@ impl<'g> Engine<'g> {
                 q_norm,
                 k_norm,
                 out,
-                kc,
-                vc,
                 idx,
+                ..
             } => {
                 q.apply(k, s, s.h, s.big, t)?;
                 kp.apply(k, s, s.h, s.k, t)?;
                 v.apply(k, s, s.h, s.v, t)?;
-                run(
-                    k.attn_prep,
-                    [(c.heads + 2 * c.kv_heads) as u32, t as u32, 1],
-                    c.head_dim as u32,
-                    &[
-                        A::P(s.big),
-                        A::P(s.k),
-                        A::P(s.v),
-                        A::P(*q_norm),
-                        A::P(*k_norm),
-                        A::P(s.q),
-                        A::P(s.ag),
-                        A::P(*kc),
-                        A::P(*vc),
-                        A::I(pos0 as i32),
-                        A::F(c.rope_base),
-                        A::F(c.eps),
-                    ],
-                )?;
-                let n = pos0 + t;
-                let sparse = match idx {
-                    Some(ix) => self.index(k, s, ix, t, pos0)?,
-                    None => false,
-                };
-                if t >= TC_FROM {
-                    // Each token's selection as a bitmap, in the indexer's spent scores.
-                    let words = n / KPOOL / 32 + 1;
-                    if sparse {
-                        anyhow::ensure!(
-                            t * words <= SCORE_WORDS,
-                            "the QSA bitmap outgrows its buffer"
-                        );
-                        run(
-                            k.sel_mask,
-                            [t as u32, 1, 1],
-                            256,
-                            &[A::P(s.sel), A::P(s.score), A::I(words as i32)],
-                        )?;
-                    }
-                    let len = t * c.heads * c.head_dim;
-                    run(
-                        k.tc_half,
-                        [len.div_ceil(256) as u32, 1, 1],
-                        256,
-                        &[A::P(s.q), A::P(s.half), A::I(len as i32)],
+                for g in segs {
+                    self.attention(
+                        k,
+                        s,
+                        g,
+                        q.n(),
+                        kp.n(),
+                        v.n(),
+                        *q_norm,
+                        *k_norm,
+                        idx.as_ref(),
                     )?;
-                    run(
-                        k.attn_fa,
-                        [c.kv_heads as u32, t.div_ceil(16) as u32, 1],
-                        256,
-                        &[
-                            A::P(s.half),
-                            A::P(*kc),
-                            A::P(*vc),
-                            A::P(if sparse { s.score } else { 0 }),
-                            A::I(words as i32),
-                            A::P(s.part),
-                            A::I(pos0 as i32),
-                            A::I(t as i32),
-                            A::F(1.0 / (c.head_dim as f32).sqrt()),
-                        ],
-                    )?;
-                    run(
-                        k.attn_combine,
-                        [c.heads as u32, t as u32, 1],
-                        c.head_dim as u32,
-                        &[A::P(s.part), A::P(s.ag), A::P(s.o), A::I(1)],
-                    )?;
-                    out.apply(k, s, s.o, s.y, t)?;
-                    return self.finish(k, s, layer, t);
                 }
-                if sparse {
-                    let lk = IDX_TOP * KPOOL + KPOOL;
-                    let splits = (lk / 512).min((SPLIT_ROWS / t).max(1));
-                    let per = lk.div_ceil(splits);
-                    run(
-                        k.attn_sparse,
-                        [c.heads as u32, t as u32, splits as u32],
-                        256,
-                        &[
-                            A::P(s.q),
-                            A::P(*kc),
-                            A::P(*vc),
-                            A::P(s.sel),
-                            A::P(s.part),
-                            A::I(pos0 as i32),
-                            A::I(per as i32),
-                            A::F(1.0 / (c.head_dim as f32).sqrt()),
-                        ],
-                    )?;
-                    run(
-                        k.attn_combine,
-                        [c.heads as u32, t as u32, 1],
-                        c.head_dim as u32,
-                        &[A::P(s.part), A::P(s.ag), A::P(s.o), A::I(splits as i32)],
-                    )?;
-                    out.apply(k, s, s.o, s.y, t)?;
-                    return self.finish(k, s, layer, t);
-                }
-                let splits = (n / 512).clamp(1, MAX_SPLITS).min((SPLIT_ROWS / t).max(1));
-                let per = n.div_ceil(splits);
-                run(
-                    k.attn_split,
-                    [c.heads as u32, t as u32, splits as u32],
-                    256,
-                    &[
-                        A::P(s.q),
-                        A::P(*kc),
-                        A::P(*vc),
-                        A::P(s.part),
-                        A::I(pos0 as i32),
-                        A::I(per as i32),
-                        A::F(1.0 / (c.head_dim as f32).sqrt()),
-                    ],
-                )?;
-                run(
-                    k.attn_combine,
-                    [c.heads as u32, t as u32, 1],
-                    c.head_dim as u32,
-                    &[A::P(s.part), A::P(s.ag), A::P(s.o), A::I(splits as i32)],
-                )?;
                 out.apply(k, s, s.o, s.y, t)?;
             }
         }
         self.finish(k, s, layer, t)
+    }
+
+    /// One sequence's attention over its rows: q, k and v (widths `qn`, `kn`, `vn`) in,
+    /// the gated output into its rows of `s.o`.
+    #[allow(clippy::too_many_arguments)]
+    fn attention(
+        &self,
+        k: &Kernels,
+        s: &Scratch,
+        g: &SeqRows,
+        qn: usize,
+        kn: usize,
+        vn: usize,
+        q_norm: Ptr,
+        k_norm: Ptr,
+        idx: Option<&Idx>,
+    ) -> anyhow::Result<()> {
+        let c = &self.cfg;
+        let off = |p: Ptr, width: usize| p + (g.row * width * 4) as Ptr;
+        let qd = c.heads * c.head_dim;
+        let (t, pos0) = (g.t, g.pos0);
+        let (sq, sag, so) = (off(s.q, qd), off(s.ag, qd), off(s.o, qd));
+        run(
+            k.attn_prep,
+            [(c.heads + 2 * c.kv_heads) as u32, t as u32, 1],
+            c.head_dim as u32,
+            &[
+                A::P(off(s.big, qn)),
+                A::P(off(s.k, kn)),
+                A::P(off(s.v, vn)),
+                A::P(q_norm),
+                A::P(k_norm),
+                A::P(sq),
+                A::P(sag),
+                A::P(g.st.kc),
+                A::P(g.st.vc),
+                A::I(pos0 as i32),
+                A::F(c.rope_base),
+                A::F(c.eps),
+            ],
+        )?;
+        let n = pos0 + t;
+        let sparse = match idx {
+            Some(ix) => self.index(k, s, ix, g)?,
+            None => false,
+        };
+        let scale = 1.0 / (c.head_dim as f32).sqrt();
+        if t >= TC_FROM {
+            // Each token's selection as a bitmap, in the indexer's spent scores.
+            let words = n / KPOOL / 32 + 1;
+            if sparse {
+                anyhow::ensure!(
+                    t * words <= SCORE_WORDS,
+                    "the QSA bitmap outgrows its buffer"
+                );
+                run(
+                    k.sel_mask,
+                    [t as u32, 1, 1],
+                    256,
+                    &[A::P(s.sel), A::P(s.score), A::I(words as i32)],
+                )?;
+            }
+            let len = t * qd;
+            run(
+                k.tc_half,
+                [len.div_ceil(256) as u32, 1, 1],
+                256,
+                &[A::P(sq), A::P(s.half), A::I(len as i32)],
+            )?;
+            run(
+                k.attn_fa,
+                [c.kv_heads as u32, t.div_ceil(16) as u32, 1],
+                256,
+                &[
+                    A::P(s.half),
+                    A::P(g.st.kc),
+                    A::P(g.st.vc),
+                    A::P(if sparse { s.score } else { 0 }),
+                    A::I(words as i32),
+                    A::P(s.part),
+                    A::I(pos0 as i32),
+                    A::I(t as i32),
+                    A::F(scale),
+                ],
+            )?;
+            return run(
+                k.attn_combine,
+                [c.heads as u32, t as u32, 1],
+                c.head_dim as u32,
+                &[A::P(s.part), A::P(sag), A::P(so), A::I(1)],
+            );
+        }
+        let (f, splits, per, keys) = if sparse {
+            let lk = IDX_TOP * KPOOL + KPOOL;
+            let splits = (lk / 512).min((SPLIT_ROWS / t).max(1));
+            (k.attn_sparse, splits, lk.div_ceil(splits), s.sel)
+        } else {
+            let splits = (n / 512).clamp(1, MAX_SPLITS).min((SPLIT_ROWS / t).max(1));
+            (k.attn_split, splits, n.div_ceil(splits), 0)
+        };
+        let mut args = vec![A::P(sq), A::P(g.st.kc), A::P(g.st.vc)];
+        if sparse {
+            args.push(A::P(keys));
+        }
+        args.extend([
+            A::P(s.part),
+            A::I(pos0 as i32),
+            A::I(per as i32),
+            A::F(scale),
+        ]);
+        run(f, [c.heads as u32, t as u32, splits as u32], 256, &args)?;
+        run(
+            k.attn_combine,
+            [c.heads as u32, t as u32, 1],
+            c.head_dim as u32,
+            &[A::P(s.part), A::P(sag), A::P(so), A::I(splits as i32)],
+        )
     }
 
     fn ffn(&self, k: &Kernels, s: &Scratch, f: &Ffn, t: usize) -> anyhow::Result<()> {

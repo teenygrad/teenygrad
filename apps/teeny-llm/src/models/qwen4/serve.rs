@@ -62,6 +62,32 @@ impl ServeEngine for Engine<'static> {
     fn rollback(&mut self, n: usize) -> anyhow::Result<()> {
         Engine::rollback(self, n)
     }
+    fn batch_slots() -> usize {
+        slots()
+    }
+    fn load_slots(g: &'static Gguf, ctx: usize, slots: usize) -> anyhow::Result<Self> {
+        Engine::load_slots(g, ctx, slots)
+    }
+    fn select(&mut self, slot: usize) -> anyhow::Result<()> {
+        Engine::select(self, slot)
+    }
+    fn decode_batch(&mut self, rows: &[(usize, u32)]) -> anyhow::Result<Vec<u32>> {
+        Engine::decode_batch(self, rows)
+    }
+}
+
+/// Requests the server runs at once, each in a slot with a share of the context:
+/// `TEENY_QWEN4_SLOTS`, 4 by default (1 runs them one at a time, with the whole
+/// context each).
+fn slots() -> usize {
+    static N: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+        std::env::var("TEENY_QWEN4_SLOTS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(4)
+            .clamp(1, super::gpu::MAX_SLOTS)
+    });
+    *N
 }
 
 /// Tokens a speculative step drafts: `TEENY_QWEN4_DRAFTS`, 1 by default.

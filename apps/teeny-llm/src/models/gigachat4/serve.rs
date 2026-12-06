@@ -81,7 +81,28 @@ pub(crate) trait ServeEngine: Sized + 'static {
     fn rollback(&mut self, _n: usize) -> anyhow::Result<()> {
         anyhow::bail!("this engine does not draft")
     }
+    /// Sequences the engine can hold at once ([`batch::serve`] runs requests
+    /// concurrently when more than one); 1 keeps one request at a time.
+    fn batch_slots() -> usize {
+        1
+    }
+    /// An engine with caches for `slots` sequences of `ctx` positions each.
+    fn load_slots(g: &'static Gguf, ctx: usize, slots: usize) -> anyhow::Result<Self> {
+        anyhow::ensure!(slots == 1, "this engine holds one sequence");
+        Self::load(g, ctx)
+    }
+    /// Makes `slot` the sequence the single-sequence calls work on.
+    fn select(&mut self, slot: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(slot == 0, "this engine holds one sequence");
+        Ok(())
+    }
+    /// Each `(slot, token)` reads its token; the greedy pick after each, in order.
+    fn decode_batch(&mut self, _rows: &[(usize, u32)]) -> anyhow::Result<Vec<u32>> {
+        anyhow::bail!("this engine holds one sequence")
+    }
 }
+
+mod batch;
 
 pub(crate) trait Snap {
     /// The most tokens a conversation may reach before restoring would be wrong.
@@ -220,6 +241,13 @@ pub(crate) fn load_gguf<E: ServeEngine>(
     let tokenizer = Arc::new(super::tokenizer::load(g).map_err(weights)?);
     let template = Template::new(g, &tokenizer, dialect).map_err(weights)?;
     let context = options.context_length_for(model, DEFAULT_CONTEXT)?;
+    // Concurrent requests split the context between their slots, fixed up front.
+    let slots = E::batch_slots();
+    let context = if slots > 1 {
+        context / slots as u32
+    } else {
+        context
+    };
 
     let (jobs, inbox) = mpsc::channel::<Job>();
     let (ready_tx, ready) = mpsc::sync_channel::<Result<()>>(1);
@@ -230,7 +258,12 @@ pub(crate) fn load_gguf<E: ServeEngine>(
             // The caches start small, where they fit on the GPUs beside the weights,
             // and grow with the conversation up to `context`.
             let first = (DEFAULT_CONTEXT as usize).min(context as usize);
-            let engine = match E::load(g, first) {
+            let loaded = if slots > 1 {
+                E::load_slots(g, context as usize, slots)
+            } else {
+                E::load(g, first)
+            };
+            let engine = match loaded {
                 Ok(e) => e,
                 Err(e) => {
                     let _ = ready_tx.send(Err(Error::Inference(format!(
@@ -253,6 +286,10 @@ pub(crate) fn load_gguf<E: ServeEngine>(
                 types: Value::Null,
             };
             let _ = ready_tx.send(Ok(()));
+            if slots > 1 {
+                batch::serve(worker, slots, inbox);
+                return;
+            }
             // Runs until every handle is dropped, which closes the channel.
             for job in inbox {
                 worker.run(job);
