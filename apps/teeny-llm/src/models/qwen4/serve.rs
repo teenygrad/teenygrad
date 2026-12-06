@@ -68,6 +68,11 @@ impl ServeEngine for Engine<'static> {
     fn batch_slots() -> usize {
         slots()
     }
+    /// 128k: what one slot's caches fit beside the weights on a 16 GB and an 8 GB GPU.
+    /// Where they do not, the server starts smaller and grows.
+    fn default_context() -> u32 {
+        131_072
+    }
     fn load_slots(g: &'static Gguf, ctx: usize, slots: usize) -> anyhow::Result<Self> {
         Engine::load_slots(g, ctx, slots)
     }
@@ -137,14 +142,14 @@ impl ServeEngine for Engine<'static> {
 }
 
 /// Requests the server runs at once, each in a slot with a share of the context:
-/// `TEENY_QWEN4_SLOTS`, 4 by default (1 runs them one at a time, with the whole
-/// context each).
+/// `TEENY_QWEN4_SLOTS`, 1 by default, so one conversation gets the whole context;
+/// 4 runs four at once with a quarter each.
 fn slots() -> usize {
     static N: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
         std::env::var("TEENY_QWEN4_SLOTS")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(4)
+            .unwrap_or(1)
             .clamp(1, super::gpu::MAX_SLOTS)
     });
     *N

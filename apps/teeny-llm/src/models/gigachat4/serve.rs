@@ -90,6 +90,10 @@ pub(crate) trait ServeEngine: Sized + 'static {
     fn batch_slots() -> usize {
         1
     }
+    /// The context the server keeps without `--context`.
+    fn default_context() -> u32 {
+        DEFAULT_CONTEXT
+    }
     /// An engine with caches for `slots` sequences of `ctx` positions each.
     fn load_slots(g: &'static Gguf, ctx: usize, slots: usize) -> anyhow::Result<Self> {
         anyhow::ensure!(slots == 1, "this engine holds one sequence");
@@ -300,7 +304,7 @@ pub(crate) fn load_gguf<E: ServeEngine>(
     let parameters = g.tensors.values().map(|t| t.elements() as u64).sum();
     let tokenizer = Arc::new(super::tokenizer::load(g).map_err(weights)?);
     let template = Template::new(g, &tokenizer, dialect).map_err(weights)?;
-    let context = options.context_length_for(model, DEFAULT_CONTEXT)?;
+    let context = options.context_length_for(model, E::default_context())?;
     // Concurrent requests split the context between their slots, fixed up front.
     let slots = E::batch_slots();
     let context = if slots > 1 {
