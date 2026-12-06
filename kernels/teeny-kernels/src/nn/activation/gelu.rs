@@ -74,8 +74,9 @@ pub fn gelu_forward<T: Triton, D: Float, const BLOCK_SIZE: i32>(
 
 // ANCHOR_END: gelu_forward
 
-/// Forward of the exact GELU, ONNX's default: y = x * 0.5 * (1 + erf(x / sqrt(2))).
-#[kernel]
+/// Forward of the exact GELU, the default in PyTorch and ONNX:
+///   y = x * 0.5 * (1 + erf(x / sqrt(2))).
+#[kernel(backward = GeluErfBackward)]
 pub fn gelu_erf_forward<T: Triton, D: Float, const BLOCK_SIZE: i32>(
     x_ptr: InPtr<T::Pointer<D>>,
     y_ptr: OutPtr<T::Pointer<D>>,
@@ -110,6 +111,66 @@ pub fn gelu_erf_forward<T: Triton, D: Float, const BLOCK_SIZE: i32>(
     T::store(
         y_ptr.add_offsets(offsets),
         y,
+        Some(in_bounds),
+        &[],
+        None,
+        None,
+    );
+}
+
+/// Backward of the exact GELU:
+///   d/dx = Phi(x) + x * phi(x) = 0.5 * (1 + erf(x / sqrt(2))) + x * exp(-x^2 / 2) / sqrt(2 pi)
+#[kernel]
+pub fn gelu_erf_backward<T: Triton, D: Float, const BLOCK_SIZE: i32>(
+    dy_ptr: InPtr<T::Pointer<D>>,
+    x_ptr: InPtr<T::Pointer<D>>,
+    dx_ptr: OutPtr<T::Pointer<D>>,
+    n_elements: i32,
+) where
+    T::I32Tensor: types::Tensor<i32, 1>,
+    T::I32Tensor: Comparison<i32, BoolTensor = T::BoolTensor>,
+    T::Pointer<D>: AddOffsets<i32, 1, T::I32Tensor, Output = T::Tensor<T::Pointer<D>>>,
+{
+    let pid = T::program_id(Axis::X);
+    let block_start = pid * BLOCK_SIZE;
+    let offsets = T::arange(0, BLOCK_SIZE) + block_start;
+    let in_bounds = offsets.lt(n_elements);
+
+    let dy = T::load(
+        dy_ptr.add_offsets(offsets),
+        Some(in_bounds),
+        None,
+        &[],
+        None,
+        None,
+        None,
+        false,
+    );
+    let x = T::load(
+        x_ptr.add_offsets(offsets),
+        Some(in_bounds),
+        None,
+        &[],
+        None,
+        None,
+        None,
+        false,
+    );
+    let half = T::full(&[BLOCK_SIZE], D::from_f64(0.5));
+    let one = T::full(&[BLOCK_SIZE], D::from_f64(1.0));
+    let neg_half = T::full(&[BLOCK_SIZE], D::from_f64(-0.5));
+    // 1/sqrt(2) and 1/sqrt(2 pi), as literals: the no_core Triton DSL frontend cannot
+    // resolve `core` const paths (see `gelu_erf_forward`).
+    #[allow(clippy::approx_constant)]
+    let rsqrt2 = T::full(&[BLOCK_SIZE], D::from_f64(0.7071067811865476));
+    let rsqrt_2pi = T::full(&[BLOCK_SIZE], D::from_f64(0.3989422804014327));
+
+    let cdf = half * (one + T::erf(x * rsqrt2)); // Phi(x)
+    let pdf = rsqrt_2pi * T::exp(neg_half * x * x); // phi(x)
+    let dx = dy * (cdf + x * pdf);
+    T::store(
+        dx_ptr.add_offsets(offsets),
+        dx,
         Some(in_bounds),
         &[],
         None,
@@ -291,70 +352,84 @@ pub struct GeluOp<D: Float> {
     pub backward: GeluBackward<D>,
 }
 
+pub struct GeluErfOp<D: Float> {
+    pub forward: GeluErfForward<D>,
+    pub backward: GeluErfBackward<D>,
+}
+
 pub struct MishOp<D: Float> {
     pub forward: MishForward<D>,
     pub backward: MishBackward<D>,
 }
 
-// ── RuntimeOp for GELU forward ────────────────────────────────────────────────
+// ── RuntimeOp for the GELU forwards ──────────────────────────────────────────
 
-impl<D: Float + Send + Sync + 'static> teeny_core::model::RuntimeOp for GeluForward<D> {
-    fn n_activation_inputs(&self) -> usize {
-        1
-    }
+// Both forms of GELU take `(x, y, n_elements)` forward and `(dy, x, dx, n_elements)`
+// backward, the backward reading the saved input.
+macro_rules! impl_gelu_runtime_op {
+    ($T:ident) => {
+        impl<D: Float + Send + Sync + 'static> teeny_core::model::RuntimeOp for $T<D> {
+            fn n_activation_inputs(&self) -> usize {
+                1
+            }
 
-    fn param_shapes(&self, _: &[&[usize]], _: &[usize]) -> Vec<Vec<usize>> {
-        Vec::new()
-    }
+            fn param_shapes(&self, _: &[&[usize]], _: &[usize]) -> Vec<Vec<usize>> {
+                Vec::new()
+            }
 
-    fn pack_args(
-        &self,
-        inputs: &[(teeny_core::model::RawPtr, &[usize])],
-        _params: &[teeny_core::model::RawPtr],
-        output: teeny_core::model::RawPtr,
-        output_shape: &[usize],
-        _output_row_stride: i32,
-        visitor: &mut dyn teeny_core::device::program::ArgVisitor,
-    ) {
-        let n: usize = output_shape.iter().product();
-        visitor.visit_ptr(inputs[0].0);
-        visitor.visit_ptr(output);
-        visitor.visit_i32(n as i32);
-    }
+            fn pack_args(
+                &self,
+                inputs: &[(teeny_core::model::RawPtr, &[usize])],
+                _params: &[teeny_core::model::RawPtr],
+                output: teeny_core::model::RawPtr,
+                output_shape: &[usize],
+                _output_row_stride: i32,
+                visitor: &mut dyn teeny_core::device::program::ArgVisitor,
+            ) {
+                let n: usize = output_shape.iter().product();
+                visitor.visit_ptr(inputs[0].0);
+                visitor.visit_ptr(output);
+                visitor.visit_i32(n as i32);
+            }
 
-    fn grid(&self, output_shape: &[usize]) -> [u32; 3] {
-        let n: usize = output_shape.iter().product();
-        [n.div_ceil(self.block_size as usize) as u32, 1, 1]
-    }
+            fn grid(&self, output_shape: &[usize]) -> [u32; 3] {
+                let n: usize = output_shape.iter().product();
+                [n.div_ceil(self.block_size as usize) as u32, 1, 1]
+            }
 
-    #[cfg(feature = "training")]
-    fn has_backward(&self) -> bool {
-        true
-    }
+            #[cfg(feature = "training")]
+            fn has_backward(&self) -> bool {
+                true
+            }
 
-    #[cfg(feature = "training")]
-    fn pack_backward_args(
-        &self,
-        inputs: &[(teeny_core::model::RawPtr, &[usize])],
-        _params: &[teeny_core::model::RawPtr],
-        _output: teeny_core::model::RawPtr,
-        output_shape: &[usize],
-        grad_output: teeny_core::model::RawPtr,
-        _grad_output_row_stride: i32,
-        grad_inputs: &[teeny_core::model::RawPtr],
-        _grad_params: &[teeny_core::model::RawPtr],
-        visitor: &mut dyn teeny_core::device::program::ArgVisitor,
-    ) {
-        let n: usize = output_shape.iter().product();
-        visitor.visit_ptr(grad_output); // dy_ptr
-        visitor.visit_ptr(inputs[0].0); // x_ptr (saved activation)
-        visitor.visit_ptr(grad_inputs[0]); // dx_ptr
-        visitor.visit_i32(n as i32);
-    }
+            #[cfg(feature = "training")]
+            fn pack_backward_args(
+                &self,
+                inputs: &[(teeny_core::model::RawPtr, &[usize])],
+                _params: &[teeny_core::model::RawPtr],
+                _output: teeny_core::model::RawPtr,
+                output_shape: &[usize],
+                grad_output: teeny_core::model::RawPtr,
+                _grad_output_row_stride: i32,
+                grad_inputs: &[teeny_core::model::RawPtr],
+                _grad_params: &[teeny_core::model::RawPtr],
+                visitor: &mut dyn teeny_core::device::program::ArgVisitor,
+            ) {
+                let n: usize = output_shape.iter().product();
+                visitor.visit_ptr(grad_output); // dy_ptr
+                visitor.visit_ptr(inputs[0].0); // x_ptr (saved activation)
+                visitor.visit_ptr(grad_inputs[0]); // dx_ptr
+                visitor.visit_i32(n as i32);
+            }
 
-    #[cfg(feature = "training")]
-    fn backward_grid(&self, _: &[&[usize]], output_shape: &[usize]) -> [u32; 3] {
-        let n: usize = output_shape.iter().product();
-        [n.div_ceil(self.block_size as usize) as u32, 1, 1]
-    }
+            #[cfg(feature = "training")]
+            fn backward_grid(&self, _: &[&[usize]], output_shape: &[usize]) -> [u32; 3] {
+                let n: usize = output_shape.iter().product();
+                [n.div_ceil(self.block_size as usize) as u32, 1, 1]
+            }
+        }
+    };
 }
+
+impl_gelu_runtime_op!(GeluForward);
+impl_gelu_runtime_op!(GeluErfForward);

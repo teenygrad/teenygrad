@@ -17,9 +17,9 @@
 use std::sync::Arc;
 use teeny_core::{
     graph::{
-        ConstantMap, ConstantTensor, DtypeRepr, EinsumPlan, Graph, GraphNode, Op, ResizeCoords,
-        ResizeMode, ResizeNearest, Shape, SlicePlan, einsum_plan, matmul_plan, reduce_axes,
-        reduce_transpose_perm, resize_axis_plan, slice_plan,
+        ConstantMap, ConstantTensor, DtypeRepr, EinsumPlan, GeluApproximate, Graph, GraphNode, Op,
+        ResizeCoords, ResizeMode, ResizeNearest, Shape, SlicePlan, einsum_plan, matmul_plan,
+        reduce_axes, reduce_transpose_perm, resize_axis_plan, slice_plan,
     },
     model::{ExecutableOp, Lowering, LoweringMode, ParamBinding, RuntimeOp},
     utils::dag::Dag,
@@ -39,7 +39,7 @@ use crate::nn::{
             CeluForward, CeluForwardDispatch, EluForward, EluForwardDispatch, SeluForward,
             SeluForwardDispatch,
         },
-        gelu::{GeluErfForward, GeluForwardDispatch, MishForward, MishForwardDispatch},
+        gelu::{GeluErfForwardDispatch, GeluForwardDispatch, MishForward, MishForwardDispatch},
         hard::{
             HardshrinkForward, HardshrinkForwardDispatch, HardsigmoidForward,
             HardsigmoidForwardDispatch, HardswishForward, HardswishForwardDispatch,
@@ -507,7 +507,7 @@ impl_stub_runtime_op_num!(CircularPad2dForward);
 impl_stub_runtime_op_num!(CircularPad3dForward);
 
 // Activation — dtype-generic (D: Float) kernels without runtime support yet.
-// GeluForward, SiluForward, and TanhForward have real RuntimeOp impls in their
+// GeluForward, GeluErfForward, SiluForward, and TanhForward have real RuntimeOp impls in their
 // kernel modules.
 impl_stub_runtime_op_float!(EluForward);
 impl_stub_runtime_op_float!(CeluForward);
@@ -552,7 +552,6 @@ macro_rules! impl_unary_runtime_op_float {
 
 impl_unary_runtime_op_float!(SeluForward);
 impl_unary_runtime_op_float!(MishForward);
-impl_unary_runtime_op_float!(GeluErfForward);
 impl_unary_runtime_op_float!(Relu6Forward);
 impl_unary_runtime_op_float!(HardsigmoidForward);
 impl_unary_runtime_op_float!(HardswishForward);
@@ -3642,12 +3641,20 @@ impl TritonLowering {
                     node.dtype,
                     CeluForwardDispatch::dispatch(node.dtype, 1024)?,
                 ),
-                Op::Gelu => exec_from(
+                Op::Gelu {
+                    approximate: GeluApproximate::None,
+                } => exec_from(
+                    node.shape.clone(),
+                    node.dtype,
+                    GeluErfForwardDispatch::dispatch(node.dtype, 1024)?,
+                ),
+                Op::Gelu {
+                    approximate: GeluApproximate::Tanh,
+                } => exec_from(
                     node.shape.clone(),
                     node.dtype,
                     GeluForwardDispatch::dispatch(node.dtype, 1024)?,
                 ),
-                Op::GeluErf => make_float_kernel!(GeluErfForward(1024), node),
                 Op::Mish => exec_from(
                     node.shape.clone(),
                     node.dtype,

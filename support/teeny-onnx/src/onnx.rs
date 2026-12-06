@@ -22,7 +22,7 @@ use std::{
 };
 
 use protobuf::{CodedInputStream, Enum, Message};
-use teeny_core::graph::{DtypeRepr, Graph, Op, Shape};
+use teeny_core::graph::{DtypeRepr, GeluApproximate, Graph, Op, Shape};
 
 use crate::{
     errors::{Error, Result},
@@ -1335,9 +1335,19 @@ fn map_node_op(
         "Celu" => Op::Celu {
             alpha: get_attr_float(node, "alpha", 1.0) as f64,
         },
-        "Gelu" => match get_attr_string(node, "approximate", "none") {
-            "tanh" => Op::Gelu,
-            _ => Op::GeluErf,
+        "Gelu" => Op::Gelu {
+            approximate: match get_attr_string(node, "approximate", "none") {
+                "none" => GeluApproximate::None,
+                "tanh" => GeluApproximate::Tanh,
+                other => {
+                    return Err(Error::Unsupported(format!(
+                        "Gelu '{}' with approximate '{other}': ONNX allows only \
+                         'none' (the default) and 'tanh'",
+                        node.name
+                    ))
+                    .into());
+                }
+            },
         },
         "Mish" => Op::Mish,
         "HardSigmoid" => {

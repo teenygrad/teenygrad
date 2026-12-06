@@ -17,6 +17,9 @@
 use alloc::{collections::BTreeMap, string::String, sync::Arc, vec, vec::Vec};
 use core::any::Any;
 
+/// `Op::Gelu`'s form, defined with the `Gelu` layer.
+pub use crate::nn::activation::gelu::GeluApproximate;
+
 /// Materialised constant values carried alongside the graph.
 pub mod constant;
 
@@ -88,8 +91,7 @@ impl Op {
                 | Op::LeakyRelu { .. }
                 | Op::Elu { .. }
                 | Op::Selu
-                | Op::Gelu
-                | Op::GeluErf
+                | Op::Gelu { .. }
                 | Op::Mish
                 | Op::Silu
                 | Op::Swish
@@ -794,10 +796,13 @@ pub enum Op {
         /// The `alpha` parameter.
         alpha: f64,
     },
-    /// GELU activation (see `nn::activation::gelu::Gelu`): the tanh approximation.
-    Gelu,
-    /// Exact GELU, `x * 0.5 * (1 + erf(x / sqrt(2)))`: ONNX's `Gelu` by default.
-    GeluErf,
+    /// GELU activation (see `nn::activation::gelu::Gelu`): exact,
+    /// `x * 0.5 * (1 + erf(x / sqrt(2)))`, unless `approximate` asks for the tanh form,
+    /// as PyTorch's `approximate` and ONNX's `Gelu` attribute of that name do.
+    Gelu {
+        /// Exact (the default) or the tanh approximation.
+        approximate: GeluApproximate,
+    },
     /// Mish activation (see `nn::activation::gelu::Mish`).
     Mish,
     /// Hardtanh activation (see `nn::activation::hard::Hardtanh`).
@@ -1967,8 +1972,7 @@ pub fn infer_output_shape(op: &Op, inputs: &[&Shape]) -> Shape {
         | Op::Elu { .. }
         | Op::Selu
         | Op::Celu { .. }
-        | Op::Gelu
-        | Op::GeluErf
+        | Op::Gelu { .. }
         | Op::Mish
         | Op::Hardtanh { .. }
         | Op::Relu6
