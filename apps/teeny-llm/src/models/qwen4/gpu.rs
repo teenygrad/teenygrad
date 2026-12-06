@@ -142,6 +142,9 @@ struct Kernels {
     hc_combine: Function,
     gdn_cols: Function,
     gdn_norm: Function,
+    gdc_prep: Function,
+    gdc_piece: Function,
+    gdc_carry: Function,
     route: Function,
     scale_sigmoid: Function,
     attn_prep: Function,
@@ -193,6 +196,9 @@ impl Kernels {
             hc_combine: q("hc_combine")?,
             gdn_cols: q("gdn_cols")?,
             gdn_norm: q("gdn_norm")?,
+            gdc_prep: q("gdc_prep")?,
+            gdc_piece: q("gdc_piece")?,
+            gdc_carry: q("gdc_carry")?,
             route: q("route")?,
             scale_sigmoid: q("scale_sigmoid")?,
             attn_prep: q("attn_prep")?,
@@ -643,6 +649,8 @@ struct Scratch {
     /// One zero, the expert id of a native projection's slots.
     zero: Ptr,
     logits: Ptr,
+    /// The chunked GDN's working set (qwen4.cu's gdc::Bufs).
+    gdc: Ptr,
     /// f16 activations for qwen4_tc (allocated as f32, twice the room needed).
     half: Ptr,
 }
@@ -691,6 +699,14 @@ impl Scratch {
             pval: zeros(t * c.embd)?,
             pgated: zeros(t * c.hc_dim())?,
             pxn: zeros(t * c.hc_dim())?,
+            gdc: zeros({
+                let (key, value, vh) = (
+                    c.ssm_k_heads * c.ssm_state,
+                    c.ssm_v_heads * c.ssm_state,
+                    c.ssm_v_heads,
+                );
+                t * (2 * key + value + 2 * vh) + vh * t * (4 * c.ssm_state + 64) + vh * t / 64
+            })?,
             half: zeros((slots * ff).max(t * c.hc_dim()).max(t * c.conv_dim()))?,
             identity: upload(&identity)?,
             zero: zeros(1)?,
@@ -1268,24 +1284,57 @@ impl<'g> Engine<'g> {
             } => {
                 qkvz.apply(k, s, s.h, s.big, t)?;
                 ba.apply(k, s, s.h, s.ba, t)?;
-                run(
-                    k.gdn_cols,
-                    [c.ssm_v_heads as u32, (c.ssm_state / 16) as u32, 1],
-                    32,
-                    &[
-                        A::P(s.big),
-                        A::P(s.ba),
-                        A::P(*dt),
-                        A::P(*a),
-                        A::P(*conv),
-                        A::P(rings[self.parity]),
-                        A::P(rings[self.parity ^ 1]),
-                        A::P(*state),
-                        A::P(s.raw),
-                        A::I(t as i32),
-                        A::F(c.eps),
-                    ],
-                )?;
+                if t >= TC_FROM {
+                    let vh = c.ssm_v_heads as u32;
+                    run(
+                        k.gdc_prep,
+                        [t as u32, (2 * c.ssm_k_heads) as u32 + vh, 1],
+                        c.ssm_state as u32,
+                        &[
+                            A::P(s.big),
+                            A::P(s.ba),
+                            A::P(*dt),
+                            A::P(*a),
+                            A::P(*conv),
+                            A::P(rings[self.parity]),
+                            A::P(rings[self.parity ^ 1]),
+                            A::P(s.gdc),
+                            A::I(t as i32),
+                            A::F(c.eps),
+                        ],
+                    )?;
+                    run(
+                        k.gdc_piece,
+                        [vh, t.div_ceil(64) as u32, 1],
+                        256,
+                        &[A::P(s.gdc), A::I(t as i32)],
+                    )?;
+                    run(
+                        k.gdc_carry,
+                        [vh, (c.ssm_state / 32) as u32, 1],
+                        256,
+                        &[A::P(s.gdc), A::P(*state), A::P(s.raw), A::I(t as i32)],
+                    )?;
+                } else {
+                    run(
+                        k.gdn_cols,
+                        [c.ssm_v_heads as u32, (c.ssm_state / 16) as u32, 1],
+                        32,
+                        &[
+                            A::P(s.big),
+                            A::P(s.ba),
+                            A::P(*dt),
+                            A::P(*a),
+                            A::P(*conv),
+                            A::P(rings[self.parity]),
+                            A::P(rings[self.parity ^ 1]),
+                            A::P(*state),
+                            A::P(s.raw),
+                            A::I(t as i32),
+                            A::F(c.eps),
+                        ],
+                    )?;
+                }
                 run(
                     k.gdn_norm,
                     [c.ssm_v_heads as u32, t as u32, 1],

@@ -684,3 +684,222 @@ extern "C" __global__ void __launch_bounds__(128) qwen4_attn_prefill(
         if (tid == 0) { out[0] = sm[r]; out[1] = sl[r]; }
     }
 }
+
+// ---- The Gated DeltaNet over a chunk of prompt, in 64-token pieces (the chunked delta
+// rule). qwen4_gdn_cols walks the tokens one by one with 256 warps; here only the carry of
+// the state between pieces is sequential, and it is matrix products:
+//
+//   G = cumulative log decay within the piece,  A[t][j] = b_t e^(G_t - G_j) k_t.k_j (j < t)
+//   (I + A) [U | W] = [b v | b e^G k]           (forward substitution)
+//   D = U - W S                                  (the deltas)
+//   o = (e^G q) S + tril(q k^T e^(G_t - G_j)) D
+//   S = e^G_last S + (e^(G_last - G) k)^T D
+//
+// Scratch g (per call): qn, kn [T][KEY_DIM], v [T][VALUE_DIM], b, lg [T][V_HEADS]; then
+// per head, over Tp = T rounded up to 64: w, u, qg, kd [V_HEADS][Tp][SV], p [V_HEADS][Tp/64][64][64],
+// gl [V_HEADS][Tp/64].
+namespace gdc {
+constexpr int C = 64;
+struct Bufs {
+    float *qn, *kn, *v, *b, *lg, *w, *u, *qg, *kd, *p, *gl;
+    __device__ Bufs(float* g, int T) {
+        const int Tp = (T + C - 1) / C * C;
+        qn = g; kn = qn + size_t(T) * KEY_DIM; v = kn + size_t(T) * KEY_DIM;
+        b = v + size_t(T) * VALUE_DIM; lg = b + size_t(T) * V_HEADS;
+        w = lg + size_t(T) * V_HEADS; u = w + size_t(V_HEADS) * Tp * SV;
+        qg = u + size_t(V_HEADS) * Tp * SV; kd = qg + size_t(V_HEADS) * Tp * SV;
+        p = kd + size_t(V_HEADS) * Tp * SV; gl = p + size_t(V_HEADS) * Tp * C;
+    }
+};
+}  // namespace gdc
+
+// Per token: the convolution, SiLU and (q, k) L2 norm; b and the log decay. Writes the next
+// chunk's convolution history. Grid (T, 2 K_HEADS + V_HEADS), SV threads.
+extern "C" __global__ void __launch_bounds__(SV) qwen4_gdc_prep(
+    const float* __restrict__ qkvz, const float* __restrict__ ba, const float* __restrict__ dt,
+    const float* __restrict__ a, const float* __restrict__ conv_w, const float* __restrict__ ring_in,
+    float* __restrict__ ring_out, float* __restrict__ g, int T, float eps) {
+    __shared__ float red[SV / 32];
+    const gdc::Bufs B(g, T);
+    const int t = blockIdx.x, hb = blockIdx.y, i = threadIdx.x;
+    int ch;
+    if (hb < K_HEADS) ch = hb * SV + i;
+    else if (hb < 2 * K_HEADS) ch = KEY_DIM + (hb - K_HEADS) * SV + i;
+    else ch = 2 * KEY_DIM + (hb - 2 * K_HEADS) * SV + i;
+    auto input = [&](int s) {
+        return s < 0 ? ring_in[(s + CONV_K - 1) * CONV_DIM + ch] : qkvz[size_t(s) * QKVZ + ch];
+    };
+    float x = 0.f;
+#pragma unroll
+    for (int j = 0; j < CONV_K; ++j) x += input(t - (CONV_K - 1) + j) * conv_w[ch * CONV_K + j];
+    x = silu(x);
+    if (hb < 2 * K_HEADS) {
+        float s2 = warp_sum(x * x);
+        if ((i & 31) == 0) red[i >> 5] = s2;
+        __syncthreads();
+        s2 = 0.f;
+#pragma unroll
+        for (int w = 0; w < SV / 32; ++w) s2 += red[w];
+        x *= rsqrtf(s2 + eps);
+        (hb < K_HEADS ? B.qn : B.kn)[size_t(t) * KEY_DIM + (hb % K_HEADS) * SV + i] = x;
+    } else {
+        const int h = hb - 2 * K_HEADS;
+        B.v[size_t(t) * VALUE_DIM + h * SV + i] = x;
+        if (i == 0) {
+            B.b[t * V_HEADS + h] = sigmoid(ba[t * 2 * V_HEADS + h]);
+            B.lg[t * V_HEADS + h] = softplus(ba[t * 2 * V_HEADS + V_HEADS + h] + dt[h]) * a[h];
+        }
+    }
+    if (t == 0)
+#pragma unroll
+        for (int j = 0; j < CONV_K - 1; ++j) ring_out[j * CONV_DIM + ch] = input(T - (CONV_K - 1) + j);
+}
+
+// Per (head, piece): A, the forward substitution into w and u, p, qg, kd and the piece's
+// total decay. Grid (V_HEADS, Tp / 64), 256 threads.
+extern "C" __global__ void __launch_bounds__(256) qwen4_gdc_piece(float* __restrict__ g, int T) {
+    using gdc::C;
+    __shared__ float G[C], bt[C];
+    __shared__ float A[C][C + 1];
+    const gdc::Bufs B(g, T);
+    const int Tp = (T + C - 1) / C * C;
+    const int h = blockIdx.x, c = blockIdx.y, kh = h % K_HEADS, tid = threadIdx.x;
+    const int t0 = c * C, n = min(C, T - t0);
+    if (tid == 0) {
+        float acc = 0.f;
+        for (int t = 0; t < C; ++t) {
+            if (t < n) acc += B.lg[(t0 + t) * V_HEADS + h];
+            G[t] = acc;
+            bt[t] = t < n ? B.b[(t0 + t) * V_HEADS + h] : 0.f;
+        }
+    }
+    __syncthreads();
+    const float* kb = B.kn + size_t(t0) * KEY_DIM + kh * SV;
+    const float* qb = B.qn + size_t(t0) * KEY_DIM + kh * SV;
+    float* pp = B.p + (size_t(h) * (Tp / C) + c) * C * C;
+    for (int e = tid; e < C * C; e += 256) {
+        const int t = e / C, j = e % C;
+        float kk = 0.f, qk = 0.f;
+        if (j <= t && t < n) {
+            const float4* kt = reinterpret_cast<const float4*>(kb + size_t(t) * KEY_DIM);
+            const float4* qt = reinterpret_cast<const float4*>(qb + size_t(t) * KEY_DIM);
+            const float4* kj = reinterpret_cast<const float4*>(kb + size_t(j) * KEY_DIM);
+#pragma unroll 8
+            for (int i = 0; i < SV / 4; ++i) {
+                const float4 x = kj[i], y = kt[i], z = qt[i];
+                kk += x.x * y.x + x.y * y.y + x.z * y.z + x.w * y.w;
+                qk += x.x * z.x + x.y * z.y + x.z * z.z + x.w * z.w;
+            }
+            const float d = expf(G[t] - G[j]);
+            kk *= bt[t] * d;
+            qk *= d;
+        }
+        A[t][j] = j < t ? kk : 0.f;
+        pp[e] = qk;
+    }
+    __syncthreads();
+    // Column tid: u's (tid < SV, b v) or w's (b e^G k).
+    {
+        const int col = tid & (SV - 1);
+        const bool is_u = tid < SV;
+        float* out = (is_u ? B.u : B.w) + (size_t(h) * Tp + t0) * SV + col;
+        float xcol[C];
+#pragma unroll
+        for (int t = 0; t < C; ++t) {
+            float r = 0.f;
+            if (t < n)
+                r = bt[t] * (is_u ? B.v[size_t(t0 + t) * VALUE_DIM + h * SV + col]
+                                  : expf(G[t]) * kb[size_t(t) * KEY_DIM + col]);
+#pragma unroll
+            for (int j = 0; j < t; ++j) r -= A[t][j] * xcol[j];
+            xcol[t] = r;
+            out[size_t(t) * SV] = r;
+        }
+    }
+    const float gl = G[C - 1];
+    for (int e = tid; e < C * SV; e += 256) {
+        const int t = e / SV, i = e % SV;
+        const size_t o = (size_t(h) * Tp + t0 + t) * SV + i;
+        const bool ok = t < n;
+        B.qg[o] = ok ? qb[size_t(t) * KEY_DIM + i] * expf(G[t]) : 0.f;
+        B.kd[o] = ok ? kb[size_t(t) * KEY_DIM + i] * expf(gl - G[t]) : 0.f;
+    }
+    if (tid == 0) B.gl[h * (Tp / C) + c] = expf(gl);
+}
+
+// The state's carry through the pieces, a quarter of the value columns per block: o into
+// raw (scaled), the state back to `state`. Grid (V_HEADS, SV / 32), 256 threads.
+extern "C" __global__ void __launch_bounds__(256) qwen4_gdc_carry(
+    float* __restrict__ g, float* __restrict__ state, float* __restrict__ raw, int T) {
+    using gdc::C;
+    constexpr int CW = 32;
+    __shared__ float S[SV][CW + 1];
+    __shared__ float Dl[C][CW + 1];
+    const gdc::Bufs B(g, T);
+    const int Tp = (T + C - 1) / C * C;
+    const int h = blockIdx.x, c0 = blockIdx.y * CW, tid = threadIdx.x;
+    float* st = state + size_t(h) * SV * SV;
+    for (int e = tid; e < SV * CW; e += 256) S[e / CW][e % CW] = st[(e / CW) * SV + c0 + e % CW];
+    __syncthreads();
+    const float scale = rsqrtf(float(SV));
+    const int r = tid >> 2, cc = (tid & 3) * 8;  // row r, columns cc .. cc + 8
+    for (int c = 0; c < Tp / C; ++c) {
+        const size_t base = (size_t(h) * Tp + c * C) * SV;
+        // D = U - W S.
+        {
+            float acc[8];
+            const float* ur = B.u + base + size_t(r) * SV + c0 + cc;
+#pragma unroll
+            for (int x = 0; x < 8; ++x) acc[x] = ur[x];
+            const float* wr = B.w + base + size_t(r) * SV;
+            for (int i = 0; i < SV; ++i) {
+                const float wv = wr[i];
+#pragma unroll
+                for (int x = 0; x < 8; ++x) acc[x] -= wv * S[i][cc + x];
+            }
+#pragma unroll
+            for (int x = 0; x < 8; ++x) Dl[r][cc + x] = acc[x];
+        }
+        __syncthreads();
+        // o = qg S + p D.
+        {
+            float acc[8] = {};
+            const float* qr = B.qg + base + size_t(r) * SV;
+            for (int i = 0; i < SV; ++i) {
+                const float qv = qr[i];
+#pragma unroll
+                for (int x = 0; x < 8; ++x) acc[x] += qv * S[i][cc + x];
+            }
+            const float* pr = B.p + (size_t(h) * (Tp / C) + c) * C * C + size_t(r) * C;
+            for (int j = 0; j <= r; ++j) {
+                const float pv = pr[j];
+#pragma unroll
+                for (int x = 0; x < 8; ++x) acc[x] += pv * Dl[j][cc + x];
+            }
+            const int t = c * C + r;
+            if (t < T)
+#pragma unroll
+                for (int x = 0; x < 8; ++x) raw[size_t(t) * VALUE_DIM + h * SV + c0 + cc + x] = acc[x] * scale;
+        }
+        __syncthreads();
+        // S = e^G_last S + kd^T D: row i = tid >> 1, 16 columns.
+        {
+            const int i = tid >> 1, x0 = (tid & 1) * 16;
+            const float gl = B.gl[h * (Tp / C) + c];
+            float acc[16];
+#pragma unroll
+            for (int x = 0; x < 16; ++x) acc[x] = gl * S[i][x0 + x];
+            const float* kd = B.kd + base + i;
+            for (int j = 0; j < C; ++j) {
+                const float kv = kd[size_t(j) * SV];
+#pragma unroll
+                for (int x = 0; x < 16; ++x) acc[x] += kv * Dl[j][x0 + x];
+            }
+            __syncthreads();
+#pragma unroll
+            for (int x = 0; x < 16; ++x) S[i][x0 + x] = acc[x];
+        }
+        __syncthreads();
+    }
+    for (int e = tid; e < SV * CW; e += 256) st[(e / CW) * SV + c0 + e % CW] = S[e / CW][e % CW];
+}
