@@ -19,6 +19,11 @@ use std::sync::Arc;
 
 use teeny_core::device::Device;
 use teeny_core::device::program::Kernel;
+#[cfg(not(target_arch = "riscv64"))]
+use teeny_core::device::topology::MemoryDomain;
+#[cfg(target_arch = "riscv64")]
+use teeny_core::device::topology::UnitId;
+use teeny_core::device::topology::{Finished, UnitInfo};
 use teeny_core::dtype::Num;
 
 use crate::device::buffer::{BufferRegistry, RiscvBuffer};
@@ -77,6 +82,7 @@ impl<'a> Device<'a> for RiscvDevice<'a> {
     type Program<K: Kernel> = RiscvProgram<'a, K>;
     type LaunchConfig = RiscvLaunchConfig;
     type Stream = teeny_elf::stream::HostStream<Self>;
+    type Event = Finished;
 
     /// Allocates a zero-initialized host buffer -- host memory *is* the device memory here.
     fn buffer<N: Num>(&self, count: usize) -> Result<Self::Buffer<N>> {
@@ -102,6 +108,44 @@ impl<'a> Device<'a> for RiscvDevice<'a> {
             cfg.grid,
             &args,
         )
+    }
+
+    /// Unit 0, the launcher's pool, then on a riscv64 host a unit per core group: on a chip
+    /// [`crate::chips`] knows, one per kind of core, such as the K3's `x100` and `a100`.
+    /// Under QEMU, unit 0 alone.
+    fn units(&self) -> Result<Vec<UnitInfo>> {
+        #[cfg(target_arch = "riscv64")]
+        {
+            teeny_elf::launcher::units::<crate::compiler::target::RiscvArch>()
+        }
+        #[cfg(not(target_arch = "riscv64"))]
+        {
+            Ok(vec![UnitInfo::whole_device(1, MemoryDomain::Host)])
+        }
+    }
+
+    /// Runs `program` on `unit`, as [`Self::launch`] for unit 0 and on a core group's workers
+    /// for the others, and returns once it has finished. A group refuses a program compiled
+    /// for another capability; `wait` is empty or finished.
+    #[cfg(target_arch = "riscv64")]
+    fn launch_on<K: Kernel>(
+        &self,
+        unit: UnitId,
+        program: &Self::Program<K>,
+        cfg: &Self::LaunchConfig,
+        args: K::Args<'a>,
+        _wait: &[Finished],
+    ) -> Result<Finished> {
+        teeny_elf::launcher::launch_on::<crate::compiler::target::RiscvArch, _>(
+            &self.libraries,
+            unit,
+            program.path(),
+            program.entry_point(),
+            program.capability(),
+            cfg.grid,
+            &args,
+        )?;
+        Ok(Finished)
     }
 
     /// Runs `program` once for every program id in `cfg.grid`, under `qemu-riscv64`.

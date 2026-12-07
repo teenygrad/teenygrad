@@ -344,6 +344,7 @@ impl<'a> Device<'a> for CudaDevice<'a> {
     type Program<K: teeny_core::device::program::Kernel> = CudaProgram<'a, K>;
     type LaunchConfig = CudaLaunchConfig;
     type Stream = stream::CudaStream;
+    type Event = teeny_core::device::topology::Finished;
 
     fn buffer<N: Num>(&self, count: usize) -> teeny_core::errors::Result<Self::Buffer<N>> {
         CudaBuffer::try_new(count)

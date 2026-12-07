@@ -29,9 +29,10 @@ use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
 use teeny_core::device::program::KernelArgs;
+use teeny_core::device::topology::{MemoryDomain, UnitId, UnitInfo};
 
 use crate::CpuArch;
-use crate::abi::{Abi, Frame, STACK_SLOTS, SlotCollector};
+use crate::abi::{Abi, Frame, ProgramIdSlots, STACK_SLOTS, SlotCollector};
 use crate::library::KernelLibrary;
 use crate::spin_pool::SpinPool;
 
@@ -179,8 +180,7 @@ fn load_libm() -> Result<()> {
 }
 
 /// The threads launches spread their program ids over, created once on the first launch:
-/// `<prefix>_THREADS` of them counting the launching thread (default: every core the process
-/// may use), where `<prefix>` is `A`'s [`CpuArch::ENV_PREFIX`].
+/// [`pool_threads`] of them counting the launching thread.
 ///
 /// Workers spin for `<prefix>_SPIN_US` microseconds (default 200) after a job before sleeping,
 /// so the thousands of short launches a model step makes reach awake threads instead of paying
@@ -191,21 +191,126 @@ fn load_libm() -> Result<()> {
 fn pool<A: CpuArch>() -> &'static SpinPool {
     static POOL: OnceLock<SpinPool> = OnceLock::new();
     POOL.get_or_init(|| {
-        let env = |name: &str| {
-            std::env::var(format!("{}_{name}", A::ENV_PREFIX))
-                .ok()
-                .and_then(|v| v.parse::<usize>().ok())
-        };
-        let threads = env("THREADS")
-            .or_else(|| std::thread::available_parallelism().ok().map(Into::into))
-            .unwrap_or(1)
-            .max(1);
-        let spin = Duration::from_micros(env("SPIN_US").unwrap_or(200) as u64);
+        let threads = pool_threads::<A>();
+        let spin = Duration::from_micros(env_usize::<A>("SPIN_US").unwrap_or(200) as u64);
         let workers = threads - 1;
         SpinPool::new(A::THREAD_NAME, threads, spin, move |i| {
             A::on_worker_start(i, workers)
         })
     })
+}
+
+/// `<prefix>_<name>` as a number, where `<prefix>` is `A`'s [`CpuArch::ENV_PREFIX`].
+fn env_usize<A: CpuArch>(name: &str) -> Option<usize> {
+    std::env::var(format!("{}_{name}", A::ENV_PREFIX))
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+}
+
+/// The launcher pool's thread count, counting the launching thread: `<prefix>_THREADS`, or
+/// every core the process may use.
+fn pool_threads<A: CpuArch>() -> usize {
+    env_usize::<A>("THREADS")
+        .or_else(|| std::thread::available_parallelism().ok().map(Into::into))
+        .unwrap_or(1)
+        .max(1)
+}
+
+/// The units a CPU device of architecture `A` launches on: unit 0, the whole device, which is
+/// the launcher's pool ([`launch`]); then one per core group ([`crate::groups`]), in their
+/// configured order, each running kernels compiled for its group's capability.
+pub fn units<A: CpuArch>() -> Result<Vec<UnitInfo>> {
+    let mut units = vec![UnitInfo::whole_device(
+        pool_threads::<A>(),
+        MemoryDomain::Host,
+    )];
+    let groups = crate::groups::groups::<A>().map_err(anyhow::Error::msg)?;
+    for (i, group) in groups.configured().enumerate() {
+        units.push(UnitInfo {
+            id: UnitId(u16::try_from(i + 1)?),
+            name: group.name.clone(),
+            capability: group.capability.clone(),
+            threads: group.workers,
+            domain: MemoryDomain::Host,
+        });
+    }
+    Ok(units)
+}
+
+/// A launch ready to run: the entry point, the argument frame, where the program id goes in
+/// it, and the grid.
+struct Prepared {
+    entry: Entry,
+    frame: Frame,
+    pid_slots: ProgramIdSlots,
+    grid: [u32; 3],
+}
+
+impl Prepared {
+    /// Checks `A` is this host's architecture, and lays out `args` for `entry_point` from
+    /// `library`.
+    fn new<A: CpuArch, Args: KernelArgs>(
+        libraries: &Libraries,
+        library: &Path,
+        entry_point: &str,
+        grid: [u32; 3],
+        args: &Args,
+    ) -> Result<Self> {
+        if !A::TARGET_TRIPLE.starts_with(std::env::consts::ARCH) {
+            bail!(
+                "{entry_point} is an {} kernel ({}), which can't run natively on this {} host",
+                A::NAME,
+                A::TARGET_TRIPLE,
+                std::env::consts::ARCH
+            );
+        }
+        let slots = SlotCollector::collect(args);
+        let Some((frame, pid_slots)) = Frame::new(&ABI, &slots, grid) else {
+            bail!(
+                "{entry_point} takes {} arguments, more than the {} launcher passes on the stack \
+                 ({STACK_SLOTS} slots)",
+                slots.len(),
+                A::NAME
+            );
+        };
+        let entry = libraries.entry(library, entry_point)?;
+        Ok(Self {
+            entry,
+            frame,
+            pid_slots,
+            grid,
+        })
+    }
+
+    /// How many program ids the launch has.
+    fn total(&self) -> u64 {
+        self.grid.iter().map(|&n| u64::from(n)).product()
+    }
+
+    /// What every thread of a launch spread over `threads` threads runs: pull small chunks of
+    /// program ids until none are left, so uneven per-id costs, and slower threads, still
+    /// balance.
+    fn job(self, threads: u64) -> impl Fn() + Send + Sync + 'static {
+        let total = self.total();
+        let [gx, gy, _] = self.grid.map(u64::from);
+        let chunk = (total / (threads * 8)).max(1);
+        let next = AtomicU64::new(0);
+        move || {
+            let mut frame = self.frame.clone();
+            loop {
+                let start = next.fetch_add(chunk, Ordering::Relaxed);
+                if start >= total {
+                    break;
+                }
+                for id in start..(start + chunk).min(total) {
+                    let pid = [id % gx, (id / gx) % gy, id / (gx * gy)].map(|n| n as u32);
+                    frame.set_program_id(&self.pid_slots, pid);
+                    // Safety: see `Libraries::entry`.
+                    unsafe { call(self.entry, &frame) };
+                }
+            }
+        }
+    }
 }
 
 /// Runs the kernel `entry_point` from `library` once for every program id in `grid`, with
@@ -221,55 +326,93 @@ pub fn launch<A: CpuArch, Args: KernelArgs>(
     grid: [u32; 3],
     args: &Args,
 ) -> Result<()> {
-    if !A::TARGET_TRIPLE.starts_with(std::env::consts::ARCH) {
-        bail!(
-            "{entry_point} is an {} kernel ({}), which can't run natively on this {} host",
-            A::NAME,
-            A::TARGET_TRIPLE,
-            std::env::consts::ARCH
-        );
-    }
+    let prepared = Prepared::new::<A, Args>(libraries, library, entry_point, grid, args)?;
     A::on_launch();
-    let slots = SlotCollector::collect(args);
-    let Some((frame, pid_slots)) = Frame::new(&ABI, &slots, grid) else {
-        bail!(
-            "{entry_point} takes {} arguments, more than the {} launcher passes on the stack \
-             ({STACK_SLOTS} slots)",
-            slots.len(),
-            A::NAME
-        );
-    };
-
-    let entry = libraries.entry(library, entry_point)?;
-
-    let [gx, gy, gz] = grid.map(u64::from);
-    let total = gx * gy * gz;
     let pool = pool::<A>();
-    let threads = (pool.threads() as u64).min(total).max(1);
-    let next = AtomicU64::new(0);
-    let run = || {
-        let mut frame = frame.clone();
-        // Hand out program ids in small chunks so uneven per-id costs still balance.
-        let chunk = (total / (threads * 8)).max(1);
-        loop {
-            let start = next.fetch_add(chunk, Ordering::Relaxed);
-            if start >= total {
-                break;
-            }
-            for id in start..(start + chunk).min(total) {
-                let pid = [id % gx, (id / gx) % gy, id / (gx * gy)].map(|n| n as u32);
-                frame.set_program_id(&pid_slots, pid);
-                // Safety: see `Libraries::entry`.
-                unsafe { call(entry, &frame) };
-            }
-        }
-    };
+    let threads = (pool.threads() as u64).min(prepared.total()).max(1);
+    let job = prepared.job(threads);
     if threads == 1 {
-        run();
+        job();
     } else {
         // Every pool thread pulls chunks until none are left, so slower threads (an efficiency
         // core, or a K3's A100 cores next to its X100 ones) simply take fewer.
-        pool.run(&run);
+        pool.run(&job);
+    }
+    Ok(())
+}
+
+/// Runs the kernel `entry_point` from `library`, compiled for `capability`, on `unit` of
+/// [`units`], and returns once it has finished: as [`launch`] for unit 0; on a core group's
+/// workers, handed to them by its lead, for the others. The calling thread runs none of it.
+///
+/// A group runs only kernels compiled for its own capability: a kernel for another, or one
+/// whose capability wasn't recorded, is refused, even where this CPU could run it.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_on<A: CpuArch, Args: KernelArgs>(
+    libraries: &Libraries,
+    unit: UnitId,
+    library: &Path,
+    entry_point: &str,
+    capability: Option<&str>,
+    grid: [u32; 3],
+    args: &Args,
+) -> Result<()> {
+    if unit == UnitId::WHOLE_DEVICE {
+        return launch::<A, Args>(libraries, library, entry_point, grid, args);
+    }
+    let groups = crate::groups::groups::<A>().map_err(anyhow::Error::msg)?;
+    let Some(config) = groups.configured().nth(usize::from(unit.0) - 1) else {
+        let names: Vec<String> = units::<A>()?
+            .iter()
+            .map(|u| format!("{} ({})", u.id.0, u.name))
+            .collect();
+        bail!(
+            "there is no {unit} to launch {entry_point} on; the units are {}",
+            names.join(", ")
+        );
+    };
+    check_capability::<A>(
+        &config.name,
+        config.capability.as_deref(),
+        entry_point,
+        capability,
+    )?;
+    let group = groups.get(&config.name).map_err(anyhow::Error::msg)?;
+    let prepared = Prepared::new::<A, Args>(libraries, library, entry_point, grid, args)?;
+    let threads = (group.workers() as u64).min(prepared.total()).max(1);
+    let job = prepared.job(threads);
+    group
+        .on_lead(move |workers| workers.run(&job))
+        .map_err(anyhow::Error::msg)
+}
+
+/// Fails unless a kernel compiled for `program` may run on core group `group`, whose kernels
+/// are compiled for `group_capability` (`None`: the process's target, which takes any).
+fn check_capability<A: CpuArch>(
+    group: &str,
+    group_capability: Option<&str>,
+    entry_point: &str,
+    program: Option<&str>,
+) -> Result<()> {
+    let Some(wanted) = group_capability else {
+        return Ok(());
+    };
+    let Some(have) = program else {
+        bail!(
+            "{entry_point} doesn't record the capability it was compiled for, so it can't run on \
+             core group `{group}`, whose kernels are compiled for {wanted}; load it with \
+             Backend::load_program_for"
+        );
+    };
+    let parse = |c: &str| {
+        c.parse::<A::Capability>()
+            .map_err(|e| anyhow!("capability `{c}`: {e}"))
+    };
+    if parse(have)? != parse(wanted)? {
+        bail!(
+            "{entry_point} was compiled for {have}, but core group `{group}` runs kernels \
+             compiled for {wanted}; compile it for {wanted} to run it there"
+        );
     }
     Ok(())
 }

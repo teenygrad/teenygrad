@@ -31,6 +31,7 @@ use crate::errors::Result;
 pub struct ElfProgram<'a, K: Kernel> {
     path: PathBuf,
     entry_point: String,
+    capability: Option<String>,
     _unused: PhantomData<&'a ()>,
     _kernel: PhantomData<K>,
 }
@@ -50,6 +51,7 @@ impl<'a, K: Kernel> ElfProgram<'a, K> {
         Self {
             path: path.into(),
             entry_point: entry_point.into(),
+            capability: None,
             _unused: PhantomData,
             _kernel: PhantomData,
         }
@@ -63,6 +65,20 @@ impl<'a, K: Kernel> ElfProgram<'a, K> {
     /// The name of the kernel's entry point in the shared library.
     pub fn entry_point(&self) -> &str {
         &self.entry_point
+    }
+
+    /// This program, recorded as compiled for `capability` (the target's cpu name). A core
+    /// group runs only programs compiled for its own capability, and a library's path and
+    /// entry point can't say which extensions it uses.
+    pub fn with_capability(mut self, capability: impl Into<String>) -> Self {
+        self.capability = Some(capability.into());
+        self
+    }
+
+    /// The capability this program was compiled for, if it was recorded
+    /// ([`Self::with_capability`]).
+    pub fn capability(&self) -> Option<&str> {
+        self.capability.as_deref()
     }
 }
 

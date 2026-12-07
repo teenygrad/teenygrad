@@ -67,4 +67,15 @@ pub trait Backend: 'static {
     fn load_program<K: Kernel>(
         path: &str,
     ) -> Result<<Self::Device<'static> as Device<'static>>::Program<K>>;
+
+    /// Loads the artifact [`Self::compile_kernel`] wrote at `path` for `target`, recording the
+    /// target, so a unit that runs only kernels for its own capability can check it
+    /// ([`Device::launch_on`]). Default: [`Self::load_program`], for a backend of one unit.
+    fn load_program_for<K: Kernel>(
+        path: &str,
+        target: &Self::Target,
+    ) -> Result<<Self::Device<'static> as Device<'static>>::Program<K>> {
+        let _ = target;
+        Self::load_program(path)
+    }
 }
