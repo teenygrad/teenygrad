@@ -184,12 +184,50 @@ fn kv_buf(bytes: usize, near: usize, spills: &mut Vec<mem::Spilled>) -> anyhow::
         "{near} device bytes of a spilled cache"
     );
     let host = (bytes - near).next_multiple_of(gran);
+    ensure_host_room(host)?;
     let s = mem::alloc_spilled(near, host)?;
     let p = s.ptr();
     // Safety: the range holds near + host bytes.
     unsafe { mem::zero_words(p, (near + host) / 4)? };
     spills.push(s);
     Ok(p)
+}
+
+/// Host memory a spill must leave free: pinned pages can't be reclaimed or swapped, so a
+/// cache that pins nearly all of it starves the rest of the machine (a 1M-context test
+/// ran the machine out of memory and the OOM killer took down other programs).
+const HOST_FLOOR: usize = 8 << 30;
+/// ... and at least 1/HOST_FLOOR_SHARE of all of it.
+const HOST_FLOOR_SHARE: usize = 6;
+
+/// `(MemTotal, MemAvailable)` from /proc/meminfo, in bytes.
+fn host_memory() -> anyhow::Result<(usize, usize)> {
+    let info = std::fs::read_to_string("/proc/meminfo")?;
+    let field = |name: &str| -> anyhow::Result<usize> {
+        let kib = info
+            .lines()
+            .find_map(|l| l.strip_prefix(name)?.strip_prefix(':'))
+            .and_then(|v| v.trim().strip_suffix("kB")?.trim().parse::<usize>().ok())
+            .ok_or_else(|| anyhow::anyhow!("/proc/meminfo has no {name}"))?;
+        Ok(kib << 10)
+    };
+    Ok((field("MemTotal")?, field("MemAvailable")?))
+}
+
+/// Fails unless pinning `host` more bytes leaves the floor free. Checked before each
+/// spill, so earlier spills of the same engine already count against what is available.
+fn ensure_host_room(host: usize) -> anyhow::Result<()> {
+    let (total, available) = host_memory()?;
+    let floor = HOST_FLOOR.max(total / HOST_FLOOR_SHARE);
+    anyhow::ensure!(
+        available.saturating_sub(host) >= floor,
+        "this context needs {} MiB more pinned host memory for KV rows, but {} MiB is \
+         available and {} MiB must stay free; use a smaller --context",
+        host >> 20,
+        available >> 20,
+        floor >> 20
+    );
+    Ok(())
 }
 
 /// The current GPU's host-to-device copy rate, in bytes a second.
@@ -395,7 +433,11 @@ impl Kernels {
             attn_combine: q("attn_combine")?,
             attn_sparse: q("attn_sparse")?,
             kv_gather: q("kv_gather")?,
-            attn_fa: q("attn_fa")?,
+            attn_fa: {
+                let f = q("attn_fa")?;
+                f.set_max_shared(FA_SEEN_BYTES as u32)?;
+                f
+            },
             sel_mask: q("sel_mask")?,
             idx_prep: q("idx_prep")?,
             idx_pool: q("idx_pool")?,
@@ -1241,9 +1283,11 @@ fn window(near: usize, rows: usize) -> usize {
 /// memory.
 const QUIET_RESERVE: usize = 128 << 20;
 
-/// The longest context: qwen4_attn_fa's selection bitmap (FA_WORDS) covers 262144
-/// positions.
-pub const MAX_CONTEXT: usize = 262_144;
+/// The longest context, the model's trained 1M: qwen4_attn_fa holds a block's
+/// selection bitmap, a bit per KPOOL keys, in dynamic shared memory.
+pub const MAX_CONTEXT: usize = 1 << 20;
+/// qwen4_attn_fa's dynamic shared memory at MAX_CONTEXT, beside its 33 KB of tiles.
+const FA_SEEN_BYTES: usize = 4 * (MAX_CONTEXT / KPOOL / 32 + 1);
 /// KV rows kept on a GPU when the rest goes to host memory come in steps of this many,
 /// so the device part is whole 2 MiB pages (a K or V row is 1 KiB) and a multiple of
 /// qwen4_attn_fa's 16-key tiles.
@@ -1659,10 +1703,10 @@ impl<'g> Engine<'g> {
                     slots == 1,
                     "the model does not fit the GPUs ({slots} slots of {ctx})"
                 );
-                let mut spill = Vec::with_capacity(gpus.len());
+                let mut fast = Vec::with_capacity(gpus.len());
                 for gpu in &gpus {
                     gpu.enter()?;
-                    spill.push(host_link_rate()? >= SPILL_LINK);
+                    fast.push(host_link_rate()? >= SPILL_LINK);
                 }
                 // GPUs other than the output head's allocate nearly nothing after
                 // loading (a 105k prompt and an image: 2 MiB), so their reserve goes to
@@ -1671,13 +1715,30 @@ impl<'g> Engine<'g> {
                 for &i in &order[1..] {
                     roomier[i] += RESERVE - QUIET_RESERVE;
                 }
-                let fits = |near: usize| place(near, &spill, &roomier);
+                // The GPUs with a fast link first; past what they make room for, every
+                // GPU (a slow link's reads then slow its layers).
+                let every = vec![true; gpus.len()];
                 let (mut lo, mut hi) = (MIN_NEAR / NEAR_STEP, (rows - 1) / NEAR_STEP);
-                anyhow::ensure!(
-                    spill.contains(&true) && lo <= hi && fits(lo * NEAR_STEP).is_some(),
-                    "the model does not fit the GPUs ({ctx} positions, even with KV rows past \
-                     {MIN_NEAR} in host memory on the GPUs with a fast link: {spill:?})"
-                );
+                let spill = [fast.clone(), every]
+                    .into_iter()
+                    .find(|sp| {
+                        sp.contains(&true)
+                            && lo <= hi
+                            && place(lo * NEAR_STEP, sp, &roomier).is_some()
+                    })
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "the model does not fit the GPUs ({ctx} positions, even with KV rows \
+                             past {MIN_NEAR} in host memory)"
+                        )
+                    })?;
+                if spill != fast {
+                    eprintln!(
+                        "GPUs {:?}, on a slow host link, keep KV rows in host memory too",
+                        (0..fast.len()).filter(|&i| !fast[i]).collect::<Vec<_>>()
+                    );
+                }
+                let fits = |near: usize| place(near, &spill, &roomier);
                 while lo < hi {
                     let mid = (lo + hi).div_ceil(2);
                     if fits(mid * NEAR_STEP).is_some() {
@@ -4183,10 +4244,9 @@ impl<'g> Engine<'g> {
                     t * words <= SCORE_WORDS,
                     "the QSA bitmap outgrows its buffer"
                 );
-                // qwen4_attn_fa ORs a block's bitmaps into FA_WORDS words of shared memory.
                 anyhow::ensure!(
-                    words <= 262_144 / KPOOL / 32,
-                    "qwen4_attn_fa's selection bitmap holds 262144 positions"
+                    4 * words <= FA_SEEN_BYTES,
+                    "qwen4_attn_fa's selection bitmap holds {MAX_CONTEXT} positions"
                 );
                 run(
                     k.sel_mask,
@@ -4205,15 +4265,17 @@ impl<'g> Engine<'g> {
             // Long contexts split each block's keys: a 1024-token chunk is only 128 blocks
             // of the kernel, each walking every key alone.
             let splits = (n / FA_SPLIT_KEYS).clamp(1, SPLIT_ROWS / t);
+            let seen = if sparse { 4 * words as u32 } else { 0 };
             let fa = |splits: usize,
                       zall: usize,
                       zbase: usize,
                       keys: (usize, usize),
                       far: (usize, Ptr, Ptr)| {
-                run(
+                run_shared(
                     k.attn_fa,
                     [c.kv_heads as u32, t.div_ceil(16) as u32, splits as u32],
                     256,
+                    seen,
                     &[
                         A::P(s.half),
                         A::P(g.st.kc),
@@ -4557,5 +4619,17 @@ impl<'g> Engine<'g> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_room_refuses_what_would_starve_the_machine() {
+        let (total, _) = host_memory().unwrap();
+        assert!(ensure_host_room(total).is_err());
+        assert!(ensure_host_room(0).is_ok() || host_memory().unwrap().1 < HOST_FLOOR);
     }
 }

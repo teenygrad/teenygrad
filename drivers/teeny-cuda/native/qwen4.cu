@@ -1228,8 +1228,6 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_attn_sparse(
 // Grid (KV_HEADS, ceil(T / 16), splits), 256 threads.
 namespace fa2 {
 constexpr int QT = 16, KT = 16;  // 4 K/V tiles of 16 keys fit the 48 KB static limit
-// Words of qwen4_attn_fa's selection bitmap, a bit per KPOOL keys: 262144 positions.
-constexpr int FA_WORDS = 262144 / KPOOL / 32;
 constexpr int LD = D + 8;  // a padded row: the fragment loads hit 32 distinct banks
 constexpr float LOG2E = 1.4426950408889634f;
 __device__ __forceinline__ void mma(float* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
@@ -1281,7 +1279,8 @@ extern "C" __global__ void __launch_bounds__(256, 1) qwen4_attn_fa(
     // The KPOOL-key blocks some token of this block sees, OR'd once into shared memory:
     // walking the tiles then reads bits, where testing each tile against every token's
     // mask cost a block barrier per tile, linear in the context however few it selects.
-    __shared__ uint32_t seen[FA_WORDS];
+    // `words` words, in dynamic shared memory: 32 KB at a 1M context.
+    extern __shared__ uint32_t seen[];
     if (mask) {
         for (int w = tid; w < words; w += 256) {
             uint32_t u = 0;
