@@ -28,8 +28,13 @@
 //! [`UnitBuffer::Riscv`], in [`MemoryDomain::Host`]. A CUDA unit allocates
 //! [`UnitBuffer::Cuda`], in [`MemoryDomain::Device`].
 //!
-//! Nothing copies between domains yet; that is teenygrad#391. The typed model is still what
-//! runs a schedule on the K3's groups.
+//! A [`Schedule`] runs ops on units of several domains, with a copy wherever an op reads a
+//! value from another domain (teenygrad#391). The typed model is still what runs a model's
+//! schedule on the K3's groups.
+
+mod schedule;
+
+pub use schedule::{Schedule, Source, Task};
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -102,6 +107,11 @@ impl UnitBuffer<'_> {
     pub fn to_host(&self, dst: &mut [f32]) -> Result<()> {
         each_buffer!(self, b => b.to_host(dst))
     }
+
+    /// The buffer's words, when it is in host memory.
+    pub fn host_slice(&mut self) -> Option<&mut [f32]> {
+        each_buffer!(self, b => b.host_slice())
+    }
 }
 
 /// A backend whose buffers a [`UnitBuffer`] can hold: every enabled backend.
@@ -111,6 +121,41 @@ pub trait ErasedBackend: Backend {
 
     /// The typed buffer inside `buffer`, if this backend allocated it.
     fn unwrap<'b, 'a>(buffer: &'b UnitBuffer<'a>) -> Option<&'b BufferOf<'a, Self>>;
+
+    /// [`Self::unwrap`], to write to.
+    fn unwrap_mut<'b, 'a>(buffer: &'b mut UnitBuffer<'a>) -> Option<&'b mut BufferOf<'a, Self>>;
+
+    /// Copies `src`, host memory, into `dst` after the device's earlier work, possibly without
+    /// waiting for the copy. Default: a copy that has finished when it returns.
+    ///
+    /// # Safety
+    /// `src` must stay valid and unchanged until [`Self::finish`] or [`Self::copy_to_host`]
+    /// on the same device next returns.
+    unsafe fn copy_from_host<'a>(
+        device: &Self::Device<'a>,
+        dst: &mut BufferOf<'a, Self>,
+        src: &[f32],
+    ) -> Result<()> {
+        let _ = device;
+        dst.to_device(src)
+    }
+
+    /// Copies `src` into `dst`, host memory, after the device's earlier work, and waits for
+    /// it. Default: an ordinary copy out, for a device whose work is done when it returns.
+    fn copy_to_host<'a>(
+        device: &Self::Device<'a>,
+        src: &BufferOf<'a, Self>,
+        dst: &mut [f32],
+    ) -> Result<()> {
+        let _ = device;
+        src.to_host(dst)
+    }
+
+    /// Waits for the copies [`Self::copy_from_host`] left running. Default: none are.
+    fn finish(device: &Self::Device<'_>) -> Result<()> {
+        let _ = device;
+        Ok(())
+    }
 }
 
 #[cfg(feature = "cuda")]
@@ -128,6 +173,50 @@ impl ErasedBackend for teeny_cuda::backend::CudaBackend {
             UnitBuffer::Cuda(b) => Some(b),
             _ => None,
         }
+    }
+
+    fn unwrap_mut<'b, 'a>(buffer: &'b mut UnitBuffer<'a>) -> Option<&'b mut BufferOf<'a, Self>> {
+        #[allow(
+            unreachable_patterns,
+            reason = "the only variant when CUDA is the only backend"
+        )]
+        match buffer {
+            UnitBuffer::Cuda(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    /// `cuMemcpyHtoDAsync` on the default stream, which every launch uses, so a kernel issued
+    /// after it reads the copy.
+    unsafe fn copy_from_host<'a>(
+        _device: &Self::Device<'a>,
+        dst: &mut BufferOf<'a, Self>,
+        src: &[f32],
+    ) -> Result<()> {
+        // SAFETY: the caller keeps `src` until `finish` or `copy_to_host` returns, and both
+        // wait for the default stream.
+        unsafe { dst.to_device_async(src, teeny_cuda::device::event::StreamRef::Default) }
+    }
+
+    /// Blocks in `cuEventSynchronize` on an event recorded after the device's earlier work,
+    /// then copies out on the default stream.
+    fn copy_to_host<'a>(
+        _device: &Self::Device<'a>,
+        src: &BufferOf<'a, Self>,
+        dst: &mut [f32],
+    ) -> Result<()> {
+        use teeny_cuda::device::event::{CudaEvent, StreamRef};
+        let done = CudaEvent::new()?;
+        done.record(StreamRef::Default)?;
+        done.synchronize()?;
+        src.to_host_on(dst, StreamRef::Default)
+    }
+
+    fn finish(_device: &Self::Device<'_>) -> Result<()> {
+        use teeny_cuda::device::event::{CudaEvent, StreamRef};
+        let done = CudaEvent::new()?;
+        done.record(StreamRef::Default)?;
+        done.synchronize()
     }
 }
 
@@ -147,6 +236,17 @@ impl<const HOST: bool> ErasedBackend for teeny_riscv::backend::RiscvBackend<HOST
             _ => None,
         }
     }
+
+    fn unwrap_mut<'b, 'a>(buffer: &'b mut UnitBuffer<'a>) -> Option<&'b mut BufferOf<'a, Self>> {
+        #[allow(
+            unreachable_patterns,
+            reason = "the only variant when RISC-V is the only backend"
+        )]
+        match buffer {
+            UnitBuffer::Riscv(b) => Some(b),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(any(feature = "x86", feature = "host"))]
@@ -156,6 +256,17 @@ impl<const HOST: bool> ErasedBackend for teeny_x86::backend::X86Backend<HOST> {
     }
 
     fn unwrap<'b, 'a>(buffer: &'b UnitBuffer<'a>) -> Option<&'b BufferOf<'a, Self>> {
+        #[allow(
+            unreachable_patterns,
+            reason = "the only variant when x86 is the only backend"
+        )]
+        match buffer {
+            UnitBuffer::X86(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    fn unwrap_mut<'b, 'a>(buffer: &'b mut UnitBuffer<'a>) -> Option<&'b mut BufferOf<'a, Self>> {
         #[allow(
             unreachable_patterns,
             reason = "the only variant when x86 is the only backend"
@@ -201,6 +312,18 @@ pub trait Unit<'a> {
 
     /// Waits for everything queued on the unit.
     fn finish(&self) -> Result<()>;
+
+    /// Copies `src`, host memory, into `dst`, a buffer of this unit, after the unit's earlier
+    /// work, possibly without waiting for the copy (on CUDA, `cuMemcpyHtoDAsync`).
+    ///
+    /// # Safety
+    /// `src` must stay valid and unchanged until this unit's next [`Self::finish`] or
+    /// [`Self::copy_to_host`] returns.
+    unsafe fn copy_from_host(&self, dst: &mut UnitBuffer<'a>, src: &[f32]) -> Result<()>;
+
+    /// Copies `src`, a buffer of this unit, into `dst`, host memory, once the unit's earlier
+    /// work is done, and waits for the copy.
+    fn copy_to_host(&self, src: &UnitBuffer<'a>, dst: &mut [f32]) -> Result<()>;
 }
 
 /// Where each [`BackendUnit`]'s [`ProgramId`]s get their `unit`.
@@ -309,7 +432,35 @@ impl<'a, B: ErasedBackend> Unit<'a> for BackendUnit<'a, B> {
         for event in self.pending.borrow_mut().drain(..) {
             self.device.synchronize(&event)?;
         }
-        Ok(())
+        B::finish(self.device)
+    }
+
+    unsafe fn copy_from_host(&self, dst: &mut UnitBuffer<'a>, src: &[f32]) -> Result<()> {
+        let backend = dst.backend();
+        let dst = B::unwrap_mut(dst).ok_or_else(|| self.foreign(backend))?;
+        // SAFETY: the caller keeps `src` until this unit's `finish` or `copy_to_host`, which
+        // call `B::finish` and `B::copy_to_host`.
+        unsafe { B::copy_from_host(self.device, dst, src) }
+    }
+
+    fn copy_to_host(&self, src: &UnitBuffer<'a>, dst: &mut [f32]) -> Result<()> {
+        let src = B::unwrap(src).ok_or_else(|| self.foreign(src.backend()))?;
+        for event in self.pending.borrow_mut().drain(..) {
+            self.device.synchronize(&event)?;
+        }
+        B::copy_to_host(self.device, src, dst)
+    }
+}
+
+impl<B: ErasedBackend> BackendUnit<'_, B> {
+    /// The error for a buffer of `backend` given to this unit.
+    fn foreign(&self, backend: &str) -> anyhow::Error {
+        anyhow!(
+            "{} ({}) is a {} unit, and was given a {backend} buffer",
+            self.info.id,
+            self.info.name,
+            B::NAME
+        )
     }
 }
 
@@ -331,6 +482,21 @@ impl<'a> Units<'a> {
             self.units.push(Box::new(unit));
         }
         Ok(())
+    }
+
+    /// Unit `index`, counting in the order they were added.
+    pub fn get(&self, index: usize) -> Option<&(dyn Unit<'a> + 'a)> {
+        self.units.get(index).map(|unit| &**unit)
+    }
+
+    /// How many units there are.
+    pub fn len(&self) -> usize {
+        self.units.len()
+    }
+
+    /// Whether there are none.
+    pub fn is_empty(&self) -> bool {
+        self.units.is_empty()
     }
 
     /// Every unit, in the order they were added.
