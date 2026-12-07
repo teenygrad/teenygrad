@@ -122,6 +122,11 @@ job_riscv_qemu() {
     )
     TEENYC_CAPABILITY=spacemit-k3 ./scripts/test.sh -p teeny-llm --no-default-features \
         --features inkling2,qemu --no-fail-fast -- --test-threads=1
+    # The A100 cores' kernels, under QEMU with their 1024-bit vectors (#349).
+    TEENYC_CAPABILITY=spacemit-k3-a100 ./scripts/test.sh -p teeny-kernels --no-default-features \
+        --features qemu,hardware,training --no-fail-fast \
+        --test test_batched_matmul --test test_linear_ragged --test test_einsum \
+        --test test_capture -- --test-threads=1
 }
 
 job_book() {

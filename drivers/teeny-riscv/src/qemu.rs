@@ -32,10 +32,34 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use teeny_core::device::program::{ArgVisitor, KernelArgs};
 
+use crate::compiler::target::Capability;
 use crate::device::buffer::{BufferRegistry, Region};
 use crate::errors::Error;
 
-/// Runs the kernel `entry_point` from `library` once for every program id in `grid`, with `args`.
+/// The vector width, in bits, QEMU emulates where the vectors are 256 bits wide unless said
+/// otherwise: the SpacemiT K1's and the K3's X100 cores'.
+const DEFAULT_VLEN: usize = 256;
+
+/// The vector width to emulate for a kernel compiled for `capability`: the width that
+/// capability assumes ([`Capability::min_vlen_bits`]), 1024 bits for `spacemit-k3-a100`.
+///
+/// A program that doesn't record its capability takes `TEENYC_CAPABILITY`'s, the target the
+/// runtime compiles for, and otherwise [`DEFAULT_VLEN`]. A capability narrower than that still
+/// runs at it, as it always has: RVV kernels are written for any width at least the one they
+/// assume.
+pub(crate) fn vlen_for(capability: Option<&str>) -> Result<usize> {
+    let env = std::env::var("TEENYC_CAPABILITY").ok();
+    let Some(name) = capability.or(env.as_deref()) else {
+        return Ok(DEFAULT_VLEN);
+    };
+    let capability: Capability = name
+        .parse()
+        .map_err(|e| anyhow!("capability `{name}`: {e}"))?;
+    Ok(capability.min_vlen_bits().max(DEFAULT_VLEN))
+}
+
+/// Runs the kernel `entry_point` from `library` once for every program id in `grid`, with `args`,
+/// under QEMU emulating `vlen`-bit vectors.
 ///
 /// Every pointer argument must point into a buffer registered in `buffers`; whatever the kernel
 /// writes to those buffers is copied back before this returns.
@@ -43,6 +67,7 @@ pub(crate) fn launch<A: KernelArgs>(
     buffers: &BufferRegistry,
     library: &Path,
     entry_point: &str,
+    vlen: usize,
     grid: [u32; 3],
     args: &A,
 ) -> Result<()> {
@@ -92,6 +117,7 @@ pub(crate) fn launch<A: KernelArgs>(
         &trampoline,
         library,
         entry_point,
+        vlen,
         grid,
         &regions,
         &files,
@@ -110,6 +136,7 @@ fn run(
     trampoline: &Path,
     library: &Path,
     entry_point: &str,
+    vlen: usize,
     grid: [u32; 3],
     regions: &[Region],
     files: &[PathBuf],
@@ -125,10 +152,11 @@ fn run(
 
     let output = Command::new(&env.qemu)
         // The kernels use RVV instructions; `max` enables every extension QEMU emulates.
-        // 256-bit vectors, as on the Spacemit K1/K3: their capability compiles with
-        // `zvl256b`, which QEMU's 128-bit default runs only partly (outputs past the
-        // first vector come back zero). Width-agnostic kernels run at any width.
-        .args(["-cpu", "max,vlen=256"])
+        // `vlen` is the width the kernel's capability assumes (see `vlen_for`): a kernel
+        // compiled for `zvl256b` runs only partly at QEMU's 128-bit default (outputs past the
+        // first vector come back zero), and one for the A100's `zvl1024b` needs 1024.
+        .arg("-cpu")
+        .arg(format!("max,vlen={vlen}"))
         .arg("-L")
         .arg(&env.sysroot)
         .arg(trampoline)
@@ -585,6 +613,16 @@ int main(int argc, char **argv) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_vlen_comes_from_the_kernels_capability() {
+        assert_eq!(vlen_for(Some("spacemit-k3-a100")).unwrap(), 1024);
+        assert_eq!(vlen_for(Some("spacemit-k3")).unwrap(), 256);
+        // Narrower capabilities run at the width every launch has used.
+        assert_eq!(vlen_for(Some("generic-rvv1.0")).unwrap(), 256);
+        let err = vlen_for(Some("spacemit-k9")).unwrap_err().to_string();
+        assert!(err.contains("spacemit-k9"), "{err}");
+    }
 
     #[test]
     fn test_trampoline_declares_the_kernel_arguments_then_the_program_context() {
