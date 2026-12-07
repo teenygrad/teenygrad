@@ -93,6 +93,49 @@ pub struct CudaStream {
 }
 
 impl CudaStream {
+    /// A stream in the current context, which synchronises with the legacy default stream:
+    /// a copy issued there is ordered before work issued here, and the reverse.
+    pub fn try_new() -> Result<Self> {
+        let mut stream: cuda::CUstream = std::ptr::null_mut();
+        check(
+            unsafe { cuda::cuStreamCreate(&mut stream, 0) },
+            "cuStreamCreate",
+        )?;
+        Ok(Self {
+            stream,
+            capturing: false,
+            #[cfg(feature = "training")]
+            accumulate: std::cell::OnceCell::new(),
+        })
+    }
+
+    /// The raw handle.
+    pub(crate) fn raw(&self) -> cuda::CUstream {
+        self.stream
+    }
+
+    /// Launches `program` on this stream, without scratch: for a launch recorded into a graph,
+    /// which can't allocate. Refuses a kernel that needs global scratch (TMA descriptors).
+    pub fn launch_unscratched<K: Kernel>(
+        &self,
+        program: &CudaProgram<'_, K>,
+        cfg: &CudaLaunchConfig,
+        args: K::Args<'_>,
+    ) -> Result<()> {
+        if program.metadata.global_scratch_size > 0 {
+            return Err(anyhow::anyhow!(
+                "the kernel needs {} bytes of global scratch per CTA, which a launch without \
+                 scratch can't give",
+                program.metadata.global_scratch_size
+            ));
+        }
+        let mut packer = CudaArgPacker::new();
+        args.visit_args(&mut packer);
+        packer.visit_ptr(std::ptr::null_mut());
+        packer.visit_ptr(std::ptr::null_mut());
+        CudaDevice::launch_on_stream_raw(program, cfg, &mut packer, self.stream)
+    }
+
     /// Starts recording everything issued on this stream into a graph, rather than
     /// running it. [`Self::end_capture`] returns the graph.
     ///
@@ -163,17 +206,7 @@ impl<'a> teeny_core::device::stream::Stream<'a> for CudaStream {
     /// A stream in the current context. It synchronises with the legacy default stream, so
     /// a plain host-to-device copy is ordered before work issued here.
     fn new(_device: &CudaDevice<'a>) -> Result<Self> {
-        let mut stream: cuda::CUstream = std::ptr::null_mut();
-        check(
-            unsafe { cuda::cuStreamCreate(&mut stream, 0) },
-            "cuStreamCreate",
-        )?;
-        Ok(Self {
-            stream,
-            capturing: false,
-            #[cfg(feature = "training")]
-            accumulate: std::cell::OnceCell::new(),
-        })
+        Self::try_new()
     }
 
     fn begin(&mut self) -> Result<()> {

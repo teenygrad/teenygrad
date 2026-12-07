@@ -40,6 +40,8 @@ pub enum StreamRef<'s> {
     Default,
     /// A stream of its own.
     Plain(&'s PlainStream),
+    /// A stream that can capture a graph.
+    Capture(&'s crate::device::stream::CudaStream),
 }
 
 impl StreamRef<'_> {
@@ -48,6 +50,7 @@ impl StreamRef<'_> {
         match self {
             StreamRef::Default => std::ptr::null_mut(),
             StreamRef::Plain(stream) => stream.raw,
+            StreamRef::Capture(stream) => stream.raw(),
         }
     }
 }

@@ -156,6 +156,22 @@ pub trait ErasedBackend: Backend {
         let _ = device;
         Ok(())
     }
+
+    /// Launches `program` on `stream`, a CUDA stream that may be capturing a graph. Default:
+    /// refused, since only a CUDA kernel runs on a CUDA stream.
+    #[cfg(feature = "cuda")]
+    fn launch_on_cuda_stream<'a>(
+        stream: &teeny_cuda::device::stream::CudaStream,
+        program: &teeny_core::device::backend::ProgramOf<'a, Self, PackedKernel>,
+        grid: [u32; 3],
+        args: PackedArgs,
+    ) -> Result<()> {
+        let _ = (stream, program, grid, args);
+        Err(anyhow!(
+            "a {} kernel can't run on a CUDA stream",
+            Self::NAME
+        ))
+    }
 }
 
 #[cfg(feature = "cuda")]
@@ -217,6 +233,15 @@ impl ErasedBackend for teeny_cuda::backend::CudaBackend {
         let done = CudaEvent::new()?;
         done.record(StreamRef::Default)?;
         done.synchronize()
+    }
+
+    fn launch_on_cuda_stream<'a>(
+        stream: &teeny_cuda::device::stream::CudaStream,
+        program: &teeny_core::device::backend::ProgramOf<'a, Self, PackedKernel>,
+        grid: [u32; 3],
+        args: PackedArgs,
+    ) -> Result<()> {
+        stream.launch_unscratched::<PackedKernel>(program, &program.launch_config(grid), args)
     }
 }
 
@@ -324,6 +349,18 @@ pub trait Unit<'a> {
     /// Copies `src`, a buffer of this unit, into `dst`, host memory, once the unit's earlier
     /// work is done, and waits for the copy.
     fn copy_to_host(&self, src: &UnitBuffer<'a>, dst: &mut [f32]) -> Result<()>;
+
+    /// Launches `program` on `stream`, a CUDA stream that may be capturing a graph, rather
+    /// than on the unit's own queue. Refused but on a CUDA unit, and for a kernel that needs
+    /// scratch.
+    #[cfg(feature = "cuda")]
+    fn launch_on_cuda_stream(
+        &self,
+        stream: &teeny_cuda::device::stream::CudaStream,
+        program: ProgramId,
+        grid: [u32; 3],
+        args: PackedArgs,
+    ) -> Result<()>;
 }
 
 /// Where each [`BackendUnit`]'s [`ProgramId`]s get their `unit`.
@@ -449,6 +486,25 @@ impl<'a, B: ErasedBackend> Unit<'a> for BackendUnit<'a, B> {
             self.device.synchronize(&event)?;
         }
         B::copy_to_host(self.device, src, dst)
+    }
+
+    #[cfg(feature = "cuda")]
+    fn launch_on_cuda_stream(
+        &self,
+        stream: &teeny_cuda::device::stream::CudaStream,
+        program: ProgramId,
+        grid: [u32; 3],
+        args: PackedArgs,
+    ) -> Result<()> {
+        ensure!(
+            program.unit == self.token,
+            "{} ({}) was given a program another unit compiled",
+            self.info.id,
+            self.info.name
+        );
+        let programs = self.programs.borrow();
+        B::launch_on_cuda_stream(stream, &programs[program.index], grid, args)
+            .with_context(|| format!("launching on {} ({})", self.info.id, self.info.name))
     }
 }
 
