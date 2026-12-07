@@ -56,27 +56,55 @@ pub struct CoreGroup {
     pub capability: Option<String>,
     /// How many worker threads the group runs its jobs on. Its lead thread is one more.
     pub workers: usize,
-    /// Moves the calling thread onto the group's cores, and prepares it to run kernels. Every
-    /// worker and the lead call it once, first; an error stops the group from starting.
-    pub enter: fn() -> Result<(), String>,
+    /// How each of the group's threads gets onto its cores. Every worker and the lead enter
+    /// once, first; an error stops the group from starting.
+    pub placement: Placement,
 }
 
 impl CoreGroup {
     /// One group, `all`, of every core this process may use, running kernels compiled for the
     /// process's target: [`CpuArch::core_groups`]'s default.
-    pub fn all_cores(enter: fn() -> Result<(), String>) -> Self {
+    pub fn all_cores() -> Self {
         Self {
             name: "all".to_string(),
             capability: None,
             workers: std::thread::available_parallelism().map_or(1, Into::into),
-            enter,
+            placement: Placement::Anywhere,
         }
     }
 }
 
-/// [`CoreGroup::enter`] for a group whose threads need nothing done first.
-pub fn stay() -> Result<(), String> {
-    Ok(())
+/// How a core group's threads get onto its cores.
+#[derive(Clone)]
+pub enum Placement {
+    /// They stay wherever the thread that started the group may run.
+    Anywhere,
+    /// They are limited to these CPUs with `sched_setaffinity`.
+    Affinity(Vec<usize>),
+    /// A mechanism of the chip's own, such as SpacemiT's `/proc/set_ai_thread`, run on the
+    /// thread to be moved.
+    Custom(Arc<dyn Fn() -> Result<(), String> + Send + Sync>),
+}
+
+impl Placement {
+    /// Moves the calling thread as this placement says.
+    pub fn enter(&self) -> Result<(), String> {
+        match self {
+            Self::Anywhere => Ok(()),
+            Self::Affinity(cpus) => crate::affinity::set(cpus),
+            Self::Custom(enter) => enter(),
+        }
+    }
+}
+
+impl std::fmt::Debug for Placement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Anywhere => f.write_str("Anywhere"),
+            Self::Affinity(cpus) => f.debug_tuple("Affinity").field(cpus).finish(),
+            Self::Custom(_) => f.write_str("Custom(..)"),
+        }
+    }
 }
 
 /// One entry of `<prefix>_GROUPS`: `name:workers[:capability]`.
@@ -219,6 +247,7 @@ pub fn groups<A: CpuArch>() -> Result<&'static Groups, String> {
                 A::THREAD_NAME,
                 configured,
                 Duration::from_micros(spin),
+                A::on_group_thread_start,
             ))
         })
         .as_ref()
@@ -229,6 +258,7 @@ pub fn groups<A: CpuArch>() -> Result<&'static Groups, String> {
 pub struct Groups {
     thread_name: &'static str,
     spin: Duration,
+    prepare: fn(),
     slots: Vec<Slot>,
 }
 
@@ -240,16 +270,19 @@ struct Slot {
 
 impl Groups {
     /// Groups configured as `configured` (see [`configure`]), not yet started. Their threads
-    /// are named `<thread_name>-<group>-<index>`, and `<thread_name>-<group>-lead`, and spin
-    /// for `spin` when idle before sleeping.
+    /// are named `<thread_name>-<group>-<index>`, and `<thread_name>-<group>-lead`, spin for
+    /// `spin` when idle before sleeping, and run `prepare` once they are on the group's cores
+    /// ([`CpuArch::on_group_thread_start`]).
     pub fn new(
         thread_name: &'static str,
         configured: Vec<(CoreGroup, Duration)>,
         spin: Duration,
+        prepare: fn(),
     ) -> Self {
         Self {
             thread_name,
             spin,
+            prepare,
             slots: configured
                 .into_iter()
                 .map(|(config, delay)| Slot {
@@ -276,7 +309,15 @@ impl Groups {
             ));
         };
         slot.group
-            .get_or_init(|| Group::start(self.thread_name, &slot.config, slot.delay, self.spin))
+            .get_or_init(|| {
+                Group::start(
+                    self.thread_name,
+                    &slot.config,
+                    slot.delay,
+                    self.spin,
+                    self.prepare,
+                )
+            })
             .as_ref()
             .map_err(Clone::clone)
     }
@@ -301,11 +342,18 @@ impl Group {
         config: &CoreGroup,
         delay: Duration,
         spin: Duration,
+        prepare: fn(),
     ) -> Result<Self, String> {
         let name = &config.name;
         // Every worker and the lead report whether they entered the group.
         let (entered_tx, entered_rx) = std::sync::mpsc::channel::<(String, Result<(), String>)>();
-        let enter = config.enter;
+        let placement = config.placement.clone();
+        let enter = move || {
+            placement.enter()?;
+            prepare();
+            Ok(())
+        };
+        let lead_enter = enter.clone();
         let worker_tx = Mutex::new(entered_tx.clone());
         let pool = Arc::new(SpinPool::with_workers(
             &format!("{thread_name}-{name}"),
@@ -325,7 +373,7 @@ impl Group {
         let lead_thread = std::thread::Builder::new()
             .name(format!("{thread_name}-{name}-lead"))
             .spawn(move || {
-                let entered = enter();
+                let entered = lead_enter();
                 let ok = entered.is_ok();
                 let _ = entered_tx.send(("lead".to_string(), entered));
                 if ok {
@@ -546,14 +594,14 @@ pub(crate) mod tests {
         fn group(name: &str) -> Result<CoreGroup, String> {
             Ok(CoreGroup {
                 name: name.to_string(),
-                ..CoreGroup::all_cores(stay)
+                ..CoreGroup::all_cores()
             })
         }
     }
 
     fn started(groups: &str, delays: Option<&str>) -> Groups {
         let configured = configure::<AnyNameArch>(Some(groups), delays).unwrap();
-        Groups::new("teeny-test", configured, Duration::from_micros(50))
+        Groups::new("teeny-test", configured, Duration::from_micros(50), || {})
     }
 
     /// The lead's thread id and the ids of the threads one job ran on.
@@ -702,22 +750,69 @@ pub(crate) mod tests {
 
     #[test]
     fn test_group_whose_threads_cannot_enter_does_not_start() {
-        fn refuse() -> Result<(), String> {
-            Err("not allowed on these cores".to_string())
-        }
         let config = CoreGroup {
             name: "a".to_string(),
             capability: None,
             workers: 2,
-            enter: refuse,
+            placement: Placement::Custom(Arc::new(
+                || Err("not allowed on these cores".to_string()),
+            )),
         };
         let groups = Groups::new(
             "teeny-test",
             vec![(config, Duration::ZERO)],
             Duration::from_micros(50),
+            || {},
         );
         let err = groups.get("a").err().unwrap();
         assert!(err.contains("core group `a` could not start"), "{err}");
         assert!(err.contains("not allowed on these cores"), "{err}");
+    }
+
+    #[test]
+    fn test_affinity_placement_limits_every_group_thread() {
+        let here = crate::affinity::get().unwrap();
+        let first = here[0];
+        let config = CoreGroup {
+            name: "one".to_string(),
+            capability: None,
+            workers: 2,
+            placement: Placement::Affinity(vec![first]),
+        };
+        let groups = Groups::new(
+            "teeny-test",
+            vec![(config, Duration::ZERO)],
+            Duration::from_micros(50),
+            || {},
+        );
+        let (lead, workers) = groups
+            .get("one")
+            .unwrap()
+            .on_lead(|w| {
+                let masks = Mutex::new(Vec::new());
+                w.run(&|| masks.lock().unwrap().push(crate::affinity::get().unwrap()));
+                (crate::affinity::get().unwrap(), masks.into_inner().unwrap())
+            })
+            .unwrap();
+        for mask in workers.iter().chain([&lead]) {
+            assert_eq!(mask, &vec![first]);
+        }
+        assert_eq!(
+            crate::affinity::get().unwrap(),
+            here,
+            "the caller was moved"
+        );
+    }
+
+    #[test]
+    fn test_group_threads_are_prepared_after_entering() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static PREPARED: AtomicUsize = AtomicUsize::new(0);
+        let configured = configure::<AnyNameArch>(Some("p:3"), None).unwrap();
+        let groups = Groups::new("teeny-test", configured, Duration::from_micros(50), || {
+            PREPARED.fetch_add(1, Ordering::SeqCst);
+        });
+        groups.get("p").unwrap();
+        assert_eq!(PREPARED.load(Ordering::SeqCst), 4, "3 workers and the lead");
     }
 }

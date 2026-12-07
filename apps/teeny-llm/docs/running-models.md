@@ -152,7 +152,7 @@ The answers are the same, but slower. `spacemit-k3` kernels are compiled for the
 vectors and f32, which use a quarter of the A100's 1024-bit registers and none of its IME matrix
 unit; that is where the A100 would have to gain. So the X100 cores stay the default.
 
-The `spacemit-k3-ai` capability compiles for the A100 alone: 1024-bit vectors, with its IME2
+The `spacemit-k3-a100` capability compiles for the A100 alone: 1024-bit vectors, with its IME2
 matrix extension available to the compiler. Its kernels give wrong results on an X100, so use it
 only for a process moved to the A100 cores as above, with a cache packaged for it. Its speed has
 not been measured yet; using IME2 in the kernels is teenygrad#239.

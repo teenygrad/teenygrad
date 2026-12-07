@@ -137,24 +137,17 @@ impl teeny_elf::CpuArch for X86Arch {
         crate::host::request_amx();
     }
 
-    fn core_groups() -> Vec<teeny_elf::CoreGroup> {
-        vec![teeny_elf::CoreGroup::all_cores(enter_group)]
+    fn on_group_thread_start() {
+        crate::host::request_amx();
     }
 
     /// Any name: a fake group of every core, for testing what runs across groups.
     fn group(name: &str) -> Result<teeny_elf::CoreGroup, String> {
         Ok(teeny_elf::CoreGroup {
             name: name.to_string(),
-            ..teeny_elf::CoreGroup::all_cores(enter_group)
+            ..teeny_elf::CoreGroup::all_cores()
         })
     }
-}
-
-/// [`teeny_elf::CoreGroup::enter`] on x86: the cores are all alike, so a group thread only
-/// asks for AMX, as a launcher thread does.
-fn enter_group() -> Result<(), String> {
-    crate::host::request_amx();
-    Ok(())
 }
 
 #[cfg(test)]
@@ -165,7 +158,7 @@ mod tests {
 
     fn fake_groups(spec: &str) -> Groups {
         let configured = configure::<X86Arch>(Some(spec), None).unwrap();
-        Groups::new("teeny-x86", configured, Duration::from_micros(50))
+        Groups::new("teeny-x86", configured, Duration::from_micros(50), || {})
     }
 
     #[test]

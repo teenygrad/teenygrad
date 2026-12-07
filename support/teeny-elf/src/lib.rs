@@ -36,6 +36,8 @@ use std::fmt::{Debug, Display};
 use std::str::FromStr;
 
 mod abi;
+/// Setting and reading a thread's CPU affinity.
+pub mod affinity;
 /// Host-memory buffers.
 pub mod buffer;
 /// Compiling kernels for a CPU target.
@@ -59,7 +61,7 @@ mod spin_pool;
 /// The CPU drivers' stream: work runs as it is issued.
 pub mod stream;
 
-pub use groups::CoreGroup;
+pub use groups::{CoreGroup, Placement};
 
 /// A CPU architecture a driver compiles and runs kernels for.
 ///
@@ -98,10 +100,14 @@ pub trait CpuArch: Sized + Send + Sync + 'static {
     /// Runs on the launching thread before each launch.
     fn on_launch() {}
 
+    /// Runs first on each thread of a core group, worker or lead, once it is on the group's
+    /// cores.
+    fn on_group_thread_start() {}
+
     /// The core groups on this machine, used when `<ENV_PREFIX>_GROUPS` is unset. Default:
     /// one group, `all`, of every core ([`CoreGroup::all_cores`]).
     fn core_groups() -> Vec<CoreGroup> {
-        vec![CoreGroup::all_cores(groups::stay)]
+        vec![CoreGroup::all_cores()]
     }
 
     /// The group `name` names in `<ENV_PREFIX>_GROUPS`, before that setting's worker count and

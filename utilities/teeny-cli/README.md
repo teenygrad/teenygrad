@@ -18,7 +18,8 @@ copies into its own binary.
   kernels for RISC-V RVV via `teenyc`'s `riscv64-generic` target). It needs no CUDA toolkit. The
   reference binary is CUDA-only, so for RISC-V enable `teeny-cli/riscv` in your own binary and
   pass `--device riscv --options "capability=<chip>"`, where `<chip>` is `generic-rvv1.0`,
-  `spacemit-k1`, `spacemit-k3` or `spacemit-k3-ai` (the K3's A100 cores only). An optional `log-level=<level>` controls `teenyc` logging.
+  `spacemit-k1`, `spacemit-k3`, `spacemit-k3-x100` (the K3's X100 cores only) or `spacemit-k3-a100`
+  (its A100 cores only). An optional `log-level=<level>` controls `teenyc` logging.
 - **Running** the binary (or `aot_compile` in your own binary) needs the custom `teenyc` compiler
   on your machine, installed via `cargo teeny install-toolchain` — it's auto-detected from there
   (no env var needed). See [`teeny-compiler`](https://docs.teenygrad.org/api/teenygrad/teeny_compiler/)'s

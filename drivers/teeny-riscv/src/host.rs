@@ -15,16 +15,13 @@
  */
 
 //! Detects the RISC-V CPU this process runs on, for the `host` target: it must have the V
-//! (vector) extension, and a SpacemiT K1 or K3 gets its own [`Capability`] (and with it the
-//! 256-bit vector width) rather than the generic one.
+//! (vector) extension, and a chip [`crate::chips`] knows, such as a SpacemiT K1 or K3, gets
+//! its own [`Capability`](crate::compiler::target::Capability) (and with it the 256-bit vector width) rather than the generic one.
 
 use crate::compiler::target::Capability;
 
 /// `AT_HWCAP`'s bit for an ISA extension: bit `n` is the `n`th letter.
 const HWCAP_V: u64 = 1 << (b'V' - b'A');
-
-/// SpacemiT's JEDEC vendor id, as `/proc/cpuinfo` prints it.
-const SPACEMIT_VENDOR: &str = "0x710";
 
 /// The [`Capability`] of the RISC-V CPU this process runs on, or why the `host` target can't
 /// use it: it isn't riscv64, it lacks the V extension, or its vectors are narrower than the
@@ -52,28 +49,13 @@ pub fn detect() -> Result<Capability, String> {
     Ok(capability)
 }
 
-/// The chip `/proc/cpuinfo` describes: a SpacemiT part by its cores' model name (X60 cores
-/// are a K1; X100 and A100 cores are a K3), and [`Capability::GenericRvv1_0`] for anything
-/// else. Never [`Capability::SpacemitK3Ai`]: `host` kernels run on whichever cores the
-/// launcher's threads land on, and that capability's run on the A100 cores only.
+/// The chip `/proc/cpuinfo` describes: the portable capability of a chip [`crate::chips`]
+/// knows by its cores' ids, and [`Capability::GenericRvv1_0`] for anything else. Never one
+/// kind of core's capability, such as [`Capability::SpacemitK3A100`]: `host` kernels run on
+/// whichever cores the launcher's threads land on.
 pub(crate) fn capability_from_cpuinfo(cpuinfo: &str) -> Capability {
-    let field = |name: &str| {
-        cpuinfo.lines().find_map(|line| {
-            let (key, value) = line.split_once(':')?;
-            (key.trim() == name).then(|| value.trim())
-        })
-    };
-    if field("mvendorid") != Some(SPACEMIT_VENDOR) {
-        return Capability::GenericRvv1_0;
-    }
-    let model = field("model name").unwrap_or_default();
-    if model.contains("X100") || model.contains("A100") {
-        Capability::SpacemitK3
-    } else if model.contains("X60") {
-        Capability::SpacemitK1
-    } else {
-        Capability::GenericRvv1_0
-    }
+    crate::chips::identify(&crate::chips::processors(cpuinfo))
+        .map_or(Capability::GenericRvv1_0, |d| d.chip.portable)
 }
 
 /// Fails when this CPU's vectors (`vlen` bits) are narrower than `capability` assumes, so a
@@ -129,27 +111,9 @@ fn vlen_bits() -> usize {
     }
 }
 
-/// Moves the calling thread to the K3's A100 cores, through SpacemiT's `/proc/set_ai_thread`
-/// (which takes a thread id). Warns once and stays put where that is missing.
-pub(crate) fn move_to_ai_cores() {
-    static WARNED: std::sync::Once = std::sync::Once::new();
-    let tid = std::fs::read_link("/proc/thread-self")
-        .ok()
-        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
-    let moved = tid.map(|tid| std::fs::write("/proc/set_ai_thread", tid));
-    if !matches!(moved, Some(Ok(()))) {
-        WARNED.call_once(|| {
-            eprintln!(
-                "TEENY_RISCV_AI_THREADS: could not move a thread to the AI cores \
-                 (/proc/set_ai_thread: {moved:?}); it runs where it is"
-            );
-        });
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{Capability, capability_from_cpuinfo, check_vlen, detect};
+    use super::{Capability, capability_from_cpuinfo, check_vlen};
 
     /// The first hart of a SpacemiT K3 (a Pico-ITX board), trimmed.
     const K3: &str = "processor\t: 0\nhart\t\t: 0\nmodel name\t: Spacemit(R) X100\n\
@@ -159,9 +123,9 @@ mod tests {
     #[test]
     fn test_spacemit_chips_are_recognised_by_their_cores() {
         assert_eq!(capability_from_cpuinfo(K3), Capability::SpacemitK3);
-        let a100 = K3.replace("X100", "A100");
+        let a100 = K3.replace("0x8000000058000002", "0x8000000041000002");
         assert_eq!(capability_from_cpuinfo(&a100), Capability::SpacemitK3);
-        let k1 = K3.replace("X100", "X60");
+        let k1 = K3.replace("0x8000000058000002", "0x8000000058000001");
         assert_eq!(capability_from_cpuinfo(&k1), Capability::SpacemitK1);
     }
 
@@ -172,7 +136,7 @@ mod tests {
             capability_from_cpuinfo(&other_vendor),
             Capability::GenericRvv1_0
         );
-        let other_core = K3.replace("X100", "X200");
+        let other_core = K3.replace("0x8000000058000002", "0x8000000058000009");
         assert_eq!(
             capability_from_cpuinfo(&other_core),
             Capability::GenericRvv1_0
@@ -195,7 +159,7 @@ mod tests {
     #[test]
     #[cfg(not(target_arch = "riscv64"))]
     fn test_another_architecture_is_refused() {
-        let err = detect().unwrap_err();
+        let err = super::detect().unwrap_err();
         assert!(err.contains("needs a riscv64 CPU"), "{err}");
     }
 }
