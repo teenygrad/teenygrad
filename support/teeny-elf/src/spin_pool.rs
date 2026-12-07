@@ -113,10 +113,6 @@ impl SpinPool {
     ///
     /// # Panics
     /// If `workers` is zero: such a pool could run no job without its caller.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the per-group pools (#362) are the first callers")
-    )]
     pub fn with_workers(
         name: &str,
         workers: usize,
@@ -174,10 +170,6 @@ impl SpinPool {
     }
 
     /// Threads a [`SpinPool::run_on_workers`] job runs on: the workers alone.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the per-group pools (#362) are the first callers")
-    )]
     pub fn workers(&self) -> usize {
         self.workers.len()
     }
@@ -206,10 +198,6 @@ impl SpinPool {
     /// # Panics
     /// If the pool has no workers, which only [`SpinPool::new`] with one thread
     /// makes; or, after the job is done everywhere, if it panicked on a worker.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the per-group pools (#362) are the first callers")
-    )]
     pub fn run_on_workers(&self, job: &(dyn Fn() + Sync)) {
         assert!(
             !self.workers.is_empty(),

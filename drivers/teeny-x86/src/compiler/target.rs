@@ -110,6 +110,10 @@ pub type Target = teeny_elf::compiler::Target<X86Arch>;
 /// target spec is needed, unlike RISC-V's `riscv64-generic`. Launcher threads, and the launching
 /// thread, ask Linux for AMX first (see [`crate::host`]); `TEENY_X86_THREADS` and
 /// `TEENY_X86_SPIN_US` size the launcher's pool.
+///
+/// Core groups ([`teeny_elf::groups`]) on x86 are for testing: `TEENY_X86_GROUPS` accepts any
+/// group names, as in `a:2,b:2:x86-64-v3`, and every group runs on the same cores. Only the
+/// capability each group names keeps their kernels apart, where on the K3 the cores differ too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct X86Arch;
 
@@ -132,11 +136,88 @@ impl teeny_elf::CpuArch for X86Arch {
     fn on_launch() {
         crate::host::request_amx();
     }
+
+    fn core_groups() -> Vec<teeny_elf::CoreGroup> {
+        vec![teeny_elf::CoreGroup::all_cores(enter_group)]
+    }
+
+    /// Any name: a fake group of every core, for testing what runs across groups.
+    fn group(name: &str) -> Result<teeny_elf::CoreGroup, String> {
+        Ok(teeny_elf::CoreGroup {
+            name: name.to_string(),
+            ..teeny_elf::CoreGroup::all_cores(enter_group)
+        })
+    }
+}
+
+/// [`teeny_elf::CoreGroup::enter`] on x86: the cores are all alike, so a group thread only
+/// asks for AMX, as a launcher thread does.
+fn enter_group() -> Result<(), String> {
+    crate::host::request_amx();
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::Capability;
+    use super::{Capability, X86Arch};
+    use std::time::Duration;
+    use teeny_elf::groups::{Groups, configure};
+
+    fn fake_groups(spec: &str) -> Groups {
+        let configured = configure::<X86Arch>(Some(spec), None).unwrap();
+        Groups::new("teeny-x86", configured, Duration::from_micros(50))
+    }
+
+    #[test]
+    fn test_fake_group_lead_is_not_a_worker() {
+        let groups = fake_groups("a:2,b:2");
+        let caller = std::thread::current().id();
+        let mut seen = Vec::new();
+        for name in ["a", "b"] {
+            let (lead, workers) = groups
+                .get(name)
+                .unwrap()
+                .on_lead(|w| {
+                    let ids = std::sync::Mutex::new(Vec::new());
+                    w.run(&|| ids.lock().unwrap().push(std::thread::current().id()));
+                    (std::thread::current().id(), ids.into_inner().unwrap())
+                })
+                .unwrap();
+            assert_eq!(workers.len(), 2, "group {name}");
+            assert!(!workers.contains(&lead), "group {name}'s lead ran a share");
+            assert!(
+                !workers.contains(&caller),
+                "the caller ran a share on {name}"
+            );
+            assert_ne!(workers[0], workers[1]);
+            assert!(workers.iter().all(|id| !seen.contains(id)));
+            seen.extend(workers);
+            seen.push(lead);
+        }
+    }
+
+    #[test]
+    fn test_fake_groups_take_a_capability_each() {
+        let groups = fake_groups("a:1:x86-64-v2,b:1:x86-64-v3,c:1");
+        let capability = |name| groups.get(name).unwrap().capability().map(str::to_string);
+        assert_eq!(capability("a").as_deref(), Some("x86-64-v2"));
+        assert_eq!(capability("b").as_deref(), Some("x86-64-v3"));
+        assert_eq!(capability("c"), None);
+    }
+
+    #[test]
+    fn test_fake_group_with_an_unknown_capability_is_refused() {
+        let err = configure::<X86Arch>(Some("a:1:not-a-cpu-at-all!"), None).unwrap_err();
+        assert!(err.contains("TEENY_X86_GROUPS"), "{err}");
+        assert!(err.contains("`not-a-cpu-at-all!`"), "{err}");
+    }
+
+    #[test]
+    fn test_default_x86_core_groups_is_one_group() {
+        let configured = configure::<X86Arch>(None, None).unwrap();
+        assert_eq!(configured.len(), 1);
+        assert_eq!(configured[0].0.name, "all");
+    }
 
     #[test]
     fn test_accepts_levels_native_and_cpu_names() {
