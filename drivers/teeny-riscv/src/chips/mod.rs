@@ -33,8 +33,15 @@
 //!
 //! A chip that isn't in the table runs as one group, `all`, compiled for `generic-rvv1.0`.
 //! If its processors report different `marchid`s it has cores teenygrad can't tell apart,
-//! which is warned about once. To add a chip: its capabilities (one per kind of core whose
-//! kernels differ, and one that runs on all of them) in [`Capability`], and a [`Chip`] here.
+//! which is warned about once.
+//!
+//! Each vendor's chips, and what else is particular to them (feature lists, a vendor's own
+//! way of moving a thread onto its cores), are in the vendor's module, such as [`spacemit`].
+//! To add a chip: its capabilities in [`Capability`] (one per kind of core whose kernels
+//! differ, and one that runs on all of them), a [`Chip`] in its vendor's module, and the chip
+//! in [`CHIPS`].
+
+pub mod spacemit;
 
 use std::sync::{Arc, OnceLock};
 
@@ -42,8 +49,8 @@ use teeny_elf::{CoreGroup, Placement, affinity};
 
 use crate::compiler::target::Capability;
 
-/// A RISC-V chip: one or more kinds of core.
-#[derive(Debug, PartialEq, Eq)]
+/// A RISC-V chip: one or more kinds of core. Chips are equal when their names are.
+#[derive(Debug)]
 pub struct Chip {
     /// The chip's name, as `cargo teeny`'s targets spell it: `spacemit-k3`.
     pub name: &'static str,
@@ -55,8 +62,16 @@ pub struct Chip {
     pub cores: &'static [CoreType],
 }
 
+impl PartialEq for Chip {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+    }
+}
+
+impl Eq for Chip {}
+
 /// One kind of core on a [`Chip`].
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct CoreType {
     /// Its core group's name: `x100`.
     pub group: &'static str,
@@ -69,58 +84,25 @@ pub struct CoreType {
 }
 
 /// How a thread gets onto a kind of core.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 pub enum PlacementKind {
     /// `sched_setaffinity` to the cores of this kind the process may use.
     Affinity,
-    /// SpacemiT's `/proc/set_ai_thread`, for cores a process is never allowed on at start.
-    /// The move is one-way: the thread can't come back, and the threads it starts can't
-    /// leave (measured on a K3).
-    SpacemitAiThread,
+    /// A mechanism of the chip's own, for cores a process can't name in an affinity mask,
+    /// such as [`spacemit::move_to_a100`]. It runs on the thread to be moved, is given every
+    /// CPU of the kind, and fails unless the thread may then run on those only.
+    Custom(fn(&[usize]) -> Result<(), String>),
 }
 
-/// SpacemiT's JEDEC vendor id.
-const SPACEMIT: u64 = 0x710;
-
 /// The chips teenygrad knows. See the module docs.
-pub static CHIPS: &[Chip] = &[
-    Chip {
-        name: "spacemit-k1",
-        vendor: SPACEMIT,
-        portable: Capability::SpacemitK1,
-        cores: &[CoreType {
-            group: "x60",
-            marchid: 0x8000_0000_5800_0001,
-            capability: Capability::SpacemitK1,
-            placement: PlacementKind::Affinity,
-        }],
-    },
-    Chip {
-        name: "spacemit-k3",
-        vendor: SPACEMIT,
-        portable: Capability::SpacemitK3,
-        cores: &[
-            CoreType {
-                group: "x100",
-                marchid: 0x8000_0000_5800_0002,
-                capability: Capability::SpacemitK3X100,
-                placement: PlacementKind::Affinity,
-            },
-            CoreType {
-                group: "a100",
-                marchid: 0x8000_0000_4100_0002,
-                capability: Capability::SpacemitK3A100,
-                placement: PlacementKind::SpacemitAiThread,
-            },
-        ],
-    },
-];
+pub static CHIPS: &[&Chip] = &[&spacemit::K1, &spacemit::K3];
 
 impl Chip {
     /// The chip called `name` in [`CHIPS`].
     pub fn by_name(name: &str) -> Option<&'static Chip> {
         CHIPS
             .iter()
+            .copied()
             .find(|c| c.name.eq_ignore_ascii_case(name.trim()))
     }
 
@@ -180,7 +162,7 @@ pub fn identify(processors: &[Processor]) -> Option<Detected> {
     if processors.is_empty() {
         return None;
     }
-    CHIPS.iter().find_map(|chip| {
+    CHIPS.iter().copied().find_map(|chip| {
         let mut cpus = vec![Vec::new(); chip.cores.len()];
         for p in processors {
             if p.vendor != Some(chip.vendor) {
@@ -214,9 +196,9 @@ pub fn detect() -> Option<&'static Detected> {
 /// The core groups of `detected`, for a process allowed on CPUs `allowed`: one per kind of
 /// core with a CPU the process can reach, one worker per CPU.
 ///
-/// An [`PlacementKind::Affinity`] kind gets the CPUs of it in `allowed`, so a `taskset` mask
-/// shrinks it. A [`PlacementKind::SpacemitAiThread`] kind gets all of its CPUs: no mask can
-/// name them before the move.
+/// A [`PlacementKind::Affinity`] kind gets its CPUs in `allowed`, so a `taskset` mask shrinks
+/// it. A [`PlacementKind::Custom`] kind gets all of its CPUs: it is for cores no mask can
+/// name.
 pub fn groups(detected: &Detected, allowed: &[usize]) -> Vec<CoreGroup> {
     detected
         .chip
@@ -233,11 +215,11 @@ pub fn groups(detected: &Detected, allowed: &[usize]) -> Vec<CoreGroup> {
                         .collect();
                     (cpus.clone(), Placement::Affinity(cpus))
                 }
-                PlacementKind::SpacemitAiThread => {
+                PlacementKind::Custom(enter) => {
                     let expected = cpus.clone();
                     (
                         cpus.clone(),
-                        Placement::Custom(Arc::new(move || spacemit_ai_thread(Some(&expected)))),
+                        Placement::Custom(Arc::new(move || enter(&expected))),
                     )
                 }
             };
@@ -291,41 +273,15 @@ pub fn unknown_mixed_cores(processors: &[Processor]) -> Option<String> {
     ))
 }
 
-/// Moves the calling thread through SpacemiT's `/proc/set_ai_thread` (which takes a thread
-/// id). With `expected`, also checks that the thread may then run on those CPUs only. There is
-/// no way back (see [`PlacementKind::SpacemitAiThread`]).
-pub(crate) fn spacemit_ai_thread(expected: Option<&[usize]>) -> Result<(), String> {
-    let tid = std::fs::read_link("/proc/thread-self")
-        .ok()
-        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-        .ok_or("could not read this thread's id from /proc/thread-self")?;
-    std::fs::write("/proc/set_ai_thread", &tid).map_err(|e| {
-        format!("could not move thread {tid} to the AI cores: /proc/set_ai_thread: {e}")
-    })?;
-    let Some(expected) = expected else {
-        return Ok(());
-    };
-    let now = affinity::get().map_err(|e| format!("thread {tid}: {e}"))?;
-    if now.is_empty() || now.iter().any(|c| !expected.contains(c)) {
-        return Err(format!(
-            "/proc/set_ai_thread accepted thread {tid}, but it may run on CPUs {}, not only \
-             the AI cores {}",
-            affinity::format_cpu_list(&now),
-            affinity::format_cpu_list(expected)
-        ));
-    }
-    Ok(())
-}
-
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::compiler::target::RiscvArch;
     use std::time::Duration;
-    use teeny_elf::groups::{Groups, configure};
+    use teeny_elf::groups::configure;
 
     /// A `/proc/cpuinfo` with one processor per `(vendor, marchid)`, CPU numbers in order.
-    fn cpuinfo(cores: &[(u64, u64)]) -> String {
+    pub(crate) fn cpuinfo(cores: &[(u64, u64)]) -> String {
         cores
             .iter()
             .enumerate()
@@ -339,36 +295,12 @@ mod tests {
             .join("\n")
     }
 
-    const X100: (u64, u64) = (SPACEMIT, 0x8000_0000_5800_0002);
-    const A100: (u64, u64) = (SPACEMIT, 0x8000_0000_4100_0002);
-    const X60: (u64, u64) = (SPACEMIT, 0x8000_0000_5800_0001);
-
-    fn k3() -> String {
-        cpuinfo(&[[X100; 8], [A100; 8]].concat())
-    }
-
-    #[test]
-    fn test_k3_is_identified_by_each_cores_marchid() {
-        let detected = identify(&processors(&k3())).unwrap();
-        assert_eq!(detected.chip.name, "spacemit-k3");
-        assert_eq!(detected.cpus[0], (0..8).collect::<Vec<_>>());
-        assert_eq!(detected.cpus[1], (8..16).collect::<Vec<_>>());
-    }
-
-    #[test]
-    fn test_k1_is_one_kind_of_core() {
-        let detected = identify(&processors(&cpuinfo(&[X60; 8]))).unwrap();
-        assert_eq!(detected.chip.name, "spacemit-k1");
-        assert_eq!(detected.cpus, vec![(0..8).collect::<Vec<_>>()]);
-    }
-
     #[test]
     fn test_a_chip_with_an_unknown_core_is_not_identified() {
-        let unknown = (SPACEMIT, 0x8000_0000_9900_0001);
-        assert_eq!(identify(&processors(&cpuinfo(&[X100, unknown]))), None);
-        // A known core of another chip doesn't make a K3 a K1, nor the reverse.
-        assert_eq!(identify(&processors(&cpuinfo(&[X100, X60]))), None);
-        assert_eq!(identify(&processors(&cpuinfo(&[(0x5b7, X100.1)]))), None);
+        let x100 = (spacemit::VENDOR, spacemit::X100);
+        let unknown = (spacemit::VENDOR, 0x8000_0000_9900_0001);
+        assert_eq!(identify(&processors(&cpuinfo(&[x100, unknown]))), None);
+        assert_eq!(identify(&processors(&cpuinfo(&[(0x5b7, x100.1)]))), None);
         assert_eq!(identify(&processors("")), None);
     }
 
@@ -388,40 +320,7 @@ mod tests {
     }
 
     #[test]
-    fn test_k3_groups_are_x100_and_a100() {
-        let detected = identify(&processors(&k3())).unwrap();
-        let groups = groups(&detected, &(0..8).collect::<Vec<_>>());
-        let summary: Vec<_> = groups
-            .iter()
-            .map(|g| (g.name.as_str(), g.workers, g.capability.as_deref()))
-            .collect();
-        assert_eq!(
-            summary,
-            vec![
-                ("x100", 8, Some("spacemit-k3-x100")),
-                ("a100", 8, Some("spacemit-k3-a100"))
-            ]
-        );
-        assert!(matches!(&groups[0].placement, Placement::Affinity(c) if c.len() == 8));
-        assert!(matches!(groups[1].placement, Placement::Custom(_)));
-        // A `taskset` mask limits the X100s, not the A100s, which no mask can name.
-        let groups = super::groups(&detected, &[0, 1, 2]);
-        assert_eq!((groups[0].workers, groups[1].workers), (3, 8));
-        let groups = super::groups(&detected, &[]);
-        assert_eq!(groups.len(), 1);
-        assert_eq!(groups[0].name, "a100");
-    }
-
-    #[test]
-    fn test_k3_units_need_no_board() {
-        let units: Vec<_> = Chip::by_name("SpacemiT-K3").unwrap().units().collect();
-        assert_eq!(
-            units,
-            vec![
-                ("x100", Capability::SpacemitK3X100),
-                ("a100", Capability::SpacemitK3A100)
-            ]
-        );
+    fn test_unknown_chip_name_has_no_units() {
         assert!(Chip::by_name("spacemit-k9").is_none());
     }
 
@@ -449,6 +348,16 @@ mod tests {
                 );
             }
         }
+        // No two kinds of core, on any chips, share an id: identifying one chip must not
+        // depend on the table's order.
+        let mut ids: Vec<_> = CHIPS
+            .iter()
+            .flat_map(|c| c.cores.iter().map(move |k| (c.vendor, k.marchid)))
+            .collect();
+        let n = ids.len();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), n, "a (vendor, marchid) on two kinds of core");
     }
 
     #[test]
@@ -482,57 +391,5 @@ mod tests {
         assert_eq!(*delay, Duration::ZERO);
         let err = configure::<RiscvArch>(Some("x100:6,a100:7"), None).unwrap_err();
         assert!(err.contains("no core group `x100`"), "{err}");
-    }
-
-    /// On a K3: every thread of the `name` group, lead included, may run only on `expected`,
-    /// and the thread that started it hasn't moved.
-    fn group_threads_stay_on(name: &str, expected: &[usize]) {
-        let groups = Groups::new(
-            "teeny-test",
-            configure::<RiscvArch>(None, None).unwrap(),
-            Duration::from_micros(50),
-            || {},
-        );
-        let here = affinity::get().unwrap();
-        let group = groups.get(name).unwrap();
-        let (lead, workers) = group
-            .on_lead(|w| {
-                let masks = std::sync::Mutex::new(Vec::new());
-                w.run(&|| masks.lock().unwrap().push(affinity::get().unwrap()));
-                (affinity::get().unwrap(), masks.into_inner().unwrap())
-            })
-            .unwrap();
-        assert_eq!(workers.len(), group.workers());
-        for mask in workers.iter().chain([&lead]) {
-            assert!(
-                !mask.is_empty() && mask.iter().all(|c| expected.contains(c)),
-                "a {name} thread may run on {mask:?}, outside {expected:?}"
-            );
-        }
-        assert_eq!(affinity::get().unwrap(), here);
-    }
-
-    fn k3_cpus(group: &str) -> Option<Vec<usize>> {
-        let detected = detect().filter(|d| d.chip.name == "spacemit-k3")?;
-        let kind = detected.chip.cores.iter().position(|c| c.group == group)?;
-        Some(detected.cpus[kind].clone())
-    }
-
-    #[test]
-    fn test_a100_group_threads_are_on_ai_cpus() {
-        let Some(cpus) = k3_cpus("a100") else {
-            eprintln!("skipped: needs a SpacemiT K3");
-            return;
-        };
-        group_threads_stay_on("a100", &cpus);
-    }
-
-    #[test]
-    fn test_x100_group_threads_are_on_x100_cpus() {
-        let Some(cpus) = k3_cpus("x100") else {
-            eprintln!("skipped: needs a SpacemiT K3");
-            return;
-        };
-        group_threads_stay_on("x100", &cpus);
     }
 }

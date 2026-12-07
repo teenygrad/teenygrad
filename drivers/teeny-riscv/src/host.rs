@@ -111,35 +111,9 @@ fn vlen_bits() -> usize {
     }
 }
 
-/// Moves the calling thread to the K3's A100 cores for `TEENY_RISCV_AI_THREADS`. Warns once
-/// and stays put where that fails.
-pub(crate) fn move_to_ai_cores() {
-    static WARNED: std::sync::Once = std::sync::Once::new();
-    if let Err(e) = crate::chips::spacemit_ai_thread(None) {
-        WARNED.call_once(|| {
-            eprintln!("TEENY_RISCV_AI_THREADS: {e}; the thread runs where it is");
-        });
-    }
-}
-
-/// What `TEENY_RISCV_AI_THREADS` (its value `value`) asks of a launcher pool of `workers`
-/// workers: how many of them move to the A100 cores, and the deprecation warning to print.
-pub(crate) fn ai_threads(value: Option<&str>, workers: usize) -> (usize, Option<String>) {
-    let Some(value) = value else {
-        return (0, None);
-    };
-    let ai = value.trim().parse::<usize>().unwrap_or(0).min(workers);
-    let warning = format!(
-        "TEENY_RISCV_AI_THREADS is deprecated and will be removed: it mixes X100 and A100 \
-         cores in one launcher pool ({ai} of {workers} workers on the A100s). Name the K3's \
-         core groups instead, as in TEENY_RISCV_GROUPS=x100:6,a100:7"
-    );
-    (ai, Some(warning))
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{Capability, ai_threads, capability_from_cpuinfo, check_vlen};
+    use super::{Capability, capability_from_cpuinfo, check_vlen};
 
     /// The first hart of a SpacemiT K3 (a Pico-ITX board), trimmed.
     const K3: &str = "processor\t: 0\nhart\t\t: 0\nmodel name\t: Spacemit(R) X100\n\
@@ -153,21 +127,6 @@ mod tests {
         assert_eq!(capability_from_cpuinfo(&a100), Capability::SpacemitK3);
         let k1 = K3.replace("0x8000000058000002", "0x8000000058000001");
         assert_eq!(capability_from_cpuinfo(&k1), Capability::SpacemitK1);
-    }
-
-    #[test]
-    fn test_ai_threads_env_warns_and_builds_one_pool() {
-        assert_eq!(ai_threads(None, 15), (0, None));
-        let (ai, warning) = ai_threads(Some("7"), 15);
-        assert_eq!(ai, 7);
-        let warning = warning.unwrap();
-        assert!(warning.contains("deprecated"), "{warning}");
-        assert!(warning.contains("one launcher pool"), "{warning}");
-        assert!(
-            warning.contains("TEENY_RISCV_GROUPS=x100:6,a100:7"),
-            "{warning}"
-        );
-        assert_eq!(ai_threads(Some("99"), 15).0, 15);
     }
 
     #[test]

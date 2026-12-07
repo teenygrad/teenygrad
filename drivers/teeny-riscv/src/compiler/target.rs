@@ -41,10 +41,6 @@ pub enum Capability {
     SpacemitK3,
     /// SpacemiT K3's X100 cores only (LLVM's `spacemit-x100`): 256-bit vectors and the IME1
     /// matrix extension.
-    ///
-    /// LLVM's `spacemit-x100` also lists scalar and vector crypto (Zbc, Zbkc, Zvbc, Zvkng,
-    /// Zvksc, ...), supervisor extensions and unaligned scalar access. None of them is in
-    /// kernels' code, so this takes only what [`Self::SpacemitK3`] has plus `xsmtvdot`.
     SpacemitK3X100,
     /// SpacemiT K3's A100 "AI" cores only (LLVM's `spacemit-a100`): 1024-bit vectors and
     /// the IME2 matrix extension.
@@ -115,13 +111,13 @@ impl teeny_elf::CpuArch for RiscvArch {
 
     fn on_worker_start(worker: usize, workers: usize) {
         let value = std::env::var("TEENY_RISCV_AI_THREADS").ok();
-        let (ai, warning) = crate::host::ai_threads(value.as_deref(), workers);
+        let (ai, warning) = crate::chips::spacemit::ai_threads(value.as_deref(), workers);
         if let Some(warning) = warning {
             static WARNED: std::sync::Once = std::sync::Once::new();
             WARNED.call_once(|| eprintln!("warning: {warning}"));
         }
         if worker >= workers - ai {
-            crate::host::move_to_ai_cores();
+            crate::chips::spacemit::move_to_ai_cores();
         }
     }
 
@@ -130,15 +126,6 @@ impl teeny_elf::CpuArch for RiscvArch {
     fn core_groups() -> Vec<teeny_elf::CoreGroup> {
         crate::chips::core_groups()
     }
-}
-
-/// What the K3's X100 and A100 cores share, beyond RVA23 (which brings V, Zba/Zbb/Zbs,
-/// Zicond, Zfa, Zvfhmin and Zvbb): half and bfloat16 scalar and vector arithmetic.
-/// LLVM's `spacemit-x100` and `spacemit-a100` both list these.
-macro_rules! k3_common {
-    ($($extra:literal),*) => {
-        &["rva23u64", "zfh", "zfbfmin", "zvfh", "zvfbfwma", $($extra),*]
-    };
 }
 
 impl Capability {
@@ -156,15 +143,11 @@ impl Capability {
         match self {
             // Conservative: a generic RVV 1.0 target may be any width at all.
             Self::GenericRvv1_0 => &[],
-            // IME1 (`xsmtvdot`) is on every X60 core.
-            Self::SpacemitK1 => &[
-                "rva22u64", "v", "zvl256b", "zfh", "zvfh", "zicond", "xsmtvdot",
-            ],
-            // The X100's 256-bit vectors are the narrower of the two core types. Neither
-            // matrix extension: the X100 has IME1 and the A100 IME2.
-            Self::SpacemitK3 => k3_common!("zvl256b"),
-            Self::SpacemitK3X100 => k3_common!("zvl256b", "xsmtvdot"),
-            Self::SpacemitK3A100 => k3_common!("zvl1024b", "xsmtvdotii"),
+            // SpacemiT's chips: see `crate::chips::spacemit`.
+            Self::SpacemitK1 => crate::chips::spacemit::K1_FEATURES,
+            Self::SpacemitK3 => crate::chips::spacemit::K3_FEATURES,
+            Self::SpacemitK3X100 => crate::chips::spacemit::K3_X100_FEATURES,
+            Self::SpacemitK3A100 => crate::chips::spacemit::K3_A100_FEATURES,
         }
     }
 
