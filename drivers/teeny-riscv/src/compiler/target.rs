@@ -82,7 +82,9 @@ pub type Target = teeny_elf::compiler::Target<RiscvArch>;
 /// `TEENY_RISCV_THREADS` and `TEENY_RISCV_SPIN_US` size the launcher's pool; the last
 /// `TEENY_RISCV_AI_THREADS` (default 0) of its workers move to the SpacemiT K3's A100 "AI"
 /// cores at startup, so one process can use both core types: on a K3, 16 and 8 put threads on
-/// all 16 cores.
+/// all 16 cores. That variable is deprecated, and warns: on a K3 the core groups `x100` and
+/// `a100` ([`teeny_elf::groups`], sized with `TEENY_RISCV_GROUPS=x100:6,a100:7`) each run on
+/// one kind of core.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RiscvArch;
 
@@ -102,14 +104,22 @@ impl teeny_elf::CpuArch for RiscvArch {
     }
 
     fn on_worker_start(worker: usize, workers: usize) {
-        let ai = std::env::var("TEENY_RISCV_AI_THREADS")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(0)
-            .min(workers);
+        let value = std::env::var("TEENY_RISCV_AI_THREADS").ok();
+        let (ai, warning) = crate::host::ai_threads(value.as_deref(), workers);
+        if let Some(warning) = warning {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| eprintln!("warning: {warning}"));
+        }
         if worker >= workers - ai {
             crate::host::move_to_ai_cores();
         }
+    }
+
+    /// On a SpacemiT K3, `x100` and `a100` (see [`crate::host`]); elsewhere one group, `all`,
+    /// of every core.
+    fn core_groups() -> Vec<teeny_elf::CoreGroup> {
+        crate::host::k3_core_groups()
+            .unwrap_or_else(|| vec![teeny_elf::CoreGroup::all_cores(teeny_elf::groups::stay)])
     }
 }
 
