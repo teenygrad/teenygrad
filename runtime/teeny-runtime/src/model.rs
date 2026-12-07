@@ -660,6 +660,28 @@ impl Pins {
     }
 }
 
+/// The kernel cache file a variant was loaded from, as a plan names it: on the CPU
+/// backends the file's name. CUDA programs don't keep their path, so there it's the kernel
+/// id and the backend, which every cache that compiled the kernel has.
+#[cfg(feature = "cuda")]
+fn program_binary(kernel: &str, _program: &SharedProgram) -> String {
+    format!("{kernel}-cuda")
+}
+
+#[cfg(not(feature = "cuda"))]
+fn program_binary(kernel: &str, program: &SharedProgram) -> String {
+    program
+        .path()
+        .file_name()
+        .map_or_else(|| kernel.to_string(), |n| n.to_string_lossy().into_owned())
+}
+
+/// Whether the plan's binaries are all in the kernel cache: a file of that name in
+/// `cache` on the CPU backends; always on CUDA, whose plans name kernels, not files.
+pub fn plan_binary_present(cache: &std::path::Path, binary: &str) -> bool {
+    cfg!(feature = "cuda") || cache.join(binary).exists()
+}
+
 /// Whether `name` matches `pattern`, where `*` matches any run of characters (none included)
 /// and every other character itself.
 fn glob_matches(pattern: &str, name: &str) -> bool {
@@ -760,6 +782,10 @@ pub struct RuntimeModel<'a> {
     /// recorded it: its kernels read this model's inputs and weights.
     id: u64,
     /// How forward runs issue their launches.
+    /// The pins it was compiled with, for its graph hash.
+    pins: Pins,
+    /// The variant policy it was compiled with, for its graph hash.
+    policy: VariantPolicy,
     placement: Placement,
     /// The most words a schedule's arena may take.
     arena_cap_words: Option<usize>,
@@ -1232,6 +1258,8 @@ impl<'a> RuntimeModel<'a> {
             unloaded,
             id: NEXT_MODEL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             placement: options.placement,
+            pins: options.pins.clone(),
+            policy: options.policy,
             arena_cap_words: options.arena_cap_words,
             schedule: None,
             schedule_refusal,
@@ -2033,6 +2061,129 @@ impl<'a> RuntimeModel<'a> {
             report.written += records.len();
         }
         Ok(report)
+    }
+
+    /// What a plan for this model, at its row count, on `units` (by name, unit 0 first) is
+    /// filed under ([`crate::place::GraphIdentity`]): every node's kernel id, shapes and
+    /// inputs, the units, the pins and the variant policy.
+    pub fn graph_identity(&self, units: &[String]) -> crate::place::GraphIdentity {
+        let nodes = (0..self.nodes.len())
+            .map(|idx| {
+                let kernel = self.nodes[idx]
+                    .op
+                    .as_ref()
+                    .map_or_else(String::new, |op| op.kernel.to_string());
+                let mut shapes: Vec<Vec<usize>> = self.parents[idx]
+                    .iter()
+                    .map(|&p| self.nodes[p].output_shape.clone())
+                    .collect();
+                shapes.push(self.nodes[idx].output_shape.clone());
+                (kernel, shapes, self.parents[idx].clone())
+            })
+            .collect();
+        crate::place::GraphIdentity {
+            nodes,
+            units: units.to_vec(),
+            pins: self.pins.0.clone(),
+            policy: format!("{:?}", self.policy),
+        }
+    }
+
+    /// Places this model's nodes on `device`'s units with HEFT
+    /// ([`crate::place::heft`]), each node's cost on a unit the sum of its launches' medians
+    /// in `db`, and where it has no variant, none. A pinned node stays on its pin's unit,
+    /// and a node without a kernel on unit 0, which owns the buffers. Returns the placement
+    /// and its plan, filed under `bucket`.
+    ///
+    /// Fails, naming the node, when one has no measured, valid variant on any unit it may
+    /// run on: tune it first ([`Self::tune_into`]).
+    pub fn plan_heft(
+        &self,
+        device: &Device<'a>,
+        db: &crate::tune::TuneDb,
+        bucket: &str,
+        cross_unit_ns: f64,
+    ) -> Result<(crate::place::Placed, crate::place::Plan)> {
+        use crate::place::{Constraint, PlacedNode, Plan, PlanBody, Problem, Task};
+        use teeny_core::device::Device as _;
+        let infos = device.units()?;
+        let units: Vec<String> = infos.iter().map(|u| u.name.clone()).collect();
+        let ids: Vec<UnitId> = infos.iter().map(|u| u.id).collect();
+        let keys: HashMap<usize, Vec<crate::tune::KernelKey>> =
+            self.kernel_keys().nodes.into_iter().collect();
+        // Tasks in run order, so every task follows its inputs.
+        let position: HashMap<usize, usize> = self
+            .topo
+            .iter()
+            .enumerate()
+            .map(|(t, &idx)| (idx, t))
+            .collect();
+        let tasks: Vec<Task> = self
+            .topo
+            .iter()
+            .map(|&idx| {
+                let name = self.display_name(idx);
+                let constraint = match &self.nodes[idx].op {
+                    None => Constraint::Owner,
+                    Some(_) => match self
+                        .pins
+                        .unit_for(self.names.get(&idx).map_or("", String::as_str))
+                    {
+                        Some(unit) => Constraint::Pinned(unit.to_string()),
+                        None => Constraint::Free,
+                    },
+                };
+                Task {
+                    name: format!("node {idx} ({name})"),
+                    keys: keys.get(&idx).cloned().unwrap_or_default(),
+                    preds: self.parents[idx]
+                        .iter()
+                        .filter_map(|p| position.get(p).copied())
+                        .collect(),
+                    constraint,
+                }
+            })
+            .collect();
+        let problem = Problem {
+            units: units.clone(),
+            tasks,
+            cross_unit_ns,
+        };
+        let placed = crate::place::heft(&problem, |t, u| {
+            let idx = self.topo[t];
+            let op = self.nodes[idx].op.as_ref()?;
+            op.variants
+                .iter()
+                .any(|(unit, _)| *unit == ids[u])
+                .then_some(())?;
+            crate::place::node_cost(db, &units[u], &problem.tasks[t].keys)
+        })?;
+        let nodes = self
+            .topo
+            .iter()
+            .enumerate()
+            .filter_map(|(t, &idx)| {
+                let op = self.nodes[idx].op.as_ref()?;
+                let unit = placed.unit[t];
+                let (_, program) = op.variants.iter().find(|(u, _)| *u == ids[unit])?;
+                Some(PlacedNode {
+                    node: idx,
+                    unit: units[unit].clone(),
+                    binary: program_binary(&op.kernel, program),
+                })
+            })
+            .collect();
+        let plan = Plan {
+            format: crate::tune::PLAN_FORMAT,
+            graph: self.graph_identity(&units).hash(),
+            bucket: bucket.to_string(),
+            units,
+            body: PlanBody::Placed {
+                nodes,
+                expected_ns: placed.makespan() as u64,
+            },
+        };
+        Ok((placed, plan))
     }
 
     /// Every forward launch of this model at its current row count, as
