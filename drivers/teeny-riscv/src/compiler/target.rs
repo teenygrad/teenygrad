@@ -127,6 +127,34 @@ impl teeny_elf::CpuArch for RiscvArch {
         crate::chips::core_groups()
     }
 
+    /// The group `name` of this machine's chip. Off a riscv64 host, where kernels run under
+    /// QEMU, also any known chip's group of that name, on every core with its capability: a
+    /// fake group, as x86's are, so the K3's `x100` and `a100` can be tested without the board.
+    fn group(name: &str) -> Result<teeny_elf::CoreGroup, String> {
+        let groups = Self::core_groups();
+        if let Some(group) = groups.iter().find(|g| g.name == name) {
+            return Ok(group.clone());
+        }
+        if !cfg!(target_arch = "riscv64")
+            && let Some(core) = crate::chips::CHIPS
+                .iter()
+                .flat_map(|chip| chip.cores)
+                .find(|core| core.group == name)
+        {
+            return Ok(teeny_elf::CoreGroup {
+                name: name.to_string(),
+                capability: Some(core.capability.to_string()),
+                ..teeny_elf::CoreGroup::all_cores()
+            });
+        }
+        let names: Vec<&str> = groups.iter().map(|g| g.name.as_str()).collect();
+        Err(format!(
+            "{} has no core group `{name}`; it has {}",
+            Self::NAME,
+            names.join(", ")
+        ))
+    }
+
     /// Checks the core this group thread landed on has vectors at least as wide as the
     /// group's capability assumes (see [`crate::host::check_group_vlen`]). Only on a riscv64
     /// host, where group threads run kernels.
