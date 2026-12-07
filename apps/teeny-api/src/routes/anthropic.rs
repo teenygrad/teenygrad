@@ -153,6 +153,7 @@ fn push_message(message: &Value, out: &mut Vec<Value>) -> Result<(), AnthropicEr
         }
         "assistant" => {
             let mut text = String::new();
+            let mut thinking = String::new();
             let mut calls = Vec::new();
             for block in &blocks {
                 match block.get("type").and_then(Value::as_str) {
@@ -165,11 +166,14 @@ fn push_message(message: &Value, out: &mut Vec<Value>) -> Result<(), AnthropicEr
                             "arguments": block.get("input").unwrap_or(&json!({})).to_string(),
                         },
                     })),
-                    // Earlier reasoning isn't replayed: the chat templates drop it anyway.
+                    Some("thinking") => thinking.push_str(block["thinking"].as_str().unwrap_or("")),
                     _ => {}
                 }
             }
             let mut m = json!({"role": "assistant", "content": text});
+            if !thinking.is_empty() {
+                m["reasoning_content"] = json!(thinking);
+            }
             if !calls.is_empty() {
                 m["tool_calls"] = Value::Array(calls);
             }
@@ -506,7 +510,16 @@ mod tests {
         assert_eq!(msgs[4]["role"], "user");
         assert_eq!(out["tools"].as_array().unwrap().len(), 1);
         assert_eq!(out["tool_choice"], "required");
-        assert!(serde_json::from_value::<CreateChatCompletionRequest>(out).is_ok());
+        assert_eq!(msgs[2]["reasoning_content"], "hm");
+        let core = serde_json::from_value::<CreateChatCompletionRequest>(out)
+            .ok()
+            .and_then(|r| r.into_core().ok())
+            .unwrap();
+        let replayed = core.messages.iter().find_map(|m| match m {
+            chat::Message::Assistant(a) => a.reasoning.clone(),
+            _ => None,
+        });
+        assert_eq!(replayed.as_deref(), Some("hm"));
     }
 
     #[test]

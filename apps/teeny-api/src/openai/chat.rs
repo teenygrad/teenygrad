@@ -148,6 +148,10 @@ pub struct ChatCompletionRequestMessage {
     pub refusal: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio: Option<AudioRef>,
+    /// Assistant messages: the reasoning the reply came with, as the response's
+    /// `reasoning_content` gave it (`reasoning` is accepted too, as some clients name it).
+    #[serde(default, alias = "reasoning", skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
 }
 
 /// `audio` request parameters.
@@ -427,8 +431,9 @@ fn message_to_core(i: usize, m: ChatCompletionRequestMessage) -> Result<chat::Me
                 .collect::<Result<_, _>>()?;
             chat::Message::Assistant(chat::AssistantMessage {
                 content,
-                // A client's earlier turns are replayed as the model's answers alone.
-                reasoning: None,
+                // Sent back, a turn's reasoning keeps a chain of tool calls coherent: without
+                // it the model re-plans each step and can repeat a call it already made.
+                reasoning: m.reasoning_content.filter(|r| !r.is_empty()),
                 refusal,
                 tool_calls,
                 audio: m.audio.map(|a| chat::AudioReply {
