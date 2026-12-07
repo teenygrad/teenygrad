@@ -18,16 +18,17 @@ matrix extension where every core has the same one. The chip name is also passed
 cpu, but `teenyc` compiles every chip for LLVM's generic RV64 cpu, so there is no chip-specific
 scheduling yet.
 
-The SpacemiT K3 has two capabilities. `spacemit-k3` is what its X100 and A100 cores share
-(256-bit vectors, no matrix extension), so its kernels run on any core. `spacemit-k3-ai` is the
-A100 "AI" cores alone (1024-bit vectors, IME2); its kernels give wrong results on an X100, so a
-process using it must run on the A100 cores only.
+The SpacemiT K3 has three capabilities. `spacemit-k3` is what its X100 and A100 cores share
+(256-bit vectors, no matrix extension), so its kernels run on any core. `spacemit-k3-x100` is the
+X100 cores alone (256-bit vectors, IME1), and `spacemit-k3-a100` the A100 "AI" cores alone
+(1024-bit vectors, IME2); a process using one must run on those cores only. Which cores a chip
+has, and the capability and core group of each, is the chip table in `chips.rs`.
 
 On a riscv64 host, `host::detect` (and the capability name `host`) finds the chip it runs on:
-it requires the V extension (`AT_HWCAP`), picks `spacemit-k3` for X100/A100 cores and
-`spacemit-k1` for X60 cores from `/proc/cpuinfo` (never `spacemit-k3-ai`), `generic-rvv1.0` for
-anything else, and refuses
-a CPU whose vectors (`vlenb`) are narrower than that choice assumes. teeny-runtime's `host`
+it requires the V extension (`AT_HWCAP`), identifies the chip in the chip table by every core's
+`mvendorid` and `marchid` in `/proc/cpuinfo` and picks its portable capability (`spacemit-k3`,
+never `spacemit-k3-x100` or `spacemit-k3-a100`; `spacemit-k1` on a K1), `generic-rvv1.0` for
+anything else, and refuses a CPU whose vectors (`vlenb`) are narrower than that choice assumes. teeny-runtime's `host`
 backend uses it.
 
 This crate's tests compile a real kernel and check the output is a well-formed RISC-V ELF shared

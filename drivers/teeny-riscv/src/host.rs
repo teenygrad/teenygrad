@@ -51,7 +51,7 @@ pub fn detect() -> Result<Capability, String> {
 
 /// The chip `/proc/cpuinfo` describes: the portable capability of a chip [`crate::chips`]
 /// knows by its cores' ids, and [`Capability::GenericRvv1_0`] for anything else. Never one
-/// kind of core's capability, such as [`Capability::SpacemitK3Ai`]: `host` kernels run on
+/// kind of core's capability, such as [`Capability::SpacemitK3A100`]: `host` kernels run on
 /// whichever cores the launcher's threads land on.
 pub(crate) fn capability_from_cpuinfo(cpuinfo: &str) -> Capability {
     crate::chips::identify(&crate::chips::processors(cpuinfo))

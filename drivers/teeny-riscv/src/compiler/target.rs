@@ -25,7 +25,7 @@
 /// The SpacemiT K3 has two core types, and a capability for each, plus one for both. Its
 /// eight X100 cores have 256-bit vectors and the IME1 matrix extension; its eight A100 "AI"
 /// cores have 1024-bit vectors and IME2. [`Self::SpacemitK3`] is what both have in common, so
-/// its kernels run on either. [`Self::SpacemitK3X100`] and [`Self::SpacemitK3Ai`] are one
+/// its kernels run on either. [`Self::SpacemitK3X100`] and [`Self::SpacemitK3A100`] are one
 /// core type each: an A100 kernel computes wrong results on an X100, whose vectors are
 /// narrower than it assumes, and an X100 kernel's IME1 tiles have the wrong shape on an A100.
 /// Which cores a chip has, and which capability each runs, is [`crate::chips`].
@@ -48,7 +48,7 @@ pub enum Capability {
     SpacemitK3X100,
     /// SpacemiT K3's A100 "AI" cores only (LLVM's `spacemit-a100`): 1024-bit vectors and
     /// the IME2 matrix extension.
-    SpacemitK3Ai,
+    SpacemitK3A100,
 }
 
 impl std::fmt::Display for Capability {
@@ -58,7 +58,7 @@ impl std::fmt::Display for Capability {
             Self::SpacemitK1 => "spacemit-k1",
             Self::SpacemitK3 => "spacemit-k3",
             Self::SpacemitK3X100 => "spacemit-k3-x100",
-            Self::SpacemitK3Ai => "spacemit-k3-ai",
+            Self::SpacemitK3A100 => "spacemit-k3-a100",
         };
         f.write_str(s)
     }
@@ -76,9 +76,9 @@ impl std::str::FromStr for Capability {
             "spacemit-k1" => Ok(Self::SpacemitK1),
             "spacemit-k3" => Ok(Self::SpacemitK3),
             "spacemit-k3-x100" => Ok(Self::SpacemitK3X100),
-            "spacemit-k3-ai" => Ok(Self::SpacemitK3Ai),
+            "spacemit-k3-a100" => Ok(Self::SpacemitK3A100),
             other => Err(format!(
-                "unknown RISC-V capability '{other}'; expected one of generic-rvv1.0, spacemit-k1, spacemit-k3, spacemit-k3-x100, spacemit-k3-ai, host"
+                "unknown RISC-V capability '{other}'; expected one of generic-rvv1.0, spacemit-k1, spacemit-k3, spacemit-k3-x100, spacemit-k3-a100, host"
             )),
         }
     }
@@ -164,7 +164,7 @@ impl Capability {
             // matrix extension: the X100 has IME1 and the A100 IME2.
             Self::SpacemitK3 => k3_common!("zvl256b"),
             Self::SpacemitK3X100 => k3_common!("zvl256b", "xsmtvdot"),
-            Self::SpacemitK3Ai => k3_common!("zvl1024b", "xsmtvdotii"),
+            Self::SpacemitK3A100 => k3_common!("zvl1024b", "xsmtvdotii"),
         }
     }
 
@@ -218,10 +218,10 @@ mod tests {
     }
 
     #[test]
-    fn test_k3_ai_parses_and_is_its_own_capability() {
+    fn test_k3_a100_parses_and_is_its_own_capability() {
         assert_eq!(
-            "spacemit-k3-ai".parse::<Capability>().unwrap(),
-            Capability::SpacemitK3Ai
+            "spacemit-k3-a100".parse::<Capability>().unwrap(),
+            Capability::SpacemitK3A100
         );
     }
 
@@ -230,7 +230,7 @@ mod tests {
         assert_eq!(Capability::GenericRvv1_0.min_vlen_bits(), 128);
         assert_eq!(Capability::SpacemitK1.min_vlen_bits(), 256);
         assert_eq!(Capability::SpacemitK3.min_vlen_bits(), 256);
-        assert_eq!(Capability::SpacemitK3Ai.min_vlen_bits(), 1024);
+        assert_eq!(Capability::SpacemitK3A100.min_vlen_bits(), 1024);
     }
 
     #[test]
@@ -240,7 +240,7 @@ mod tests {
         let k3 = Capability::SpacemitK3.target_features();
         assert!(!k3.iter().any(|f| f.starts_with("xsmt")), "{k3:?}");
         assert!(
-            Capability::SpacemitK3Ai
+            Capability::SpacemitK3A100
                 .target_features()
                 .contains(&"xsmtvdotii")
         );
@@ -252,7 +252,7 @@ mod tests {
             Capability::GenericRvv1_0,
             Capability::SpacemitK1,
             Capability::SpacemitK3,
-            Capability::SpacemitK3Ai,
+            Capability::SpacemitK3A100,
         ] {
             assert_eq!(cap.to_string().parse::<Capability>().unwrap(), cap);
         }

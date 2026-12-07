@@ -109,7 +109,7 @@ pub static CHIPS: &[Chip] = &[
             CoreType {
                 group: "a100",
                 marchid: 0x8000_0000_4100_0002,
-                capability: Capability::SpacemitK3Ai,
+                capability: Capability::SpacemitK3A100,
                 placement: PlacementKind::SpacemitAiThread,
             },
         ],
@@ -399,7 +399,7 @@ mod tests {
             summary,
             vec![
                 ("x100", 8, Some("spacemit-k3-x100")),
-                ("a100", 8, Some("spacemit-k3-ai"))
+                ("a100", 8, Some("spacemit-k3-a100"))
             ]
         );
         assert!(matches!(&groups[0].placement, Placement::Affinity(c) if c.len() == 8));
@@ -419,7 +419,7 @@ mod tests {
             units,
             vec![
                 ("x100", Capability::SpacemitK3X100),
-                ("a100", Capability::SpacemitK3Ai)
+                ("a100", Capability::SpacemitK3A100)
             ]
         );
         assert!(Chip::by_name("spacemit-k9").is_none());

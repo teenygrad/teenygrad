@@ -133,9 +133,9 @@ fn test_each_capability_compiles_for_its_chips_extensions() -> anyhow::Result<()
         !has(&x100, "zvl512b") && !has(&x100, "xsmtvdotii"),
         "spacemit-k3-x100 kernels must run on the X100 cores: {x100:?}"
     );
-    let ai = compiled_extensions(Capability::SpacemitK3Ai)?;
+    let ai = compiled_extensions(Capability::SpacemitK3A100)?;
     for ext in ["zfa", "zvl1024b", "zvfbfwma", "xsmtvdotii"] {
-        assert!(has(&ai, ext), "spacemit-k3-ai lacks {ext}: {ai:?}");
+        assert!(has(&ai, ext), "spacemit-k3-a100 lacks {ext}: {ai:?}");
     }
     Ok(())
 }
