@@ -208,6 +208,7 @@ pub mod capture;
 mod exec_kernel;
 mod memplan;
 pub mod model;
+pub mod tune;
 
 #[cfg(feature = "training")]
 pub use exec_kernel::ExecBackwardKernel;

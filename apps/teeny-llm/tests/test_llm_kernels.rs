@@ -406,3 +406,34 @@ fn test_two_replays_attend_at_two_past_lengths() {
     assert_ne!(seen[0], seen[1], "two past lengths gave the same attention");
     assert_eq!(seen[0], seen[2]);
 }
+
+/// A kernel key leaves out what changes from step to step (teenygrad#374): one attention
+/// op's keys are the same at two past lengths, though its packed arguments differ.
+#[test]
+fn test_past_len_does_not_change_the_key() {
+    let (t, heads, kv_heads, hd, cache_rows) = (2usize, 4usize, 2usize, 16usize, 24usize);
+    let row = kv_heads * hd;
+    let spec = AttentionSpec {
+        heads,
+        kv_heads,
+        head_dim: hd,
+        window: None,
+        scale: 0.25,
+    };
+    let device = runtime::open().expect("opening the device");
+    let past = PastLen::default();
+    let g = OneOp::new(&[t, heads * hd]);
+    let (kn, vn) = (g.input(&[t, row]), g.input(&[t, row]));
+    let (kc, vc) = (g.input(&[cache_rows, row]), g.input(&[cache_rows, row]));
+    let (model, _) = g.compile(
+        &device,
+        GqaAttentionOp::<f32>::new(spec, past.clone()),
+        &[&kn, &vn, &kc, &vc],
+    );
+    past.set(2);
+    let early = model.kernel_keys();
+    past.set(20);
+    let late = model.kernel_keys();
+    assert_eq!(early, late);
+    assert_eq!(early.launches(), 1);
+}
