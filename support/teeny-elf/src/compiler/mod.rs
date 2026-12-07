@@ -26,6 +26,7 @@ pub mod driver;
 pub mod graph;
 /// AOT compile options (`--options` on the AOT compile CLI).
 pub mod options;
+pub mod plans;
 
 pub use driver::compile_kernel;
 

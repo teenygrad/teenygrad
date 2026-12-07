@@ -187,6 +187,8 @@ struct Aot {
     /// example `capability=spacemit-k3`, `capability=sm_90`, `capability=x86-64-v3`), and
     /// `units=<capability>,...` adds the capabilities of a CPU's core groups, whose kernels are
     /// compiled into the same cache (`units=spacemit-k3-x100,spacemit-k3-a100`).
+    /// `plans=<dir>` names a kernel cache holding a board's plans (`cargo teeny tune`): the
+    /// groups' kernels are then only those the plans place.
     #[arg(long, requires = "device")]
     options: Option<String>,
     /// Where to write the compiled kernels (default: `TEENYC_CACHE_DIR`).
@@ -220,6 +222,9 @@ fn aot(args: &Args, model: Model, device: &str) -> anyhow::Result<()> {
                 pass.output,
                 built.cache_dir.display(),
             );
+            if pass.left_out > 0 {
+                println!("left out {} kernels no plan places", pass.left_out);
+            }
         }
         Ok(())
     }

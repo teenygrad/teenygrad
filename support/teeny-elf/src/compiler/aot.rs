@@ -31,6 +31,9 @@ use crate::errors::Result;
 /// compiled kernels are written/read; kernels are keyed by kernel id and `capability`, so
 /// passing the directory a later run resolves via `TEENYC_CACHE_DIR` pre-warms its cache. The
 /// `teenyc` binary is resolved via [`teeny_compiler::compiler::find_teenyc`].
+///
+/// With [`Options::plans`], a core group's kernel a plan doesn't place is left out of the
+/// cache, so a package built from a board's tune holds only the variants it runs.
 pub fn compile_graph<'a, A: CpuArch, L: Lowering<'a>>(
     graph: &Graph,
     lowering: &L,
@@ -48,10 +51,26 @@ pub fn compile_graph<'a, A: CpuArch, L: Lowering<'a>>(
     let graph_compiler = GraphCompiler::<A>::new(compiler);
     // One pass per capability, the device's then each core group's, into the one cache: a
     // packaged model then loads on every unit without compiling.
+    // With `plans=`, a group's kernel stays in the cache only if a plan places it; the
+    // device's (the reference unit's) all stay.
+    let placed = options
+        .plans
+        .as_deref()
+        .map(crate::compiler::plans::placed_binaries)
+        .transpose()?;
     let mut compiled = Vec::new();
-    for capability in options.capabilities() {
+    for (i, capability) in options.capabilities().into_iter().enumerate() {
         let target = Target::<A>::new(capability);
-        compiled.extend(graph_compiler.compile_graph(graph, lowering, &target, mode, force)?);
+        for kernel in graph_compiler.compile_graph(graph, lowering, &target, mode, force)? {
+            let library = std::path::Path::new(&kernel.library_path);
+            match &placed {
+                Some(placed) if !crate::compiler::plans::keep_variant(i == 0, library, placed) => {
+                    let _ = std::fs::remove_file(library);
+                    let _ = std::fs::remove_file(library.with_extension("s"));
+                }
+                _ => compiled.push(kernel),
+            }
+        }
     }
     Ok(compiled)
 }
