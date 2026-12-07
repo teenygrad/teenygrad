@@ -203,4 +203,19 @@ impl<'a, N: Num> Buffer<'a, N> for HostBuffer<'a, N> {
         }
         Ok(())
     }
+
+    fn to_host_at(&self, offset: usize, dst: &mut [N]) -> Result<()> {
+        let Some(part) = self.data.get(offset..offset + dst.len()) else {
+            return Err(Error::BufferOverflow {
+                src: offset + dst.len(),
+                buf: self.data.len(),
+            }
+            .into());
+        };
+        for (value, cell) in dst.iter_mut().zip(part) {
+            // Safety: as in `to_host`.
+            *value = unsafe { *cell.get() };
+        }
+        Ok(())
+    }
 }

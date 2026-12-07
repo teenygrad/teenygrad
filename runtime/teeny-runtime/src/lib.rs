@@ -206,6 +206,7 @@ pub fn launch_config_custom(grid: [u32; 3], block: [u32; 3], cluster: [u32; 3]) 
 pub mod aot;
 pub mod capture;
 mod exec_kernel;
+mod memplan;
 pub mod model;
 
 #[cfg(feature = "training")]

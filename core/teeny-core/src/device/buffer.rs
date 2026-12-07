@@ -26,6 +26,24 @@ pub trait Buffer<'a, N: Num>: Sized {
     /// The slice length must not exceed the buffer's allocated element count.
     fn to_host(&self, dst: &mut [N]) -> Result<()>;
 
+    /// Copy `dst.len()` elements, starting `offset` elements into this buffer, into a host
+    /// slice: one buffer's part of an arena. `offset + dst.len()` must not exceed the
+    /// buffer's allocated element count.
+    ///
+    /// The default reads everything up to the end of the part and keeps the part.
+    fn to_host_at(&self, offset: usize, dst: &mut [N]) -> Result<()> {
+        let Some(&fill) = dst.first() else {
+            return Ok(());
+        };
+        if offset == 0 {
+            return self.to_host(dst);
+        }
+        let mut whole = alloc::vec![fill; offset + dst.len()];
+        self.to_host(&mut whole)?;
+        dst.copy_from_slice(&whole[offset..]);
+        Ok(())
+    }
+
     /// The buffer's address as the device sees it, for a kernel's arguments.
     fn as_raw_ptr(&self) -> RawPtr;
 
