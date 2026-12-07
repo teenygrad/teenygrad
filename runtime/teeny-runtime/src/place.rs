@@ -25,7 +25,9 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail, ensure};
 
-use crate::tune::{KernelKey, PLAN_FORMAT, TuneDb, fnv1a};
+use std::time::Duration;
+
+use crate::tune::{KernelKey, PLAN_FORMAT, Timing, TuneDb, fnv1a};
 
 /// Where a node may run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -352,6 +354,142 @@ impl Plan {
     }
 }
 
+/// How [`keep_gate`] decides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeepOptions {
+    /// HEFT rounds, each after correcting the last for contention: two or three.
+    pub rounds: usize,
+    /// The time the measurements may take; running out writes no plan.
+    pub budget: Duration,
+}
+
+impl Default for KeepOptions {
+    fn default() -> Self {
+        Self {
+            rounds: 3,
+            budget: Duration::from_secs(60),
+        }
+    }
+}
+
+/// What [`keep_gate`] decided.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Decision {
+    /// Keep round `round`'s placement: its measured step didn't lose to sequential.
+    Placed {
+        round: usize,
+        placed: Placed,
+        step: Timing,
+        sequential: Timing,
+    },
+    /// The best placement lost to running sequentially on unit 0 by more than the noise of
+    /// the two: write a plan that says so, so the next load doesn't tune again.
+    Sequential { best: Timing, sequential: Timing },
+    /// Write no plan: the budget ran out, or a key has no measurement. The Tune DB keeps
+    /// what was measured.
+    NoPlan(String),
+}
+
+impl Decision {
+    /// The plan to write for it, if any: `nodes` names the placed nodes of a placement.
+    pub fn plan(
+        &self,
+        graph: &str,
+        bucket: &str,
+        units: &[String],
+        nodes: impl Fn(&Placed) -> Vec<PlacedNode>,
+    ) -> Option<Plan> {
+        let body = match self {
+            Decision::Placed { placed, step, .. } => PlanBody::Placed {
+                nodes: nodes(placed),
+                expected_ns: step.median.as_nanos() as u64,
+            },
+            Decision::Sequential { .. } => PlanBody::Sequential,
+            Decision::NoPlan(_) => return None,
+        };
+        Some(Plan {
+            format: PLAN_FORMAT,
+            graph: graph.to_string(),
+            bucket: bucket.to_string(),
+            units: units.to_vec(),
+            body,
+        })
+    }
+}
+
+/// Places `problem` with HEFT, then corrects for contention: runs the placed step
+/// (`measure(Some(placed))`), and when it took longer than HEFT expected, scales the cost
+/// of each task whose expected run overlapped a task on another unit by how much longer,
+/// and places again; `options.rounds` rounds in all. Keeps the round with the fastest
+/// measured step, and compares it with the sequential step on unit 0 (`measure(None)`):
+/// slower by more than the noise of the two (the wider p10..p90 spread) is
+/// [`Decision::Sequential`].
+///
+/// `costs[task][unit]` is `None` where the task can't run. `elapsed` is the time spent so
+/// far; past `options.budget` before a measurement, the decision is
+/// [`Decision::NoPlan`].
+pub fn keep_gate(
+    problem: &Problem,
+    costs: &[Vec<Option<f64>>],
+    options: &KeepOptions,
+    elapsed: &dyn Fn() -> Duration,
+    measure: &mut dyn FnMut(Option<&Placed>) -> Result<Timing>,
+) -> Result<Decision> {
+    let out_of_budget = |what: &str| {
+        Decision::NoPlan(format!(
+            "the tuning budget of {:?} ran out before {what}",
+            options.budget
+        ))
+    };
+    if elapsed() >= options.budget {
+        return Ok(out_of_budget("the sequential step was measured"));
+    }
+    let sequential = measure(None)?;
+    let mut costs: Vec<Vec<Option<f64>>> = costs.to_vec();
+    let mut best: Option<(usize, Placed, Timing)> = None;
+    for round in 0..options.rounds.max(1) {
+        let placed = heft(problem, |t, u| costs[t][u])?;
+        if elapsed() >= options.budget {
+            return Ok(out_of_budget(&format!("round {} was measured", round + 1)));
+        }
+        let step = measure(Some(&placed))?;
+        let expected = placed.makespan();
+        let took = step.median.as_nanos() as f64;
+        if expected > 0.0 && took > expected {
+            let factor = took / expected;
+            let n = placed.unit.len();
+            for t in 0..n {
+                let overlapped = (0..n).any(|o| {
+                    placed.unit[o] != placed.unit[t]
+                        && placed.start[o] < placed.finish[t]
+                        && placed.start[t] < placed.finish[o]
+                });
+                if overlapped && let Some(c) = costs[t][placed.unit[t]].as_mut() {
+                    *c *= factor;
+                }
+            }
+        }
+        if best.as_ref().is_none_or(|(_, _, b)| step.median < b.median) {
+            best = Some((round, placed, step));
+        }
+    }
+    let (round, placed, step) = best.expect("at least one round ran");
+    let spread = |t: &Timing| t.p90.saturating_sub(t.p10);
+    let noise = spread(&step).max(spread(&sequential));
+    if step.median > sequential.median + noise {
+        return Ok(Decision::Sequential {
+            best: step,
+            sequential,
+        });
+    }
+    Ok(Decision::Placed {
+        round,
+        placed,
+        step,
+        sequential,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -523,5 +661,151 @@ mod tests {
         };
         sequential.check_binaries(|_| false).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn timing(ns: u64) -> Timing {
+        let d = Duration::from_nanos(ns);
+        Timing {
+            median: d,
+            p10: d,
+            p90: d,
+            runs: 5,
+        }
+    }
+
+    fn two_independent() -> (Problem, Vec<Vec<Option<f64>>>) {
+        let p = problem(vec![task("a", &[]), task("b", &[]), task("c", &[0, 1])]);
+        let costs = vec![vec![Some(100.0), Some(100.0)]; 3];
+        (p, costs)
+    }
+
+    #[test]
+    fn test_losing_plan_is_stored_as_sequential() {
+        let (p, costs) = two_independent();
+        let decision = keep_gate(
+            &p,
+            &costs,
+            &KeepOptions::default(),
+            &|| Duration::ZERO,
+            &mut |placed| Ok(timing(if placed.is_some() { 500 } else { 100 })),
+        )
+        .unwrap();
+        assert!(
+            matches!(decision, Decision::Sequential { .. }),
+            "{decision:?}"
+        );
+        let plan = decision
+            .plan("g", "rows=1", &p.units, |_| unreachable!())
+            .unwrap();
+        let dir = std::env::temp_dir().join(format!("teeny-keep-seq-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        plan.write(&dir).unwrap();
+        let read = Plan::read(&dir, "g", "rows=1").unwrap().unwrap();
+        assert_eq!(read.body, PlanBody::Sequential);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn test_plan_within_noise_of_sequential_is_kept() {
+        let (p, costs) = two_independent();
+        let decision = keep_gate(
+            &p,
+            &costs,
+            &KeepOptions::default(),
+            &|| Duration::ZERO,
+            &mut |placed| {
+                Ok(match placed {
+                    Some(_) => Timing {
+                        p10: Duration::from_nanos(90),
+                        p90: Duration::from_nanos(130),
+                        ..timing(110)
+                    },
+                    None => timing(100),
+                })
+            },
+        )
+        .unwrap();
+        assert!(matches!(decision, Decision::Placed { .. }), "{decision:?}");
+    }
+
+    #[test]
+    fn test_budget_miss_writes_no_plan() {
+        let (p, costs) = two_independent();
+        let clock = std::cell::Cell::new(Duration::ZERO);
+        let options = KeepOptions {
+            rounds: 3,
+            budget: Duration::from_millis(25),
+        };
+        let mut measured = 0;
+        let decision = keep_gate(&p, &costs, &options, &|| clock.get(), &mut |_| {
+            measured += 1;
+            clock.set(clock.get() + Duration::from_millis(10));
+            Ok(timing(100))
+        })
+        .unwrap();
+        // Sequential at 10 ms, round 1 at 20 ms; round 2 would start past the budget.
+        assert_eq!(measured, 3);
+        let Decision::NoPlan(why) = &decision else {
+            panic!("{decision:?}");
+        };
+        assert!(why.contains("budget") && why.contains("round 3"), "{why}");
+        assert!(decision.plan("g", "b", &p.units, |_| Vec::new()).is_none());
+    }
+
+    #[test]
+    fn test_third_round_keeps_the_fastest_measured_step() {
+        let (p, costs) = two_independent();
+        // A fake clock that advances a millisecond a measurement; the second round is the
+        // fastest, so it's the one kept though a third ran after it.
+        let clock = std::cell::Cell::new(Duration::ZERO);
+        let steps = [400u64, 300, 150, 250];
+        let mut i = 0;
+        let decision = keep_gate(
+            &p,
+            &costs,
+            &KeepOptions::default(),
+            &|| clock.get(),
+            &mut |_| {
+                clock.set(clock.get() + Duration::from_millis(1));
+                i += 1;
+                Ok(timing(steps[i - 1]))
+            },
+        )
+        .unwrap();
+        assert_eq!(i, 4, "sequential and three rounds");
+        match decision {
+            Decision::Placed { round, step, .. } => {
+                assert_eq!(round, 1);
+                assert_eq!(step.median, Duration::from_nanos(150));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_contention_raises_overlapping_costs() {
+        // Round 1 puts a and b on different units, overlapping; the measured step is about
+        // three times what HEFT expected, so round 2 sees each dearer on the unit it shared
+        // the step with, and tries another placement.
+        let (p, costs) = two_independent();
+        let mut placements = Vec::new();
+        keep_gate(
+            &p,
+            &costs,
+            &KeepOptions {
+                rounds: 2,
+                ..Default::default()
+            },
+            &|| Duration::ZERO,
+            &mut |placed| {
+                if let Some(placed) = placed {
+                    placements.push(placed.unit.clone());
+                }
+                Ok(timing(if placed.is_some() { 600 } else { 1000 }))
+            },
+        )
+        .unwrap();
+        assert_ne!(placements[0][0], placements[0][1], "{placements:?}");
+        assert_ne!(placements[1], placements[0], "{placements:?}");
     }
 }

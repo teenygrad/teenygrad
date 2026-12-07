@@ -223,3 +223,80 @@ fn test_heft_plan_avoids_the_delayed_unit() {
         .expect("the plan's binaries are in the kernel cache");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn test_budget_miss_writes_no_plan_and_keeps_keys() {
+    use teeny_runtime::place::{Decision, KeepOptions};
+    let _serial = init();
+    let (device, _) = device_and_target();
+    let (mut model, _) = model(&device);
+    let dir = std::env::temp_dir().join(format!("teeny-keep-budget-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let fingerprint = Fingerprint::of(&device).expect("fingerprint");
+    let mut db = TuneDb::open(&dir, &fingerprint).expect("db");
+    let tuned = model
+        .tune_into(&device, &mut db, &mut Rng::new(7), &quick())
+        .expect("tune");
+    let keep = KeepOptions {
+        rounds: 2,
+        budget: Duration::ZERO,
+    };
+    let (decision, path) = model
+        .plan_auto(&device, &db, "rows=8", &dir, &keep, 20_000.0)
+        .expect("plan_auto");
+    assert!(
+        matches!(decision, Decision::NoPlan(ref why) if why.contains("budget")),
+        "{decision:?}"
+    );
+    assert_eq!(path, None);
+    assert!(!dir.join("plans").exists(), "no plan was written");
+    let again = TuneDb::open(&dir, &fingerprint).expect("reopen");
+    assert_eq!(again.records().count(), tuned.written);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn test_kept_plan_is_written_and_avoids_the_delayed_unit() {
+    use teeny_runtime::place::{Decision, KeepOptions, Plan, PlanBody};
+    let _serial = init();
+    let (device, _) = device_and_target();
+    let (mut model, node) = model(&device);
+    let dir = std::env::temp_dir().join(format!("teeny-keep-write-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut db = TuneDb::open(&dir, &Fingerprint::of(&device).expect("fingerprint")).expect("db");
+    model
+        .tune_into(&device, &mut db, &mut Rng::new(8), &quick())
+        .expect("tune");
+    let keep = KeepOptions {
+        rounds: 2,
+        budget: Duration::from_secs(30),
+    };
+    let (decision, path) = model
+        .plan_auto(&device, &db, "rows=8", &dir, &keep, 20_000.0)
+        .expect("plan_auto");
+    let path = path.unwrap_or_else(|| panic!("no plan written: {decision:?}"));
+    assert!(path.exists());
+    let units: Vec<String> = {
+        use teeny_core::device::Device as _;
+        device
+            .units()
+            .unwrap()
+            .into_iter()
+            .map(|u| u.name)
+            .collect()
+    };
+    let plan = Plan::read(&dir, &model.graph_identity(&units).hash(), "rows=8")
+        .expect("read")
+        .expect("the plan is there");
+    match (&decision, &plan.body) {
+        (Decision::Placed { .. }, PlanBody::Placed { nodes, .. }) => {
+            let linear = nodes.iter().find(|n| n.node == node).expect("placed");
+            assert_ne!(linear.unit, "slow", "{plan:?}");
+        }
+        (Decision::Sequential { .. }, PlanBody::Sequential) => {}
+        other => panic!("the plan doesn't match the decision: {other:?}"),
+    }
+    // The model runs as before.
+    assert_eq!(model.node_unit(node), Some(UnitId::WHOLE_DEVICE));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
