@@ -26,11 +26,16 @@
 //! [`SpinPool::new`]'s `spin` sleeps on a condvar, so an idle process does not keep
 //! its cores busy.
 //!
-//! The calling thread runs the job too, then waits for the workers to finish it, so
-//! a pool of `n` threads has `n - 1` workers. It waits even while unwinding from a
-//! panic in its own share of the job, and a worker that panics still counts itself
-//! out; [`SpinPool::run`] then panics too, so no panic is lost and no job outlives
-//! the borrow it was handed.
+//! With [`SpinPool::run`] the calling thread runs the job too, then waits for the
+//! workers to finish it, so a pool [`SpinPool::new`] makes for `n` threads has `n - 1`
+//! workers. It waits even while unwinding from a panic in its own share of the job,
+//! and a worker that panics still counts itself out; `run` then panics too, so no
+//! panic is lost and no job outlives the borrow it was handed.
+//!
+//! With [`SpinPool::run_on_workers`] the caller only publishes the job and waits: it
+//! runs on the workers alone. A thread that drives several pools, or that must stay
+//! off the cores a pool is pinned to, uses this, and makes its pool with
+//! [`SpinPool::with_workers`], which counts workers rather than threads.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -99,6 +104,38 @@ impl SpinPool {
         spin: Duration,
         start: impl Fn(usize) + Send + Sync + 'static,
     ) -> Self {
+        Self::spawn(name, threads.saturating_sub(1), spin, start)
+    }
+
+    /// A pool of `workers` workers, not counting the caller: what
+    /// [`SpinPool::run_on_workers`] runs a job on. `start` runs first on each worker,
+    /// with its index. Workers are named `<name>-<index>`.
+    ///
+    /// # Panics
+    /// If `workers` is zero: such a pool could run no job without its caller.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the per-group pools (#362) are the first callers")
+    )]
+    pub fn with_workers(
+        name: &str,
+        workers: usize,
+        spin: Duration,
+        start: impl Fn(usize) + Send + Sync + 'static,
+    ) -> Self {
+        assert!(
+            workers > 0,
+            "SpinPool::with_workers(\"{name}\", 0, ..): a pool that runs jobs without its caller needs at least one worker"
+        );
+        Self::spawn(name, workers, spin, start)
+    }
+
+    fn spawn(
+        name: &str,
+        workers: usize,
+        spin: Duration,
+        start: impl Fn(usize) + Send + Sync + 'static,
+    ) -> Self {
         let shared = Arc::new(Shared {
             epoch: AtomicU64::new(0),
             job: Mutex::new(None),
@@ -111,7 +148,7 @@ impl SpinPool {
             panicked: std::sync::atomic::AtomicBool::new(false),
         });
         let start = Arc::new(start);
-        let workers = (0..threads.saturating_sub(1))
+        let workers = (0..workers)
             .map(|i| {
                 let shared = Arc::clone(&shared);
                 let start = Arc::clone(&start);
@@ -131,9 +168,18 @@ impl SpinPool {
         }
     }
 
-    /// Threads a job runs on, counting the caller.
+    /// Threads a [`SpinPool::run`] job runs on, counting the caller.
     pub fn threads(&self) -> usize {
         self.workers.len() + 1
+    }
+
+    /// Threads a [`SpinPool::run_on_workers`] job runs on: the workers alone.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the per-group pools (#362) are the first callers")
+    )]
+    pub fn workers(&self) -> usize {
+        self.workers.len()
     }
 
     /// Runs `job` on every thread of the pool, the caller included, and returns once
@@ -144,15 +190,44 @@ impl SpinPool {
     /// on a worker, after the job is done everywhere.
     pub fn run(&self, job: &(dyn Fn() + Sync)) {
         let _one_job = self.running.lock().unwrap_or_else(PoisonError::into_inner);
-        let shared = &self.shared;
         if self.workers.is_empty() {
             job();
             return;
         }
+        let wait = self.publish(job);
+        job();
+        drop(wait);
+        self.report_worker_panic();
+    }
+
+    /// Runs `job` on every worker, not on the caller, and returns once all of them
+    /// have finished it. The caller spins until then.
+    ///
+    /// # Panics
+    /// If the pool has no workers, which only [`SpinPool::new`] with one thread
+    /// makes; or, after the job is done everywhere, if it panicked on a worker.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the per-group pools (#362) are the first callers")
+    )]
+    pub fn run_on_workers(&self, job: &(dyn Fn() + Sync)) {
+        assert!(
+            !self.workers.is_empty(),
+            "SpinPool::run_on_workers on a pool with no workers: make it with SpinPool::with_workers, or use SpinPool::run"
+        );
+        let _one_job = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+        drop(self.publish(job));
+        self.report_worker_panic();
+    }
+
+    /// Hands `job` to every worker. The returned guard waits for them to finish it
+    /// when dropped; the caller must hold `running` and keep `job` borrowed until then.
+    fn publish(&self, job: &(dyn Fn() + Sync)) -> WaitForWorkers<'_> {
+        let shared = &*self.shared;
         // Safety: erases the borrow's lifetime. The pointer is only dereferenced by
         // workers that count themselves out through `pending`, even when the job
-        // panics, and `WaitForWorkers` waits for `pending` to reach zero before
-        // `job`'s borrow ends, on every way out of this function.
+        // panics, and the returned `WaitForWorkers` waits for `pending` to reach zero
+        // before `job`'s borrow ends, on every way out of the caller.
         let ptr: *const (dyn Fn() + Sync + 'static) =
             unsafe { std::mem::transmute(job as *const (dyn Fn() + Sync)) };
         *shared.job.lock().unwrap_or_else(PoisonError::into_inner) = Some(JobPtr(ptr));
@@ -162,12 +237,12 @@ impl SpinPool {
             let _guard = shared.lock.lock().unwrap_or_else(PoisonError::into_inner);
             shared.wake.notify_all();
         }
+        WaitForWorkers(shared)
+    }
 
-        let wait = WaitForWorkers(shared);
-        job();
-        drop(wait);
+    fn report_worker_panic(&self) {
         assert!(
-            !shared.panicked.swap(false, Ordering::SeqCst),
+            !self.shared.panicked.swap(false, Ordering::SeqCst),
             "a launcher thread panicked while running a job"
         );
     }
@@ -331,6 +406,107 @@ mod tests {
             });
             assert!(slots.iter().all(|s| s.load(Ordering::Relaxed) == round));
         }
+    }
+
+    /// The thread ids that ran one job.
+    fn ran_on(pool: &SpinPool, on_workers: bool) -> Vec<std::thread::ThreadId> {
+        let ids = Mutex::new(Vec::new());
+        let job = || ids.lock().unwrap().push(std::thread::current().id());
+        if on_workers {
+            pool.run_on_workers(&job);
+        } else {
+            pool.run(&job);
+        }
+        ids.into_inner().unwrap()
+    }
+
+    #[test]
+    fn test_run_on_workers_excludes_the_caller() {
+        let pool = SpinPool::with_workers("test", 4, Duration::from_micros(50), |_| {});
+        assert_eq!(pool.workers(), 4);
+        let caller = std::thread::current().id();
+        for _ in 0..20 {
+            let mut ids = ran_on(&pool, true);
+            assert!(
+                !ids.contains(&caller),
+                "the caller ran a run_on_workers job"
+            );
+            assert_eq!(ids.len(), 4);
+            ids.sort_by_key(|id| format!("{id:?}"));
+            ids.dedup();
+            assert_eq!(ids.len(), 4, "each of the 4 workers runs the job once");
+        }
+    }
+
+    #[test]
+    fn test_run_still_includes_the_caller() {
+        let pool = SpinPool::new("test", 4, Duration::from_micros(50), |_| {});
+        assert_eq!(pool.threads(), 4);
+        let caller = std::thread::current().id();
+        let mut ids = ran_on(&pool, false);
+        assert!(
+            ids.contains(&caller),
+            "the caller ran no share of a run job"
+        );
+        assert_eq!(ids.len(), 4);
+        ids.sort_by_key(|id| format!("{id:?}"));
+        ids.dedup();
+        assert_eq!(ids.len(), 4);
+    }
+
+    #[test]
+    fn test_run_on_a_with_workers_pool_adds_the_caller() {
+        let pool = SpinPool::with_workers("test", 2, Duration::from_micros(50), |_| {});
+        assert_eq!(pool.threads(), 3);
+        assert!(ran_on(&pool, false).contains(&std::thread::current().id()));
+        assert_eq!(ran_on(&pool, true).len(), 2);
+    }
+
+    #[test]
+    fn test_run_on_workers_reports_a_worker_panic_and_recovers() {
+        let pool = SpinPool::with_workers("test", 3, Duration::from_micros(50), |_| {});
+        let first = AtomicUsize::new(0);
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pool.run_on_workers(&|| {
+                if first.fetch_add(1, Ordering::SeqCst) == 0 {
+                    panic!("one worker's share");
+                }
+            });
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(first.load(Ordering::SeqCst), 3);
+        let count = AtomicU64::new(0);
+        pool.run_on_workers(&|| {
+            count.fetch_add(1, Ordering::Relaxed);
+        });
+        assert_eq!(count.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn test_run_on_workers_wakes_sleeping_workers() {
+        let pool = SpinPool::with_workers("test", 2, Duration::from_micros(1), |_| {});
+        let count = AtomicU64::new(0);
+        pool.run_on_workers(&|| {
+            count.fetch_add(1, Ordering::Relaxed);
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        pool.run_on_workers(&|| {
+            count.fetch_add(1, Ordering::Relaxed);
+        });
+        assert_eq!(count.load(Ordering::Relaxed), 4);
+    }
+
+    #[test]
+    #[should_panic(expected = "needs at least one worker")]
+    fn test_with_workers_refuses_zero_workers() {
+        SpinPool::with_workers("test", 0, Duration::from_micros(50), |_| {});
+    }
+
+    #[test]
+    #[should_panic(expected = "pool with no workers")]
+    fn test_run_on_workers_refuses_a_pool_with_no_workers() {
+        let pool = SpinPool::new("test", 1, Duration::from_micros(50), |_| {});
+        pool.run_on_workers(&|| {});
     }
 
     #[test]
