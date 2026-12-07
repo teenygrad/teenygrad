@@ -124,6 +124,15 @@ fn test_each_capability_compiles_for_its_chips_extensions() -> anyhow::Result<()
         !has(&k3, "zvl512b") && !k3.iter().any(|e| e.starts_with("xsmt")),
         "spacemit-k3 kernels must also run on the X100 cores: {k3:?}"
     );
+    // The X100's own: its vector width and IME1, never the A100's wider vectors or IME2.
+    let x100 = compiled_extensions(Capability::SpacemitK3X100)?;
+    for ext in ["zfa", "zvl256b", "zvfbfwma", "xsmtvdot"] {
+        assert!(has(&x100, ext), "spacemit-k3-x100 lacks {ext}: {x100:?}");
+    }
+    assert!(
+        !has(&x100, "zvl512b") && !has(&x100, "xsmtvdotii"),
+        "spacemit-k3-x100 kernels must run on the X100 cores: {x100:?}"
+    );
     let ai = compiled_extensions(Capability::SpacemitK3Ai)?;
     for ext in ["zfa", "zvl1024b", "zvfbfwma", "xsmtvdotii"] {
         assert!(has(&ai, ext), "spacemit-k3-ai lacks {ext}: {ai:?}");

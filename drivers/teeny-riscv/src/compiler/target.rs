@@ -22,12 +22,13 @@
 /// chip for LLVM's `generic-rv64` CPU, so a chip's extensions and vector width reach LLVM
 /// only through its target features.
 ///
-/// The SpacemiT K3 has two core types, and two capabilities. Its eight X100 cores have
-/// 256-bit vectors and the IME1 matrix extension; its eight A100 "AI" cores have 1024-bit
-/// vectors and IME2. [`Self::SpacemitK3`] is what both have in common, so its kernels run
-/// on either. [`Self::SpacemitK3Ai`] is the A100 alone: its kernels compute wrong results on
-/// an X100, whose vectors are narrower than they assume, so they must run on the A100
-/// cores only.
+/// The SpacemiT K3 has two core types, and a capability for each, plus one for both. Its
+/// eight X100 cores have 256-bit vectors and the IME1 matrix extension; its eight A100 "AI"
+/// cores have 1024-bit vectors and IME2. [`Self::SpacemitK3`] is what both have in common, so
+/// its kernels run on either. [`Self::SpacemitK3X100`] and [`Self::SpacemitK3Ai`] are one
+/// core type each: an A100 kernel computes wrong results on an X100, whose vectors are
+/// narrower than it assumes, and an X100 kernel's IME1 tiles have the wrong shape on an A100.
+/// Which cores a chip has, and which capability each runs, is [`crate::chips`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Capability {
     /// Generic RVV 1.0-capable core: no specific chip, just "has the V extension".
@@ -38,6 +39,13 @@ pub enum Capability {
     /// SpacemiT K3, any of its cores: what its X100 (LLVM's `spacemit-x100`) and A100
     /// (`spacemit-a100`) cores have in common, without either matrix extension.
     SpacemitK3,
+    /// SpacemiT K3's X100 cores only (LLVM's `spacemit-x100`): 256-bit vectors and the IME1
+    /// matrix extension.
+    ///
+    /// LLVM's `spacemit-x100` also lists scalar and vector crypto (Zbc, Zbkc, Zvbc, Zvkng,
+    /// Zvksc, ...), supervisor extensions and unaligned scalar access. None of them is in
+    /// kernels' code, so this takes only what [`Self::SpacemitK3`] has plus `xsmtvdot`.
+    SpacemitK3X100,
     /// SpacemiT K3's A100 "AI" cores only (LLVM's `spacemit-a100`): 1024-bit vectors and
     /// the IME2 matrix extension.
     SpacemitK3Ai,
@@ -49,6 +57,7 @@ impl std::fmt::Display for Capability {
             Self::GenericRvv1_0 => "generic-rvv1.0",
             Self::SpacemitK1 => "spacemit-k1",
             Self::SpacemitK3 => "spacemit-k3",
+            Self::SpacemitK3X100 => "spacemit-k3-x100",
             Self::SpacemitK3Ai => "spacemit-k3-ai",
         };
         f.write_str(s)
@@ -66,9 +75,10 @@ impl std::str::FromStr for Capability {
             "generic-rvv1.0" | "generic-rvv1_0" => Ok(Self::GenericRvv1_0),
             "spacemit-k1" => Ok(Self::SpacemitK1),
             "spacemit-k3" => Ok(Self::SpacemitK3),
+            "spacemit-k3-x100" => Ok(Self::SpacemitK3X100),
             "spacemit-k3-ai" => Ok(Self::SpacemitK3Ai),
             other => Err(format!(
-                "unknown RISC-V capability '{other}'; expected one of generic-rvv1.0, spacemit-k1, spacemit-k3, spacemit-k3-ai, host"
+                "unknown RISC-V capability '{other}'; expected one of generic-rvv1.0, spacemit-k1, spacemit-k3, spacemit-k3-x100, spacemit-k3-ai, host"
             )),
         }
     }
@@ -82,9 +92,9 @@ pub type Target = teeny_elf::compiler::Target<RiscvArch>;
 /// `TEENY_RISCV_THREADS` and `TEENY_RISCV_SPIN_US` size the launcher's pool; the last
 /// `TEENY_RISCV_AI_THREADS` (default 0) of its workers move to the SpacemiT K3's A100 "AI"
 /// cores at startup, so one process can use both core types: on a K3, 16 and 8 put threads on
-/// all 16 cores. That variable is deprecated, and warns: on a K3 the core groups `x100` and
-/// `a100` ([`teeny_elf::groups`], sized with `TEENY_RISCV_GROUPS=x100:6,a100:7`) each run on
-/// one kind of core.
+/// all 16 cores. That variable is deprecated, and warns: a chip's core groups
+/// ([`crate::chips`], sized with `TEENY_RISCV_GROUPS`, as in `x100:6,a100:7` on a K3) each run
+/// on one kind of core.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RiscvArch;
 
@@ -115,11 +125,10 @@ impl teeny_elf::CpuArch for RiscvArch {
         }
     }
 
-    /// On a SpacemiT K3, `x100` and `a100` (see [`crate::host`]); elsewhere one group, `all`,
-    /// of every core.
+    /// A group per kind of core on a chip [`crate::chips::CHIPS`] knows; elsewhere one group,
+    /// `all`, of every core.
     fn core_groups() -> Vec<teeny_elf::CoreGroup> {
-        crate::host::k3_core_groups()
-            .unwrap_or_else(|| vec![teeny_elf::CoreGroup::all_cores(teeny_elf::groups::stay)])
+        crate::chips::core_groups()
     }
 }
 
@@ -154,6 +163,7 @@ impl Capability {
             // The X100's 256-bit vectors are the narrower of the two core types. Neither
             // matrix extension: the X100 has IME1 and the A100 IME2.
             Self::SpacemitK3 => k3_common!("zvl256b"),
+            Self::SpacemitK3X100 => k3_common!("zvl256b", "xsmtvdot"),
             Self::SpacemitK3Ai => k3_common!("zvl1024b", "xsmtvdotii"),
         }
     }
@@ -172,6 +182,19 @@ impl Capability {
 #[cfg(test)]
 mod tests {
     use super::Capability;
+
+    #[test]
+    fn test_spacemit_k3_x100_features_include_xsmtvdot_and_zvl256b() {
+        let x100: Capability = "spacemit-k3-x100".parse().unwrap();
+        assert_eq!(x100, Capability::SpacemitK3X100);
+        assert_eq!(x100.to_string(), "spacemit-k3-x100");
+        let features = x100.target_features();
+        assert!(features.contains(&"xsmtvdot") && features.contains(&"zvl256b"));
+        assert!(!features.contains(&"xsmtvdotii") && !features.contains(&"zvl1024b"));
+        assert_eq!(x100.min_vlen_bits(), 256);
+        let err = "spacemit-k9".parse::<Capability>().unwrap_err();
+        assert!(err.contains("spacemit-k3-x100"), "{err}");
+    }
 
     #[test]
     fn test_accepts_canonical_forms() {
