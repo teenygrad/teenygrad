@@ -210,7 +210,7 @@ fn to_openai(req: &Value, model: &str, stream: bool) -> Result<Value, AnthropicE
     if let Some(n) = req.get("max_tokens") {
         out.insert("max_tokens".into(), n.clone());
     }
-    for key in ["temperature", "top_p"] {
+    for key in ["temperature", "top_p", "top_k"] {
         if let Some(v) = req.get(key) {
             out.insert(key.into(), v.clone());
         }

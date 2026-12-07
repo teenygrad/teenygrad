@@ -118,6 +118,7 @@ pub struct InputModalities {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SamplingSupport {
     pub temperature: bool,
+    /// `top_p`, and `top_k` with it.
     pub top_p: bool,
     /// `presence_penalty` and `frequency_penalty`.
     pub penalties: bool,
@@ -367,6 +368,12 @@ fn check_supported(model: &str, caps: &Capabilities, r: &ChatRequest) -> Result<
         return Err(unsupported(
             "temperature",
             "the model decodes greedily; leave it out or pass 0".into(),
+        ));
+    }
+    if !sc.top_p && s.top_k.is_some_and(|k| k != 0) {
+        return Err(unsupported(
+            "top_k",
+            "the model does not do top-k sampling; leave it out or pass 0".into(),
         ));
     }
     if !sc.top_p && s.top_p.is_some_and(|p| p != 1.0) {

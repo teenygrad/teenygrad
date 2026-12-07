@@ -62,6 +62,12 @@ impl ServeEngine for Engine<'static> {
     fn verify(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<u32>> {
         Engine::verify_picks(self, tokens)
     }
+    fn verify_logits(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<Vec<f32>>> {
+        Engine::verify(self, tokens)
+    }
+    fn can_verify_logits(&self) -> bool {
+        true
+    }
     fn rollback(&mut self, n: usize) -> anyhow::Result<()> {
         Engine::rollback(self, n)
     }

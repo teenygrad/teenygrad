@@ -37,6 +37,7 @@ use futures::future::BoxFuture;
 use minijinja::{Environment, ErrorKind, context};
 use serde_json::{Value, json};
 
+use self::sample::{Defaults, Params, Sampler};
 use super::gguf::Gguf;
 use super::gpu::Engine;
 use crate::chat::{
@@ -80,6 +81,15 @@ pub(crate) trait ServeEngine: Sized + 'static {
     /// Reads the next token and its drafts; the greedy pick after each.
     fn verify(&mut self, _tokens: &[u32]) -> anyhow::Result<Vec<u32>> {
         anyhow::bail!("this engine does not draft")
+    }
+    /// Reads the next token and its drafts, as [`Self::verify`]; the logits after each,
+    /// for a sampled reply to pick from.
+    fn verify_logits(&mut self, _tokens: &[u32]) -> anyhow::Result<Vec<Vec<f32>>> {
+        anyhow::bail!("this engine does not draft")
+    }
+    /// Whether [`Self::verify_logits`] works, so a sampled reply can use drafts.
+    fn can_verify_logits(&self) -> bool {
+        false
     }
     /// Forgets the last `n` drafts the last verify read.
     fn rollback(&mut self, _n: usize) -> anyhow::Result<()> {
@@ -177,6 +187,7 @@ pub(crate) trait ServeEngine: Sized + 'static {
 }
 
 mod batch;
+mod sample;
 
 pub(crate) trait Snap {
     /// The most tokens a conversation may reach before restoring would be wrong.
@@ -389,6 +400,22 @@ pub(crate) fn load_gguf<E: ServeEngine>(
     })??;
     let mut capabilities = capabilities(context);
     capabilities.input.image = vision;
+    // The batched path decodes greedily; one sequence at a time samples.
+    let defaults = if slots == 1 {
+        capabilities.sampling = crate::chat::SamplingSupport {
+            temperature: true,
+            top_p: true,
+            penalties: true,
+            logit_bias: true,
+            seed: true,
+        };
+        Defaults::read(g)
+    } else {
+        Defaults::default()
+    };
+    if defaults.samples() {
+        eprintln!("sampling by default as the GGUF recommends: {defaults:?}");
+    }
     options.report("ready");
 
     let chat = Arc::new(GgufChat {
@@ -400,6 +427,7 @@ pub(crate) fn load_gguf<E: ServeEngine>(
             owned_by: dialect.owned_by.to_owned(),
         },
         capabilities,
+        defaults,
         jobs,
         think_by_default: think_by_default(dialect.thinking_var)?,
     });
@@ -431,6 +459,8 @@ pub fn capabilities(context_length: u32) -> Capabilities {
 pub struct GgufChat {
     info: ModelInfo,
     capabilities: Capabilities,
+    /// The sampling a request that sets none gets.
+    defaults: Defaults,
     jobs: mpsc::Sender<Job>,
     /// Whether a request that sets no `reasoning_effort` thinks; see
     /// [`Dialect::thinking_var`].
@@ -447,6 +477,7 @@ struct Job {
     /// The most tokens the reasoning may take; see [`think_cap`].
     think_cap: Option<usize>,
     max_tokens: Option<u32>,
+    sampling: Params,
     started: oneshot::Sender<Result<()>>,
     events: async_mpsc::UnboundedSender<Result<ChatEvent>>,
 }
@@ -476,6 +507,7 @@ impl ChatModel for GgufChat {
                     },
                     think_cap: think_cap(request.reasoning_effort),
                     max_tokens: request.max_completion_tokens,
+                    sampling: Params::new(&request.sampling, &self.defaults),
                     started,
                     events,
                 })
@@ -889,6 +921,7 @@ impl<E: ServeEngine> Worker<E> {
             job.reasoning,
             think_cap,
             job.max_tokens,
+            &job.sampling,
             &send,
             &gone,
         ) {
@@ -1217,9 +1250,11 @@ impl<E: ServeEngine> Worker<E> {
         reasoning: bool,
         think_cap: Option<usize>,
         max_tokens: Option<u32>,
+        sampling: &Params,
         send: &dyn Fn(Result<ChatEvent>) -> bool,
         gone: &dyn Fn() -> bool,
     ) -> Result<(ChatFinishReason, usize, usize)> {
+        let mut sampler = Sampler::new(sampling.clone());
         let fail = |e: anyhow::Error| Error::Inference(format!("{e:#}"));
         // Reuse the cache when the prompt extends it by at least one token (the engine
         // needs a new token to produce logits from).
@@ -1322,7 +1357,7 @@ impl<E: ServeEngine> Worker<E> {
         // The pick a verify made already, in place of the logits'.
         let mut picked: Option<u32> = None;
         let reason = loop {
-            let next = picked.take().unwrap_or_else(|| argmax(&logits));
+            let next = picked.take().unwrap_or_else(|| sampler.pick(&logits, &out));
             let stopped = self.template.stop.contains(&next);
             if !stopped {
                 out.push(next);
@@ -1376,16 +1411,27 @@ impl<E: ServeEngine> Worker<E> {
             }
             self.cached.extend_from_slice(&feed);
             let room = self.engine().context().saturating_sub(self.cached.len());
-            let drafts = if feed.len() == 1 && room > 0 {
+            // A sampled reply drafts only when it can see the verify's logits.
+            let drafts = if feed.len() == 1
+                && room > 0
+                && (sampler.is_greedy() || self.engine().can_verify_logits())
+            {
                 self.engine().draft(next, room).map_err(fail)?
             } else {
                 Vec::new()
             };
             if !drafts.is_empty() {
-                // Greedy, so a draft is right exactly when the model picks it.
+                // A draft is right exactly when the model picks it: greedily, or by the
+                // sample drawn at its position, which keeps a sampled reply's
+                // distribution exactly that of decoding one token at a time.
                 let mut tokens = vec![next];
                 tokens.extend_from_slice(&drafts);
-                let picks = self.engine().verify(&tokens).map_err(fail)?;
+                let picks = if sampler.is_greedy() {
+                    self.engine().verify(&tokens).map_err(fail)?
+                } else {
+                    let rows = self.engine().verify_logits(&tokens).map_err(fail)?;
+                    sampled_picks(&mut sampler, &rows, &drafts, &out)
+                };
                 let right = drafts
                     .iter()
                     .zip(&picks)
@@ -1416,14 +1462,29 @@ impl<E: ServeEngine> Worker<E> {
     }
 }
 
-fn argmax(v: &[f32]) -> u32 {
-    let mut best = 0;
-    for (i, &x) in v.iter().enumerate() {
-        if x > v[best] {
-            best = i;
+use self::sample::argmax;
+
+/// The picks after a verify's tokens (the next token and `drafts`), sampled from
+/// `rows` in order until one differs from its draft: the picks after a wrong draft
+/// would follow a token the reply doesn't take. `history` holds the reply so far, the
+/// next token included.
+fn sampled_picks(
+    sampler: &mut Sampler,
+    rows: &[Vec<f32>],
+    drafts: &[u32],
+    history: &[u32],
+) -> Vec<u32> {
+    let mut seen = history.to_vec();
+    let mut picks = Vec::with_capacity(rows.len());
+    for (i, row) in rows.iter().enumerate() {
+        let pick = sampler.pick(row, &seen);
+        picks.push(pick);
+        match drafts.get(i) {
+            Some(&d) if d == pick => seen.push(d),
+            _ => break,
         }
     }
-    best as u32
+    picks
 }
 
 fn count(n: usize) -> u32 {

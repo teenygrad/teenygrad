@@ -126,6 +126,7 @@ impl CreateCompletionRequest {
             sampling: Sampling {
                 temperature: self.temperature,
                 top_p: self.top_p,
+                top_k: None,
                 presence_penalty: self.presence_penalty,
                 frequency_penalty: self.frequency_penalty,
                 logit_bias,

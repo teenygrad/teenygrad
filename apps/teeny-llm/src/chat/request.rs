@@ -346,6 +346,9 @@ pub struct Sampling {
     pub temperature: Option<f32>,
     /// 0 to 1.
     pub top_p: Option<f32>,
+    /// Sample only from the `top_k` most likely tokens; 0 means all. Not in OpenAI's
+    /// API: Anthropic's, and an extension in vLLM's and llama.cpp's.
+    pub top_k: Option<u32>,
     /// -2 to 2.
     pub presence_penalty: Option<f32>,
     /// -2 to 2.

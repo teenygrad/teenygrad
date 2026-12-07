@@ -184,6 +184,9 @@ pub struct CreateChatCompletionRequest {
     pub temperature: Option<f32>,
     #[serde(default)]
     pub top_p: Option<f32>,
+    /// Not in OpenAI's API; vLLM and llama.cpp take it, and Qwen's models suggest it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_k: Option<u32>,
     #[serde(default)]
     pub n: Option<u32>,
     #[serde(default)]
@@ -778,6 +781,7 @@ impl CreateChatCompletionRequest {
             sampling: chat::Sampling {
                 temperature: self.temperature,
                 top_p: self.top_p,
+                top_k: self.top_k,
                 presence_penalty: self.presence_penalty,
                 frequency_penalty: self.frequency_penalty,
                 logit_bias,
