@@ -101,15 +101,16 @@ fn test_sequential_schedule_matches_run_inner() {
 }
 
 #[test]
-fn test_placement_parses_off_and_sequential_only() {
+fn test_placement_parses_off_sequential_and_auto() {
     assert_eq!("off".parse::<Placement>().unwrap(), Placement::Off);
     assert_eq!("".parse::<Placement>().unwrap(), Placement::Off);
     assert_eq!(
         "sequential".parse::<Placement>().unwrap(),
         Placement::Sequential
     );
-    let err = "auto".parse::<Placement>().unwrap_err().to_string();
-    assert!(err.contains("`off` and `sequential`"), "{err}");
+    assert_eq!("auto".parse::<Placement>().unwrap(), Placement::Auto);
+    let err = "fastest".parse::<Placement>().unwrap_err().to_string();
+    assert!(err.contains("`off`, `sequential` and `auto`"), "{err}");
 }
 
 #[cfg(feature = "training")]
