@@ -293,6 +293,11 @@ impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for SinkAttentionRuntimeOp
         &[9, 12, 13]
     }
 
+    /// One block per query row and head: the past length only moves the keys read.
+    fn static_launch_shape(&self) -> bool {
+        true
+    }
+
     fn n_activation_inputs(&self) -> usize {
         7
     }

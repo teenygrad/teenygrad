@@ -107,12 +107,19 @@ pub trait RuntimeOp: Send + Sync {
     /// from one step of a model to the next while its shapes don't, such as an attention
     /// op's past length and what it derives from it. Default: none.
     ///
-    /// A schedule packs every argument once and replays it (`TEENY_PLACEMENT=sequential`),
-    /// so it refuses a graph holding an op that declares any of these until it can patch
-    /// them each step; such a graph runs as it always has. An op that reads a value at
+    /// A schedule (`TEENY_PLACEMENT=sequential`, or a capture) packs every argument once,
+    /// and packs these again each time it issues the launch. An op that reads a value at
     /// launch (a `PastLen`) must list every argument that value feeds.
     fn per_step_slots(&self) -> &'static [usize] {
         &[]
+    }
+
+    /// Whether this op's grid and output shape depend only on its input shapes, never on a
+    /// value read at launch, so a schedule may fix them once. Only an op declaring
+    /// [`Self::per_step_slots`] is asked, and a schedule refuses one that says no. Default:
+    /// no, so an op states it rather than a schedule guessing.
+    fn static_launch_shape(&self) -> bool {
+        false
     }
 
     /// Whether the forward kernel writes every element of its output, so the output

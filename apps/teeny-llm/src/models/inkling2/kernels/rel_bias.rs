@@ -212,6 +212,12 @@ impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for RelBiasRuntimeOp<D> {
         &[2, 5]
     }
 
+    /// With `width` pinned (to the cache's capacity) the grid and the output's columns are
+    /// fixed; without it they follow the past length.
+    fn static_launch_shape(&self) -> bool {
+        self.width.is_some()
+    }
+
     fn n_activation_inputs(&self) -> usize {
         1
     }
@@ -510,6 +516,12 @@ impl RuntimeOp for RelBiasFusedRuntimeOp {
     /// The key count (past plus this step's tokens) and the past length.
     fn per_step_slots(&self) -> &'static [usize] {
         &[4, 7]
+    }
+
+    /// With `width` pinned (to the cache's capacity) the output's columns are fixed;
+    /// without it they follow the past length.
+    fn static_launch_shape(&self) -> bool {
+        self.width.is_some()
     }
 
     fn n_activation_inputs(&self) -> usize {
