@@ -24,7 +24,6 @@
 //! it as soon as nothing reads them again.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -524,14 +523,14 @@ struct Node<'a> {
 }
 
 struct NodeOp<'a> {
-    program: Rc<Program<'static, PackedKernel>>,
+    program: SharedProgram,
     runtime_op: Arc<dyn RuntimeOp>,
     params: Vec<Buffer<'a, f32>>,
     param_shapes: Vec<Vec<usize>>,
     padded: Option<Padded<'a>>,
     /// The backward kernel, in a model compiled for training, when the op has one.
     #[cfg(feature = "training")]
-    backward: Option<Rc<Program<'static, PackedKernel>>>,
+    backward: Option<SharedProgram>,
     /// One gradient per parameter slot, in a model compiled for training.
     #[cfg(feature = "training")]
     grads: Vec<Buffer<'a, f32>>,
@@ -596,34 +595,69 @@ pub struct RuntimeModel<'a> {
 /// Where each model's [`RuntimeModel::id`] comes from.
 static NEXT_MODEL_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-thread_local! {
-    /// Compiled artifact path to loaded program, for every model this thread compiles:
-    /// a model built as one graph per layer has the same kernels in every layer, and
-    /// loading them once per model cost 8 ms a node, 10 s for Inkling-2-Mini.
-    static PROGRAMS: std::cell::RefCell<HashMap<String, Rc<Program<'static, PackedKernel>>>> =
-        std::cell::RefCell::new(HashMap::new());
+/// A loaded program, shared by every node, model and capture that runs it.
+///
+/// On the CPU backends a program is a library path and an entry point, so one is shared by
+/// every thread and every core group. A CUDA program is a module of one context and stays on
+/// its thread; it is in an `Arc` only so both backends have one type.
+pub(crate) type SharedProgram = Arc<Program<'static, PackedKernel>>;
+
+/// How many programs this process has loaded from disk.
+static PROGRAM_LOADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many programs this process has loaded from disk. On the CPU backends a program is
+/// loaded once however many models, threads or devices run it, so compiling a second model
+/// of the same kernels leaves this unchanged; on CUDA every model loads its own.
+pub fn program_loads() -> u64 {
+    PROGRAM_LOADS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// The program at `path`, loaded on first use by this thread.
+/// Loads the program at `path` from disk.
+fn load_shared_program(path: &str) -> Result<SharedProgram> {
+    let program =
+        crate::load_program::<PackedKernel>(path).with_context(|| format!("loading {path}"))?;
+    PROGRAM_LOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    #[cfg_attr(
+        feature = "cuda",
+        expect(
+            clippy::arc_with_non_send_sync,
+            reason = "a CUDA program never leaves the thread of its context; see SharedProgram"
+        )
+    )]
+    let program = Arc::new(program);
+    Ok(program)
+}
+
+/// The program at `path`, loaded on its first use by any thread: a model built as one graph
+/// per layer has the same kernels in every layer, and loading them once per model cost 8 ms
+/// a node, 10 s for Inkling-2-Mini.
 ///
-/// Only on RISC-V, where a program is a loaded library. A CUDA module belongs to the
-/// context it was loaded in, which dies with its device, so a program cached for one
-/// device is an invalid handle on the next (a test opening a device per case hit
-/// `CUDA error: 400`); CUDA loads it afresh for each model.
-fn loaded_program(path: &str) -> Result<Rc<Program<'static, PackedKernel>>> {
-    if crate::BACKEND_NAME == "cuda" {
-        return Ok(Rc::new(
-            crate::load_program::<PackedKernel>(path).with_context(|| format!("loading {path}"))?,
-        ));
+/// On CUDA, loaded afresh for each model instead: a module belongs to the context it was
+/// loaded in, which dies with its device, so a program cached for one device is an invalid
+/// handle on the next (a test opening a device per case hit `CUDA error: 400`).
+fn loaded_program(path: &str) -> Result<SharedProgram> {
+    #[cfg(feature = "cuda")]
+    {
+        load_shared_program(path)
     }
-    if let Some(p) = PROGRAMS.with(|m| m.borrow().get(path).cloned()) {
-        return Ok(p);
+    #[cfg(not(feature = "cuda"))]
+    {
+        static PROGRAMS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, SharedProgram>>> =
+            std::sync::OnceLock::new();
+        let programs = PROGRAMS.get_or_init(Default::default);
+        // A poisoned map only means a load panicked; the programs in it are still sound.
+        let mut programs = programs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(program) = programs.get(path) {
+            return Ok(Arc::clone(program));
+        }
+        // Loaded while holding the lock, so two threads compiling the same model load each
+        // program once.
+        let program = load_shared_program(path)?;
+        programs.insert(path.to_string(), Arc::clone(&program));
+        Ok(program)
     }
-    let p = Rc::new(
-        crate::load_program::<PackedKernel>(path).with_context(|| format!("loading {path}"))?,
-    );
-    PROGRAMS.with(|m| m.borrow_mut().insert(path.to_string(), Rc::clone(&p)));
-    Ok(p)
 }
 
 impl<'a> RuntimeModel<'a> {
@@ -1756,7 +1790,7 @@ enum Step {
     Launch {
         what: &'static str,
         node: usize,
-        program: Rc<Program<'static, PackedKernel>>,
+        program: SharedProgram,
         launch: Launch,
         scratch: RawPtr,
     },
@@ -1988,7 +2022,7 @@ impl<'a> RuntimeModel<'a> {
                 steps.push(Step::Launch {
                     what: "forward",
                     node: idx,
-                    program: Rc::clone(&op.program),
+                    program: Arc::clone(&op.program),
                     launch,
                     scratch: scratch_ptr,
                 });
@@ -2325,7 +2359,7 @@ impl<'a> RuntimeModel<'a> {
                 steps.push(Step::Launch {
                     what: "AdamW",
                     node: idx,
-                    program: Rc::clone(&optimizer.program),
+                    program: Arc::clone(&optimizer.program),
                     launch: Launch {
                         index: slot,
                         grid,
@@ -2615,7 +2649,7 @@ impl AdamwProgram {
 /// buffer, so a recorded step can change them from one replay to the next.
 #[cfg(feature = "training")]
 pub struct AdamwCaptureProgram {
-    program: Rc<Program<'static, PackedKernel>>,
+    program: SharedProgram,
     block_size: usize,
 }
 
@@ -2627,10 +2661,8 @@ impl AdamwCaptureProgram {
     pub fn load(path: &str, block_size: usize) -> Result<Self> {
         ensure!(block_size > 0, "an AdamW block size of 0 updates nothing");
         Ok(Self {
-            program: Rc::new(
-                crate::load_program::<PackedKernel>(path)
-                    .with_context(|| format!("loading the AdamW kernel at {path}"))?,
-            ),
+            program: load_shared_program(path)
+                .with_context(|| format!("loading the AdamW kernel at {path}"))?,
             block_size,
         })
     }
@@ -2936,7 +2968,7 @@ impl<'a> RuntimeModel<'a> {
                     steps.push(Step::Launch {
                         what: "backward",
                         node: idx,
-                        program: Rc::clone(backward),
+                        program: Arc::clone(backward),
                         launch: Launch {
                             index: launch_idx,
                             grid,
