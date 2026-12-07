@@ -45,14 +45,18 @@ inkling2 = [
 # The kernels shared between models (`teeny_llm::kernels`). Enabled by every model
 # feature; on its own it builds the kernels without any model.
 kernels = ["dep:teeny-core", "dep:teeny-kvcache", "dep:teeny-macros", "dep:teeny-triton"]
-# The backend models compile and run on. Pick one, with a model feature.
-cuda = ["teeny-runtime?/cuda", "teeny-kernels?/cuda"]
-riscv = ["teeny-runtime?/riscv", "teeny-kernels?/riscv"]
+# The backend models compile and run on. Pick one, with a model feature. Each passes through
+# to teeny-runtime and teeny-kernels, and turns on `backend`.
+cuda = ["backend", "teeny-runtime?/cuda", "teeny-kernels?/cuda"]
+riscv = ["backend", "teeny-runtime?/riscv", "teeny-kernels?/riscv"]
 qemu = ["riscv", "teeny-runtime?/qemu", "teeny-kernels?/qemu"]
-x86 = ["teeny-runtime?/x86", "teeny-kernels?/x86"]
+x86 = ["backend", "teeny-runtime?/x86", "teeny-kernels?/x86"]
 # The CPU this binary runs on: x86 in an x86_64 build, riscv in a riscv64 one; opening the
 # device fails on a CPU without AVX2 and FMA, or without RISC-V's V extension.
-host = ["teeny-runtime?/host", "teeny-kernels?/host"]
+host = ["backend", "teeny-runtime?/host", "teeny-kernels?/host"]
+# Internal: some backend is enabled, so a model feature can run. The code checks this, never
+# a backend by name.
+backend = []
 # Download weights the caches lack from the Hugging Face hub (`Model::prepare`). Its TLS
 # stack builds C code, so leave it off for boards: prepare on the host and ship the folder.
 download = ["teeny-data/download"]

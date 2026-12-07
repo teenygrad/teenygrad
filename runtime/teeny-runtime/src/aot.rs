@@ -14,9 +14,14 @@
  * limitations under the License.
  */
 
-//! Ahead-of-time builds for any binary that packages a model's kernels: [`build`] compiles
-//! them once per capability an `--options` string names, into one cache, and
-//! [`capabilities`] says which those are, as the backends' own parsers read the options.
+//! Ahead-of-time compiling for a device named at run time (`cuda`, `riscv`, `x86` or `host`),
+//! among the backends this build enables, so only this crate names the backends and their
+//! option parsers:
+//!
+//! - [`compile_graph`] compiles a graph's kernels (teeny-cli's `--device`).
+//! - [`build`] compiles a model's kernels once per capability an `--options` string names,
+//!   into one cache, for any binary that packages them; [`parse`] says what the options ask
+//!   for, as the backends' own parsers read them.
 //!
 //! cargo-teeny's `package` runs a binary with `--device`, `--options` and `--cache-dir` (and
 //! `--force`); a binary that hands those to [`build`] handles them the way every other does
@@ -26,6 +31,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow};
+use teeny_core::graph::Graph;
+use teeny_core::model::{Lowering, LoweringMode};
 
 /// One capability's pass of [`build`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -211,9 +218,9 @@ pub fn parse(device: &str, options: Option<&str>) -> Result<AotOptions> {
     })
 }
 
-/// The devices this build can compile for, as [`capabilities`] names them.
-pub fn devices() -> Vec<&'static str> {
-    [
+/// The devices [`compile_graph`] and [`parse`] take in this build.
+pub fn devices() -> &'static [&'static str] {
+    &[
         #[cfg(feature = "cuda")]
         "cuda",
         #[cfg(feature = "riscv")]
@@ -223,7 +230,6 @@ pub fn devices() -> Vec<&'static str> {
         #[cfg(feature = "host")]
         "host",
     ]
-    .to_vec()
 }
 
 #[cfg(any(feature = "riscv", feature = "host"))]
@@ -246,6 +252,85 @@ fn x86_capabilities(options: &str) -> Result<(Vec<String>, Option<PathBuf>)> {
         .map(ToString::to_string)
         .collect();
     Ok((capabilities, options.plans))
+}
+
+/// Compiles every kernel `graph` lowers to with `lowering` for `device` into `cache_dir`,
+/// with `options` in that backend's `key=value,...` form. `force` recompiles what the cache
+/// already holds. `host` means this machine's CPU, x86_64 or riscv64, with
+/// `capability=host` unless `options` name a capability.
+#[cfg_attr(
+    not(any(feature = "cuda", feature = "riscv", feature = "x86", feature = "host")),
+    allow(unused_variables)
+)]
+pub fn compile_graph<'a, L: Lowering<'a>>(
+    device: &str,
+    graph: &Graph,
+    lowering: &L,
+    mode: LoweringMode,
+    options: &str,
+    cache_dir: &str,
+    force: bool,
+) -> Result<()> {
+    match device {
+        #[cfg(feature = "cuda")]
+        "cuda" => {
+            let options = teeny_cuda::compiler::options::Options::parse(options)?;
+            teeny_cuda::compiler::aot::compile_graph(
+                graph, lowering, mode, &options, cache_dir, force,
+            )?;
+            Ok(())
+        }
+        #[cfg(feature = "riscv")]
+        "riscv" => riscv(graph, lowering, mode, options, cache_dir, force),
+        #[cfg(feature = "x86")]
+        "x86" => x86(graph, lowering, mode, options, cache_dir, force),
+        #[cfg(feature = "host")]
+        "host" => {
+            let options = host_options(options);
+            match std::env::consts::ARCH {
+                "x86_64" => x86(graph, lowering, mode, &options, cache_dir, force),
+                "riscv64" => riscv(graph, lowering, mode, &options, cache_dir, force),
+                other => Err(anyhow!(
+                    "--device host compiles for this machine's CPU, which must be x86_64 or \
+                     riscv64; this one is {other} (pick --device cuda, riscv or x86 instead)"
+                )),
+            }
+        }
+        other => Err(anyhow!(
+            "unsupported --device '{other}'; supported backends: {}",
+            devices().join(", ")
+        )),
+    }
+}
+
+/// [`compile_graph`] for the RISC-V backend.
+#[cfg(any(feature = "riscv", feature = "host"))]
+fn riscv<'a, L: Lowering<'a>>(
+    graph: &Graph,
+    lowering: &L,
+    mode: LoweringMode,
+    options: &str,
+    cache_dir: &str,
+    force: bool,
+) -> Result<()> {
+    let options = teeny_riscv::compiler::options::Options::parse(options)?;
+    teeny_riscv::compiler::aot::compile_graph(graph, lowering, mode, &options, cache_dir, force)?;
+    Ok(())
+}
+
+/// [`compile_graph`] for the x86_64 backend.
+#[cfg(any(feature = "x86", feature = "host"))]
+fn x86<'a, L: Lowering<'a>>(
+    graph: &Graph,
+    lowering: &L,
+    mode: LoweringMode,
+    options: &str,
+    cache_dir: &str,
+    force: bool,
+) -> Result<()> {
+    let options = teeny_x86::compiler::options::Options::parse(options)?;
+    teeny_x86::compiler::aot::compile_graph(graph, lowering, mode, &options, cache_dir, force)?;
+    Ok(())
 }
 
 /// `options` for `--device host`: `capability=host` unless they name a capability already.
@@ -274,6 +359,10 @@ mod tests {
             "capability=host,log-level=debug"
         );
         assert_eq!(host_options("capability=x86-64-v3"), "capability=x86-64-v3");
+        assert_eq!(
+            host_options("log-level=debug, capability=znver4"),
+            "log-level=debug, capability=znver4"
+        );
     }
 
     #[test]
@@ -357,5 +446,38 @@ mod tests {
             capabilities("cuda", Some("capability=sm_90,maxnreg=16")).unwrap(),
             [Some("sm_90".to_string())]
         );
+    }
+
+    #[test]
+    fn test_compile_graph_refuses_an_unknown_device() {
+        let err = super::compile_graph(
+            "tpu",
+            &teeny_core::graph::Graph::new(),
+            &NoLowering,
+            teeny_core::model::LoweringMode::Inference,
+            "",
+            "/nonexistent",
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("unsupported --device 'tpu'"), "{err}");
+        for device in super::devices() {
+            assert!(err.contains(device), "{err}");
+        }
+    }
+
+    /// A lowering the unknown-device test never reaches.
+    struct NoLowering;
+
+    impl<'a> teeny_core::model::Lowering<'a> for NoLowering {
+        fn lower(
+            &self,
+            _graph: &teeny_core::graph::Graph,
+            _mode: teeny_core::model::LoweringMode,
+        ) -> anyhow::Result<teeny_core::utils::dag::Dag<Box<dyn teeny_core::model::ExecutableOp>>>
+        {
+            unreachable!("an unknown device fails before lowering")
+        }
     }
 }

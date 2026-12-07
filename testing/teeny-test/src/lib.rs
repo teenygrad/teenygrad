@@ -36,6 +36,10 @@ pub use asm::read_compiled_asm;
 pub use cache::teenyc_cache_dir;
 pub use fixtures::{load_fixture, load_fixture_i32};
 
+// These two are backend-specific by nature, so they keep their own features rather than going
+// through teeny-runtime's `Backend` (teenygrad#334): `cuda` sizes launches from a CUDA
+// kernel's PTX metadata and resolves a GPU's compute capability, and `riscv::qemu` runs a
+// kernel under `qemu-riscv64` with a cross-compiled harness.
 #[cfg(feature = "cuda")]
 pub mod cuda;
 

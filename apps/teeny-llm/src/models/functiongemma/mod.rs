@@ -27,7 +27,7 @@
 //! `1 + w` scale, gated tanh-GELU). See `docs/running-models.md` for running it on CUDA,
 //! on a RISC-V board and on an x86_64 CPU.
 
-#[cfg(not(any(feature = "cuda", feature = "riscv", feature = "x86", feature = "host")))]
+#[cfg(not(feature = "backend"))]
 compile_error!(
     "the `functiongemma3` feature needs a backend to run on: enable `cuda`, `riscv`, `qemu`, `x86` or `host` with it"
 );
@@ -36,15 +36,15 @@ pub mod chat;
 pub mod config;
 pub mod kernels;
 pub mod model;
-#[cfg(any(feature = "cuda", feature = "riscv", feature = "x86", feature = "host"))]
+#[cfg(feature = "backend")]
 pub mod runner;
-#[cfg(any(feature = "cuda", feature = "riscv", feature = "x86", feature = "host"))]
+#[cfg(feature = "backend")]
 pub mod serve;
 pub mod tools;
 
 pub use crate::kernels::attention::PastLen;
 pub use config::GemmaConfig;
-#[cfg(any(feature = "cuda", feature = "riscv", feature = "x86", feature = "host"))]
+#[cfg(feature = "backend")]
 pub use serve::FunctionGemmaChat;
-#[cfg(any(feature = "cuda", feature = "riscv", feature = "x86", feature = "host"))]
+#[cfg(feature = "backend")]
 pub(crate) use serve::load;
