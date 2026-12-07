@@ -80,4 +80,13 @@ impl<const HOST: bool> Backend for RiscvBackend<HOST> {
     fn load_program<K: Kernel>(path: &str) -> Result<RiscvProgram<'static, K>> {
         RiscvProgram::<K>::try_new(path)
     }
+
+    /// As [`Self::load_program`], recording the capability `target` compiled it for, which a
+    /// core group checks before running it.
+    fn load_program_for<K: Kernel>(
+        path: &str,
+        target: &Target,
+    ) -> Result<RiscvProgram<'static, K>> {
+        Ok(RiscvProgram::<K>::try_new(path)?.with_capability(target.capability.to_string()))
+    }
 }

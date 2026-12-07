@@ -100,9 +100,13 @@ pub trait CpuArch: Sized + Send + Sync + 'static {
     /// Runs on the launching thread before each launch.
     fn on_launch() {}
 
-    /// Runs first on each thread of a core group, worker or lead, once it is on the group's
-    /// cores.
-    fn on_group_thread_start() {}
+    /// Runs first on each thread of core group `group`, worker or lead, once it is on the
+    /// group's cores: prepares the thread, and checks the cores can run the group's kernels.
+    /// An error stops the group from starting.
+    fn on_group_thread_start(group: &CoreGroup) -> Result<(), String> {
+        let _ = group;
+        Ok(())
+    }
 
     /// The core groups on this machine, used when `<ENV_PREFIX>_GROUPS` is unset. Default:
     /// one group, `all`, of every core ([`CoreGroup::all_cores`]).

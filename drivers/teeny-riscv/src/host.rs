@@ -85,9 +85,28 @@ fn hwcap() -> Option<u64> {
     })
 }
 
+/// Fails when the calling thread's core, whose vectors are `vlen` bits, is narrower than core
+/// group `group`'s kernels, compiled for `capability`, assume: a kernel would compute with
+/// lanes that don't exist, and give wrong results rather than trap.
+pub(crate) fn check_group_vlen(
+    group: &str,
+    capability: Capability,
+    vlen: usize,
+) -> Result<(), String> {
+    let min = capability.min_vlen_bits();
+    if vlen < min {
+        return Err(format!(
+            "core group `{group}` runs kernels compiled for {capability}, which assume \
+             {min}-bit vectors, but this core's vectors are {vlen} bits: the group's cores \
+             are not the kind its capability is for"
+        ));
+    }
+    Ok(())
+}
+
 /// This CPU's vector register width in bits (`vlenb` × 8). Only called once `AT_HWCAP`
 /// shows the V extension, without which reading `vlenb` traps.
-fn vlen_bits() -> usize {
+pub(crate) fn vlen_bits() -> usize {
     #[cfg(target_arch = "riscv64")]
     {
         let vlenb: usize;
@@ -142,6 +161,18 @@ mod tests {
             Capability::GenericRvv1_0
         );
         assert_eq!(capability_from_cpuinfo(""), Capability::GenericRvv1_0);
+    }
+
+    #[test]
+    fn test_narrow_vlen_names_both_widths() {
+        assert!(super::check_group_vlen("a100", Capability::SpacemitK3A100, 1024).is_ok());
+        assert!(super::check_group_vlen("x100", Capability::SpacemitK3X100, 256).is_ok());
+        let err = super::check_group_vlen("a100", Capability::SpacemitK3A100, 256).unwrap_err();
+        assert!(err.contains("`a100`"), "{err}");
+        assert!(
+            err.contains("1024-bit") && err.contains("256 bits"),
+            "{err}"
+        );
     }
 
     #[test]

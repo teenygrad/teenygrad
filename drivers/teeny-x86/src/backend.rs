@@ -78,4 +78,10 @@ impl<const HOST: bool> Backend for X86Backend<HOST> {
     fn load_program<K: Kernel>(path: &str) -> Result<X86Program<'static, K>> {
         X86Program::<K>::try_new(path)
     }
+
+    /// As [`Self::load_program`], recording the capability `target` compiled it for, which a
+    /// core group checks before running it.
+    fn load_program_for<K: Kernel>(path: &str, target: &Target) -> Result<X86Program<'static, K>> {
+        Ok(X86Program::<K>::try_new(path)?.with_capability(target.capability.to_string()))
+    }
 }

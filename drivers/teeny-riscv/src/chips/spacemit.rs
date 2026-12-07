@@ -262,7 +262,7 @@ mod tests {
             "teeny-test",
             configure::<RiscvArch>(None, None).unwrap(),
             Duration::from_micros(50),
-            || {},
+            <RiscvArch as teeny_elf::CpuArch>::on_group_thread_start,
         );
         let here = affinity::get().unwrap();
         let group = groups.get(name).unwrap();

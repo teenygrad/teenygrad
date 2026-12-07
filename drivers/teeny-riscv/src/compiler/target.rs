@@ -126,6 +126,20 @@ impl teeny_elf::CpuArch for RiscvArch {
     fn core_groups() -> Vec<teeny_elf::CoreGroup> {
         crate::chips::core_groups()
     }
+
+    /// Checks the core this group thread landed on has vectors at least as wide as the
+    /// group's capability assumes (see [`crate::host::check_group_vlen`]). Only on a riscv64
+    /// host, where group threads run kernels.
+    fn on_group_thread_start(group: &teeny_elf::CoreGroup) -> Result<(), String> {
+        let Some(capability) = &group.capability else {
+            return Ok(());
+        };
+        if !cfg!(target_arch = "riscv64") {
+            return Ok(());
+        }
+        let capability: Capability = capability.parse()?;
+        crate::host::check_group_vlen(&group.name, capability, crate::host::vlen_bits())
+    }
 }
 
 impl Capability {

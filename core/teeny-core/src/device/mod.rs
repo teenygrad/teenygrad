@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+use alloc::vec::Vec;
+
 use crate::{
     device::{
         buffer::Buffer,
@@ -33,6 +35,7 @@ pub mod context;
 pub mod program;
 /// Issuing device work in order, and recording it to replay.
 pub mod stream;
+pub mod topology;
 
 /// A device-specific kernel launch configuration (grid/block dimensions, etc).
 pub trait LaunchConfig: Sized {
@@ -62,4 +65,47 @@ pub trait Device<'a>: Sized {
         cfg: &Self::LaunchConfig,
         args: K::Args<'a>,
     ) -> Result<()>;
+
+    /// Signaled when a [`Self::launch_on`] has finished. A device that launches synchronously
+    /// uses [`topology::Finished`]; any event can stand for a launch already finished.
+    type Event: From<topology::Finished>;
+
+    /// The units this device launches on, unit 0 first. Default: one unit, the whole device.
+    /// Fails when the device's units are misconfigured, such as a core group setting naming
+    /// a group the CPU doesn't have.
+    fn units(&self) -> Result<Vec<topology::UnitInfo>> {
+        Ok(alloc::vec![topology::UnitInfo::whole_device(
+            1,
+            topology::MemoryDomain::Host
+        )])
+    }
+
+    /// Launches `program` on `unit`, after the launches `wait` stands for, and returns its
+    /// event without necessarily waiting for it. A unit runs only kernels compiled for its own
+    /// capability ([`topology::UnitInfo::capability`]), and refuses others.
+    ///
+    /// Default, for a device of one unit: [`Self::launch`] on unit 0, which has finished by
+    /// the time it returns. Fails for any other unit.
+    fn launch_on<K: Kernel>(
+        &self,
+        unit: topology::UnitId,
+        program: &Self::Program<K>,
+        cfg: &Self::LaunchConfig,
+        args: K::Args<'a>,
+        wait: &[Self::Event],
+    ) -> Result<Self::Event> {
+        let _ = wait;
+        if unit != topology::UnitId::WHOLE_DEVICE {
+            anyhow::bail!("this device has one unit, unit 0, so it can't launch on {unit}");
+        }
+        self.launch(program, cfg, args)?;
+        Ok(topology::Finished.into())
+    }
+
+    /// Blocks until `event` is signaled. Default: returns at once, for a device whose
+    /// launches finish before [`Self::launch_on`] returns.
+    fn synchronize(&self, event: &Self::Event) -> Result<()> {
+        let _ = event;
+        Ok(())
+    }
 }

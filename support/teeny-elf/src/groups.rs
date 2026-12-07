@@ -254,11 +254,14 @@ pub fn groups<A: CpuArch>() -> Result<&'static Groups, String> {
         .map_err(Clone::clone)
 }
 
+/// What runs on each group thread once it is placed: [`CpuArch::on_group_thread_start`].
+pub type Prepare = fn(&CoreGroup) -> Result<(), String>;
+
 /// Core groups, each started on its first use. See the module docs.
 pub struct Groups {
     thread_name: &'static str,
     spin: Duration,
-    prepare: fn(),
+    prepare: Prepare,
     slots: Vec<Slot>,
 }
 
@@ -277,7 +280,7 @@ impl Groups {
         thread_name: &'static str,
         configured: Vec<(CoreGroup, Duration)>,
         spin: Duration,
-        prepare: fn(),
+        prepare: Prepare,
     ) -> Self {
         Self {
             thread_name,
@@ -342,16 +345,15 @@ impl Group {
         config: &CoreGroup,
         delay: Duration,
         spin: Duration,
-        prepare: fn(),
+        prepare: Prepare,
     ) -> Result<Self, String> {
         let name = &config.name;
         // Every worker and the lead report whether they entered the group.
         let (entered_tx, entered_rx) = std::sync::mpsc::channel::<(String, Result<(), String>)>();
-        let placement = config.placement.clone();
+        let group = config.clone();
         let enter = move || {
-            placement.enter()?;
-            prepare();
-            Ok(())
+            group.placement.enter()?;
+            prepare(&group)
         };
         let lead_enter = enter.clone();
         let worker_tx = Mutex::new(entered_tx.clone());
@@ -601,7 +603,9 @@ pub(crate) mod tests {
 
     fn started(groups: &str, delays: Option<&str>) -> Groups {
         let configured = configure::<AnyNameArch>(Some(groups), delays).unwrap();
-        Groups::new("teeny-test", configured, Duration::from_micros(50), || {})
+        Groups::new("teeny-test", configured, Duration::from_micros(50), |_| {
+            Ok(())
+        })
     }
 
     /// The lead's thread id and the ids of the threads one job ran on.
@@ -762,7 +766,7 @@ pub(crate) mod tests {
             "teeny-test",
             vec![(config, Duration::ZERO)],
             Duration::from_micros(50),
-            || {},
+            |_| Ok(()),
         );
         let err = groups.get("a").err().unwrap();
         assert!(err.contains("core group `a` could not start"), "{err}");
@@ -783,7 +787,7 @@ pub(crate) mod tests {
             "teeny-test",
             vec![(config, Duration::ZERO)],
             Duration::from_micros(50),
-            || {},
+            |_| Ok(()),
         );
         let (lead, workers) = groups
             .get("one")
@@ -809,8 +813,9 @@ pub(crate) mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static PREPARED: AtomicUsize = AtomicUsize::new(0);
         let configured = configure::<AnyNameArch>(Some("p:3"), None).unwrap();
-        let groups = Groups::new("teeny-test", configured, Duration::from_micros(50), || {
+        let groups = Groups::new("teeny-test", configured, Duration::from_micros(50), |_| {
             PREPARED.fetch_add(1, Ordering::SeqCst);
+            Ok(())
         });
         groups.get("p").unwrap();
         assert_eq!(PREPARED.load(Ordering::SeqCst), 4, "3 workers and the lead");

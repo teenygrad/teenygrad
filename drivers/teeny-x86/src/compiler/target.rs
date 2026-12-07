@@ -137,8 +137,9 @@ impl teeny_elf::CpuArch for X86Arch {
         crate::host::request_amx();
     }
 
-    fn on_group_thread_start() {
+    fn on_group_thread_start(_group: &teeny_elf::CoreGroup) -> Result<(), String> {
         crate::host::request_amx();
+        Ok(())
     }
 
     /// Any name: a fake group of every core, for testing what runs across groups.
@@ -154,11 +155,17 @@ impl teeny_elf::CpuArch for X86Arch {
 mod tests {
     use super::{Capability, X86Arch};
     use std::time::Duration;
+    use teeny_elf::CpuArch;
     use teeny_elf::groups::{Groups, configure};
 
     fn fake_groups(spec: &str) -> Groups {
         let configured = configure::<X86Arch>(Some(spec), None).unwrap();
-        Groups::new("teeny-x86", configured, Duration::from_micros(50), || {})
+        Groups::new(
+            "teeny-x86",
+            configured,
+            Duration::from_micros(50),
+            X86Arch::on_group_thread_start,
+        )
     }
 
     #[test]

@@ -18,6 +18,9 @@ use std::marker::PhantomData;
 
 use teeny_core::device::Device;
 use teeny_core::device::program::Kernel;
+#[cfg(target_arch = "x86_64")]
+use teeny_core::device::topology::UnitId;
+use teeny_core::device::topology::{Finished, UnitInfo};
 use teeny_core::dtype::Num;
 
 use crate::device::buffer::X86Buffer;
@@ -72,6 +75,7 @@ impl<'a> Device<'a> for X86Device<'a> {
     type Program<K: Kernel> = X86Program<'a, K>;
     type LaunchConfig = X86LaunchConfig;
     type Stream = teeny_elf::stream::HostStream<Self>;
+    type Event = Finished;
 
     /// Allocates a zero-initialized host buffer -- host memory *is* the device memory here.
     fn buffer<N: Num>(&self, count: usize) -> Result<Self::Buffer<N>> {
@@ -97,6 +101,36 @@ impl<'a> Device<'a> for X86Device<'a> {
             cfg.grid,
             &args,
         )
+    }
+
+    /// Unit 0, the launcher's pool, then a unit per core group: `TEENY_X86_GROUPS`'s fake
+    /// groups, or one group of every core.
+    fn units(&self) -> Result<Vec<UnitInfo>> {
+        teeny_elf::launcher::units::<crate::compiler::target::X86Arch>()
+    }
+
+    /// Runs `program` on `unit`, as [`Self::launch`] for unit 0 and on a core group's workers
+    /// for the others, and returns once it has finished. A group refuses a program compiled
+    /// for another capability, even one this CPU could run; `wait` is empty or finished.
+    #[cfg(target_arch = "x86_64")]
+    fn launch_on<K: Kernel>(
+        &self,
+        unit: UnitId,
+        program: &Self::Program<K>,
+        cfg: &Self::LaunchConfig,
+        args: K::Args<'a>,
+        _wait: &[Finished],
+    ) -> Result<Finished> {
+        teeny_elf::launcher::launch_on::<crate::compiler::target::X86Arch, _>(
+            &self.libraries,
+            unit,
+            program.path(),
+            program.entry_point(),
+            program.capability(),
+            cfg.grid,
+            &args,
+        )?;
+        Ok(Finished)
     }
 
     /// Always panics: an x86_64 kernel can only run on an x86_64 host.
