@@ -174,6 +174,21 @@ pub struct EmbedRuntimeOp<D: FloatBytes + Send + Sync + 'static> {
 }
 
 impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for EmbedRuntimeOp<D> {
+    /// Token ids, whole floats below the vocabulary size.
+    fn bench_input(&self, slot: usize) -> teeny_core::model::InputDist {
+        match slot {
+            0 => teeny_core::model::InputDist::Bounded {
+                max: self.vocab,
+                words: teeny_core::model::IndexWords::F32,
+            },
+            _ => teeny_core::model::InputDist::Uniform,
+        }
+    }
+
+    fn index_slots(&self) -> &'static [usize] {
+        &[0]
+    }
+
     fn n_activation_inputs(&self) -> usize {
         1
     }

@@ -803,6 +803,11 @@ pub fn log_softmax_backward<T: Triton, const BLOCK_SIZE: i32>(
 }
 
 impl teeny_core::model::RuntimeOp for LogSoftmaxForward {
+    /// Logits, spread as a model's are, so the exponentials don't all round to 1.
+    fn bench_input(&self, _slot: usize) -> teeny_core::model::InputDist {
+        teeny_core::model::InputDist::Scaled { std: 4.0 }
+    }
+
     fn n_activation_inputs(&self) -> usize {
         1
     }

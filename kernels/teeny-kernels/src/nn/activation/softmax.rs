@@ -159,6 +159,11 @@ pub(crate) fn rows_and_cols(shape: &[usize]) -> (usize, usize) {
 }
 
 impl<D: Float + Send + Sync + 'static> teeny_core::model::RuntimeOp for SoftmaxForward<D> {
+    /// Logits, spread as a model's are, so the exponentials don't all round to 1.
+    fn bench_input(&self, _slot: usize) -> teeny_core::model::InputDist {
+        teeny_core::model::InputDist::Scaled { std: 4.0 }
+    }
+
     fn n_activation_inputs(&self) -> usize {
         1
     }
@@ -202,4 +207,15 @@ pub struct SoftmaxOp<'a, T: Float> {
     pub forward: SoftmaxForward<T>,
     pub backward: SoftmaxBackward<T>,
     _marker: core::marker::PhantomData<&'a ()>,
+}
+
+#[cfg(test)]
+mod bench_input_tests {
+    use teeny_core::model::{InputDist, RuntimeOp};
+
+    #[test]
+    fn test_softmax_input_is_scaled() {
+        let op = super::SoftmaxForward::<f32>::new(128);
+        assert_eq!(op.bench_input(0), InputDist::Scaled { std: 4.0 });
+    }
 }
