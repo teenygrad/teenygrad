@@ -43,6 +43,24 @@ kernel into a cache directory, keyed by kernel id and capability. Options are pa
 `compiler::options::Options::parse` from strings like `"capability=spacemit-k3,log-level=debug"`.
 This is what `teeny-cli`'s `--device riscv` backend (feature `riscv`) calls.
 
+Two more keys serve boards with core groups:
+
+- **`units=spacemit-k3-x100,spacemit-k3-a100`** also compiles every kernel for each of these
+  capabilities, the core groups', into the same cache. It takes no group names: those (`x100`,
+  `a100`) come from the chip's own table on the board.
+- **`plans=<dir>`** keeps, of the groups' kernels, only those the plans in `<dir>` place.
+  These are the plans a board's `cargo teeny tune` wrote.
+
+## Core groups
+
+On a chip whose cores differ, such as the SpacemiT K3 (X100 and A100), the device has a unit per
+core group after unit 0, the launcher's pool. Each group runs kernels compiled for its own
+capability, on its own workers. The chip table in `chips/` names the groups.
+`TEENY_RISCV_GROUPS=x100:6,a100:7` sizes them.
+
+Which unit runs a node is the runtime's choice. `TEENY_PLACE` pins nodes, and
+`TEENY_PLACEMENT=auto` tunes and places them; see teeny-llm's `docs/running-models.md`.
+
 ## Prerequisites
 
 Like `teeny-cuda`, kernel compilation shells out to the `teenyc` compiler at runtime — see

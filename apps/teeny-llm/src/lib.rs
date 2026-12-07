@@ -51,3 +51,16 @@ pub use embedding::Embeddings;
 pub use error::{Error, Result};
 pub use timings::Timings;
 pub use types::{ModelInfo, Usage};
+
+/// How this process places its models' kernels on the device's units
+/// (`teeny_runtime::model::placement_report`), or `None` in a build without a model.
+pub fn placement_report() -> Option<String> {
+    #[cfg(any(feature = "functiongemma3", feature = "inkling2"))]
+    {
+        Some(teeny_runtime::model::placement_report())
+    }
+    #[cfg(not(any(feature = "functiongemma3", feature = "inkling2")))]
+    {
+        None
+    }
+}

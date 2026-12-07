@@ -58,6 +58,12 @@ pub trait Target: Send + Sync {
 
     /// Asks the model to reply to the user message `text`, generating at most `max_tokens`.
     fn chat(&self, text: String, max_tokens: u32) -> BoxFuture<'_, anyhow::Result<Sample>>;
+
+    /// How the model's kernels are placed on the device's units, if this target knows:
+    /// `off`, `sequential`, or `auto` with each plan's id. Asked after the runs.
+    fn placement(&self) -> Option<String> {
+        None
+    }
 }
 
 /// A chat model in this process.
@@ -77,6 +83,10 @@ impl LocalTarget {
 }
 
 impl Target for LocalTarget {
+    fn placement(&self) -> Option<String> {
+        teeny_llm::placement_report()
+    }
+
     fn describe(&self) -> String {
         format!("{} ({})", self.model.info().id, self.label)
     }
@@ -318,6 +328,9 @@ pub struct Report {
     pub load_ms: Option<f64>,
     pub repetitions: u32,
     pub warmup: u32,
+    /// How the model's kernels were placed (`off`, `sequential`, or `auto` with each plan's
+    /// id), when the target knows.
+    pub placement: Option<String>,
     pub results: Vec<TestResult>,
 }
 
@@ -485,6 +498,7 @@ pub async fn run(
         load_ms,
         repetitions: workload.repetitions,
         warmup: workload.warmup,
+        placement: target.placement(),
         results,
     })
 }
@@ -566,6 +580,9 @@ impl Report {
             "; {} run(s) per test after {} warm-up\n\n",
             self.repetitions, self.warmup
         ));
+        if let Some(placement) = &self.placement {
+            out.push_str(&format!("placement: {placement}\n\n"));
+        }
         out.push_str(
             "| test | prompt | cached | generated | tokens/s | first token | p50 | p90 | p99 |\n",
         );
@@ -600,6 +617,33 @@ impl Report {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_bench_report_names_the_plan() {
+        let report = Report {
+            target: "functiongemma3:270m (in-process, riscv)".into(),
+            load_ms: None,
+            repetitions: 1,
+            warmup: 0,
+            placement: Some("auto: 0123abcd/rows=16 placed, 0123abcd/rows=1 sequential".into()),
+            results: Vec::new(),
+        };
+        let md = report.markdown();
+        assert!(
+            md.contains("placement: auto: 0123abcd/rows=16 placed, 0123abcd/rows=1 sequential"),
+            "{md}"
+        );
+        let json = serde_json::to_string(&report).unwrap();
+        assert!(
+            json.contains(r#""placement":"auto: 0123abcd/rows=16 placed"#),
+            "{json}"
+        );
+        let none = Report {
+            placement: None,
+            ..report
+        };
+        assert!(!none.markdown().contains("placement"));
+    }
 
     #[test]
     fn test_summary_is_mean_and_sample_stddev() {
