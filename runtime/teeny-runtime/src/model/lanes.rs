@@ -139,6 +139,25 @@ impl Lanes {
                 lanes[lane].steps.push(Step::Signal { event });
             }
         }
+        // Every wait has a signal in another lane, or the lane would wait forever.
+        #[cfg(debug_assertions)]
+        for (l, lane) in lanes.iter().enumerate() {
+            for step in &lane.steps {
+                if let Step::Wait { event } = step {
+                    let signalled = lanes.iter().enumerate().any(|(k, other)| {
+                        k != l
+                            && other
+                                .steps
+                                .iter()
+                                .any(|s| matches!(s, Step::Signal { event: e } if e == event))
+                    });
+                    assert!(
+                        signalled,
+                        "lane {l} waits for event {event}, which no lane signals"
+                    );
+                }
+            }
+        }
         Self {
             lanes,
             counters: (0..event_of.len()).map(|_| AtomicU64::new(0)).collect(),

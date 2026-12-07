@@ -547,6 +547,9 @@ pub struct CompileOptions {
     pub pins: Pins,
     /// How a forward run issues its launches.
     pub placement: Placement,
+    /// The most words a schedule's arena may take: laying out a bigger one fails, before
+    /// anything runs. `None`, the default, sets no limit.
+    pub arena_cap_words: Option<usize>,
 }
 
 impl CompileOptions {
@@ -558,6 +561,12 @@ impl CompileOptions {
             policy: VariantPolicy::Single,
             pins: Pins::from_env()?,
             placement: Placement::from_env()?,
+            arena_cap_words: match std::env::var("TEENY_ARENA_CAP_WORDS") {
+                Ok(v) => Some(v.trim().parse().with_context(|| {
+                    format!("TEENY_ARENA_CAP_WORDS={v:?} is not a number of words")
+                })?),
+                Err(_) => None,
+            },
         })
     }
 }
@@ -750,6 +759,8 @@ pub struct RuntimeModel<'a> {
     id: u64,
     /// How forward runs issue their launches.
     placement: Placement,
+    /// The most words a schedule's arena may take.
+    arena_cap_words: Option<usize>,
     /// The schedule [`Placement::Sequential`] replays, kept while runs ask for the same
     /// outputs at the same row count.
     schedule: Option<Capture<'a>>,
@@ -1217,6 +1228,7 @@ impl<'a> RuntimeModel<'a> {
             unloaded,
             id: NEXT_MODEL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             placement: options.placement,
+            arena_cap_words: options.arena_cap_words,
             schedule: None,
             schedule_refusal,
             #[cfg(feature = "training")]
@@ -2189,6 +2201,25 @@ impl<'a> RuntimeModel<'a> {
     }
 }
 
+/// Checks a layout in a debug build: two buffers that `conflict` (live at once) never
+/// share a word.
+#[cfg(debug_assertions)]
+fn check_layout(
+    layout: &crate::memplan::Plan,
+    words: &[usize],
+    conflict: impl Fn(usize, usize) -> bool,
+) -> Result<()> {
+    for i in 0..words.len() {
+        for j in 0..i {
+            let (a, b) = (layout.offsets[i], layout.offsets[j]);
+            if a < b + words[j].max(1) && b < a + words[i].max(1) && conflict(i, j) {
+                bail!("buffers {i} and {j} are live at once and share words at {a} and {b}");
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Whether [`RuntimeModel::plan_forward`] reuses an activation's buffer once nothing
 /// reads it again, or keeps every activation for a backward pass.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2621,6 +2652,15 @@ impl<'a> RuntimeModel<'a> {
         let mut output_at: HashMap<usize, usize> = HashMap::new();
         let mut padded_at: HashMap<usize, usize> = HashMap::new();
         let mut scratch_at: HashMap<(usize, usize), usize> = HashMap::new();
+        // For a schedule in lanes: each request's writer, and every node that uses it
+        // (`None` for an output read back after the replay).
+        let mut uses: Vec<(usize, Vec<Option<usize>>)> = Vec::new();
+        let mut readers: HashMap<usize, Vec<usize>> = HashMap::new();
+        for &idx in &self.topo {
+            for &p in &self.parents[idx] {
+                readers.entry(p).or_default().push(idx);
+            }
+        }
         for (step, &idx) in self.topo.iter().enumerate() {
             let node = &self.nodes[idx];
             let Some(op) = node.op.as_ref() else {
@@ -2639,6 +2679,14 @@ impl<'a> RuntimeModel<'a> {
                     first: step,
                     last,
                 });
+                let mut users: Vec<Option<usize>> = std::iter::once(idx)
+                    .chain(readers.get(&idx).into_iter().flatten().copied())
+                    .map(Some)
+                    .collect();
+                if pinned.contains(&idx) {
+                    users.push(None);
+                }
+                uses.push((idx, users));
             }
             if let Some(p) = &op.padded {
                 padded_at.insert(idx, requests.len());
@@ -2647,6 +2695,7 @@ impl<'a> RuntimeModel<'a> {
                     first: step,
                     last: step,
                 });
+                uses.push((idx, vec![Some(idx)]));
             }
             let nulls = vec![null; self.parents[idx].len()];
             for launch in self.node_launches(idx, &nulls, null) {
@@ -2659,15 +2708,40 @@ impl<'a> RuntimeModel<'a> {
                         first: step,
                         last: step,
                     });
+                    uses.push((idx, vec![Some(idx)]));
                 }
             }
         }
-        if in_lanes {
-            for request in &mut requests {
-                (request.first, request.last) = (0, usize::MAX);
+        let layout = if in_lanes {
+            let hb = self.lanes_happen_before();
+            let words: Vec<usize> = requests.iter().map(|r| r.words).collect();
+            let order: Vec<usize> = requests.iter().map(|r| r.first).collect();
+            let conflict =
+                |i: usize, j: usize| !hb.disjoint((uses[i].0, &uses[i].1), (uses[j].0, &uses[j].1));
+            let layout = crate::memplan::plan_with(&words, &order, ALIGN, conflict);
+            #[cfg(debug_assertions)]
+            check_layout(&layout, &words, conflict)?;
+            layout
+        } else {
+            let layout = plan(&requests, ALIGN);
+            #[cfg(debug_assertions)]
+            {
+                let words: Vec<usize> = requests.iter().map(|r| r.words).collect();
+                check_layout(&layout, &words, |i, j| {
+                    requests[i].first <= requests[j].last && requests[j].first <= requests[i].last
+                })?;
             }
+            layout
+        };
+        if let Some(cap) = self.arena_cap_words
+            && layout.words > cap
+        {
+            bail!(
+                "the schedule's arena needs {} words, over the {cap}-word cap \
+                 (TEENY_ARENA_CAP_WORDS)",
+                layout.words
+            );
         }
-        let layout = plan(&requests, ALIGN);
         let arena = device.buffer::<f32>(layout.words.max(1))?;
         let base = ptr(&arena);
         let in_arena = |request: usize| -> RawPtr {
@@ -2676,6 +2750,17 @@ impl<'a> RuntimeModel<'a> {
                 .cast()
         };
 
+        #[cfg(debug_assertions)]
+        for (idx, n) in self.nodes.iter().enumerate() {
+            if let (None, Some(buffer)) = (&n.op, &n.output) {
+                let p = ptr(buffer) as usize;
+                let (lo, hi) = (base as usize, base as usize + layout.words * 4);
+                ensure!(
+                    !(lo..hi).contains(&p),
+                    "input node {idx}'s buffer lies in the schedule's arena"
+                );
+            }
+        }
         let at: Vec<RawPtr> = self
             .nodes
             .iter()
@@ -2775,6 +2860,22 @@ impl<'a> RuntimeModel<'a> {
             live += delta;
             peak_words = peak_words.max(live as usize);
         }
+        let mut reused = reused;
+        if in_lanes {
+            // Steps in different lanes have no common order to count live words along, or
+            // to say which buffer came first: count each buffer sharing bytes with another.
+            peak_words = layout.words;
+            reused = (0..requests.len())
+                .filter(|&i| {
+                    let (lo, hi) = (layout.offsets[i], layout.offsets[i] + requests[i].words);
+                    (0..requests.len()).any(|j| {
+                        j != i
+                            && layout.offsets[j] < hi
+                            && lo < layout.offsets[j] + requests[j].words
+                    })
+                })
+                .count();
+        }
         let output_buffers = outputs
             .iter()
             .map(|o| {
@@ -2797,6 +2898,38 @@ impl<'a> RuntimeModel<'a> {
                 peak_words,
             },
         })
+    }
+
+    /// Which nodes finish before which others start when the pinned nodes run in lanes:
+    /// each lane's nodes in order, unit 0's first, and each node another unit reads
+    /// before that unit's first reader of it, as [`lanes::Lanes::partition`] lays them out.
+    fn lanes_happen_before(&self) -> crate::memplan::HappensBefore {
+        let mut lane_of: BTreeMap<UnitId, usize> = BTreeMap::new();
+        let ops: Vec<(usize, UnitId)> = self
+            .topo
+            .iter()
+            .filter_map(|&idx| Some((idx, self.nodes[idx].op.as_ref()?.unit)))
+            .collect();
+        for (_, unit) in &ops {
+            let next = lane_of.len();
+            lane_of.entry(*unit).or_insert(next);
+        }
+        // Lanes are numbered by unit, as `partition` orders them.
+        let units: Vec<UnitId> = lane_of.keys().copied().collect();
+        let mut lanes: Vec<Vec<usize>> = vec![Vec::new(); units.len()];
+        let unit_of: HashMap<usize, UnitId> = ops.iter().copied().collect();
+        let mut waited: BTreeSet<(UnitId, usize)> = BTreeSet::new();
+        let mut waits = Vec::new();
+        for &(idx, unit) in &ops {
+            let lane = units.binary_search(&unit).expect("a unit of the model");
+            lanes[lane].push(idx);
+            for &p in &self.parents[idx] {
+                if unit_of.get(&p).is_some_and(|u| *u != unit) && waited.insert((unit, p)) {
+                    waits.push((p, idx));
+                }
+            }
+        }
+        crate::memplan::HappensBefore::new(&lanes, &waits)
     }
 
     /// [`Self::run_captured_feeds`] with every input copied.

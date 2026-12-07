@@ -189,3 +189,100 @@ fn test_diamond_on_two_capabilities_matches_within_tolerance() {
         );
     }
 }
+
+/// A chain across two units, `x -> a1 (a) -> b1 (b) -> a2 (a) -> b2 (b)`, each step a
+/// ReLU: every link waits for the one before, so a lane schedule orders every buffer
+/// against the next but one and shares their bytes (#373), as a schedule on one unit would.
+#[test]
+fn test_lane_schedule_shares_storage_it_can_order() {
+    init();
+    let (device, target) = device_and_target();
+    let mut g = Graph::new();
+    let shape = vec![Some(ROWS), Some(IN)];
+    let mut last = g.add_node(Op::Input, vec![], DtypeRepr::F32, shape.clone());
+    let x = last;
+    for name in ["a1", "b1", "a2", "b2"] {
+        last = g.add_node(Op::Relu, vec![last], DtypeRepr::F32, shape.clone());
+        g.names.insert(last, name.to_string());
+    }
+    let mut model = RuntimeModel::compile_with(
+        &device,
+        &g,
+        &TritonLowering::new(),
+        LoweringMode::Inference,
+        &target,
+        ROWS,
+        false,
+        &CompileOptions {
+            pins: Pins::parse("a*=a,b*=b").unwrap(),
+            ..Default::default()
+        },
+    )
+    .expect("compile");
+    let out = model.graph_to_dag()[last];
+    let capture = model.capture(&device, &[out]).expect("capture");
+    assert_eq!(capture.units(), [UnitId(1), UnitId(2)]);
+    let stats = capture.buffer_stats();
+    // Four activations of ROWS * IN words: a1's bytes serve a2 once b1 has read them.
+    assert!(
+        stats.allocated_words < 4 * ROWS * IN && stats.reused > 0,
+        "{stats:?}"
+    );
+    let feed: Vec<f32> = (0..ROWS * IN).map(|i| i as f32 % 7.0 - 3.0).collect();
+    let got = model
+        .run_captured(&device, &capture, &[&feed])
+        .expect("replay");
+    let want: Vec<f32> = feed.iter().map(|v| v.max(0.0)).collect();
+    assert_eq!(got, vec![want]);
+    let _ = x;
+}
+
+/// The model's input buffers are never arena memory: the planner places only what the
+/// schedule writes, which a debug build checks as it lays the arena out.
+#[test]
+fn test_feed_pointer_is_not_in_the_arena() {
+    init();
+    let (device, target) = device_and_target();
+    let mut lanes = compile(
+        &device,
+        &target,
+        "left_*=a,right_*=b",
+        Placement::Sequential,
+    );
+    let out = lanes.graph_to_dag()[graph().1];
+    let capture = lanes.capture(&device, &[out]).expect("capture");
+    let (a, b) = (input(1), input(2));
+    let first = lanes.run_captured(&device, &capture, &[&a]).unwrap();
+    let second = lanes.run_captured(&device, &capture, &[&b]).unwrap();
+    assert_ne!(first, second, "the second feed didn't reach the kernels");
+    assert_eq!(lanes.run_captured(&device, &capture, &[&a]).unwrap(), first);
+}
+
+/// A cap below what the arena needs fails laying the schedule out, not the run.
+#[test]
+fn test_arena_cap_fails_planning() {
+    init();
+    let (device, target) = device_and_target();
+    let (graph, join) = graph();
+    let mut model = RuntimeModel::compile_with(
+        &device,
+        &graph,
+        &TritonLowering::new(),
+        LoweringMode::Inference,
+        &target,
+        ROWS,
+        false,
+        &CompileOptions {
+            arena_cap_words: Some(1024),
+            ..Default::default()
+        },
+    )
+    .expect("compile");
+    let out = model.graph_to_dag()[join];
+    let err = model
+        .capture(&device, &[out])
+        .err()
+        .expect("over the cap")
+        .to_string();
+    assert!(err.contains("1024-word cap"), "{err}");
+}
