@@ -542,16 +542,57 @@ pub struct CompileOptions {
     /// Nodes pinned to a unit: they run there, and are compiled for it whatever `policy`
     /// says.
     pub pins: Pins,
+    /// How a forward run issues its launches.
+    pub placement: Placement,
 }
 
 impl CompileOptions {
-    /// What [`RuntimeModel::compile`] uses: [`VariantPolicy::Single`], and the pins
-    /// `TEENY_PLACE` sets ([`Pins::from_env`]).
+    /// What [`RuntimeModel::compile`] uses: [`VariantPolicy::Single`], the pins
+    /// `TEENY_PLACE` sets ([`Pins::from_env`]), and `TEENY_PLACEMENT`'s
+    /// [`Placement`].
     pub fn from_env() -> Result<Self> {
         Ok(Self {
             policy: VariantPolicy::Single,
             pins: Pins::from_env()?,
+            placement: Placement::from_env()?,
         })
+    }
+}
+
+/// How a forward run ([`RuntimeModel::run_feeds`]) issues its launches: `TEENY_PLACEMENT`.
+/// Training runs ignore it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Placement {
+    /// Plan each run as it comes, buffers from the model's pool: `off`, the default.
+    #[default]
+    Off,
+    /// Lay the run out once as a schedule, every launch's arguments packed, and replay it on
+    /// the calling thread while the outputs and row count stay the same: `sequential`. A
+    /// model holding an op whose arguments change between steps
+    /// ([`teeny_core::model::RuntimeOp::per_step_slots`]), or a pinned node, runs as `off`
+    /// ([`RuntimeModel::schedule_refusal`] says why).
+    Sequential,
+}
+
+impl Placement {
+    /// `TEENY_PLACEMENT`: `off` (or unset) or `sequential`.
+    pub fn from_env() -> Result<Self> {
+        match std::env::var("TEENY_PLACEMENT") {
+            Ok(value) => value.parse(),
+            Err(_) => Ok(Self::Off),
+        }
+    }
+}
+
+impl std::str::FromStr for Placement {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim() {
+            "" | "off" => Ok(Self::Off),
+            "sequential" => Ok(Self::Sequential),
+            other => bail!("TEENY_PLACEMENT={other:?}: the placements are `off` and `sequential`"),
+        }
     }
 }
 
@@ -704,6 +745,13 @@ pub struct RuntimeModel<'a> {
     /// Unique to this model, so a [`Capture`] is only ever replayed by the model that
     /// recorded it: its kernels read this model's inputs and weights.
     id: u64,
+    /// How forward runs issue their launches.
+    placement: Placement,
+    /// The schedule [`Placement::Sequential`] replays, kept while runs ask for the same
+    /// outputs at the same row count.
+    schedule: Option<Capture<'a>>,
+    /// Why this model can't run as a schedule, if it can't.
+    schedule_refusal: Option<String>,
     /// Compiled in [`LoweringMode::Training`], with backward kernels and gradients.
     #[cfg(feature = "training")]
     training: bool,
@@ -1116,6 +1164,32 @@ impl<'a> RuntimeModel<'a> {
             .filter(|&idx| nodes[idx].op.is_none() && !operands.contains_key(&idx))
             .collect();
 
+        let schedule_refusal = nodes.iter().enumerate().find_map(|(idx, node)| {
+            let op = node.op.as_ref()?;
+            let name = names
+                .get(&idx)
+                .cloned()
+                .unwrap_or_else(|| format!("#{idx}"));
+            let slots = op.runtime_op.per_step_slots();
+            if !slots.is_empty() {
+                return Some(format!(
+                    "node {idx} ({name}) packs arguments that change from step to step \
+                     (slots {slots:?}), which a schedule can't patch yet"
+                ));
+            }
+            (op.unit != UnitId::WHOLE_DEVICE).then(|| {
+                format!(
+                    "node {idx} ({name}) is pinned to {}, and a schedule runs every node on \
+                     unit 0",
+                    op.unit
+                )
+            })
+        });
+        if options.placement == Placement::Sequential
+            && let Some(why) = &schedule_refusal
+        {
+            eprintln!("TEENY_PLACEMENT=sequential: running as `off`: {why}");
+        }
         Ok(Self {
             nodes,
             parents,
@@ -1138,6 +1212,9 @@ impl<'a> RuntimeModel<'a> {
             operands,
             unloaded,
             id: NEXT_MODEL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            placement: options.placement,
+            schedule: None,
+            schedule_refusal,
             #[cfg(feature = "training")]
             training: matches!(mode, LoweringMode::Training),
             #[cfg(feature = "training")]
@@ -1666,13 +1743,58 @@ impl<'a> RuntimeModel<'a> {
     /// A [`Feed::Borrow`] input is read by the kernels where it is, for this run only,
     /// when the backend's kernels can read host memory ([`crate::HOST_MEMORY`]);
     /// elsewhere it is copied like a [`Feed::Copy`].
+    ///
+    /// With [`Placement::Sequential`] the run replays a schedule laid out once for these
+    /// `outputs` at this row count, and copies a [`Feed::Borrow`].
     pub fn run_feeds(
         &mut self,
         device: &Device<'a>,
         inputs: &[Feed<'_>],
         outputs: &[usize],
     ) -> Result<Vec<Vec<f32>>> {
+        if self.placement == Placement::Sequential && self.schedule_refusal.is_none() {
+            return self.run_scheduled(device, inputs, outputs);
+        }
         self.run_inner(device, inputs, outputs, false)
+    }
+
+    /// [`Self::run_feeds`] for [`Placement::Sequential`]: lays out the schedule if the one
+    /// held is for other outputs or another row count, then replays it.
+    fn run_scheduled(
+        &mut self,
+        device: &Device<'a>,
+        inputs: &[Feed<'_>],
+        outputs: &[usize],
+    ) -> Result<Vec<Vec<f32>>> {
+        let fits = |s: &Capture<'a>| s.outputs == outputs && s.rows == self.rows;
+        let schedule = match self.schedule.take() {
+            Some(schedule) if fits(&schedule) => schedule,
+            _ => {
+                self.check_runnable(inputs)?;
+                self.capture(device, outputs)
+                    .context("laying out the sequential schedule")?
+            }
+        };
+        let result = self.run_captured_feeds(device, &schedule, inputs);
+        self.schedule = Some(schedule);
+        result
+    }
+
+    /// How forward runs issue their launches.
+    pub fn placement(&self) -> Placement {
+        self.placement
+    }
+
+    /// Sets how forward runs issue their launches, dropping any schedule held.
+    pub fn set_placement(&mut self, placement: Placement) {
+        self.placement = placement;
+        self.schedule = None;
+    }
+
+    /// Why this model runs as [`Placement::Off`] even when asked for a schedule: an op whose
+    /// arguments change between steps, or a pinned node. `None` when it can run as one.
+    pub fn schedule_refusal(&self) -> Option<&str> {
+        self.schedule_refusal.as_deref()
     }
 
     /// [`Self::run_feeds`], holding every op's output afterwards when `keep_all`, as
@@ -2055,6 +2177,14 @@ enum Step {
         src: RawPtr,
         words: usize,
     },
+    /// Wait until event `event` has been signalled `count` times: a launch on this unit
+    /// needs another unit's output. Nothing produces it until schedules run on several
+    /// units at once (#372).
+    #[allow(dead_code, reason = "produced by multi-unit schedules (#372)")]
+    Wait { event: usize, count: u64 },
+    /// Signal event `event` once: this unit's output is ready for another's.
+    #[allow(dead_code, reason = "produced by multi-unit schedules (#372)")]
+    Signal { event: usize },
 }
 
 /// What [`RuntimeModel::plan_forward`] laid out: the steps of a forward pass, and the
@@ -2449,6 +2579,10 @@ impl<'a> RuntimeModel<'a> {
                 } => stream.copy_2d(*src, *src_pitch, *dst, *dst_pitch, *width, *height)?,
                 #[cfg(feature = "training")]
                 Step::Add { dst, src, words } => stream.add_f32(*dst, *src, *words)?,
+                // One unit issues every step in order, so nothing waits for another.
+                Step::Wait { .. } | Step::Signal { .. } => {
+                    bail!("a schedule for one unit holds a Wait or Signal step")
+                }
             }
         }
         Ok(())
