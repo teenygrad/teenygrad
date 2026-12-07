@@ -184,7 +184,9 @@ struct Aot {
     #[arg(long)]
     device: Option<String>,
     /// Compiler options as `key=value` pairs; `capability=<name>` picks the target (for
-    /// example `capability=spacemit-k3`, `capability=sm_90`, `capability=x86-64-v3`).
+    /// example `capability=spacemit-k3`, `capability=sm_90`, `capability=x86-64-v3`), and
+    /// `units=<capability>,...` adds the capabilities of a CPU's core groups, whose kernels are
+    /// compiled into the same cache (`units=spacemit-k3-x100,spacemit-k3-a100`).
     #[arg(long, requires = "device")]
     options: Option<String>,
     /// Where to write the compiled kernels (default: `TEENYC_CACHE_DIR`).
@@ -195,58 +197,35 @@ struct Aot {
     force: bool,
 }
 
-/// The `capability` in an `--options` string; any other key is refused, since nothing here
-/// would act on it.
-fn capability(options: Option<&str>) -> anyhow::Result<Option<String>> {
-    let mut capability = None;
-    for pair in options.unwrap_or_default().split(',').map(str::trim) {
-        match pair.split_once('=') {
-            _ if pair.is_empty() => {}
-            Some(("capability", value)) if !value.trim().is_empty() => {
-                capability = Some(value.trim().to_string());
-            }
-            _ => anyhow::bail!(
-                "--options {pair:?}: only capability=<name> is supported (for example \
-                 capability=spacemit-k3 or capability=sm_90)"
-            ),
-        }
-    }
-    Ok(capability)
-}
-
-/// The ahead-of-time build of `--device`: compiles the model's step kernels for
-/// `--options`' capability into `--cache-dir`, loading only the model config.
+/// The ahead-of-time build of `--device`: compiles the model's step kernels for each of
+/// `--options`' capabilities into `--cache-dir`, loading only the model config. teeny-runtime
+/// parses the options and runs the passes, as it does for every binary cargo-teeny packages.
 fn aot(args: &Args, model: Model, device: &str) -> anyhow::Result<()> {
-    let capability = capability(args.aot.options.as_deref())?;
-    let cache_dir = match &args.aot.cache_dir {
-        Some(dir) => {
-            std::fs::create_dir_all(dir)
-                .map_err(|e| anyhow::anyhow!("creating --cache-dir {}: {e}", dir.display()))?;
-            Some(std::fs::canonicalize(dir)?)
+    #[cfg(any(feature = "functiongemma3", feature = "inkling2"))]
+    {
+        // SAFETY: `main` calls this before anything starts another thread.
+        let built = unsafe {
+            teeny_runtime::aot::build(
+                device,
+                args.aot.options.as_deref(),
+                args.aot.cache_dir.as_deref(),
+                |_| precompile(args, model, device),
+            )
+        }?;
+        for pass in &built.passes {
+            println!(
+                "compiled {model} kernels for {device} ({}) in {:.1} s (context {}) into {}",
+                pass.capability.as_deref().unwrap_or("default capability"),
+                pass.elapsed.as_secs_f64(),
+                pass.output,
+                built.cache_dir.display(),
+            );
         }
-        None => None,
-    };
-    // SAFETY: no other thread exists yet; the runtime reads these when it compiles.
-    unsafe {
-        if let Some(capability) = &capability {
-            std::env::set_var("TEENYC_CAPABILITY", capability);
-        }
-        if let Some(dir) = &cache_dir {
-            std::env::set_var("TEENYC_CACHE_DIR", dir);
-        }
+        Ok(())
     }
-    let t0 = Instant::now();
-    let context = precompile(args, model, device)?;
-    println!(
-        "compiled {model} kernels for {device} ({}) in {:.1} s (context {context}) into {}",
-        capability.as_deref().unwrap_or("default capability"),
-        t0.elapsed().as_secs_f64(),
-        cache_dir.map_or_else(
-            || std::env::var("TEENYC_CACHE_DIR").unwrap_or_else(|_| "the default cache".into()),
-            |d| d.display().to_string()
-        ),
-    );
-    Ok(())
+    // A build without a model has no runtime; `precompile` says so.
+    #[cfg(not(any(feature = "functiongemma3", feature = "inkling2")))]
+    precompile(args, model, device).map(|_| ())
 }
 
 /// How to find, download and load the model, from the command line.

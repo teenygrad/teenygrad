@@ -22,8 +22,12 @@ use crate::errors::{Error, Result};
 /// A CPU driver's AOT compile options, parsed from the AOT compile CLI's `--options` string
 /// (see [`Options::parse`]). The CPU counterpart of `teeny_cuda::compiler::options::Options`.
 pub struct Options<A: CpuArch> {
-    /// Target chip or CPU level, passed to `teenyc` as `-C target-cpu`.
+    /// Target chip or CPU level, passed to `teenyc` as `-C target-cpu`: unit 0's, the whole
+    /// device's.
     pub capability: A::Capability,
+    /// The capabilities of the device's core groups, to compile for as well: `units=` (see
+    /// [`Options::parse`]). Empty for a device of one unit.
+    pub units: Vec<A::Capability>,
     /// `teenyc` pipeline-stage log level.
     pub log_level: Option<LogLevel>,
 }
@@ -32,6 +36,7 @@ impl<A: CpuArch> Clone for Options<A> {
     fn clone(&self) -> Self {
         Self {
             capability: self.capability.clone(),
+            units: self.units.clone(),
             log_level: self.log_level,
         }
     }
@@ -41,6 +46,7 @@ impl<A: CpuArch> std::fmt::Debug for Options<A> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Options")
             .field("capability", &self.capability)
+            .field("units", &self.units)
             .field("log_level", &self.log_level)
             .finish()
     }
@@ -48,7 +54,9 @@ impl<A: CpuArch> std::fmt::Debug for Options<A> {
 
 impl<A: CpuArch> PartialEq for Options<A> {
     fn eq(&self, other: &Self) -> bool {
-        self.capability == other.capability && self.log_level == other.log_level
+        self.capability == other.capability
+            && self.units == other.units
+            && self.log_level == other.log_level
     }
 }
 
@@ -60,6 +68,12 @@ impl<A: CpuArch> Options<A> {
     ///
     /// `capability` is required. Unknown keys are rejected outright rather than silently
     /// ignored, so typos and not-yet-supported knobs surface immediately.
+    ///
+    /// `units=<capability>,...` adds the capabilities of the core groups a device runs kernels
+    /// on, as `capability=spacemit-k3,units=spacemit-k3-x100,spacemit-k3-a100`: every item
+    /// after `units=`, up to the next `key=value`, is one. Kernels are then compiled for
+    /// `capability` and for each of these, into one cache. Without `units=`, `capability` is
+    /// the device's only unit. The groups' names are the device's own, so none are given here.
     pub fn parse(input: &str) -> Result<Self> {
         let invalid = |reason: String| Error::InvalidOptions {
             arch: A::NAME,
@@ -67,9 +81,27 @@ impl<A: CpuArch> Options<A> {
             reason,
         };
         let mut capability: Option<A::Capability> = None;
+        let mut units: Vec<A::Capability> = Vec::new();
         let mut log_level: Option<LogLevel> = None;
+        // Whether the last key was `units`, whose list continues over the commas after it.
+        let mut in_units = false;
+        let parse_unit = |item: &str| -> std::result::Result<A::Capability, String> {
+            if let Some((_, capability)) = item.split_once(':') {
+                return Err(format!(
+                    "units item '{item}' names a group; units lists only capabilities, as \
+                     units={}, since a group's name is the device's own",
+                    capability.trim()
+                ));
+            }
+            item.trim().parse::<A::Capability>()
+        };
 
         for pair in input.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if in_units && !pair.contains('=') {
+                units.push(parse_unit(pair).map_err(invalid)?);
+                continue;
+            }
+            in_units = false;
             let (raw_key, value) = match pair.split_once('=') {
                 Some((k, v)) => (k.trim(), Some(v.trim())),
                 None => (pair, None),
@@ -81,6 +113,10 @@ impl<A: CpuArch> Options<A> {
             match key.as_str() {
                 "capability" => {
                     capability = Some(value?.parse::<A::Capability>().map_err(invalid)?)
+                }
+                "units" => {
+                    units.push(parse_unit(value?).map_err(invalid)?);
+                    in_units = true;
                 }
                 "log-level" => log_level = Some(value?.parse::<LogLevel>().map_err(invalid)?),
                 other => return Err(invalid(format!("unknown option '{other}'")).into()),
@@ -95,8 +131,21 @@ impl<A: CpuArch> Options<A> {
         })?;
         Ok(Self {
             capability,
+            units,
             log_level,
         })
+    }
+
+    /// Every capability to compile kernels for, each once: [`Self::capability`], then each
+    /// of [`Self::units`] that differs from those before it.
+    pub fn capabilities(&self) -> Vec<A::Capability> {
+        let mut capabilities = vec![self.capability.clone()];
+        for capability in &self.units {
+            if !capabilities.contains(capability) {
+                capabilities.push(capability.clone());
+            }
+        }
+        capabilities
     }
 }
 
@@ -158,6 +207,51 @@ mod tests {
         assert!(err.contains("invalid test options"), "{err}");
         assert!(err.contains("e.g. capability=generic"), "{err}");
         assert!(parse("").is_err());
+    }
+
+    #[test]
+    fn test_units_option_parses_two_capabilities() {
+        let opts = parse("capability=chip,units=big,little,log-level=debug").unwrap();
+        assert_eq!(opts.capability, Word("chip".into()));
+        assert_eq!(opts.units, [Word("big".into()), Word("little".into())]);
+        assert_eq!(opts.log_level, Some(LogLevel::Debug));
+        assert_eq!(
+            opts.capabilities(),
+            [
+                Word("chip".into()),
+                Word("big".into()),
+                Word("little".into())
+            ]
+        );
+        // Groups of one capability, or of the device's, compile it once.
+        let shared = parse("capability=big,units=big,little,little").unwrap();
+        assert_eq!(
+            shared.capabilities(),
+            [Word("big".into()), Word("little".into())]
+        );
+    }
+
+    #[test]
+    fn test_capability_alone_is_one_unit() {
+        let opts = parse("capability=chip").unwrap();
+        assert!(opts.units.is_empty());
+        assert_eq!(opts.capabilities(), [Word("chip".into())]);
+    }
+
+    #[test]
+    fn test_units_rejects_group_names_and_bad_capabilities() {
+        // The old `<group>:<capability>` form: the name was never used, so it's refused, with
+        // the form to use instead.
+        let err = parse("capability=chip,units=a:big")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("names a group"), "{err}");
+        assert!(err.contains("units=big"), "{err}");
+        assert!(parse("capability=chip,units=big,b:little").is_err());
+        assert!(parse("capability=chip,units=Big").is_err());
+        assert!(parse("capability=chip,units=").is_err());
+        // An item without `=` outside a units list is still an error.
+        assert!(parse("capability=chip,big").is_err());
     }
 
     #[test]
