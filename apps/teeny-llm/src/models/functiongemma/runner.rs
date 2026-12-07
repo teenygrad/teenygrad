@@ -131,6 +131,32 @@ impl<'d> CompiledStep<'d> {
 
     /// Records and compiles the step graph, returning the model (weights not yet loaded)
     /// and the DAG indices of its outputs.
+    /// The `tokens`-token step with every unit's variant, its parameters left to the
+    /// tuner's random ones.
+    pub fn compile_for_tuning(
+        device: &runtime::Device<'d>,
+        cfg: &GemmaConfig,
+        tokens: usize,
+        cache: usize,
+    ) -> anyhow::Result<RuntimeModel<'d>> {
+        let StepGraph { graph, .. } = build_step::<f32>(cfg, tokens, cache, &PastLen::default());
+        let graph: &Graph = &graph.borrow();
+        let target = runtime::default_target(device)?;
+        RuntimeModel::compile_with(
+            device,
+            graph,
+            &TritonLowering::new(),
+            LoweringMode::Inference,
+            &target,
+            tokens,
+            false,
+            &teeny_runtime::model::CompileOptions {
+                policy: teeny_runtime::model::VariantPolicy::All,
+                ..Default::default()
+            },
+        )
+    }
+
     fn compile(
         device: &runtime::Device<'d>,
         cfg: &GemmaConfig,

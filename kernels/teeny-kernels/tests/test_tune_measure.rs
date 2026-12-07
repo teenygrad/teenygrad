@@ -20,7 +20,7 @@ use teeny_core::graph::{DtypeRepr, Graph, Op};
 use teeny_core::model::LoweringMode;
 use teeny_kernels::graph::TritonLowering;
 use teeny_runtime::model::{CompileOptions, RuntimeModel, VariantPolicy};
-use teeny_runtime::tune::{Rng, TuneOptions, Verdict, bench_words};
+use teeny_runtime::tune::{Fingerprint, Rng, TuneDb, TuneOptions, Verdict, bench_words};
 
 use crate::testing::device_and_target;
 
@@ -168,4 +168,28 @@ fn test_large_parameter_is_not_duplicated() {
         allocated >= once && allocated < 2 * once,
         "{allocated} words for {units} units; one copy is {once}"
     );
+}
+
+#[test]
+fn test_second_tune_skips_a_key_already_present() {
+    let _serial = init();
+    let (device, _) = device_and_target();
+    let (model, _) = model(&device);
+    let dir = std::env::temp_dir().join(format!("teeny-tune-db-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let fingerprint = Fingerprint::of(&device).expect("fingerprint");
+    let mut db = TuneDb::open(&dir, &fingerprint).expect("open");
+    let first = model
+        .tune_into(&device, &mut db, &mut Rng::new(4), &quick())
+        .expect("first tune");
+    assert!(first.tuned >= 1 && first.written >= 3, "{first:?}");
+    // A fresh process's view: what's on disk, not what the first DB remembered.
+    let mut again = TuneDb::open(&dir, &fingerprint).expect("reopen");
+    assert_eq!(again.records().count(), first.written);
+    let second = model
+        .tune_into(&device, &mut again, &mut Rng::new(5), &quick())
+        .expect("second tune");
+    assert_eq!((second.tuned, second.written), (0, 0), "{second:?}");
+    assert_eq!(second.skipped, first.tuned + first.skipped);
+    std::fs::remove_dir_all(&dir).unwrap();
 }

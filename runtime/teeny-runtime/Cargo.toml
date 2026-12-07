@@ -39,3 +39,6 @@ teeny-cuda = { workspace = true, optional = true }
 teeny-riscv = { workspace = true, optional = true }
 teeny-x86 = { workspace = true, optional = true }
 anyhow.workspace = true
+fd-lock.workspace = true
+serde.workspace = true
+serde_json.workspace = true

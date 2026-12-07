@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::Context;
-use clap::{Parser, ValueEnum};
+use clap::{Parser, Subcommand, ValueEnum};
 use teeny_bench::{ApiTarget, LocalTarget, Target, Test, Workload};
 use teeny_llm::testing::EchoChatModel;
 
@@ -33,8 +33,11 @@ enum Output {
 }
 
 #[derive(Debug, Parser)]
-#[command(version, about)]
+#[command(version, about, args_conflicts_with_subcommands = true)]
 struct Args {
+    #[command(subcommand)]
+    command: Option<Command>,
+
     /// A model to load and benchmark in this process, by tag. The choices are the models
     /// this build includes (`--features functiongemma3,cuda`).
     #[arg(long, short, ignore_case = true, value_parser = model_parser(), conflicts_with_all = ["echo", "api_url"])]
@@ -83,6 +86,74 @@ struct Args {
     output: Output,
 }
 
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Measure the model's kernels on each of the device's units, into the Tune DB
+    /// (`$TEENYC_CACHE_DIR/tune/<fingerprint>/kernels.jsonl`), for placement. Uses random
+    /// weights, so only the model's config is read. Keys already measured are skipped.
+    Tune(TuneArgs),
+}
+
+#[derive(Debug, clap::Args)]
+struct TuneArgs {
+    /// The model, by tag.
+    #[arg(long, short, ignore_case = true, value_parser = model_parser())]
+    model: teeny_llm::models::Model,
+
+    /// The weights folder. Defaults to its snapshot in the Hugging Face cache.
+    #[arg(long)]
+    model_dir: Option<std::path::PathBuf>,
+
+    /// The KV cache length the graphs are compiled for.
+    #[arg(long)]
+    context: Option<u32>,
+
+    /// The prompt length to tune for, in tokens: its chunks, its remainder and decoding's
+    /// single token are measured, and no other length.
+    #[arg(long, short, default_value_t = 64)]
+    prompt: u32,
+
+    /// The longest one launch's timing may take, in milliseconds.
+    #[arg(long, default_value_t = 2000)]
+    budget_ms: u64,
+}
+
+#[cfg(not(any(feature = "functiongemma3", feature = "inkling2")))]
+fn tune(_args: &TuneArgs) -> anyhow::Result<()> {
+    anyhow::bail!(
+        "this build has no model to tune; rebuild with e.g. --features functiongemma3,x86"
+    )
+}
+
+#[cfg(any(feature = "functiongemma3", feature = "inkling2"))]
+fn tune(args: &TuneArgs) -> anyhow::Result<()> {
+    let model = args.model;
+    let mut options = teeny_llm::models::LoadOptions::default()
+        .with_progress(move |what| eprintln!("[{model}] {what}"));
+    if let Some(dir) = &args.model_dir {
+        options = options.with_model_dir(dir.clone());
+    }
+    if let Some(n) = args.context {
+        options = options.with_context_length(n);
+    }
+    let tune = teeny_llm::models::tune::TuneOptions {
+        budget: std::time::Duration::from_millis(args.budget_ms),
+        ..Default::default()
+    };
+    let started = Instant::now();
+    let report = model
+        .tune(&options, args.prompt, &tune)
+        .with_context(|| format!("tuning {model}"))?;
+    println!(
+        "tuned {} nodes ({} lines), skipped {} already measured, in {:.1?}",
+        report.tuned,
+        report.written,
+        report.skipped,
+        started.elapsed()
+    );
+    Ok(())
+}
+
 fn model_parser() -> impl clap::builder::TypedValueParser<Value = teeny_llm::models::Model> {
     use clap::builder::{PossibleValuesParser, TypedValueParser};
     PossibleValuesParser::new(teeny_llm::models::Model::tags())
@@ -111,6 +182,9 @@ fn backend() -> &'static str {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
+    if let Some(Command::Tune(tune_args)) = &args.command {
+        return tune(tune_args);
+    }
     let mut load_ms = None;
     let target: Box<dyn Target> = if let Some(url) = &args.api_url {
         Box::new(ApiTarget::connect(url, args.api_model.as_deref()).await?)

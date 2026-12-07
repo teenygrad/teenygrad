@@ -25,7 +25,9 @@ use std::collections::BTreeSet;
 /// One kernel launch as the tuner times it: the kernel, which of its node's launches it is,
 /// the shapes of its inputs and output, and its grid. What changes from step to step (a
 /// past length, say) isn't part of it, so one key times every step.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct KernelKey {
     /// The kernel's id: a hash of its source, the same on every unit.
     pub kernel: String,
@@ -293,6 +295,67 @@ mod tests {
         );
     }
 
+    fn scratch_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("teeny-tune-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn fingerprint() -> Fingerprint {
+        Fingerprint {
+            chip: "spacemit-k3".into(),
+            units: vec![
+                ("x100".into(), Some("spacemit-k3".into()), 8),
+                ("a100".into(), Some("spacemit-k3-a100".into()), 8),
+            ],
+            compiler: "teenyc test".into(),
+        }
+    }
+
+    #[test]
+    fn test_tune_db_round_trips_one_key() {
+        let dir = scratch_dir("round-trip");
+        let key = KernelKey {
+            kernel: "abc123".into(),
+            launch: 0,
+            shapes: vec![vec![1, 64], vec![1, 128]],
+            grid: [4, 1, 1],
+        };
+        let record = Record {
+            unit: "a100".into(),
+            key: key.clone(),
+            median_ns: Some(1500),
+            p10_ns: Some(1400),
+            p90_ns: Some(1700),
+            runs: 9,
+            invalid: None,
+        };
+        TuneDb::open(&dir, &fingerprint())
+            .unwrap()
+            .append(std::slice::from_ref(&record))
+            .unwrap();
+        // A write cut short is skipped, not an error.
+        let path = TuneDb::open(&dir, &fingerprint())
+            .unwrap()
+            .path()
+            .to_owned();
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .and_then(|mut f| std::io::Write::write_all(&mut f, b"{\"unit\":\"x1"))
+            .unwrap();
+        let db = TuneDb::open(&dir, &fingerprint()).unwrap();
+        assert_eq!(db.get("a100", &key), Some(&record));
+        assert_eq!(db.get("x100", &key), None);
+        assert_eq!(db.records().count(), 1);
+        // Another fingerprint is another DB.
+        let mut other = fingerprint();
+        other.units[1].2 = 4;
+        assert_ne!(other.hash(), fingerprint().hash());
+        assert_eq!(TuneDb::open(&dir, &other).unwrap().records().count(), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn test_i64_indices_have_a_zero_high_word() {
         let mut rng = Rng::new(4);
@@ -491,4 +554,220 @@ pub(crate) fn count_bench_words(words: usize) {
 /// weight-sized operand allocated once, whatever the number of units.
 pub fn bench_words() -> usize {
     BENCH_WORDS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The version of the Tune DB's and plans' formats, part of every [`Fingerprint`]: a change
+/// to either misses every file written before it.
+pub const PLAN_FORMAT: u32 = 1;
+
+/// What a device's measurements are valid for: the chip, its units by name (capability and
+/// workers), the compiler, and [`PLAN_FORMAT`]. Measurements taken under one fingerprint
+/// are never read under another.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fingerprint {
+    /// The chip or backend: `spacemit-k3`, `x86-64-v3`, a GPU's name.
+    pub chip: String,
+    /// Each unit's name, capability and workers, unit 0 first.
+    pub units: Vec<(String, Option<String>, usize)>,
+    /// The compiler's version, or a hash of its binary.
+    pub compiler: String,
+}
+
+impl Fingerprint {
+    /// `device`'s fingerprint, with the chip as the backend's name and unit 0's
+    /// capability, and the compiler as `TEENYC_VERSION`, else `TEENYC_PATH`, else `teenyc`.
+    pub fn of(device: &crate::Device<'_>) -> Result<Self> {
+        use teeny_core::device::Device as _;
+        let units: Vec<(String, Option<String>, usize)> = device
+            .units()?
+            .into_iter()
+            .map(|u| (u.name, u.capability, u.threads))
+            .collect();
+        let compiler = std::env::var("TEENYC_VERSION")
+            .or_else(|_| std::env::var("TEENYC_PATH"))
+            .unwrap_or_else(|_| "teenyc".into());
+        let chip = format!(
+            "{}:{}",
+            crate::BACKEND_NAME,
+            units
+                .first()
+                .and_then(|(_, capability, _)| capability.as_deref())
+                .unwrap_or("-")
+        );
+        Ok(Self {
+            chip,
+            units,
+            compiler,
+        })
+    }
+
+    /// A stable hash of every field, as hex: the Tune DB's directory name. FNV-1a, so it
+    /// is the same across processes, builds and Rust versions.
+    pub fn hash(&self) -> String {
+        let mut text = format!("v{PLAN_FORMAT}\n{}\n{}\n", self.chip, self.compiler);
+        for (name, capability, threads) in &self.units {
+            text.push_str(&format!(
+                "{name}:{}:{threads}\n",
+                capability.as_deref().unwrap_or("-")
+            ));
+        }
+        format!("{:016x}", fnv1a(text.as_bytes()))
+    }
+}
+
+/// 64-bit FNV-1a.
+pub fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// The kernel cache directory: `TEENYC_CACHE_DIR`, else `/tmp/teenyc_cache`, as the
+/// compiler's.
+pub fn cache_dir() -> std::path::PathBuf {
+    std::env::var_os("TEENYC_CACHE_DIR")
+        .map(Into::into)
+        .unwrap_or_else(|| "/tmp/teenyc_cache".into())
+}
+
+/// One line of `kernels.jsonl`: one launch key's times on one unit, or why it's invalid
+/// there.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Record {
+    /// The unit, by name (`x100`, `a100`): ids are per process.
+    pub unit: String,
+    /// The launch.
+    #[serde(flatten)]
+    pub key: KernelKey,
+    /// The median, p10 and p90 in nanoseconds, and the runs; absent when invalid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub median_ns: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p10_ns: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p90_ns: Option<u64>,
+    #[serde(default)]
+    pub runs: usize,
+    /// Why the variant is invalid on this unit; absent when it's valid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invalid: Option<String>,
+}
+
+impl Record {
+    /// `measured`'s line, with its unit named.
+    pub fn of(measured: &Measured, unit: &str) -> Self {
+        let ns = |d: Duration| d.as_nanos() as u64;
+        Self {
+            unit: unit.to_string(),
+            key: measured.key.clone(),
+            median_ns: measured.timing.map(|t| ns(t.median)),
+            p10_ns: measured.timing.map(|t| ns(t.p10)),
+            p90_ns: measured.timing.map(|t| ns(t.p90)),
+            runs: measured.timing.map_or(0, |t| t.runs),
+            invalid: match &measured.verdict {
+                Verdict::Valid => None,
+                Verdict::Invalid(why) => Some(why.clone()),
+            },
+        }
+    }
+}
+
+/// The Tune DB: `<cache>/tune/<fingerprint>/kernels.jsonl`, one [`Record`] per line, per
+/// unit and launch key. Lines are appended under the per-file lock the kernel cache uses
+/// (`kernels.jsonl.lock`), a node's at a time, so a tune that stops partway leaves a legal
+/// DB that the next one continues. It holds measurements, not a plan.
+#[derive(Debug)]
+pub struct TuneDb {
+    path: std::path::PathBuf,
+    records: std::collections::BTreeMap<(String, KernelKey), Record>,
+}
+
+impl TuneDb {
+    /// Opens (or starts) the DB for `fingerprint` under `cache`, reading what's there. A
+    /// line that doesn't parse, as a write cut short leaves, is skipped; the latest line
+    /// for a key wins.
+    pub fn open(cache: &std::path::Path, fingerprint: &Fingerprint) -> Result<Self> {
+        let dir = cache.join("tune").join(fingerprint.hash());
+        std::fs::create_dir_all(&dir).map_err(|e| {
+            anyhow::anyhow!("creating the Tune DB directory {}: {e}", dir.display())
+        })?;
+        let path = dir.join("kernels.jsonl");
+        let mut db = Self {
+            path,
+            records: Default::default(),
+        };
+        db.reload()?;
+        Ok(db)
+    }
+
+    /// Rereads the file, picking up lines another process appended.
+    pub fn reload(&mut self) -> Result<()> {
+        self.records.clear();
+        let text = match std::fs::read_to_string(&self.path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => bail!("reading the Tune DB {}: {e}", self.path.display()),
+        };
+        for line in text.lines() {
+            if let Ok(record) = serde_json::from_str::<Record>(line) {
+                self.records
+                    .insert((record.unit.clone(), record.key.clone()), record);
+            }
+        }
+        Ok(())
+    }
+
+    /// The file.
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    /// The line for `key` on `unit`, if it was measured.
+    pub fn get(&self, unit: &str, key: &KernelKey) -> Option<&Record> {
+        self.records.get(&(unit.to_string(), key.clone()))
+    }
+
+    /// Every line.
+    pub fn records(&self) -> impl Iterator<Item = &Record> {
+        self.records.values()
+    }
+
+    /// Appends `records` under the file's lock, and remembers them.
+    pub fn append(&mut self, records: &[Record]) -> Result<()> {
+        use std::io::Write as _;
+        if records.is_empty() {
+            return Ok(());
+        }
+        let mut text = String::new();
+        for record in records {
+            text.push_str(&serde_json::to_string(record)?);
+            text.push('\n');
+        }
+        let lock_path = self.path.with_extension("jsonl.lock");
+        let mut lock = fd_lock::RwLock::new(std::fs::File::create(&lock_path)?);
+        let _guard = lock.write()?;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+            .map_err(|e| anyhow::anyhow!("opening the Tune DB {}: {e}", self.path.display()))?;
+        file.write_all(text.as_bytes())?;
+        file.flush()?;
+        for record in records {
+            self.records
+                .insert((record.unit.clone(), record.key.clone()), record.clone());
+        }
+        Ok(())
+    }
+}
+
+/// What [`crate::model::RuntimeModel::tune_into`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TuneReport {
+    /// Nodes timed.
+    pub tuned: usize,
+    /// Nodes whose every key was already in the DB, on every unit.
+    pub skipped: usize,
+    /// Lines written.
+    pub written: usize,
 }
