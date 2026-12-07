@@ -21,7 +21,7 @@
 //! and the entry point is called through one fixed signature that fills every argument
 //! register and the stack slots.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -383,7 +383,27 @@ pub fn launch_on<A: CpuArch, Args: KernelArgs>(
     let job = prepared.job(threads);
     group
         .on_lead(move |workers| workers.run(&job))
-        .map_err(anyhow::Error::msg)
+        .map_err(anyhow::Error::msg)?;
+    *GROUP_LAUNCHES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .entry(config.name.clone())
+        .or_default() += 1;
+    Ok(())
+}
+
+/// Launches each core group has finished, by group name.
+static GROUP_LAUNCHES: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
+
+/// How many launches core group `group` has run to completion in this process ([`launch_on`]),
+/// which shows where a placed kernel ran.
+pub fn group_launches(group: &str) -> u64 {
+    GROUP_LAUNCHES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(group)
+        .copied()
+        .unwrap_or(0)
 }
 
 /// Fails unless a kernel compiled for `program` may run on core group `group`, whose kernels
