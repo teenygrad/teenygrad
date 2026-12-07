@@ -39,6 +39,8 @@ pub(crate) struct Defaults {
     pub top_p: Option<f32>,
     pub top_k: Option<u32>,
     pub min_p: Option<f32>,
+    /// Not a GGUF key: the model's dialect sets it.
+    pub presence_penalty: Option<f32>,
 }
 
 impl Defaults {
@@ -56,6 +58,7 @@ impl Defaults {
                 .ok()
                 .and_then(|k| u32::try_from(k).ok()),
             min_p: f("min_p"),
+            presence_penalty: None,
         }
     }
 
@@ -83,12 +86,19 @@ pub(crate) struct Params {
 impl Params {
     /// A request's settings, the model's defaults where it sets none.
     pub fn new(s: &Sampling, d: &Defaults) -> Self {
+        let temperature = s.temperature.or(d.temperature).unwrap_or(0.0);
+        // Only a sampled reply gets the model's penalty: temperature 0 stays plain greedy,
+        // reproducing what it gave before.
+        let presence = s
+            .presence_penalty
+            .or(d.presence_penalty.filter(|_| temperature > 0.0))
+            .unwrap_or(0.0);
         Self {
-            temperature: s.temperature.or(d.temperature).unwrap_or(0.0),
+            temperature,
             top_p: s.top_p.or(d.top_p).unwrap_or(1.0),
             top_k: s.top_k.or(d.top_k).unwrap_or(0) as usize,
             min_p: d.min_p.unwrap_or(0.0),
-            presence: s.presence_penalty.unwrap_or(0.0),
+            presence,
             frequency: s.frequency_penalty.unwrap_or(0.0),
             bias: s.logit_bias.clone(),
             seed: s.seed,
@@ -302,6 +312,7 @@ mod tests {
             top_p: Some(0.95),
             top_k: Some(20),
             min_p: None,
+            presence_penalty: Some(1.0),
         };
         let p = Params::new(
             &Sampling {
@@ -311,6 +322,16 @@ mod tests {
             &d,
         );
         assert_eq!((p.temperature, p.top_p, p.top_k), (0.0, 0.95, 20));
+        assert_eq!(p.presence, 0.0, "greedy stays plain greedy");
+        assert_eq!(Params::new(&Sampling::default(), &d).presence, 1.0);
+        let off = Params::new(
+            &Sampling {
+                presence_penalty: Some(0.0),
+                ..Sampling::default()
+            },
+            &d,
+        );
+        assert_eq!(off.presence, 0.0);
         assert_eq!(Params::new(&Sampling::default(), &d).temperature, 1.0);
     }
 }

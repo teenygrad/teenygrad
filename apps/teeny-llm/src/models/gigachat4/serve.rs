@@ -236,6 +236,9 @@ pub(crate) struct Dialect {
     /// Text that ends the reply where it appears.
     pub message_sep: Option<&'static str>,
     pub tools: ToolFormat,
+    /// The presence penalty a request that sets none gets, where sampling (which the
+    /// GGUF recommends) is on.
+    pub presence_penalty: Option<f32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -253,6 +256,7 @@ pub(crate) const GIGACHAT4: Dialect = Dialect {
     stops: &["<|message_sep|>"],
     message_sep: Some("<|message_sep|>"),
     tools: ToolFormat::Gcml,
+    presence_penalty: None,
 };
 
 pub(crate) const QWEN4: Dialect = Dialect {
@@ -261,6 +265,9 @@ pub(crate) const QWEN4: Dialect = Dialect {
     stops: &["<|im_end|>", "<|endoftext|>"],
     message_sep: None,
     tools: ToolFormat::QwenXml,
+    // Qwen's model cards suggest a presence penalty against endless repetition, which
+    // quantized weights are more prone to; this IQ3 one looped on tool calls.
+    presence_penalty: Some(1.0),
 };
 
 impl ToolFormat {
@@ -409,7 +416,10 @@ pub(crate) fn load_gguf<E: ServeEngine>(
             logit_bias: true,
             seed: true,
         };
-        Defaults::read(g)
+        Defaults {
+            presence_penalty: dialect.presence_penalty,
+            ..Defaults::read(g)
+        }
     } else {
         Defaults::default()
     };
