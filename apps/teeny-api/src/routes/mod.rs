@@ -17,6 +17,8 @@
 //! The axum [`Router`] over an [`Engine`]: `/v1/models`, `/v1/events` and `/health`
 //! always, and each domain's endpoints with its feature (`llm`, `audio`, `image`).
 
+#[cfg(feature = "llm")]
+mod anthropic;
 #[cfg(feature = "audio")]
 mod audio;
 mod events;
@@ -93,7 +95,7 @@ pub fn router(engine: Arc<dyn Engine>, events: Events) -> Router {
         .route("/v1/models/{model}", get(retrieve_model))
         .route("/v1/events", get(events::events_socket));
     #[cfg(feature = "llm")]
-    let router = llm::routes(router);
+    let router = anthropic::routes(llm::routes(router));
     #[cfg(feature = "audio")]
     let router = audio::routes(router);
     #[cfg(feature = "image")]
