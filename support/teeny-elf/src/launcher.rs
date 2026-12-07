@@ -273,3 +273,24 @@ pub fn launch<A: CpuArch, Args: KernelArgs>(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::groups::tests::DefaultArch;
+
+    #[test]
+    fn test_unset_groups_keeps_the_caller_share() {
+        assert!(std::env::var("TEENY_TEST_DEFAULT_GROUPS").is_err());
+        let pool = pool::<DefaultArch>();
+        assert_eq!(pool.threads(), pool.workers() + 1);
+        let caller = std::thread::current().id();
+        let ran_on_caller = std::sync::atomic::AtomicBool::new(false);
+        pool.run(&|| {
+            if std::thread::current().id() == caller {
+                ran_on_caller.store(true, Ordering::SeqCst);
+            }
+        });
+        assert!(ran_on_caller.load(Ordering::SeqCst));
+    }
+}

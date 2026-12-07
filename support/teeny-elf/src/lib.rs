@@ -27,7 +27,8 @@
 //! - [`buffer::HostBuffer`]: host memory a kernel reads and writes in place;
 //! - [`launcher`]: the native launcher, which lays the arguments out in the host's calling
 //!   convention and spreads program ids over a thread pool (x86_64 and riscv64 hosts only);
-//! - [`library::KernelLibrary`]: a `dlopen`ed kernel library.
+//! - [`library::KernelLibrary`]: a `dlopen`ed kernel library;
+//! - [`groups`]: core groups, each running kernels for its own capability on its own threads.
 
 #![warn(missing_docs)]
 
@@ -42,6 +43,7 @@ pub mod compiler;
 mod elf;
 /// Error types.
 pub mod errors;
+pub mod groups;
 /// Running a compiled kernel in this process.
 #[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
 pub mod launcher;
@@ -56,6 +58,8 @@ pub mod program;
 mod spin_pool;
 /// The CPU drivers' stream: work runs as it is issued.
 pub mod stream;
+
+pub use groups::CoreGroup;
 
 /// A CPU architecture a driver compiles and runs kernels for.
 ///
@@ -93,6 +97,30 @@ pub trait CpuArch: Sized + Send + Sync + 'static {
 
     /// Runs on the launching thread before each launch.
     fn on_launch() {}
+
+    /// The core groups on this machine, used when `<ENV_PREFIX>_GROUPS` is unset. Default:
+    /// one group, `all`, of every core ([`CoreGroup::all_cores`]).
+    fn core_groups() -> Vec<CoreGroup> {
+        vec![CoreGroup::all_cores(groups::stay)]
+    }
+
+    /// The group `name` names in `<ENV_PREFIX>_GROUPS`, before that setting's worker count and
+    /// capability are applied. Default: the [`CpuArch::core_groups`] entry of that name.
+    fn group(name: &str) -> Result<CoreGroup, String> {
+        let groups = Self::core_groups();
+        groups
+            .iter()
+            .find(|g| g.name == name)
+            .cloned()
+            .ok_or_else(|| {
+                let names: Vec<&str> = groups.iter().map(|g| g.name.as_str()).collect();
+                format!(
+                    "{} has no core group `{name}`; it has {}",
+                    Self::NAME,
+                    names.join(", ")
+                )
+            })
+    }
 }
 
 /// A CPU kernel launch's configuration: the Triton launch grid.
