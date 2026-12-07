@@ -38,8 +38,9 @@ use anyhow::{Result, anyhow, bail};
 use teeny_core::device::Device as _;
 use teeny_core::device::topology::UnitId;
 
-use super::{PackedArgs, PackedKernel, Step};
-use crate::Device;
+use super::{Device, PackedArgs, PackedKernel, Step};
+use teeny_core::device::backend::Backend;
+use teeny_core::device::program::Program as _;
 
 /// When a launch ran on its unit, measured on the thread that issued it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,14 +56,14 @@ pub struct UnitTiming {
 }
 
 /// One unit's steps.
-pub(super) struct Lane {
+pub(super) struct Lane<'a, B: Backend> {
     pub(super) unit: UnitId,
-    pub(super) steps: Vec<Step>,
+    pub(super) steps: Vec<Step<'a, B>>,
 }
 
 /// A schedule split by unit, and the events between its lanes.
-pub(super) struct Lanes {
-    pub(super) lanes: Vec<Lane>,
+pub(super) struct Lanes<'a, B: Backend> {
+    pub(super) lanes: Vec<Lane<'a, B>>,
     counters: Vec<AtomicU64>,
     epoch: AtomicU64,
     timings: Mutex<Vec<UnitTiming>>,
@@ -77,8 +78,8 @@ unsafe impl<T> Send for Shared<T> {}
 unsafe impl<T> Sync for Shared<T> {}
 
 /// What every lane of one replay reads.
-struct Replay<'r, 'd: 'r> {
-    device: &'r Device<'d>,
+struct Replay<'r, 'a: 'r, B: Backend> {
+    device: &'r Device<'a, B>,
     repacked: &'r HashMap<(usize, usize), PackedArgs>,
     failed: &'r AtomicBool,
     names: &'r HashMap<usize, String>,
@@ -93,12 +94,12 @@ enum End {
     Failed(anyhow::Error),
 }
 
-impl Lanes {
+impl<'a, B: Backend> Lanes<'a, B> {
     /// Splits `nodes`, each node's steps in a topological order with the unit it runs on,
     /// into lanes, unit 0's first: a signal after each node that another unit reads, and a
     /// wait before a lane's first reader of it. `parents` are every node's inputs.
     pub(super) fn partition(
-        nodes: Vec<(usize, UnitId, Vec<Step>)>,
+        nodes: Vec<(usize, UnitId, Vec<Step<'a, B>>)>,
         parents: &[Vec<usize>],
     ) -> Self {
         let unit_of: HashMap<usize, UnitId> = nodes.iter().map(|(n, u, _)| (*n, *u)).collect();
@@ -116,7 +117,7 @@ impl Lanes {
         units.dedup();
         let lane_of: HashMap<UnitId, usize> =
             units.iter().enumerate().map(|(i, u)| (*u, i)).collect();
-        let mut lanes: Vec<Lane> = units
+        let mut lanes: Vec<Lane<'a, B>> = units
             .iter()
             .map(|&unit| Lane {
                 unit,
@@ -184,7 +185,7 @@ impl Lanes {
     /// replay. `names` names a node for an error.
     pub(super) fn run(
         &self,
-        device: &Device<'_>,
+        device: &Device<'a, B>,
         repacked: &HashMap<(usize, usize), PackedArgs>,
         names: &HashMap<usize, String>,
     ) -> Result<()> {
@@ -239,7 +240,7 @@ impl Lanes {
     }
 
     /// Runs lane `index`, catching a panic, and raising the failure flag if it fails.
-    fn lane(&self, index: usize, replay: &Replay<'_, '_>) -> End {
+    fn lane(&self, index: usize, replay: &Replay<'_, 'a, B>) -> End {
         let lane = &self.lanes[index];
         let end = match catch_unwind(AssertUnwindSafe(|| self.walk(index, replay))) {
             Ok(Ok(Some(timings))) => End::Done(timings),
@@ -254,7 +255,7 @@ impl Lanes {
     }
 
     /// Issues lane `index`'s steps in order: `None` if it stopped because another failed.
-    fn walk(&self, index: usize, replay: &Replay<'_, '_>) -> Result<Option<Vec<UnitTiming>>> {
+    fn walk(&self, index: usize, replay: &Replay<'_, 'a, B>) -> Result<Option<Vec<UnitTiming>>> {
         let lane = &self.lanes[index];
         let device = replay.device;
         let mut timings = Vec::new();
@@ -307,7 +308,7 @@ impl Lanes {
                         .get(&(index, i))
                         .cloned()
                         .unwrap_or_else(|| launch.args.clone());
-                    let cfg = crate::launch_config_grid(launch.grid, program);
+                    let cfg = program.launch_config(launch.grid);
                     let start = Instant::now();
                     let launched = if lane.unit == UnitId::WHOLE_DEVICE {
                         device.launch::<PackedKernel>(program, &cfg, args)
@@ -362,7 +363,7 @@ impl Lanes {
 mod tests {
     use super::*;
 
-    fn zero(bytes: usize) -> Step {
+    fn zero(bytes: usize) -> Step<'static, crate::Backend> {
         Step::Zero {
             dst: core::ptr::null_mut(),
             bytes,
@@ -387,7 +388,7 @@ mod tests {
         assert_eq!(lanes.events(), 2);
         let units: Vec<UnitId> = lanes.lanes.iter().map(|l| l.unit).collect();
         assert_eq!(units, [d, a, b]);
-        let shape = |lane: &Lane| -> Vec<String> {
+        let shape = |lane: &Lane<'_, crate::Backend>| -> Vec<String> {
             lane.steps
                 .iter()
                 .map(|s| match s {
@@ -416,7 +417,7 @@ mod failure_tests {
     fn test_failed_lead_wakes_the_other() {
         let device = crate::open().expect("opening the device");
         let null = core::ptr::null_mut();
-        let lanes = Lanes {
+        let lanes = Lanes::<'_, crate::Backend> {
             lanes: vec![
                 Lane {
                     unit: UnitId::WHOLE_DEVICE,

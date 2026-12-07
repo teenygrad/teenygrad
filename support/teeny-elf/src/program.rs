@@ -14,8 +14,11 @@
  * limitations under the License.
  */
 
+use std::any::{Any, TypeId};
+use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use teeny_core::device::program::{Kernel, Program};
 
@@ -89,9 +92,47 @@ impl<'a, K: Kernel> Program<'a, K> for ElfProgram<'a, K> {
         crate::GridLaunchConfig::new(grid)
     }
 
+    /// The kernel cache file's name.
+    fn binary_name(&self) -> Option<String> {
+        self.path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+    }
+
     /// One program id per element. The kernel's block size isn't known here, so this covers
     /// any block size; the kernel masks out program ids past `n_elements`.
     fn launch_config_for_elements(&self, n_elements: usize) -> crate::GridLaunchConfig {
         crate::GridLaunchConfig::new([n_elements as u32, 1, 1])
     }
+}
+
+/// The program at `path`, loaded by `load` on its first use by any thread of the process, and
+/// whether this call loaded it. A program is a library path and an entry point, so one is
+/// shared by every thread, model, device and core group.
+///
+/// The first load's capability is the one every later call gets: a path is one target's
+/// artifact.
+pub fn shared_program<'a, K: Kernel + Send + Sync + 'static>(
+    path: &str,
+    load: impl FnOnce() -> Result<ElfProgram<'static, K>>,
+) -> Result<(Arc<ElfProgram<'a, K>>, bool)> {
+    type Programs = HashMap<(String, TypeId), Box<dyn Any + Send + Sync>>;
+    static PROGRAMS: OnceLock<Mutex<Programs>> = OnceLock::new();
+    // A poisoned map only means a load panicked; the programs in it are still sound.
+    let mut programs = PROGRAMS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let key = (path.to_string(), TypeId::of::<K>());
+    if let Some(program) = programs
+        .get(&key)
+        .and_then(|program| program.downcast_ref::<Arc<ElfProgram<'static, K>>>())
+    {
+        return Ok((Arc::clone(program), false));
+    }
+    // Loaded while holding the lock, so two threads compiling the same model load each
+    // program once.
+    let program = Arc::new(load()?);
+    programs.insert(key, Box::new(Arc::clone(&program)));
+    Ok((program, true))
 }

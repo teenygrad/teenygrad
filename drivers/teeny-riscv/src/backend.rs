@@ -104,16 +104,27 @@ impl<const HOST: bool> Backend for RiscvBackend<HOST> {
 
     /// Opens the RISC-V ELF shared library at `path` and finds its entry point. Nothing is
     /// loaded into this process.
-    fn load_program<K: Kernel>(path: &str) -> Result<RiscvProgram<'static, K>> {
+    fn load_program<'a, K: Kernel>(path: &str) -> Result<RiscvProgram<'a, K>> {
         RiscvProgram::<K>::try_new(path)
     }
 
     /// As [`Self::load_program`], recording the capability `target` compiled it for, which a
     /// core group checks before running it.
-    fn load_program_for<K: Kernel>(
+    fn load_program_for<'a, K: Kernel>(path: &str, target: &Target) -> Result<RiscvProgram<'a, K>> {
+        Ok(RiscvProgram::<K>::try_new(path)?.with_capability(target.capability.to_string()))
+    }
+
+    fn narrow_program<'a, K: Kernel>(
+        program: std::sync::Arc<RiscvProgram<'static, K>>,
+    ) -> std::sync::Arc<RiscvProgram<'a, K>> {
+        program
+    }
+
+    /// Loaded once per process and shared; see [`teeny_elf::program::shared_program`].
+    fn shared_program<'a, K: Kernel + Send + Sync + 'static>(
         path: &str,
         target: &Target,
-    ) -> Result<RiscvProgram<'static, K>> {
-        Ok(RiscvProgram::<K>::try_new(path)?.with_capability(target.capability.to_string()))
+    ) -> Result<(std::sync::Arc<RiscvProgram<'a, K>>, bool)> {
+        teeny_elf::program::shared_program(path, || Self::load_program_for(path, target))
     }
 }

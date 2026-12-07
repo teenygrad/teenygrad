@@ -71,6 +71,18 @@ compile_error!(
      pick a backend explicitly (`cuda`, or `riscv`/`x86` to compile for another machine)"
 );
 
+/// Every enabled backend's type. Several backends can be enabled at once: [`Backend`] is the
+/// first of `cuda`, `riscv`, `x86` and `host` that is, and the helpers in this crate's root
+/// work on it. A model on any of these is a `model::BackendModel::<B>`.
+pub mod backends {
+    #[cfg(feature = "cuda")]
+    pub use teeny_cuda::backend::CudaBackend as Cuda;
+    #[cfg(feature = "riscv")]
+    pub use teeny_riscv::backend::RiscvExplicit as Riscv;
+    #[cfg(feature = "x86")]
+    pub use teeny_x86::backend::X86Explicit as X86;
+}
+
 use teeny_core::device::backend::Backend as _;
 use teeny_core::device::buffer::Buffer as _;
 use teeny_core::device::program::{Kernel, Program as _};

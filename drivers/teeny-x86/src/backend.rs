@@ -102,13 +102,27 @@ impl<const HOST: bool> Backend for X86Backend<HOST> {
 
     /// Opens the x86_64 ELF shared library at `path` and finds its entry point; the library
     /// is loaded at its first launch.
-    fn load_program<K: Kernel>(path: &str) -> Result<X86Program<'static, K>> {
+    fn load_program<'a, K: Kernel>(path: &str) -> Result<X86Program<'a, K>> {
         X86Program::<K>::try_new(path)
     }
 
     /// As [`Self::load_program`], recording the capability `target` compiled it for, which a
     /// core group checks before running it.
-    fn load_program_for<K: Kernel>(path: &str, target: &Target) -> Result<X86Program<'static, K>> {
+    fn load_program_for<'a, K: Kernel>(path: &str, target: &Target) -> Result<X86Program<'a, K>> {
         Ok(X86Program::<K>::try_new(path)?.with_capability(target.capability.to_string()))
+    }
+
+    fn narrow_program<'a, K: Kernel>(
+        program: std::sync::Arc<X86Program<'static, K>>,
+    ) -> std::sync::Arc<X86Program<'a, K>> {
+        program
+    }
+
+    /// Loaded once per process and shared; see [`teeny_elf::program::shared_program`].
+    fn shared_program<'a, K: Kernel + Send + Sync + 'static>(
+        path: &str,
+        target: &Target,
+    ) -> Result<(std::sync::Arc<X86Program<'a, K>>, bool)> {
+        teeny_elf::program::shared_program(path, || Self::load_program_for(path, target))
     }
 }

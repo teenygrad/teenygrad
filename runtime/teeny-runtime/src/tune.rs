@@ -577,6 +577,13 @@ impl Fingerprint {
     /// `device`'s fingerprint, with the chip as the backend's name and unit 0's
     /// capability, and the compiler as `TEENYC_VERSION`, else `TEENYC_PATH`, else `teenyc`.
     pub fn of(device: &crate::Device<'_>) -> Result<Self> {
+        Self::of_device::<crate::Backend>(device)
+    }
+
+    /// As [`Self::of`], for a device of backend `B`.
+    pub fn of_device<B: teeny_core::device::backend::Backend>(
+        device: &B::Device<'_>,
+    ) -> Result<Self> {
         use teeny_core::device::Device as _;
         let units: Vec<(String, Option<String>, usize)> = device
             .units()?
@@ -588,7 +595,7 @@ impl Fingerprint {
             .unwrap_or_else(|_| "teenyc".into());
         let chip = format!(
             "{}:{}",
-            crate::BACKEND_NAME,
+            B::NAME,
             units
                 .first()
                 .and_then(|(_, capability, _)| capability.as_deref())

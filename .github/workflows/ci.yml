@@ -442,6 +442,12 @@ jobs:
           --test test_batched_matmul --test test_linear_ragged --test test_einsum
           --test test_capture -- --test-threads=1
 
+      # One model on x86 and on RISC-V under QEMU, in one process (#333).
+      - name: Test two backends in one process
+        run: >
+          ./scripts/test.sh -p teeny-kernels --no-default-features
+          --features x86,qemu,hardware,training --test test_two_backends
+
   # The books (books/*) keep their code samples in the crates they document and
   # pull them in with {{#include}}, so a rename or a moved anchor breaks a
   # published page without touching a .md file. This catches that here rather
