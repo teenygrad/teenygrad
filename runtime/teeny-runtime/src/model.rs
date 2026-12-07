@@ -33,6 +33,7 @@ use teeny_core::device::Device as _;
 use teeny_core::device::buffer::Buffer as _;
 use teeny_core::device::program::{ArgVisitor, Kernel, KernelArgs, Program as _};
 use teeny_core::device::stream::Stream as _;
+use teeny_core::device::topology::UnitId;
 use teeny_core::graph::{DtypeRepr, Graph, Shape};
 use teeny_core::model::{Lowering, LoweringMode, ParamBinding, RawPtr, RuntimeOp};
 
@@ -522,8 +523,21 @@ struct Node<'a> {
     dtype: DtypeRepr,
 }
 
+/// Which units [`RuntimeModel::compile_with`] compiles each node's forward kernel for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VariantPolicy {
+    /// Unit 0 only, on the target the caller passes: what [`RuntimeModel::compile`] does.
+    #[default]
+    Single,
+    /// Every unit of the device ([`crate::unit_targets`]), unit 0 still on the caller's
+    /// target. Units whose targets are equal share one artifact and one loaded program.
+    All,
+}
+
 struct NodeOp<'a> {
-    program: SharedProgram,
+    /// The forward kernel compiled for each unit, unit 0 first; only unit 0's runs, until
+    /// placement chooses another.
+    variants: Vec<(UnitId, SharedProgram)>,
     runtime_op: Arc<dyn RuntimeOp>,
     params: Vec<Buffer<'a, f32>>,
     param_shapes: Vec<Vec<usize>>,
@@ -538,6 +552,13 @@ struct NodeOp<'a> {
     /// [`RuntimeModel::adamw_step`].
     #[cfg(feature = "training")]
     moments: Vec<(Buffer<'a, f32>, Buffer<'a, f32>)>,
+}
+
+impl NodeOp<'_> {
+    /// The forward kernel for unit 0, which runs this node.
+    fn program(&self) -> &SharedProgram {
+        &self.variants[0].1
+    }
 }
 
 /// A lowered graph compiled for, and loaded onto, this crate's backend, with every
@@ -612,10 +633,14 @@ pub fn program_loads() -> u64 {
     PROGRAM_LOADS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Loads the program at `path` from disk.
-fn load_shared_program(path: &str) -> Result<SharedProgram> {
-    let program =
-        crate::load_program::<PackedKernel>(path).with_context(|| format!("loading {path}"))?;
+/// Loads the program at `path` from disk, recording the `target` it was compiled for when
+/// there is one.
+fn load_shared_program(path: &str, target: Option<&Target>) -> Result<SharedProgram> {
+    let program = match target {
+        Some(target) => crate::load_program_for::<PackedKernel>(path, target),
+        None => crate::load_program::<PackedKernel>(path),
+    }
+    .with_context(|| format!("loading {path}"))?;
     PROGRAM_LOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     #[cfg_attr(
         feature = "cuda",
@@ -635,10 +660,13 @@ fn load_shared_program(path: &str) -> Result<SharedProgram> {
 /// On CUDA, loaded afresh for each model instead: a module belongs to the context it was
 /// loaded in, which dies with its device, so a program cached for one device is an invalid
 /// handle on the next (a test opening a device per case hit `CUDA error: 400`).
-fn loaded_program(path: &str) -> Result<SharedProgram> {
+///
+/// The program records `target`, which compiled it: a path is one target's artifact, so a
+/// cached program's recorded target is the one asked for.
+fn loaded_program(path: &str, target: &Target) -> Result<SharedProgram> {
     #[cfg(feature = "cuda")]
     {
-        load_shared_program(path)
+        load_shared_program(path, Some(target))
     }
     #[cfg(not(feature = "cuda"))]
     {
@@ -654,13 +682,20 @@ fn loaded_program(path: &str) -> Result<SharedProgram> {
         }
         // Loaded while holding the lock, so two threads compiling the same model load each
         // program once.
-        let program = load_shared_program(path)?;
+        let program = load_shared_program(path, Some(target))?;
         programs.insert(path.to_string(), Arc::clone(&program));
         Ok(program)
     }
 }
 
 impl<'a> RuntimeModel<'a> {
+    /// The units node `node`'s forward kernel was compiled for, unit 0 first; `None` for a
+    /// node that runs no kernel (an input).
+    pub fn variant_units(&self, node: usize) -> Option<Vec<UnitId>> {
+        let op = self.nodes.get(node)?.op.as_ref()?;
+        Some(op.variants.iter().map(|(unit, _)| *unit).collect())
+    }
+
     /// Which DAG node each graph node lowered to, as the lowering reported it.
     pub fn graph_to_dag(&self) -> &[usize] {
         &self.graph_to_dag
@@ -677,6 +712,43 @@ impl<'a> RuntimeModel<'a> {
         batch_size: usize,
         force: bool,
     ) -> Result<Self> {
+        Self::compile_with(
+            device,
+            graph,
+            lowering,
+            mode,
+            target,
+            batch_size,
+            force,
+            VariantPolicy::Single,
+        )
+    }
+
+    /// As [`Self::compile`], compiling each op's forward kernel for the units `policy` names:
+    /// unit 0 on `target`, and with [`VariantPolicy::All`] every other unit of `device` on its
+    /// own target. Backward kernels are compiled for `target` only.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compile_with<'l, L: Lowering<'l>>(
+        device: &Device<'a>,
+        graph: &Graph,
+        lowering: &L,
+        mode: LoweringMode,
+        target: &Target,
+        batch_size: usize,
+        force: bool,
+        policy: VariantPolicy,
+    ) -> Result<Self> {
+        let other_units = match policy {
+            VariantPolicy::Single => Vec::new(),
+            VariantPolicy::All => crate::unit_targets(device)
+                .context("listing the device's units to compile a variant for each")?
+                .into_iter()
+                .filter(|(unit, _)| *unit != UnitId::WHOLE_DEVICE)
+                .collect(),
+        };
+        let unit_targets: Vec<(UnitId, &Target)> = std::iter::once((UnitId::WHOLE_DEVICE, target))
+            .chain(other_units.iter().map(|(unit, t)| (*unit, t)))
+            .collect();
         let t_compile = Instant::now();
         let (op_dag, graph_to_dag) = lowering.lower_with_mapping(graph, mode)?;
         Self::profile_add("\0compile:lowering", t_compile.elapsed());
@@ -734,13 +806,16 @@ impl<'a> RuntimeModel<'a> {
                 "no forward kernel source for op {}",
                 op.name()
             );
-            let t_lookup = Instant::now();
-            let path = crate::compile_kernel(&ExecKernel(op), target, force, false)
-                .with_context(|| format!("compiling node {idx} ({})", op.name()))?;
-            Self::profile_add("\0compile:lookup", t_lookup.elapsed());
-            let t_program = Instant::now();
-            let program = loaded_program(&path)?;
-            Self::profile_add("\0compile:program", t_program.elapsed());
+            let mut variants = Vec::with_capacity(unit_targets.len());
+            for &(unit, unit_target) in &unit_targets {
+                let t_lookup = Instant::now();
+                let path = crate::compile_kernel(&ExecKernel(op), unit_target, force, false)
+                    .with_context(|| format!("compiling node {idx} ({}) for {unit}", op.name()))?;
+                Self::profile_add("\0compile:lookup", t_lookup.elapsed());
+                let t_program = Instant::now();
+                variants.push((unit, loaded_program(&path, unit_target)?));
+                Self::profile_add("\0compile:program", t_program.elapsed());
+            }
 
             let param_shapes = runtime_op.param_shapes(&parent_shapes, &output_shape);
             runtime_op
@@ -790,7 +865,7 @@ impl<'a> RuntimeModel<'a> {
                             .with_context(|| {
                                 format!("compiling node {idx}'s backward ({})", op.name())
                             })?;
-                    Some(loaded_program(&path)?)
+                    Some(loaded_program(&path, target)?)
                 };
                 let grads = param_shapes
                     .iter()
@@ -804,7 +879,7 @@ impl<'a> RuntimeModel<'a> {
             shapes[idx] = output_shape.clone();
             nodes[idx] = Some(Node {
                 op: Some(NodeOp {
-                    program,
+                    variants,
                     runtime_op,
                     params,
                     param_shapes,
@@ -1656,9 +1731,9 @@ impl<'a> RuntimeModel<'a> {
         let launches = self.node_launches(idx, &input_ptrs, out_ptr);
         let n_launches = op.runtime_op.n_launches();
         for launch in launches {
-            let cfg = crate::launch_config_grid(launch.grid, &op.program);
+            let cfg = crate::launch_config_grid(launch.grid, op.program());
             device
-                .launch(&op.program, &cfg, launch.args)
+                .launch(op.program(), &cfg, launch.args)
                 .with_context(|| {
                     format!(
                         "launch {}/{n_launches} failed at node {idx} ({}, grid={:?}, shape={:?})",
@@ -2007,8 +2082,8 @@ impl<'a> RuntimeModel<'a> {
             let input_ptrs: Vec<RawPtr> = self.parents[idx].iter().map(|&p| at[p]).collect();
             let out_ptr = op.padded.as_ref().map_or(at[idx], |p| ptr(&p.buf));
             for launch in self.node_launches(idx, &input_ptrs, out_ptr) {
-                let cfg = crate::launch_config_grid(launch.grid, &op.program);
-                let bytes = op.program.scratch_bytes(&cfg);
+                let cfg = crate::launch_config_grid(launch.grid, op.program());
+                let bytes = op.program().scratch_bytes(&cfg);
                 let scratch_ptr = if bytes == 0 {
                     core::ptr::null_mut()
                 } else {
@@ -2022,7 +2097,7 @@ impl<'a> RuntimeModel<'a> {
                 steps.push(Step::Launch {
                     what: "forward",
                     node: idx,
-                    program: Arc::clone(&op.program),
+                    program: Arc::clone(op.program()),
                     launch,
                     scratch: scratch_ptr,
                 });
@@ -2661,7 +2736,7 @@ impl AdamwCaptureProgram {
     pub fn load(path: &str, block_size: usize) -> Result<Self> {
         ensure!(block_size > 0, "an AdamW block size of 0 updates nothing");
         Ok(Self {
-            program: load_shared_program(path)
+            program: load_shared_program(path, None)
                 .with_context(|| format!("loading the AdamW kernel at {path}"))?,
             block_size,
         })
