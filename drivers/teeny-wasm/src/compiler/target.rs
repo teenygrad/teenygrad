@@ -22,6 +22,10 @@ pub enum Capability {
     /// `simd128` plus relaxed SIMD (`relaxed-simd`: FMA, relaxed lane ops). Chrome 114+ and
     /// Firefox 145+; not Safari as of 2026.
     RelaxedSimd,
+    /// `simd128` plus `atomics` and `bulk-memory`: the kernel imports a *shared* memory, so
+    /// `TeenyWasmPool` can run its program ids on several Web Workers. Browsers allow shared
+    /// memory only on cross-origin isolated pages (COOP + COEP headers).
+    Threads,
 }
 
 impl std::fmt::Display for Capability {
@@ -29,6 +33,7 @@ impl std::fmt::Display for Capability {
         f.write_str(match self {
             Self::Simd128 => "simd128",
             Self::RelaxedSimd => "relaxed-simd",
+            Self::Threads => "threads",
         })
     }
 }
@@ -40,6 +45,7 @@ impl std::str::FromStr for Capability {
         match s.trim().to_ascii_lowercase().as_str() {
             "simd128" => Ok(Self::Simd128),
             "relaxed-simd" => Ok(Self::RelaxedSimd),
+            "threads" => Ok(Self::Threads),
             other => Err(crate::errors::Error::UnknownCapability(other.to_string())),
         }
     }
@@ -56,6 +62,7 @@ impl Capability {
     pub fn target_features(&self) -> &'static [&'static str] {
         match self {
             Self::RelaxedSimd => &["relaxed-simd"],
+            Self::Threads => &["atomics", "bulk-memory"],
             _ => &[],
         }
     }
@@ -86,7 +93,7 @@ mod tests {
 
     #[test]
     fn display_round_trips_through_from_str() {
-        for cap in [Capability::Simd128, Capability::RelaxedSimd] {
+        for cap in [Capability::Simd128, Capability::RelaxedSimd, Capability::Threads] {
             assert_eq!(cap.to_string().parse::<Capability>().unwrap(), cap);
         }
     }

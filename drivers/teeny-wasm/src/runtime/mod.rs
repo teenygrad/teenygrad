@@ -77,8 +77,32 @@ fn node() -> PathBuf {
 
 /// Runs `entry` of the kernel module at `module` once per program id in `grid` under Node, with
 /// `args` (the kernel's own arguments; the runtime appends program ids and grid sizes), `repeat`
-/// times. Returns the output buffers and the mean launch time.
+/// times, on the calling thread. Returns the output buffers and the mean launch time.
 pub fn launch(module: &Path, entry: &str, grid: [u32; 3], args: &[Arg], repeat: u32) -> Result<Launch> {
+    launch_on(module, entry, grid, args, repeat, None)
+}
+
+/// [`launch`] on a `TeenyWasmPool` of `workers` Node worker threads sharing the memory. The
+/// kernel must be compiled with [`crate::compiler::target::Capability::Threads`].
+pub fn launch_threaded(
+    module: &Path,
+    entry: &str,
+    grid: [u32; 3],
+    args: &[Arg],
+    repeat: u32,
+    workers: usize,
+) -> Result<Launch> {
+    launch_on(module, entry, grid, args, repeat, Some(workers))
+}
+
+fn launch_on(
+    module: &Path,
+    entry: &str,
+    grid: [u32; 3],
+    args: &[Arg],
+    repeat: u32,
+    workers: Option<usize>,
+) -> Result<Launch> {
     let dir = scratch_dir()?;
     let mut json_args = Vec::new();
     let mut outputs = Vec::new();
@@ -110,6 +134,7 @@ pub fn launch(module: &Path, entry: &str, grid: [u32; 3], args: &[Arg], repeat: 
         "grid": grid,
         "args": json_args,
         "repeat": repeat.max(1),
+        "workers": workers,
     });
     let spec_path = dir.join("spec.json");
     std::fs::write(&spec_path, serde_json::to_vec(&spec)?)?;

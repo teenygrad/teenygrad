@@ -48,8 +48,26 @@ TEENYC_PATH=.../stage1/bin/teenyc ./scripts/test.sh -p teeny-wasm
 - `test_mlp_wasm`: a 3→48→48→48→1 tanh MLP (`linear_forward` + `tanh_forward`) against an f64
   reference.
 
+## Threads
+
+Compile with `Capability::Threads` (`simd128` + `atomics` + `bulk-memory`): the kernel then
+imports a *shared* memory and `TeenyWasmPool` runs its program ids on workers:
+
+```js
+import { TeenyWasmPool } from './teeny-wasm.mjs';
+const pool = await TeenyWasmPool.create({ workers: navigator.hardwareConcurrency });
+const k = await pool.load(bytes);
+await pool.launch(k, entry, args, grid);
+```
+
+Each worker instantiates the kernel on the shared memory with its own stack (the exported
+`__stack_pointer`) and claims chunks of program ids from an atomic counter. Browsers only allow
+shared memory on cross-origin isolated pages (`Cross-Origin-Opener-Policy: same-origin`,
+`Cross-Origin-Embedder-Policy: require-corp`). In Node, `runtime::launch_threaded` uses the same
+pool on worker threads. A runtime refuses a kernel whose memory sharing does not match its own.
+
+- `test_threads_wasm`: the fused MLP on 64k points, 4 workers vs one thread, bit-identical.
+
 ## Not yet
 
-- Program ids run sequentially on one thread. Web Workers over a shared memory
-  (`new TeenyWasm({ shared: true })`, needs COOP/COEP headers) are the next step.
 - No graph/model runtime: kernels are launched one at a time by the host.

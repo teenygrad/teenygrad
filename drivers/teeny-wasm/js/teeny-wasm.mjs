@@ -12,12 +12,18 @@
 // restores it before launching a different module.
 //
 // Entry points keep TritonCPU's signature: the kernel's arguments, then pid_x, pid_y, pid_z,
-// grid_x, grid_y, grid_z. `launch` calls it once per program id, on the calling thread.
+// grid_x, grid_y, grid_z. `TeenyWasm.launch` calls it once per program id on the calling thread;
+// `TeenyWasmPool` spreads program ids over Web Workers (or Node worker threads) sharing the
+// memory, for kernels compiled with the threaded capability (a shared-memory import).
 
 const PAGE = 65536;
 /** Bytes below which kernel modules keep their stack and constant data. */
 export const RESERVED_BYTES = 4 * 1024 * 1024;
 const STACK_BYTES = 1024 * 1024;
+/** An i32 in the reserved region: the next unclaimed program id of the running launch. */
+const COUNTER_ADDR = RESERVED_BYTES - 64;
+/** Stack given to each pool worker's kernel instances, above the reserved region. */
+const WORKER_STACK_BYTES = 256 * 1024;
 
 /** Scalar libm calls the kernels import from `env`, provided from `Math`. */
 const erf = (x) => {
@@ -70,6 +76,39 @@ export function mathImport(name) {
   return undefined;
 }
 
+/**
+ * Whether the module in `bytes` imports a shared memory (compiled with the threaded capability).
+ * Reads the import section directly: the JS API does not expose an import's shared flag.
+ */
+export function importsSharedMemory(bytes) {
+  const b = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  let at = 8;
+  const leb = () => {
+    let v = 0, shift = 0, byte;
+    do { byte = b[at++]; v |= (byte & 0x7f) << shift; shift += 7; } while (byte & 0x80);
+    return v >>> 0;
+  };
+  const skipName = () => { const n = leb(); at += n; };
+  const skipLimits = () => { const flags = leb(); leb(); if (flags & 1) leb(); return flags; };
+  while (at < b.length) {
+    const id = b[at++], size = leb(), end = at + size;
+    if (id === 2) {
+      for (let n = leb(); n > 0; n--) {
+        skipName(); skipName();
+        const kind = b[at++];
+        if (kind === 0) leb();
+        else if (kind === 1) { at++; skipLimits(); }
+        else if (kind === 2) return (skipLimits() & 2) !== 0;
+        else if (kind === 3) at += 2;
+        else return false;
+      }
+      return false;
+    }
+    at = end;
+  }
+  return false;
+}
+
 export class TeenyWasm {
   /**
    * @param {object} [opts]
@@ -83,12 +122,20 @@ export class TeenyWasm {
       maximum: Math.ceil(maximumBytes / PAGE),
       shared,
     });
-    this.top = RESERVED_BYTES;
+    this.base = RESERVED_BYTES; // where allocations start (after any worker stacks)
+    this.top = this.base;
     this.resident = null; // kernel whose data segment is in memory
   }
 
   /** Compiles and instantiates a kernel module from its bytes. */
   async load(bytes) {
+    const wantShared = importsSharedMemory(bytes);
+    const isShared = this.memory.buffer instanceof SharedArrayBuffer;
+    if (wantShared !== isShared) {
+      throw new Error(wantShared
+        ? 'kernel imports a shared memory (threaded build): use TeenyWasmPool or new TeenyWasm({ shared: true })'
+        : 'kernel imports an unshared memory: compile it with the threads capability to run it on a shared memory');
+    }
     const module = await WebAssembly.compile(bytes);
     const env = { memory: this.memory };
     for (const imp of WebAssembly.Module.imports(module)) {
@@ -101,7 +148,7 @@ export class TeenyWasm {
     const ex = instance.exports;
     const dataEnd = ex.__data_end ? ex.__data_end.value : STACK_BYTES;
     const heapBase = ex.__heap_base ? ex.__heap_base.value : dataEnd;
-    if (heapBase > RESERVED_BYTES) {
+    if (heapBase > COUNTER_ADDR) {
       throw new Error(`kernel needs ${heapBase} bytes of stack/data, more than ${RESERVED_BYTES}`);
     }
     const kernel = {
@@ -109,8 +156,17 @@ export class TeenyWasm {
       exports: ex,
       data: new Uint8Array(this.memory.buffer, STACK_BYTES, Math.max(0, dataEnd - STACK_BYTES)).slice(),
     };
+    kernel.module = module;
     this.resident = kernel;
     return kernel;
+  }
+
+  /** Makes `kernel`'s constant data the data in memory (modules share its address). */
+  makeResident(kernel) {
+    if (this.resident !== kernel) {
+      new Uint8Array(this.memory.buffer, STACK_BYTES, kernel.data.length).set(kernel.data);
+      this.resident = kernel;
+    }
   }
 
   /** Allocates `bytes` (64-byte aligned) and returns the offset. Grows memory as needed. */
@@ -126,7 +182,7 @@ export class TeenyWasm {
 
   /** Frees every allocation. */
   reset() {
-    this.top = RESERVED_BYTES;
+    this.top = this.base;
   }
 
   /** A typed view of `length` elements at `ptr` (re-create after memory growth). */
@@ -149,14 +205,116 @@ export class TeenyWasm {
   launch(kernel, entry, args, grid) {
     const fn = kernel.exports[entry];
     if (typeof fn !== 'function') throw new Error(`kernel does not export ${entry}`);
-    if (this.resident !== kernel) {
-      new Uint8Array(this.memory.buffer, STACK_BYTES, kernel.data.length).set(kernel.data);
-      this.resident = kernel;
-    }
+    this.makeResident(kernel);
     const [gx = 1, gy = 1, gz = 1] = grid;
     for (let z = 0; z < gz; z++)
       for (let y = 0; y < gy; y++)
         for (let x = 0; x < gx; x++)
           fn(...args, x, y, z, gx, gy, gz);
+  }
+}
+
+/** Spawns a worker running `teeny-wasm-worker.mjs`, with one `onMessage` API for both hosts. */
+async function spawnWorker(url, onMessage, onError) {
+  if (typeof Worker !== 'undefined') {
+    const w = new Worker(url, { type: 'module' });
+    w.onmessage = (e) => onMessage(e.data);
+    w.onerror = (e) => onError(new Error(e.message || 'worker error'));
+    return { post: (m) => w.postMessage(m), terminate: () => w.terminate() };
+  }
+  const { Worker: NodeWorker } = await import('node:worker_threads');
+  const w = new NodeWorker(url);
+  w.on('message', onMessage);
+  w.on('error', onError);
+  return { post: (m) => w.postMessage(m), terminate: () => w.terminate() };
+}
+
+/**
+ * A TeenyWasm whose launches run on a pool of workers sharing one memory. Kernels must be
+ * compiled with the threaded capability (they import a shared memory); in browsers the page must
+ * be cross-origin isolated (COOP `same-origin` + COEP `require-corp`) for shared memory to exist.
+ *
+ * Each worker instantiates every loaded kernel on the shared memory with its own stack, then a
+ * launch hands out chunks of program ids from an atomic counter, so faster cores take more.
+ */
+export class TeenyWasmPool extends TeenyWasm {
+  /**
+   * @param {object} [opts] TeenyWasm options, plus
+   * @param {number} [opts.workers] worker count (default: hardware concurrency)
+   * @param {string|URL} [opts.workerUrl] URL of teeny-wasm-worker.mjs (default: next to this file)
+   */
+  static async create(opts = {}) {
+    const hw = typeof navigator !== 'undefined' && navigator.hardwareConcurrency
+      ? navigator.hardwareConcurrency
+      : (await import('node:os')).availableParallelism();
+    const pool = new TeenyWasmPool({ ...opts, shared: true }, opts.workers ?? hw);
+    const url = opts.workerUrl ?? new URL('./teeny-wasm-worker.mjs', import.meta.url);
+    pool.workers = await Promise.all(
+      Array.from({ length: pool.workerCount }, (_, i) => pool.#spawn(url, i)));
+    await pool.#all((w, i) => ({
+      type: 'init', memory: pool.memory,
+      stackTop: RESERVED_BYTES + (i + 1) * WORKER_STACK_BYTES,
+    }));
+    return pool;
+  }
+
+  constructor(opts, workerCount) {
+    super(opts);
+    this.workerCount = Math.max(1, workerCount | 0);
+    this.base = RESERVED_BYTES + this.workerCount * WORKER_STACK_BYTES;
+    this.top = this.base;
+    this.nextKernelId = 0;
+    this.pending = [];
+  }
+
+  async #spawn(url, i) {
+    return spawnWorker(url, (m) => {
+      const p = this.pending[i];
+      this.pending[i] = null;
+      if (!p) return;
+      if (m.type === 'error') p.reject(new Error(`worker ${i}: ${m.message}`));
+      else p.resolve(m);
+    }, (e) => this.pending[i]?.reject(e));
+  }
+
+  /** Posts `make(worker, i)` to every worker and waits for all replies. */
+  #all(make) {
+    return Promise.all(this.workers.map((w, i) => new Promise((resolve, reject) => {
+      this.pending[i] = { resolve, reject };
+      w.post(make(w, i));
+    })));
+  }
+
+  /** Loads a kernel on the main thread (for its data) and in every worker. */
+  async load(bytes) {
+    const kernel = await super.load(bytes);
+    if (!WebAssembly.Module.imports(kernel.module).some((i) => i.kind === 'memory')) {
+      throw new Error('kernel does not import its memory');
+    }
+    kernel.id = this.nextKernelId++;
+    await this.#all(() => ({ type: 'load', id: kernel.id, module: kernel.module }));
+    return kernel;
+  }
+
+  /**
+   * Runs `entry` once per program id in `grid` across the workers; resolves when all are done.
+   * `chunk` is how many program ids a worker claims at a time.
+   */
+  async launch(kernel, entry, args, grid, { chunk } = {}) {
+    if (typeof kernel.exports[entry] !== 'function') throw new Error(`kernel does not export ${entry}`);
+    this.makeResident(kernel);
+    const [gx = 1, gy = 1, gz = 1] = grid;
+    const total = gx * gy * gz;
+    const size = chunk ?? Math.max(1, Math.ceil(total / (this.workerCount * 8)));
+    Atomics.store(new Int32Array(this.memory.buffer), COUNTER_ADDR >> 2, 0);
+    await this.#all(() => ({
+      type: 'launch', id: kernel.id, entry, args, grid: [gx, gy, gz], chunk: size,
+      counter: COUNTER_ADDR,
+    }));
+  }
+
+  /** Stops the workers. */
+  terminate() {
+    for (const w of this.workers) w.terminate();
   }
 }
