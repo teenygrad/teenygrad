@@ -207,6 +207,11 @@ pub struct RelBiasRuntimeOp<D: FloatBytes + Send + Sync + 'static> {
 }
 
 impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for RelBiasRuntimeOp<D> {
+    /// The key count (past plus this step's tokens) and the past length.
+    fn per_step_slots(&self) -> &'static [usize] {
+        &[2, 5]
+    }
+
     fn n_activation_inputs(&self) -> usize {
         1
     }
@@ -502,6 +507,11 @@ impl RelBiasFusedRuntimeOp {
 }
 
 impl RuntimeOp for RelBiasFusedRuntimeOp {
+    /// The key count (past plus this step's tokens) and the past length.
+    fn per_step_slots(&self) -> &'static [usize] {
+        &[4, 7]
+    }
+
     fn n_activation_inputs(&self) -> usize {
         1
     }
@@ -565,5 +575,37 @@ impl RuntimeOp for RelBiasFusedRuntimeOp {
     ) -> Vec<usize> {
         let t = input_shapes[0][0];
         vec![t * self.heads, self.kv(t)]
+    }
+}
+
+#[cfg(test)]
+mod per_step_tests {
+    use super::*;
+
+    #[test]
+    fn test_rel_bias_declares_every_argument_past_len_feeds() {
+        let past = PastLen::default();
+        let op = RelBiasRuntimeOp::<f32> {
+            heads: 4,
+            rel_extent: 32,
+            past: past.clone(),
+            width: None,
+            _phantom: PhantomData,
+        };
+        crate::kernels::per_step::check(&op, &past, &[&[8, 32]], 0, &[8, 16], (3, 9));
+    }
+
+    #[test]
+    fn test_fused_rel_bias_declares_every_argument_past_len_feeds() {
+        let past = PastLen::default();
+        let op = RelBiasFusedRuntimeOp {
+            heads: 4,
+            d_rel: 8,
+            rel_extent: 32,
+            threshold: 0.5,
+            past: past.clone(),
+            width: None,
+        };
+        crate::kernels::per_step::check(&op, &past, &[&[2, 32]], 2, &[8, 16], (3, 9));
     }
 }

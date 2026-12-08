@@ -263,6 +263,11 @@ impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for GqaAttentionRuntimeOp<
         5
     }
 
+    /// The past length, and the first key the window lets query 0 see.
+    fn per_step_slots(&self) -> &'static [usize] {
+        &[9, 10]
+    }
+
     fn param_shapes(&self, _input_shapes: &[&[usize]], _output_shape: &[usize]) -> Vec<Vec<usize>> {
         Vec::new()
     }
@@ -305,5 +310,28 @@ impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for GqaAttentionRuntimeOp<
 
     fn grid(&self, output_shape: &[usize]) -> [u32; 3] {
         [(output_shape[0] * self.spec.heads) as u32, 1, 1]
+    }
+}
+
+#[cfg(test)]
+mod per_step_tests {
+    use super::*;
+
+    #[test]
+    fn test_gqa_attention_declares_every_argument_past_len_feeds() {
+        let past = PastLen::default();
+        let op = GqaAttentionRuntimeOp::<f32> {
+            spec: AttentionSpec {
+                heads: 4,
+                kv_heads: 2,
+                head_dim: 8,
+                window: Some(4),
+                scale: 0.5,
+            },
+            past: past.clone(),
+            _phantom: PhantomData,
+        };
+        let (q, kv, cache) = ([2usize, 32], [2usize, 16], [64usize, 16]);
+        crate::kernels::per_step::check(&op, &past, &[&q, &kv, &kv, &cache, &cache], 0, &q, (3, 9));
     }
 }
