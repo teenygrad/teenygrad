@@ -599,6 +599,23 @@ pub struct ExpertGemvNvfp4RuntimeOp<D: FloatBytes + Send + Sync + 'static> {
 }
 
 impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for ExpertGemvNvfp4RuntimeOp<D> {
+    /// The router's packed rows (weights, then expert ids), the packed weights and their scales.
+    fn bench_input(&self, slot: usize) -> teeny_core::model::InputDist {
+        match slot {
+            1 => teeny_core::model::InputDist::Routing {
+                experts: self.experts,
+                top_k: self.top_k,
+            },
+            2 => teeny_core::model::InputDist::Bytes,
+            3 => teeny_core::model::InputDist::ScalesE4M3,
+            _ => teeny_core::model::InputDist::Uniform,
+        }
+    }
+
+    fn index_slots(&self) -> &'static [usize] {
+        &[1]
+    }
+
     fn n_activation_inputs(&self) -> usize {
         2
     }

@@ -169,6 +169,17 @@ pub struct ExpertScatterAddRuntimeOp<D: FloatBytes + Send + Sync + 'static> {
 }
 
 impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for ExpertScatterAddRuntimeOp<D> {
+    /// The router's packed rows: this op reads their weights, not their ids.
+    fn bench_input(&self, slot: usize) -> teeny_core::model::InputDist {
+        match slot {
+            1 => teeny_core::model::InputDist::Routing {
+                experts: self.top_k,
+                top_k: self.top_k,
+            },
+            _ => teeny_core::model::InputDist::Uniform,
+        }
+    }
+
     fn n_activation_inputs(&self) -> usize {
         2
     }

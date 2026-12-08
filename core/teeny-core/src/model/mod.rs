@@ -66,6 +66,52 @@ pub struct KernelInstanceBackward {
 /// A runtime execution context (device/stream handles, etc), threaded through arg-packing.
 pub trait RuntimeContext<'a> {}
 
+/// Which random values a tuner fills one of an op's inputs with
+/// ([`RuntimeOp::bench_input`]). Every value is stored in the input's 32-bit words.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum InputDist {
+    /// Floats drawn from N(0, 1).
+    Uniform,
+    /// Floats drawn from N(0, std²): logits for a softmax-like op, say.
+    Scaled {
+        /// The standard deviation.
+        std: f32,
+    },
+    /// Indices in `0..max`, such as token ids or gather indices, encoded as `words` says.
+    Bounded {
+        /// One past the largest index.
+        max: usize,
+        /// How an index is stored.
+        words: IndexWords,
+    },
+    /// Router rows of `2 * top_k` floats: `top_k` positive weights summing to 1, then
+    /// `top_k` distinct expert ids below `experts`.
+    Routing {
+        /// The experts to choose from.
+        experts: usize,
+        /// The experts each row chooses.
+        top_k: usize,
+    },
+    /// Random bytes: packed NVFP4, MXFP8 or int8 weights.
+    Bytes,
+    /// E4M3 scale bytes (NVFP4), four to a word, all finite and normal, so no NaN or
+    /// denormal skews a timing.
+    ScalesE4M3,
+    /// E8M0 scale bytes (MXFP8), four to a word: powers of two near 1.
+    ScalesE8M0,
+}
+
+/// How [`InputDist::Bounded`] stores an index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexWords {
+    /// An `f32` holding a whole number: token ids fed as activations.
+    F32,
+    /// An `i32`, one word.
+    I32,
+    /// An `i64`, two words, low first.
+    I64,
+}
+
 /// Encapsulates the runtime-dispatch behaviour for a compiled op node:
 /// how many activation inputs it takes, what parameter buffers it needs,
 /// how to pack kernel arguments, and how to compute the launch grid.
@@ -111,6 +157,24 @@ pub trait RuntimeOp: Send + Sync {
     /// and packs these again each time it issues the launch. An op that reads a value at
     /// launch (a `PastLen`) must list every argument that value feeds.
     fn per_step_slots(&self) -> &'static [usize] {
+        &[]
+    }
+
+    /// How a tuner fills input `slot` (activation inputs first, then parameters) with
+    /// random values it can time the kernel on. Default: [`InputDist::Uniform`].
+    ///
+    /// An op that reads indices, routing, packed weights or scales must override this for
+    /// those slots, and list the index slots in [`Self::index_slots`]: random floats there
+    /// would index out of bounds or decode to NaNs.
+    fn bench_input(&self, slot: usize) -> InputDist {
+        let _ = slot;
+        InputDist::Uniform
+    }
+
+    /// The input slots (activation inputs first, then parameters) holding indices or
+    /// routing. A tune fails, naming the op, when one of these keeps a float distribution
+    /// from [`Self::bench_input`]. Default: none.
+    fn index_slots(&self) -> &'static [usize] {
         &[]
     }
 

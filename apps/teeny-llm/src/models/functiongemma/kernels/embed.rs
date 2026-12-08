@@ -152,6 +152,21 @@ pub struct GemmaEmbedRuntimeOp<D: FloatBytes + Send + Sync + 'static> {
 }
 
 impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for GemmaEmbedRuntimeOp<D> {
+    /// Token ids, whole floats below the vocabulary size.
+    fn bench_input(&self, slot: usize) -> teeny_core::model::InputDist {
+        match slot {
+            0 => teeny_core::model::InputDist::Bounded {
+                max: self.vocab,
+                words: teeny_core::model::IndexWords::F32,
+            },
+            _ => teeny_core::model::InputDist::Uniform,
+        }
+    }
+
+    fn index_slots(&self) -> &'static [usize] {
+        &[0]
+    }
+
     fn n_activation_inputs(&self) -> usize {
         1
     }
@@ -183,5 +198,29 @@ impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for GemmaEmbedRuntimeOp<D>
     fn grid(&self, output_shape: &[usize]) -> [u32; 3] {
         let tiles = self.hidden.div_ceil(EMBED_BLOCK as usize);
         [(output_shape[0] * tiles) as u32, 1, 1]
+    }
+}
+
+#[cfg(test)]
+mod bench_input_tests {
+    use super::*;
+    use teeny_runtime::tune::{Rng, bench_slots};
+
+    #[test]
+    fn test_embedding_ids_stay_in_range() {
+        let op = GemmaEmbedRuntimeOp::<f32> {
+            vocab: 50,
+            hidden: 8,
+            _phantom: PhantomData,
+        };
+        let slots = bench_slots(&op, "embed", &[256, 400], &mut Rng::new(7)).unwrap();
+        assert!(
+            slots[0]
+                .iter()
+                .all(|&id| (0.0..50.0).contains(&id) && id.fract() == 0.0),
+            "{:?}",
+            &slots[0][..8]
+        );
+        assert_eq!(slots[1].len(), 400);
     }
 }

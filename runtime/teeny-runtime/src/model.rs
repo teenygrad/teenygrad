@@ -1826,6 +1826,30 @@ impl<'a> RuntimeModel<'a> {
         Some((schedule.units(), schedule.unit_timings()))
     }
 
+    /// Random inputs a tuner can time node `node`'s kernel on, a vector per input slot
+    /// (activation inputs, then parameters), each as many words as the slot holds, drawn
+    /// as its op asks ([`crate::tune::bench_slots`]). Fails naming the op when one that
+    /// reads indices didn't say how to draw them; `None` for a node without a kernel.
+    pub fn bench_inputs(
+        &self,
+        node: usize,
+        rng: &mut crate::tune::Rng,
+    ) -> Option<Result<Vec<Vec<f32>>>> {
+        let op = self.nodes.get(node)?.op.as_ref()?;
+        let mut words: Vec<usize> = self.parents[node]
+            .iter()
+            .map(|&p| self.nodes[p].words.max(1))
+            .collect();
+        words.extend(op.param_shapes.iter().map(|s| s.iter().product::<usize>()));
+        let name = format!("node {node} ({})", self.display_name(node));
+        Some(crate::tune::bench_slots(
+            op.runtime_op.as_ref(),
+            &name,
+            &words,
+            rng,
+        ))
+    }
+
     /// Every forward launch of this model at its current row count, as
     /// [`crate::tune::KernelKey`]s, node by node in the order a run launches them.
     /// Arguments that change from step to step aren't part of a key, so a key is the same

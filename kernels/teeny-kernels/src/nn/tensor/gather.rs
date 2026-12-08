@@ -422,6 +422,25 @@ impl<D: Num + Send + Sync + 'static> GatherDynRuntimeOp<D> {
 }
 
 impl<D: Num + Send + Sync + 'static> RuntimeOp for GatherDynRuntimeOp<D> {
+    /// The indices, along the gathered axis, as `int32` or `int64` words.
+    fn bench_input(&self, slot: usize) -> teeny_core::model::InputDist {
+        match slot {
+            1 => teeny_core::model::InputDist::Bounded {
+                max: self.dim as usize,
+                words: if self.idx_words == 2 {
+                    teeny_core::model::IndexWords::I64
+                } else {
+                    teeny_core::model::IndexWords::I32
+                },
+            },
+            _ => teeny_core::model::InputDist::Uniform,
+        }
+    }
+
+    fn index_slots(&self) -> &'static [usize] {
+        &[1]
+    }
+
     fn n_activation_inputs(&self) -> usize {
         2
     }
