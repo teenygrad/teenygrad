@@ -15,10 +15,11 @@
  */
 
 use alloc::string::String;
+use alloc::vec::Vec;
 
 use crate::{
     compiler::Target,
-    device::{Device, context::Context, program::Kernel},
+    device::{Device, context::Context, program::Kernel, topology::UnitId},
     errors::Result,
 };
 
@@ -49,6 +50,16 @@ pub trait Backend: 'static {
     /// What to compile for to run on `device`: detected from the device or this machine's
     /// CPU, unless the `TEENYC_CAPABILITY` environment variable names one.
     fn default_target(device: &Self::Device<'_>) -> Result<Self::Target>;
+
+    /// What to compile for to run on each of `device`'s units ([`Device::units`]), unit 0
+    /// first. Units whose kernels need the same capability get equal targets, and so share
+    /// one artifact. Default: unit 0 alone, on [`Self::default_target`].
+    fn unit_targets(device: &Self::Device<'_>) -> Result<Vec<(UnitId, Self::Target)>> {
+        Ok(alloc::vec![(
+            UnitId::WHOLE_DEVICE,
+            Self::default_target(device)?
+        )])
+    }
 
     /// A fixed target for compile-only checks (snapshot tests), the same on every machine and
     /// needing no device.

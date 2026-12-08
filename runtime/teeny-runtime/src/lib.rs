@@ -146,6 +146,14 @@ pub fn default_target(device: &Device<'_>) -> anyhow::Result<Target> {
     Backend::default_target(device)
 }
 
+/// What to compile for to run on each of `device`'s units, unit 0 first: on a CPU with core
+/// groups, one target per group's capability.
+pub fn unit_targets(
+    device: &Device<'_>,
+) -> anyhow::Result<Vec<(teeny_core::device::topology::UnitId, Target)>> {
+    Backend::unit_targets(device)
+}
+
 /// A fixed [`Target`] for compile-only checks (e.g. snapshot tests) that don't need -- and
 /// shouldn't require -- a real device to be present, and give the same output everywhere.
 pub fn reference_target() -> Target {
@@ -155,6 +163,15 @@ pub fn reference_target() -> Target {
 /// Loads a [`compile_kernel`]-produced artifact at `path` into a ready-to-run [`Program`].
 pub fn load_program<K: Kernel>(path: &str) -> anyhow::Result<Program<'static, K>> {
     Backend::load_program(path)
+}
+
+/// As [`load_program`], recording the `target` the artifact was compiled for, which a unit
+/// that runs only its own capability's kernels checks.
+pub fn load_program_for<K: Kernel>(
+    path: &str,
+    target: &Target,
+) -> anyhow::Result<Program<'static, K>> {
+    Backend::load_program_for(path, target)
 }
 
 /// A buffer's storage as host memory, on a backend whose buffers are host memory (the CPU

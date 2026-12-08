@@ -14,8 +14,10 @@
  * limitations under the License.
  */
 
+use teeny_core::device::Device;
 use teeny_core::device::backend::Backend;
 use teeny_core::device::program::Kernel;
+use teeny_core::device::topology::UnitId;
 
 use crate::compiler::target::{Capability, Target};
 use crate::device::{RiscvDevice, context::Riscv, program::RiscvProgram};
@@ -59,6 +61,31 @@ impl<const HOST: bool> Backend for RiscvBackend<HOST> {
             Err(_) => Capability::GenericRvv1_0,
         };
         Ok(Target::new(capability))
+    }
+
+    /// [`Self::default_target`] for unit 0, and for each core group the capability it runs
+    /// (the default target for a group that names none).
+    fn unit_targets(device: &RiscvDevice<'_>) -> Result<Vec<(UnitId, Target)>> {
+        let default = Self::default_target(device)?;
+        device
+            .units()?
+            .into_iter()
+            .map(|unit| {
+                let target = match &unit.capability {
+                    Some(c) if unit.id != UnitId::WHOLE_DEVICE => {
+                        Target::new(c.parse::<Capability>().map_err(|e| {
+                            anyhow::anyhow!(
+                                "{} ({}) runs kernels for {c:?}, which isn't a capability: {e}",
+                                unit.id,
+                                unit.name
+                            )
+                        })?)
+                    }
+                    _ => default.clone(),
+                };
+                Ok((unit.id, target))
+            })
+            .collect()
     }
 
     /// `generic-rvv1.0`.
