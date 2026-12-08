@@ -39,13 +39,20 @@ pub fn device_and_target<'a>() -> (teeny_runtime::Device<'a>, Target) {
 }
 
 /// The device of the compiled-in backend, and the target to compile for it: the GPU's
-/// own capability on CUDA, a SpacemiT K3 on RISC-V, this CPU on x86.
+/// own capability on CUDA, a SpacemiT K3 on RISC-V (or `TEENYC_CAPABILITY`'s chip, as
+/// `spacemit-k3-a100`, which QEMU then runs with its 1024-bit vectors), this CPU on x86.
 #[cfg(all(riscv_backend, not(feature = "cuda")))]
 pub fn device_and_target<'a>() -> (teeny_runtime::Device<'a>, Target) {
     use teeny_riscv::compiler::target::Capability;
+    let capability = match std::env::var("TEENYC_CAPABILITY") {
+        Ok(name) => name
+            .parse::<Capability>()
+            .unwrap_or_else(|e| panic!("TEENYC_CAPABILITY={name:?}: {e}")),
+        Err(_) => Capability::SpacemitK3,
+    };
     (
         teeny_runtime::Device::new(Default::default()),
-        Target::new(Capability::SpacemitK3),
+        Target::new(capability),
     )
 }
 

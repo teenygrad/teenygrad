@@ -159,10 +159,12 @@ impl<'a> Device<'a> for RiscvDevice<'a> {
         cfg: &Self::LaunchConfig,
         args: K::Args<'a>,
     ) -> Result<()> {
+        let vlen = crate::qemu::vlen_for(program.capability())?;
         crate::qemu::launch(
             &self.buffers,
             program.path(),
             program.entry_point(),
+            vlen,
             cfg.grid,
             &args,
         )
