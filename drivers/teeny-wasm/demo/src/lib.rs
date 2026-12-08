@@ -83,13 +83,11 @@ impl Evaluator {
                 if web.busy() {
                     return false;
                 }
-                let t0 = now_ms();
                 let mode = web.mode();
                 let fc = f.clone();
                 let inputs = points.clone();
-                let finish = move |d: Result<Vec<f32>, String>| {
-                    let kernel_ms = now_ms() - t0;
-                    let d = match d {
+                let finish = move |d: Result<(Vec<f32>, web::Timings), String>| {
+                    let (d, t) = match d {
                         Ok(d) => d,
                         Err(e) => {
                             let (r, _) = reference(&fc, &points);
@@ -101,8 +99,13 @@ impl Evaluator {
                     deliver(
                         d,
                         format!(
-                            "{} points on the teenygrad wasm kernel ({mode}): {kernel_ms:.1} ms\nplain Rust forward pass: {rust_ms:.1} ms\nmax |kernel − Rust| over all points: {max_err:.1e}",
-                            r.len()
+                            "{n} points on the teenygrad wasm kernel ({mode}): {:.2} ms ({:.2} µs/point)\nencode inputs {:.2} ms · copy in {:.2} ms · read out {:.2} ms\nplain Rust forward pass (encode + MLP): {rust_ms:.1} ms\nmax |kernel − Rust| over all points: {max_err:.1e}",
+                            t.kernel,
+                            t.kernel * 1e3 / r.len() as f64,
+                            t.encode,
+                            t.upload,
+                            t.read,
+                            n = r.len()
                         ),
                     )
                 };
@@ -160,6 +163,19 @@ mod web {
     use teeny_wasm_web::{imports_shared_memory, Arg, Kernel, Pool, Runtime};
 
     use crate::field::{Field, D_IN, D_OUT};
+    use crate::now_ms;
+
+    /// Where a slice's time went, in milliseconds (all on the main thread but `kernel`).
+    pub struct Timings {
+        /// Position encoding into the padded input rows.
+        pub encode: f64,
+        /// Copying the inputs into the kernels' memory.
+        pub upload: f64,
+        /// The launch, until its output is ready.
+        pub kernel: f64,
+        /// Copying the distances back out.
+        pub read: f64,
+    }
 
     const KERNEL: &[u8] = include_bytes!("../fused_mlp.wasm");
     const ENTRY: &str = include_str!("../fused_mlp.entry");
@@ -229,7 +245,7 @@ mod web {
             index: usize,
             field: &Field,
             points: &[[f32; 3]],
-            done: Box<dyn FnOnce(Result<Vec<f32>, String>)>,
+            done: Box<dyn FnOnce(Result<(Vec<f32>, Timings), String>)>,
         ) -> Result<(), String> {
             if self.loaded.as_ref().map(|l| l.0) != Some(index) {
                 let rt = self.runtime();
@@ -240,23 +256,31 @@ mod web {
             }
             let (_, params, mark) = self.loaded.clone().expect("weights loaded above");
             let m = points.len();
+            let t0 = now_ms();
             let mut xs = vec![0.0_f32; m * D_IN];
             for (k, p) in points.iter().enumerate() {
                 let e = field.encode(p);
                 xs[k * D_IN..k * D_IN + e.len()].copy_from_slice(&e);
             }
+            let t1 = now_ms();
             let rt = self.runtime();
             rt.release_to(mark);
             let x = rt.upload_f32(&xs);
+            let t2 = now_ms();
             let y = rt.alloc((m * D_OUT * 4) as u32);
             let view = rt.view();
             let mut args = vec![Arg::Ptr(x)];
             args.extend(params.iter().map(|&p| Arg::Ptr(p)));
             args.extend([Arg::Ptr(y), Arg::I32(m as i32)]);
             let grid = [m.div_ceil(BM) as u32, 1, 1];
+            // Called when the launch finishes: on the pool that is when the last worker's message
+            // reaches the main thread, so the kernel time includes the workers' round trip.
             let read = move || {
+                let t3 = now_ms();
                 let out = view.read_f32(y, m * D_OUT);
-                (0..m).map(|k| out[k * D_OUT]).collect::<Vec<f32>>()
+                let d = (0..m).map(|k| out[k * D_OUT]).collect::<Vec<f32>>();
+                let timings = Timings { encode: t1 - t0, upload: t2 - t1, kernel: t3 - t2, read: now_ms() - t3 };
+                (d, timings)
             };
             match &self.exec {
                 Exec::Main(rt) => {

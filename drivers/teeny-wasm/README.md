@@ -81,11 +81,13 @@ then:
 
 ```bash
 cargo run -p teeny-wasm --example sdf_demo_kernel
-cd drivers/teeny-wasm/demo && nsh package --target web
+cd drivers/teeny-wasm/demo && CARGO_PROFILE_WEB_OPT_LEVEL=3 nsh package --target web
 ```
 
 (set `AR_wasm32_unknown_unknown=llvm-ar` and `CC_wasm32_unknown_unknown=clang` if a C dependency
-can't find them) and serve `.nsh/out/teeny-wasm-demo`.
+can't find them) and serve `.nsh/out/teeny-wasm-demo`. nsh's `web` profile optimises for size (`opt-level = "z"`);
+`CARGO_PROFILE_WEB_OPT_LEVEL=3` trades about 40% more download for a faster app (the kernel itself
+is unaffected: it is compiled by teenyc).
 
 Built with `-- --threads`, the kernel imports shared memory and the app runs it on a pool of Web
 Workers. That needs a cross-origin isolated page: COOP `same-origin` and COEP `require-corp`
