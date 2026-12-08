@@ -28,7 +28,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::{Buffer, Device, ExecKernel, Program, Target};
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use teeny_core::device::Device as _;
 use teeny_core::device::buffer::Buffer as _;
 use teeny_core::device::program::{ArgVisitor, Kernel, KernelArgs, Program as _};
@@ -534,10 +534,106 @@ pub enum VariantPolicy {
     All,
 }
 
+/// How [`RuntimeModel::compile_with`] compiles a model, and where its nodes run.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CompileOptions {
+    /// Which units each node's forward kernel is compiled for.
+    pub policy: VariantPolicy,
+    /// Nodes pinned to a unit: they run there, and are compiled for it whatever `policy`
+    /// says.
+    pub pins: Pins,
+}
+
+impl CompileOptions {
+    /// What [`RuntimeModel::compile`] uses: [`VariantPolicy::Single`], and the pins
+    /// `TEENY_PLACE` sets ([`Pins::from_env`]).
+    pub fn from_env() -> Result<Self> {
+        Ok(Self {
+            policy: VariantPolicy::Single,
+            pins: Pins::from_env()?,
+        })
+    }
+}
+
+/// Nodes pinned to units, by name: `TEENY_PLACE='*linear*=a100,lm_head=x100'`.
+///
+/// Each pin is a node-name pattern, where `*` matches any run of characters, and the name
+/// of a unit, as `Device::units` names them. A node runs on the unit of the first pin its
+/// name matches (a node without a name is `#<index>`), and on unit 0 when none does. A
+/// pinned node's launches run on its unit one at a time: each finishes before the next node
+/// starts.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Pins(Vec<(String, String)>);
+
+impl Pins {
+    /// Parses `pattern=unit` pairs separated by commas; whitespace around each is ignored.
+    pub fn parse(spec: &str) -> Result<Self> {
+        let mut pins = Vec::new();
+        for pin in spec.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+            let Some((pattern, unit)) = pin.split_once('=') else {
+                bail!(
+                    "the pin `{pin}` has no `=`: write `<node pattern>=<unit>`, as `*linear*=a100`"
+                );
+            };
+            let (pattern, unit) = (pattern.trim(), unit.trim());
+            ensure!(
+                !pattern.is_empty() && !unit.is_empty(),
+                "the pin `{pin}` needs both a node pattern and a unit, as `*linear*=a100`"
+            );
+            pins.push((pattern.to_string(), unit.to_string()));
+        }
+        Ok(Self(pins))
+    }
+
+    /// The pins in `TEENY_PLACE`; none when it is unset or empty.
+    pub fn from_env() -> Result<Self> {
+        match std::env::var("TEENY_PLACE") {
+            Ok(spec) => Self::parse(&spec).context("TEENY_PLACE"),
+            Err(_) => Ok(Self::default()),
+        }
+    }
+
+    /// Whether there are no pins.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The unit the first pin matching node name `name` names.
+    fn unit_for(&self, name: &str) -> Option<&str> {
+        self.0
+            .iter()
+            .find(|(pattern, _)| glob_matches(pattern, name))
+            .map(|(_, unit)| unit.as_str())
+    }
+}
+
+/// Whether `name` matches `pattern`, where `*` matches any run of characters (none included)
+/// and every other character itself.
+fn glob_matches(pattern: &str, name: &str) -> bool {
+    let mut parts = pattern.split('*');
+    let first = parts.next().unwrap_or("");
+    let Some(mut rest) = name.strip_prefix(first) else {
+        return false;
+    };
+    let mut parts: Vec<&str> = parts.collect();
+    let Some(last) = parts.pop() else {
+        // No `*`: the whole name must be the pattern.
+        return rest.is_empty();
+    };
+    for part in parts {
+        match rest.find(part) {
+            Some(at) => rest = &rest[at + part.len()..],
+            None => return false,
+        }
+    }
+    rest.ends_with(last)
+}
+
 struct NodeOp<'a> {
-    /// The forward kernel compiled for each unit, unit 0 first; only unit 0's runs, until
-    /// placement chooses another.
+    /// The forward kernel compiled for each unit, unit 0 first.
     variants: Vec<(UnitId, SharedProgram)>,
+    /// The unit this node runs on: unit 0, unless a pin placed it.
+    unit: UnitId,
     runtime_op: Arc<dyn RuntimeOp>,
     params: Vec<Buffer<'a, f32>>,
     param_shapes: Vec<Vec<usize>>,
@@ -555,9 +651,19 @@ struct NodeOp<'a> {
 }
 
 impl NodeOp<'_> {
-    /// The forward kernel for unit 0, which runs this node.
+    /// The forward kernel for unit 0.
     fn program(&self) -> &SharedProgram {
         &self.variants[0].1
+    }
+
+    /// The unit this node runs on, and its forward kernel for it.
+    fn placed(&self) -> (UnitId, &SharedProgram) {
+        let program = self
+            .variants
+            .iter()
+            .find(|(unit, _)| *unit == self.unit)
+            .map_or(&self.variants[0].1, |(_, program)| program);
+        (self.unit, program)
     }
 }
 
@@ -689,6 +795,12 @@ fn loaded_program(path: &str, target: &Target) -> Result<SharedProgram> {
 }
 
 impl<'a> RuntimeModel<'a> {
+    /// The unit node `node` runs on: unit 0 unless a pin placed it; `None` for a node that
+    /// runs no kernel.
+    pub fn node_unit(&self, node: usize) -> Option<UnitId> {
+        Some(self.nodes.get(node)?.op.as_ref()?.unit)
+    }
+
     /// The units node `node`'s forward kernel was compiled for, unit 0 first; `None` for a
     /// node that runs no kernel (an input).
     pub fn variant_units(&self, node: usize) -> Option<Vec<UnitId>> {
@@ -720,13 +832,16 @@ impl<'a> RuntimeModel<'a> {
             target,
             batch_size,
             force,
-            VariantPolicy::Single,
+            &CompileOptions::from_env()?,
         )
     }
 
-    /// As [`Self::compile`], compiling each op's forward kernel for the units `policy` names:
-    /// unit 0 on `target`, and with [`VariantPolicy::All`] every other unit of `device` on its
-    /// own target. Backward kernels are compiled for `target` only.
+    /// As [`Self::compile`], with `options` in place of `TEENY_PLACE`: each op's forward
+    /// kernel is compiled for unit 0 on `target`, with [`VariantPolicy::All`] for every
+    /// other unit of `device` on its own target, and for the unit a pin places it on.
+    /// Backward kernels are compiled for `target` only.
+    ///
+    /// Fails if a pin names a unit `device` doesn't have, listing the ones it has.
     #[allow(clippy::too_many_arguments)]
     pub fn compile_with<'l, L: Lowering<'l>>(
         device: &Device<'a>,
@@ -736,19 +851,50 @@ impl<'a> RuntimeModel<'a> {
         target: &Target,
         batch_size: usize,
         force: bool,
-        policy: VariantPolicy,
+        options: &CompileOptions,
     ) -> Result<Self> {
-        let other_units = match policy {
-            VariantPolicy::Single => Vec::new(),
-            VariantPolicy::All => crate::unit_targets(device)
-                .context("listing the device's units to compile a variant for each")?
+        let needs_units = options.policy == VariantPolicy::All || !options.pins.is_empty();
+        let (units, other_targets) = if needs_units {
+            let units = teeny_core::device::Device::units(device)
+                .context("listing the device's units to compile variants for")?;
+            let targets: Vec<(UnitId, Target)> = crate::unit_targets(device)
+                .context("listing the device's units to compile variants for")?
                 .into_iter()
                 .filter(|(unit, _)| *unit != UnitId::WHOLE_DEVICE)
+                .collect();
+            (units, targets)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        // Each pin's unit, checked now so a misspelt unit fails the load, not a run.
+        let pin_units: HashMap<&str, UnitId> = options
+            .pins
+            .0
+            .iter()
+            .map(|(_, name)| {
+                let unit = units.iter().find(|u| u.name == *name).ok_or_else(|| {
+                    let known: Vec<&str> = units.iter().map(|u| u.name.as_str()).collect();
+                    anyhow!(
+                        "TEENY_PLACE pins nodes to unit `{name}`, which this device doesn't \
+                         have; its units are {}",
+                        known.join(", ")
+                    )
+                })?;
+                Ok((name.as_str(), unit.id))
+            })
+            .collect::<Result<_>>()?;
+        let target_for = |unit: UnitId| -> &Target {
+            other_targets
+                .iter()
+                .find(|(u, _)| *u == unit)
+                .map_or(target, |(_, t)| t)
+        };
+        let policy_units: Vec<UnitId> = match options.policy {
+            VariantPolicy::Single => vec![UnitId::WHOLE_DEVICE],
+            VariantPolicy::All => std::iter::once(UnitId::WHOLE_DEVICE)
+                .chain(other_targets.iter().map(|(unit, _)| *unit))
                 .collect(),
         };
-        let unit_targets: Vec<(UnitId, &Target)> = std::iter::once((UnitId::WHOLE_DEVICE, target))
-            .chain(other_units.iter().map(|(unit, t)| (*unit, t)))
-            .collect();
         let t_compile = Instant::now();
         let (op_dag, graph_to_dag) = lowering.lower_with_mapping(graph, mode)?;
         Self::profile_add("\0compile:lowering", t_compile.elapsed());
@@ -806,8 +952,21 @@ impl<'a> RuntimeModel<'a> {
                 "no forward kernel source for op {}",
                 op.name()
             );
-            let mut variants = Vec::with_capacity(unit_targets.len());
-            for &(unit, unit_target) in &unit_targets {
+            let name = names
+                .get(&idx)
+                .cloned()
+                .unwrap_or_else(|| format!("#{idx}"));
+            let placed_unit = options
+                .pins
+                .unit_for(&name)
+                .map_or(UnitId::WHOLE_DEVICE, |unit| pin_units[unit]);
+            let mut node_units = policy_units.clone();
+            if !node_units.contains(&placed_unit) {
+                node_units.push(placed_unit);
+            }
+            let mut variants = Vec::with_capacity(node_units.len());
+            for unit in node_units {
+                let unit_target = target_for(unit);
                 let t_lookup = Instant::now();
                 let path = crate::compile_kernel(&ExecKernel(op), unit_target, force, false)
                     .with_context(|| format!("compiling node {idx} ({}) for {unit}", op.name()))?;
@@ -880,6 +1039,7 @@ impl<'a> RuntimeModel<'a> {
             nodes[idx] = Some(Node {
                 op: Some(NodeOp {
                     variants,
+                    unit: placed_unit,
                     runtime_op,
                     params,
                     param_shapes,
@@ -1730,19 +1890,26 @@ impl<'a> RuntimeModel<'a> {
 
         let launches = self.node_launches(idx, &input_ptrs, out_ptr);
         let n_launches = op.runtime_op.n_launches();
+        let (unit, program) = op.placed();
         for launch in launches {
-            let cfg = crate::launch_config_grid(launch.grid, op.program());
-            device
-                .launch(op.program(), &cfg, launch.args)
-                .with_context(|| {
-                    format!(
-                        "launch {}/{n_launches} failed at node {idx} ({}, grid={:?}, shape={:?})",
-                        launch.index,
-                        self.node_name(idx).unwrap_or("unnamed"),
-                        launch.grid,
-                        node.output_shape
-                    )
-                })?;
+            let cfg = crate::launch_config_grid(launch.grid, program);
+            let launched = if unit == UnitId::WHOLE_DEVICE {
+                device.launch(program, &cfg, launch.args)
+            } else {
+                // A pinned node runs on its unit, and finishes before the next node starts.
+                device
+                    .launch_on(unit, program, &cfg, launch.args, &[])
+                    .and_then(|event| device.synchronize(&event))
+            };
+            launched.with_context(|| {
+                format!(
+                    "launch {}/{n_launches} failed at node {idx} ({}, grid={:?}, shape={:?}, {unit})",
+                    launch.index,
+                    self.node_name(idx).unwrap_or("unnamed"),
+                    launch.grid,
+                    node.output_shape
+                )
+            })?;
         }
 
         let Some(p) = &op.padded else {
@@ -1976,6 +2143,16 @@ impl<'a> RuntimeModel<'a> {
     /// Fails if a slot that holds an operand's value has not been loaded, as `run` does,
     /// or if an output is not a node of this model.
     pub fn capture(&mut self, device: &Device<'a>, outputs: &[usize]) -> Result<Capture<'a>> {
+        if let Some((idx, unit)) = self.nodes.iter().enumerate().find_map(|(idx, node)| {
+            let unit = node.op.as_ref()?.unit;
+            (unit != UnitId::WHOLE_DEVICE).then_some((idx, unit))
+        }) {
+            bail!(
+                "node {idx} ({}) is pinned to {unit}, and a capture runs every node on unit 0; \
+                 capture this model without TEENY_PLACE",
+                self.display_name(idx)
+            );
+        }
         let plan = self.plan_forward(device, outputs, Activations::Reuse)?;
         let mut stream = crate::capture::Stream::<'a>::new(device)?;
         let recording = self.record(device, &mut stream, &plan.steps)?;
@@ -3124,5 +3301,43 @@ impl<'a> RuntimeModel<'a> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Pins, glob_matches};
+
+    #[test]
+    fn test_glob_star_matches_any_run_of_characters() {
+        assert!(glob_matches("*linear*", "layers.3.linear_q"));
+        assert!(glob_matches("*linear*", "linear"));
+        assert!(glob_matches("lm_head", "lm_head"));
+        assert!(glob_matches("layers.*.mlp", "layers.12.mlp"));
+        assert!(glob_matches("*", ""));
+        assert!(!glob_matches("lm_head", "lm_head.bias"));
+        assert!(!glob_matches("*linear", "linear_q"));
+        assert!(!glob_matches("a*b*c", "acb"));
+        // The suffix must not reuse characters the middle matched.
+        assert!(!glob_matches("*ab*ba", "aba"));
+    }
+
+    #[test]
+    fn test_pins_parse_pairs_and_the_first_match_wins() {
+        let pins = Pins::parse(" *linear*=a100 , lm_head = x100,*=x100").unwrap();
+        assert_eq!(pins.unit_for("layers.0.linear_q"), Some("a100"));
+        assert_eq!(pins.unit_for("lm_head"), Some("x100"));
+        assert_eq!(pins.unit_for("#7"), Some("x100"));
+        assert!(Pins::parse("").unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_pins_without_an_equals_sign_say_how_to_write_one() {
+        let err = Pins::parse("*linear*").unwrap_err().to_string();
+        assert!(
+            err.contains("`*linear*`") && err.contains("<node pattern>=<unit>"),
+            "{err}"
+        );
+        assert!(Pins::parse("=a100").is_err());
     }
 }

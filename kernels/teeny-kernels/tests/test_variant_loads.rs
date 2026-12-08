@@ -17,7 +17,7 @@ use std::sync::Once;
 use teeny_core::device::topology::UnitId;
 use teeny_core::graph::{DtypeRepr, Graph, Op};
 use teeny_core::model::LoweringMode;
-use teeny_runtime::model::{RuntimeModel, VariantPolicy, program_loads};
+use teeny_runtime::model::{CompileOptions, RuntimeModel, VariantPolicy, program_loads};
 
 use crate::testing::device_and_target;
 
@@ -86,7 +86,10 @@ fn compile(policy: VariantPolicy) -> (teeny_runtime::Device<'static>, RuntimeMod
         &target,
         ROWS,
         false,
-        policy,
+        &CompileOptions {
+            policy,
+            ..Default::default()
+        },
     )
     .expect("compile");
     (device, model)

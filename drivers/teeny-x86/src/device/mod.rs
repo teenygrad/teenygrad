@@ -42,6 +42,12 @@ pub mod program;
 /// program ids a Triton launcher would pass.
 pub type X86LaunchConfig = teeny_elf::GridLaunchConfig;
 
+/// How many launches core group `group` has run to completion in this process, through
+/// [`Device::launch_on`]: where a placed kernel ran.
+pub fn group_launches(group: &str) -> u64 {
+    teeny_elf::launcher::group_launches(group)
+}
+
 /// An x86_64 "device": there is no discrete accelerator to open, so this just represents the
 /// local machine, whose cores run the kernels.
 pub struct X86Device<'a> {
