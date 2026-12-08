@@ -683,6 +683,8 @@ fn glob_matches(pattern: &str, name: &str) -> bool {
 }
 
 struct NodeOp<'a> {
+    /// The forward kernel's id: a hash of its source, the same on every unit.
+    kernel: Arc<str>,
     /// The forward kernel compiled for each unit, unit 0 first.
     variants: Vec<(UnitId, SharedProgram)>,
     /// The unit this node runs on: unit 0, unless a pin placed it.
@@ -1026,6 +1028,7 @@ impl<'a> RuntimeModel<'a> {
             if !node_units.contains(&placed_unit) {
                 node_units.push(placed_unit);
             }
+            let kernel: Arc<str> = ExecKernel(op).id().into();
             let mut variants = Vec::with_capacity(node_units.len());
             for unit in node_units {
                 let unit_target = target_for(unit);
@@ -1100,6 +1103,7 @@ impl<'a> RuntimeModel<'a> {
             shapes[idx] = output_shape.clone();
             nodes[idx] = Some(Node {
                 op: Some(NodeOp {
+                    kernel,
                     variants,
                     unit: placed_unit,
                     runtime_op,
@@ -1820,6 +1824,39 @@ impl<'a> RuntimeModel<'a> {
     pub fn schedule_units(&self) -> Option<(Vec<UnitId>, Vec<UnitTiming>)> {
         let schedule = self.schedule.as_ref()?;
         Some((schedule.units(), schedule.unit_timings()))
+    }
+
+    /// Every forward launch of this model at its current row count, as
+    /// [`crate::tune::KernelKey`]s, node by node in the order a run launches them.
+    /// Arguments that change from step to step aren't part of a key, so a key is the same
+    /// at every past length; identical layers give identical keys.
+    pub fn kernel_keys(&self) -> crate::tune::KernelKeys {
+        let null: RawPtr = core::ptr::null_mut();
+        let nodes = self
+            .topo
+            .iter()
+            .filter_map(|&idx| {
+                let op = self.nodes[idx].op.as_ref()?;
+                let mut shapes: Vec<Vec<usize>> = self.parents[idx]
+                    .iter()
+                    .map(|&p| self.nodes[p].output_shape.clone())
+                    .collect();
+                shapes.push(self.nodes[idx].output_shape.clone());
+                let nulls = vec![null; self.parents[idx].len()];
+                let keys = self
+                    .node_launches(idx, &nulls, null)
+                    .into_iter()
+                    .map(|launch| crate::tune::KernelKey {
+                        kernel: op.kernel.to_string(),
+                        launch: launch.index,
+                        shapes: shapes.clone(),
+                        grid: launch.grid,
+                    })
+                    .collect();
+                Some((idx, keys))
+            })
+            .collect();
+        crate::tune::KernelKeys { nodes }
     }
 
     /// [`Self::run_feeds`], holding every op's output afterwards when `keep_all`, as
