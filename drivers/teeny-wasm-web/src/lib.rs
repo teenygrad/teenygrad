@@ -30,7 +30,7 @@ mod runtime;
 #[cfg(target_arch = "wasm32")]
 pub use pool::Pool;
 #[cfg(target_arch = "wasm32")]
-pub use runtime::{Arg, Kernel, Runtime};
+pub use runtime::{Arg, Kernel, MemoryView, Runtime};
 
 /// Bytes below which kernel modules keep their stack and constant data.
 pub const RESERVED_BYTES: u32 = 4 * 1024 * 1024;

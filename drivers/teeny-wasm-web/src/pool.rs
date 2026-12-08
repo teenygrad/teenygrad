@@ -170,6 +170,12 @@ impl Pool {
         Ok(kernel)
     }
 
+    /// Whether a launch is running (its `done` has not been called yet). Don't free or overwrite
+    /// its buffers until it finishes.
+    pub fn busy(&self) -> bool {
+        self.inflight.borrow().is_some()
+    }
+
     /// Runs `entry` once per program id in `grid` across the workers, then calls `done` (on the
     /// main thread). One launch at a time: starting another before `done` ran is an error.
     pub fn launch(

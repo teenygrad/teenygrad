@@ -84,5 +84,11 @@ cargo run -p teeny-wasm --example sdf_demo_kernel
 cd drivers/teeny-wasm/demo && nsh package --target web
 ```
 
-and serve `.nsh/out/teeny-wasm-demo` (with COOP/COEP headers for the threaded pool). The JS runtime
+(set `AR_wasm32_unknown_unknown=llvm-ar` and `CC_wasm32_unknown_unknown=clang` if a C dependency
+can't find them) and serve `.nsh/out/teeny-wasm-demo`.
+
+Built with `-- --threads`, the kernel imports shared memory and the app runs it on a pool of Web
+Workers. That needs a cross-origin isolated page: COOP `same-origin` and COEP `require-corp`
+headers, on a secure context (HTTPS or `localhost`; plain HTTP to a LAN address isn't one). The
+threaded kernel cannot run on a page without them; the app then falls back to its Rust forward pass. The JS runtime
 in `js/` remains for the Node test harness.

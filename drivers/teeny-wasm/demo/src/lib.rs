@@ -30,79 +30,109 @@ const FIELDS: [(&str, &[u8]); 3] = [
 /// Samples per side of the slice.
 const N: usize = 96;
 
+/// A finished slice: its distances and a status line.
+type Deliver = Box<dyn FnOnce(Vec<f32>, String)>;
+
 /// Evaluates slices: the wasm kernel on the web, plain Rust elsewhere.
 struct Evaluator {
-    fields: Vec<Field>,
+    fields: Vec<Rc<Field>>,
     #[cfg(target_arch = "wasm32")]
-    web: Option<web::Web>,
-    status: String,
+    web: Result<web::Web, String>,
+}
+
+/// The sample points of an `N` × `N` slice at `pos` across `axis`, row-major from the top left.
+fn slice_points(axis: usize, pos: f32) -> Vec<[f32; 3]> {
+    (0..N * N)
+        .map(|k| {
+            let (i, j) = (k % N, k / N);
+            let u = (i as f32 + 0.5) / N as f32 * 2.0 - 1.0;
+            let v = 1.0 - (j as f32 + 0.5) / N as f32 * 2.0;
+            match axis {
+                2 => [u, v, pos],
+                1 => [u, pos, v],
+                _ => [pos, u, v],
+            }
+        })
+        .collect()
+}
+
+/// The plain Rust forward pass over `points`, and how long it took.
+fn reference(f: &Field, points: &[[f32; 3]]) -> (Vec<f32>, f64) {
+    let t0 = now_ms();
+    let d = points.iter().map(|p| f.eval(&f.encode(p))).collect();
+    (d, now_ms() - t0)
 }
 
 impl Evaluator {
     fn new() -> Self {
-        let fields = FIELDS.iter().map(|(_, b)| Field::parse(b).expect("embedded field parses")).collect();
-        #[cfg(target_arch = "wasm32")]
-        let (web, status) = match web::Web::new() {
-            Ok(w) => (Some(w), String::new()),
-            Err(e) => (None, format!("wasm kernel unavailable ({e}); using plain Rust")),
-        };
-        #[cfg(not(target_arch = "wasm32"))]
-        let status = String::new();
         Self {
-            fields,
+            fields: FIELDS.iter().map(|(_, b)| Rc::new(Field::parse(b).expect("embedded field parses"))).collect(),
             #[cfg(target_arch = "wasm32")]
-            web,
-            status,
+            web: web::Web::new(),
         }
     }
 
-    /// The distances on an `N` × `N` slice at `pos` across `axis`, row-major from the top left.
-    fn slice(&mut self, field: usize, axis: usize, pos: f32) -> Vec<f32> {
-        let f = &self.fields[field];
-        let points: Vec<[f32; 3]> = (0..N * N)
-            .map(|k| {
-                let (i, j) = (k % N, k / N);
-                let u = (i as f32 + 0.5) / N as f32 * 2.0 - 1.0;
-                let v = 1.0 - (j as f32 + 0.5) / N as f32 * 2.0;
-                match axis {
-                    2 => [u, v, pos],
-                    1 => [u, pos, v],
-                    _ => [pos, u, v],
-                }
-            })
-            .collect();
-        let t0 = now_ms();
-        let reference = |p: &[f32; 3]| f.eval(&f.encode(p));
+    /// Evaluates a slice and hands it to `deliver`: at once on the main thread or natively, or when
+    /// the worker pool finishes. Returns false (and drops `deliver`) while a pool launch is running.
+    fn slice(&mut self, field: usize, axis: usize, pos: f32, deliver: Deliver) -> bool {
+        let f = self.fields[field].clone();
+        let points = slice_points(axis, pos);
         #[cfg(target_arch = "wasm32")]
-        if let Some(web) = self.web.as_mut() {
-            match web.run(field, f, &points) {
-                Ok(d) => {
-                    let t1 = now_ms();
-                    let max_err = (0..points.len())
-                        .step_by(97)
-                        .map(|k| (d[k] - reference(&points[k])).abs())
-                        .fold(0.0_f32, f32::max);
-                    let t2 = now_ms();
-                    for p in &points {
-                        std::hint::black_box(reference(p));
-                    }
-                    let t3 = now_ms();
-                    self.status = format!(
-                        "{} points on the teenygrad wasm kernel ({}): {:.1} ms\nplain Rust forward pass: {:.1} ms\nmax |kernel − Rust| on sampled points: {:.1e}",
-                        points.len(),
-                        web.mode(),
-                        t1 - t0,
-                        t3 - t2,
-                        max_err
-                    );
-                    return d;
+        match self.web.as_mut() {
+            Ok(web) => {
+                if web.busy() {
+                    return false;
                 }
-                Err(e) => self.status = format!("kernel failed: {e}"),
+                let t0 = now_ms();
+                let mode = web.mode();
+                let fc = f.clone();
+                let inputs = points.clone();
+                let finish = move |d: Result<Vec<f32>, String>| {
+                    let kernel_ms = now_ms() - t0;
+                    let d = match d {
+                        Ok(d) => d,
+                        Err(e) => {
+                            let (r, _) = reference(&fc, &points);
+                            return deliver(r, format!("kernel failed: {e}"));
+                        }
+                    };
+                    let (r, rust_ms) = reference(&fc, &points);
+                    let max_err = d.iter().zip(&r).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
+                    deliver(
+                        d,
+                        format!(
+                            "{} points on the teenygrad wasm kernel ({mode}): {kernel_ms:.1} ms\nplain Rust forward pass: {rust_ms:.1} ms\nmax |kernel − Rust| over all points: {max_err:.1e}",
+                            r.len()
+                        ),
+                    )
+                };
+                if let Err(e) = web.run(field, &f, &inputs, Box::new(finish)) {
+                    log_error(&e);
+                }
+                return true;
+            }
+            Err(e) => {
+                let (d, ms) = reference(&f, &points);
+                deliver(d, format!("wasm kernel unavailable ({e}); plain Rust: {ms:.1} ms"));
+                return true;
             }
         }
-        let d: Vec<f32> = points.iter().map(reference).collect();
-        self.status = format!("{} points in plain Rust: {:.1} ms (no wasm kernel natively)", points.len(), now_ms() - t0);
-        d
+        #[allow(unreachable_code)]
+        {
+            let (d, ms) = reference(&f, &points);
+            let n = d.len();
+            deliver(d, format!("{n} points in plain Rust: {ms:.1} ms (no wasm kernel natively)"));
+            true
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn log_error(e: &str) {
+    if let Ok(console) = js_sys::Reflect::get(&js_sys::global(), &"console".into()) {
+        if let Ok(f) = js_sys::Reflect::get(&console, &"error".into()) {
+            let _ = js_sys::Function::from(f).call1(&console, &e.into());
+        }
     }
 }
 
@@ -127,12 +157,9 @@ fn now_ms() -> f64 {
 
 #[cfg(target_arch = "wasm32")]
 mod web {
-    use std::cell::RefCell;
-    use std::rc::Rc;
-
     use teeny_wasm_web::{imports_shared_memory, Arg, Kernel, Pool, Runtime};
 
-    use crate::field::{Field, D_HID, D_IN, D_OUT};
+    use crate::field::{Field, D_IN, D_OUT};
 
     const KERNEL: &[u8] = include_bytes!("../fused_mlp.wasm");
     const ENTRY: &str = include_str!("../fused_mlp.entry");
@@ -141,19 +168,19 @@ mod web {
 
     enum Exec {
         Main(Runtime),
-        #[allow(dead_code)]
         Workers(Pool),
     }
 
     pub struct Web {
         exec: Exec,
         kernel: Kernel,
-        /// Which field's weights are uploaded, and their pointers.
+        /// Which field's weights are uploaded, their pointers, and the allocation mark after them.
         loaded: Option<(usize, Vec<u32>, u32)>,
-        last: Rc<RefCell<Option<String>>>,
     }
 
     impl Web {
+        /// The worker pool for a threaded kernel on a cross-origin isolated page, else the main
+        /// thread. A threaded kernel on a page without shared memory can't run at all.
         pub fn new() -> Result<Self, String> {
             let shared = imports_shared_memory(KERNEL);
             let err = |e: js_sys::wasm_bindgen::JsValue| format!("{e:?}");
@@ -165,7 +192,7 @@ mod web {
                     .unwrap_or(4.0) as usize;
                 Exec::Workers(Pool::new(workers.clamp(1, 8)).map_err(err)?)
             } else if shared {
-                return Err("the kernel needs shared memory, and this page is not cross-origin isolated".into());
+                return Err("the kernel is threaded and this page is not cross-origin isolated".into());
             } else {
                 Exec::Main(Runtime::new(false).map_err(err)?)
             };
@@ -174,7 +201,7 @@ mod web {
                 Exec::Workers(p) => p.load(KERNEL),
             }
             .map_err(err)?;
-            Ok(Self { exec, kernel, loaded: None, last: Rc::new(RefCell::new(None)) })
+            Ok(Self { exec, kernel, loaded: None })
         }
 
         pub fn mode(&self) -> String {
@@ -184,6 +211,10 @@ mod web {
             }
         }
 
+        pub fn busy(&self) -> bool {
+            matches!(&self.exec, Exec::Workers(p) if p.busy())
+        }
+
         fn runtime(&mut self) -> &mut Runtime {
             match &mut self.exec {
                 Exec::Main(rt) => rt,
@@ -191,8 +222,15 @@ mod web {
             }
         }
 
-        /// The kernel's distances for `points`, with `field`'s weights.
-        pub fn run(&mut self, index: usize, field: &Field, points: &[[f32; 3]]) -> Result<Vec<f32>, String> {
+        /// Runs the kernel on `points` with `field`'s weights, and calls `done` with the
+        /// distances: before returning on the main thread, when the workers finish on the pool.
+        pub fn run(
+            &mut self,
+            index: usize,
+            field: &Field,
+            points: &[[f32; 3]],
+            done: Box<dyn FnOnce(Result<Vec<f32>, String>)>,
+        ) -> Result<(), String> {
             if self.loaded.as_ref().map(|l| l.0) != Some(index) {
                 let rt = self.runtime();
                 rt.reset();
@@ -200,7 +238,7 @@ mod web {
                 let mark = rt.mark();
                 self.loaded = Some((index, params, mark));
             }
-            let (_, params, mark) = self.loaded.clone().unwrap();
+            let (_, params, mark) = self.loaded.clone().expect("weights loaded above");
             let m = points.len();
             let mut xs = vec![0.0_f32; m * D_IN];
             for (k, p) in points.iter().enumerate() {
@@ -211,25 +249,25 @@ mod web {
             rt.release_to(mark);
             let x = rt.upload_f32(&xs);
             let y = rt.alloc((m * D_OUT * 4) as u32);
-            let _ = D_HID;
+            let view = rt.view();
             let mut args = vec![Arg::Ptr(x)];
             args.extend(params.iter().map(|&p| Arg::Ptr(p)));
             args.extend([Arg::Ptr(y), Arg::I32(m as i32)]);
             let grid = [m.div_ceil(BM) as u32, 1, 1];
+            let read = move || {
+                let out = view.read_f32(y, m * D_OUT);
+                (0..m).map(|k| out[k * D_OUT]).collect::<Vec<f32>>()
+            };
             match &self.exec {
-                Exec::Main(rt) => rt.launch(&self.kernel, ENTRY.trim(), &args, grid).map_err(|e| format!("{e:?}"))?,
-                Exec::Workers(p) => {
-                    // A pool launch finishes asynchronously; the demo shows the previous frame's
-                    // result until it lands. Kept simple: block-free, results read next call.
-                    let last = self.last.clone();
-                    p.launch(&self.kernel, ENTRY.trim(), &args, grid, move |r| {
-                        *last.borrow_mut() = r.err();
-                    })
-                    .map_err(|e| format!("{e:?}"))?;
+                Exec::Main(rt) => {
+                    let r = rt.launch(&self.kernel, ENTRY.trim(), &args, grid).map_err(|e| format!("{e:?}"));
+                    done(r.map(|()| read()));
                 }
+                Exec::Workers(p) => p
+                    .launch(&self.kernel, ENTRY.trim(), &args, grid, move |r| done(r.map(|()| read())))
+                    .map_err(|e| format!("{e:?}"))?,
             }
-            let out = self.runtime().read_f32(y, m * D_OUT);
-            Ok((0..m).map(|k| out[k * D_OUT]).collect())
+            Ok(())
         }
     }
 }
@@ -275,17 +313,40 @@ pub fn App() -> impl IntoElement {
     let dist = signal(Vec::<f32>::new());
     let status = signal(String::new());
 
-    let compute = {
+    // Finished slices land in a mailbox the component drains on a timer: a pool launch finishes
+    // in a worker's message handler, outside NSH's reactive runtime, where signals can't be set.
+    // A press while the pool is busy is remembered and computed once the running slice lands.
+    let mailbox: Rc<RefCell<Option<(Vec<f32>, String)>>> = Rc::new(RefCell::new(None));
+    let pending = Rc::new(std::cell::Cell::new(false));
+    let compute: Rc<dyn Fn()> = {
         let eval = eval.clone();
-        move || {
-            let mut e = eval.borrow_mut();
-            let d = e.slice(field.get_untracked(), axis.get_untracked(), pos.get_untracked() as f32 / 100.0);
-            dist.set(d);
-            status.set(e.status.clone());
-        }
+        let pending = pending.clone();
+        let mailbox = mailbox.clone();
+        Rc::new(move || {
+            let mb = mailbox.clone();
+            let deliver: Deliver = Box::new(move |d, s| *mb.borrow_mut() = Some((d, s)));
+            let started = eval.borrow_mut().slice(
+                field.get_untracked(),
+                axis.get_untracked(),
+                pos.get_untracked() as f32 / 100.0,
+                deliver,
+            );
+            pending.set(!started);
+        })
     };
+    {
+        let compute = compute.clone();
+        set_interval(std::time::Duration::from_millis(16), move || {
+            if let Some((d, s)) = mailbox.borrow_mut().take() {
+                dist.set(d);
+                status.set(s);
+            }
+            if pending.get() {
+                compute();
+            }
+        });
+    }
     compute();
-    let compute = Rc::new(compute);
 
     let content = move || {
         let mut controls = view().flex_row().items_center();

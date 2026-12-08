@@ -53,6 +53,19 @@ impl Kernel {
     }
 }
 
+/// A clonable handle on a [`Runtime`]'s memory (see [`Runtime::view`]).
+#[derive(Clone)]
+pub struct MemoryView(WebAssembly::Memory);
+
+impl MemoryView {
+    /// Reads `len` `f32`s at `ptr`.
+    pub fn read_f32(&self, ptr: u32, len: usize) -> Vec<f32> {
+        let mut out = vec![0f32; len];
+        Float32Array::new_with_byte_offset_and_length(&self.0.buffer(), ptr, len as u32).copy_to(&mut out);
+        out
+    }
+}
+
 /// One `WebAssembly.Memory` holding the tensors, and the kernels that run on it.
 pub struct Runtime {
     pub(crate) memory: WebAssembly::Memory,
@@ -159,6 +172,12 @@ impl Runtime {
     /// Writes `data` at `ptr`.
     pub fn write_f32(&self, ptr: u32, data: &[f32]) {
         Float32Array::new_with_byte_offset_and_length(&self.buffer(), ptr, data.len() as u32).copy_from(data);
+    }
+
+    /// A handle on this runtime's memory that reads tensors without borrowing the runtime, for
+    /// reading a [`crate::Pool`] launch's output in its `done` callback.
+    pub fn view(&self) -> MemoryView {
+        MemoryView(self.memory.clone())
     }
 
     /// Reads `len` `f32`s at `ptr`.
