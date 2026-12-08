@@ -2,3 +2,6 @@
 fused_mlp.wasm
 fused_mlp.entry
 *.sdf
+target/
+Cargo.lock
+.nsh/

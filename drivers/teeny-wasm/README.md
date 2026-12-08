@@ -71,3 +71,18 @@ pool on worker threads. A runtime refuses a kernel whose memory sharing does not
 ## Not yet
 
 - No graph/model runtime: kernels are launched one at a time by the host.
+
+## Browser demo (NSH)
+
+`demo/` is a Native Shell app in Rust: it embeds the fused SDF MLP kernel and runs it in the browser
+through `teeny-wasm-web`, drawing a slice of a neural SDF on a canvas (natively it falls back to a
+plain Rust forward pass). Build the kernel, copy the SiL site's `*.sdf` fields into `demo/fields/`,
+then:
+
+```bash
+cargo run -p teeny-wasm --example sdf_demo_kernel
+cd drivers/teeny-wasm/demo && nsh package --target web
+```
+
+and serve `.nsh/out/teeny-wasm-demo` (with COOP/COEP headers for the threaded pool). The JS runtime
+in `js/` remains for the Node test harness.

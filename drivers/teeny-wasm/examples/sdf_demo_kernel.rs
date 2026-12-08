@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-//! Compiles the fused SDF MLP kernel used by `demo/index.html` and copies it next to the page:
+//! Compiles the fused SDF MLP kernel used by the NSH demo app in `demo/` and copies it there:
 //!
 //!   cargo run -p teeny-wasm --example sdf_demo_kernel
 //!

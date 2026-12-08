@@ -1,0 +1,29 @@
+[package]
+name = "teeny-wasm-demo"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "NSH app: a neural SDF slice evaluated by a teenygrad fused-MLP WebAssembly kernel"
+
+# Its own workspace: an NSH app, built by the `nsh` CLI, outside the teenygrad workspace.
+[workspace]
+
+[dependencies]
+nsh-core = "0.8.1"
+
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+teeny-wasm-web = { path = "../../teeny-wasm-web" }
+js-sys = "0.3"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+env_logger = "0.11"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nsh-platform-linux = { version = "0.8.1", default-features = false }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+nsh-platform-macos = { version = "0.8.1", default-features = false }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+nsh-platform-windows = { version = "0.8.1", default-features = false }
