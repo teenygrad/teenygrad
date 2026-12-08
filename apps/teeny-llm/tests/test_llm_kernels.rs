@@ -41,7 +41,7 @@ use teeny_llm::models::functiongemma::kernels::{
     embed::GemmaEmbedOp, gelu_mul::GemmaGeluMulOp, rmsnorm::GemmaRmsNormOp,
 };
 use teeny_runtime as runtime;
-use teeny_runtime::model::RuntimeModel;
+use teeny_runtime::model::{Placement, RuntimeModel};
 
 /// Deterministic values in `[-1, 1)`.
 fn values(n: usize, seed: u64) -> Vec<f32> {
@@ -85,15 +85,14 @@ impl OneOp {
         }
     }
 
-    /// Records `op` on the first input plus `others`, compiles, loads `params` (in slot
-    /// order), runs on `feeds` and returns the op's output.
-    fn run(
+    /// Records `op` on the first input plus `others` and compiles the graph on `device`:
+    /// the model, and the op's node in it.
+    fn compile<'d>(
         &self,
+        device: &runtime::Device<'d>,
         op: impl CustomOp + 'static,
         others: &[&SymTensor],
-        feeds: &[&[f32]],
-        params: &[&[f32]],
-    ) -> Vec<f32> {
+    ) -> (RuntimeModel<'d>, usize) {
         // Parameter slots are named after the node, as the model names its weights.
         let out = self
             .first
@@ -104,11 +103,10 @@ impl OneOp {
         let (_, graph_to_dag) = lowering
             .lower_with_mapping(graph, LoweringMode::Inference)
             .expect("lowering the one-op graph");
-        let device = runtime::open().expect("opening the device");
-        let target = runtime::default_target(&device).expect("the device's target");
+        let target = runtime::default_target(device).expect("the device's target");
         let rows = self.first.shape[0].unwrap_or(1);
-        let mut model = RuntimeModel::compile(
-            &device,
+        let model = RuntimeModel::compile(
+            device,
             graph,
             &lowering,
             LoweringMode::Inference,
@@ -117,6 +115,20 @@ impl OneOp {
             false,
         )
         .expect("compiling the op through teenyc");
+        (model, graph_to_dag[out.node_id])
+    }
+
+    /// Records `op` on the first input plus `others`, compiles, loads `params` (in slot
+    /// order), runs on `feeds` and returns the op's output.
+    fn run(
+        &self,
+        op: impl CustomOp + 'static,
+        others: &[&SymTensor],
+        feeds: &[&[f32]],
+        params: &[&[f32]],
+    ) -> Vec<f32> {
+        let device = runtime::open().expect("opening the device");
+        let (mut model, out) = self.compile(&device, op, others);
         let slots: Vec<(String, usize, usize)> = model.param_info_named().collect();
         assert_eq!(slots.len(), params.len(), "parameter slots: {slots:?}");
         for ((_, node, idx), data) in slots.iter().zip(params) {
@@ -124,9 +136,7 @@ impl OneOp {
                 .load_param_f32(*node, *idx, data)
                 .expect("loading a parameter");
         }
-        let mut got = model
-            .run(&device, feeds, &[graph_to_dag[out.node_id]])
-            .expect("running the op");
+        let mut got = model.run(&device, feeds, &[out]).expect("running the op");
         got.remove(0)
     }
 }
@@ -345,4 +355,54 @@ fn test_gemma_embed_scales_the_looked_up_rows() {
     let g = OneOp::new(&[ids.len()]);
     let got = g.run(GemmaEmbedOp::<f32>::new(vocab, hidden), &[], &[&ids], &[&w]);
     assert_close("embed", &got, &want, 1e-5);
+}
+
+/// A sequential schedule packs the attention op's arguments once, and its past length and
+/// window start again at each replay (teenygrad#371): one compiled graph replayed at two
+/// past lengths attends over two different key ranges, as a run planned each time does.
+#[test]
+fn test_two_replays_attend_at_two_past_lengths() {
+    let (t, heads, kv_heads, hd, cache_rows) = (2usize, 4usize, 2usize, 16usize, 24usize);
+    let row = kv_heads * hd;
+    let spec = AttentionSpec {
+        heads,
+        kv_heads,
+        head_dim: hd,
+        window: Some(6),
+        scale: 0.25,
+    };
+    let q = values(t * heads * hd, 41);
+    let k_new = values(t * row, 42);
+    let v_new = values(t * row, 43);
+    let k_cache = values(cache_rows * row, 44);
+    let v_cache = values(cache_rows * row, 45);
+    let feeds: [&[f32]; 5] = [&q, &k_new, &v_new, &k_cache, &v_cache];
+
+    let device = runtime::open().expect("opening the device");
+    let past = PastLen::default();
+    let build = |past: &PastLen| {
+        let g = OneOp::new(&[t, heads * hd]);
+        let (kn, vn) = (g.input(&[t, row]), g.input(&[t, row]));
+        let (kc, vc) = (g.input(&[cache_rows, row]), g.input(&[cache_rows, row]));
+        g.compile(
+            &device,
+            GqaAttentionOp::<f32>::new(spec, past.clone()),
+            &[&kn, &vn, &kc, &vc],
+        )
+    };
+    let (mut off, off_out) = build(&past);
+    let (mut seq, seq_out) = build(&past);
+    seq.set_placement(Placement::Sequential);
+    assert_eq!(seq.schedule_refusal(), None);
+
+    let mut seen = Vec::new();
+    for at in [3, 11, 3] {
+        past.set(at);
+        let want = off.run(&device, &feeds, &[off_out]).unwrap().remove(0);
+        let got = seq.run(&device, &feeds, &[seq_out]).unwrap().remove(0);
+        assert_eq!(got, want, "past {at}");
+        seen.push(got);
+    }
+    assert_ne!(seen[0], seen[1], "two past lengths gave the same attention");
+    assert_eq!(seen[0], seen[2]);
 }

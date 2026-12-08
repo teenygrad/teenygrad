@@ -268,6 +268,11 @@ impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for GqaAttentionRuntimeOp<
         &[9, 10]
     }
 
+    /// One block per query row and head: the past length only moves the keys read.
+    fn static_launch_shape(&self) -> bool {
+        true
+    }
+
     fn param_shapes(&self, _input_shapes: &[&[usize]], _output_shape: &[usize]) -> Vec<Vec<usize>> {
         Vec::new()
     }

@@ -1170,11 +1170,10 @@ impl<'a> RuntimeModel<'a> {
                 .get(&idx)
                 .cloned()
                 .unwrap_or_else(|| format!("#{idx}"));
-            let slots = op.runtime_op.per_step_slots();
-            if !slots.is_empty() {
+            if !op.runtime_op.per_step_slots().is_empty() && !op.runtime_op.static_launch_shape() {
                 return Some(format!(
-                    "node {idx} ({name}) packs arguments that change from step to step \
-                     (slots {slots:?}), which a schedule can't patch yet"
+                    "node {idx} ({name}) reads a value at launch that its grid or output \
+                     shape depends on (an unpinned width), so a schedule can't fix them"
                 ));
             }
             (op.unit != UnitId::WHOLE_DEVICE).then(|| {
@@ -2119,6 +2118,62 @@ impl<'a> RuntimeModel<'a> {
         }
         launches
     }
+
+    /// What [`Step::Launch`] keeps to pack node `idx`'s per-step arguments again: `None` for
+    /// an op that declares none.
+    fn repack(&self, idx: usize, inputs: &[RawPtr], output: RawPtr) -> Option<Box<Repack>> {
+        let op = self.nodes[idx].op.as_ref()?;
+        if op.runtime_op.per_step_slots().is_empty() {
+            return None;
+        }
+        Some(Box::new(Repack {
+            inputs: inputs.to_vec(),
+            output,
+        }))
+    }
+
+    /// `launch`'s arguments, with the slots node `idx`'s op declares per step packed again
+    /// now: an attention op's past length, read at this issue. Everything else stays as
+    /// packed when the schedule was laid out.
+    fn repacked_args(&self, idx: usize, launch: &Launch, repack: &Repack) -> Result<PackedArgs> {
+        let fresh = self
+            .node_launches(idx, &repack.inputs, repack.output)
+            .into_iter()
+            .find(|l| l.index == launch.index)
+            .ok_or_else(|| {
+                anyhow!(
+                    "node {idx} ({}): launch {} has no grid at this step's past length",
+                    self.node_name(idx).unwrap_or("unnamed"),
+                    launch.index
+                )
+            })?;
+        if fresh.grid != launch.grid {
+            bail!(
+                "node {idx} ({}): launch {}'s grid moved from {:?} to {:?} between steps, \
+                 though its op declares a static launch shape",
+                self.node_name(idx).unwrap_or("unnamed"),
+                launch.index,
+                launch.grid,
+                fresh.grid
+            );
+        }
+        let mut args = launch.args.clone();
+        let op = self.nodes[idx]
+            .op
+            .as_ref()
+            .expect("a launch's node has an op");
+        for &slot in op.runtime_op.per_step_slots() {
+            let (Some(to), Some(from)) = (args.0.get_mut(slot), fresh.args.0.get(slot)) else {
+                bail!(
+                    "node {idx} ({}): per-step slot {slot} is past the {} arguments it packs",
+                    self.node_name(idx).unwrap_or("unnamed"),
+                    launch.args.0.len()
+                );
+            };
+            *to = *from;
+        }
+        Ok(args)
+    }
 }
 
 /// Whether [`RuntimeModel::plan_forward`] reuses an activation's buffer once nothing
@@ -2128,6 +2183,12 @@ enum Activations {
     Reuse,
     #[cfg(feature = "training")]
     Keep,
+}
+
+/// The pointers a launch was packed with, kept to pack its per-step arguments again.
+struct Repack {
+    inputs: Vec<RawPtr>,
+    output: RawPtr,
 }
 
 /// One kernel launch of a node: which of the node's launches it is, its grid, and its
@@ -2158,6 +2219,10 @@ enum Step {
         program: SharedProgram,
         launch: Launch,
         scratch: RawPtr,
+        /// For an op whose arguments change from step to step
+        /// ([`teeny_core::model::RuntimeOp::per_step_slots`]), what to pack them again
+        /// with at each issue.
+        repack: Option<Box<Repack>>,
     },
     /// Copy rows between buffers whose rows are `src_pitch` and `dst_pitch` bytes apart:
     /// a padded output's rows into the node's own buffer, or a gradient's into the
@@ -2312,6 +2377,19 @@ impl<'a> RuntimeModel<'a> {
         if !crate::capture::CAPTURES {
             return Ok(None);
         }
+        // A recording fixes every argument, so a pass with arguments to patch each step is
+        // issued again at each replay instead.
+        if steps.iter().any(|s| {
+            matches!(
+                s,
+                Step::Launch {
+                    repack: Some(_),
+                    ..
+                }
+            )
+        }) {
+            return Ok(None);
+        }
         stream.begin()?;
         if let Err(e) = self.issue(device, stream, steps) {
             stream.abandon();
@@ -2412,6 +2490,7 @@ impl<'a> RuntimeModel<'a> {
                     program: Arc::clone(op.program()),
                     launch,
                     scratch: scratch_ptr,
+                    repack: self.repack(idx, &input_ptrs, out_ptr),
                 });
             }
             if let Some(p) = &op.padded {
@@ -2587,6 +2666,7 @@ impl<'a> RuntimeModel<'a> {
                     program: Arc::clone(op.program()),
                     launch,
                     scratch,
+                    repack: self.repack(idx, &input_ptrs, out_ptr),
                 });
             }
             if let (Some(p), Some(src)) = (&op.padded, staging) {
@@ -2740,16 +2820,15 @@ impl<'a> RuntimeModel<'a> {
                     program,
                     launch,
                     scratch,
+                    repack,
                 } => {
                     let cfg = crate::launch_config_grid(launch.grid, program);
+                    let args = match repack {
+                        Some(repack) => self.repacked_args(*node, launch, repack)?,
+                        None => launch.args.clone(),
+                    };
                     stream
-                        .launch::<PackedKernel>(
-                            device,
-                            program,
-                            &cfg,
-                            launch.args.clone(),
-                            *scratch,
-                        )
+                        .launch::<PackedKernel>(device, program, &cfg, args, *scratch)
                         .with_context(|| {
                             format!(
                                 "{what} launch {} failed at node {node} ({}, grid={:?}, \
@@ -2935,6 +3014,7 @@ impl<'a> RuntimeModel<'a> {
                     p
                 };
                 steps.push(Step::Launch {
+                    repack: None,
                     what: "AdamW",
                     node: idx,
                     program: Arc::clone(&optimizer.program),
@@ -3544,6 +3624,7 @@ impl<'a> RuntimeModel<'a> {
                         cleared(bytes.div_ceil(4), steps)?
                     };
                     steps.push(Step::Launch {
+                        repack: None,
                         what: "backward",
                         node: idx,
                         program: Arc::clone(backward),

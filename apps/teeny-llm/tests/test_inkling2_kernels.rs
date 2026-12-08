@@ -69,7 +69,7 @@ use teeny_llm::models::inkling2::kernels::{
 use teeny_llm::models::inkling2::naming::{RecordNamed, name_scope};
 use teeny_llm::models::inkling2::weights::{Checkpoint, pack_rows};
 use teeny_runtime as runtime;
-use teeny_runtime::model::RuntimeModel;
+use teeny_runtime::model::{Placement, RuntimeModel};
 
 /// Deterministic values in `[-1, 1)`.
 fn values(n: usize, seed: u64) -> Vec<f32> {
@@ -113,15 +113,14 @@ impl OneOp {
         }
     }
 
-    /// Records `op` on the first input plus `others`, compiles, loads `params` (in slot
-    /// order), runs on `feeds` and returns the op's output.
-    fn run(
+    /// Records `op` on the first input plus `others` and compiles the graph on `device`:
+    /// the model, and the op's node in it.
+    fn compile<'d>(
         &self,
+        device: &runtime::Device<'d>,
         op: impl CustomOp + 'static,
         others: &[&SymTensor],
-        feeds: &[&[f32]],
-        params: &[&[f32]],
-    ) -> Vec<f32> {
+    ) -> (RuntimeModel<'d>, usize) {
         // Parameter slots are named after the node's scope, as the model names its weights.
         let out = {
             let _scope = name_scope("op");
@@ -132,11 +131,10 @@ impl OneOp {
         let (_, graph_to_dag) = lowering
             .lower_with_mapping(graph, LoweringMode::Inference)
             .expect("lowering the one-op graph");
-        let device = runtime::open().expect("opening the device");
-        let target = runtime::default_target(&device).expect("the device's target");
+        let target = runtime::default_target(device).expect("the device's target");
         let rows = self.first.shape[0].unwrap_or(1);
-        let mut model = RuntimeModel::compile(
-            &device,
+        let model = RuntimeModel::compile(
+            device,
             graph,
             &lowering,
             LoweringMode::Inference,
@@ -145,6 +143,20 @@ impl OneOp {
             false,
         )
         .expect("compiling the op through teenyc");
+        (model, graph_to_dag[out.node_id])
+    }
+
+    /// Records `op` on the first input plus `others`, compiles, loads `params` (in slot
+    /// order), runs on `feeds` and returns the op's output.
+    fn run(
+        &self,
+        op: impl CustomOp + 'static,
+        others: &[&SymTensor],
+        feeds: &[&[f32]],
+        params: &[&[f32]],
+    ) -> Vec<f32> {
+        let device = runtime::open().expect("opening the device");
+        let (mut model, out) = self.compile(&device, op, others);
         let slots: Vec<(String, usize, usize)> = model.param_info_named().collect();
         assert_eq!(slots.len(), params.len(), "parameter slots: {slots:?}");
         for ((_, node, idx), data) in slots.iter().zip(params) {
@@ -152,9 +164,7 @@ impl OneOp {
                 .load_param_f32(*node, *idx, data)
                 .expect("loading a parameter");
         }
-        let mut got = model
-            .run(&device, feeds, &[graph_to_dag[out.node_id]])
-            .expect("running the op");
+        let mut got = model.run(&device, feeds, &[out]).expect("running the op");
         got.remove(0)
     }
 }
@@ -2768,4 +2778,41 @@ fn test_fused_controller_matches_the_reference() {
         ],
     );
     assert_close("fused controller", &got, &want, 2e-4);
+}
+
+/// A relative bias whose width follows the past length has a grid and output shape a
+/// schedule can't fix, so a model holding one runs as `off` (teenygrad#371); pinned to a
+/// width, it schedules.
+#[test]
+fn test_unpinned_rel_bias_grid_is_rejected() {
+    let (t, heads, extent) = (2usize, 2usize, 16usize);
+    let device = runtime::open().expect("opening the device");
+    let past = PastLen::default();
+    past.set(5);
+    let compile = |width: Option<usize>| {
+        let g = OneOp::new(&[t * heads, extent]);
+        g.compile(
+            &device,
+            RelBiasOp::<f32>::with_width(heads, extent, past.clone(), width),
+            &[],
+        )
+    };
+    let (unpinned, _) = compile(None);
+    let why = unpinned
+        .schedule_refusal()
+        .expect("an unpinned relative bias must not schedule");
+    assert!(why.contains("unpinned width"), "{why}");
+
+    let (mut pinned, out) = compile(Some(32));
+    assert_eq!(pinned.schedule_refusal(), None);
+    pinned.set_placement(Placement::Sequential);
+    let logits = values(t * heads * extent, 51);
+    let mut got = Vec::new();
+    for at in [5, 9] {
+        past.set(at);
+        got.push(pinned.run(&device, &[&logits], &[out]).unwrap().remove(0));
+    }
+    assert_ne!(got[0], got[1], "the bias did not follow the past length");
+    let want = rel_bias_reference(&logits, t, heads, extent, 9, 32);
+    assert_close("pinned rel bias at past 9", &got[1], &want, 0.0);
 }
