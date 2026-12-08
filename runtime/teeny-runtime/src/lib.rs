@@ -203,6 +203,7 @@ pub fn launch_config_custom(grid: [u32; 3], block: [u32; 3], cluster: [u32; 3]) 
     teeny_core::device::LaunchConfig::from_geometry(grid, block, cluster)
 }
 
+pub mod aot;
 pub mod capture;
 mod exec_kernel;
 pub mod model;

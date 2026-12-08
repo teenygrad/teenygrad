@@ -46,7 +46,12 @@ pub fn compile_graph<'a, A: CpuArch, L: Lowering<'a>>(
         compiler = compiler.with_log_level(log_level);
     }
     let graph_compiler = GraphCompiler::<A>::new(compiler);
-    let target = Target::<A>::new(options.capability.clone());
-
-    graph_compiler.compile_graph(graph, lowering, &target, mode, force)
+    // One pass per capability, the device's then each core group's, into the one cache: a
+    // packaged model then loads on every unit without compiling.
+    let mut compiled = Vec::new();
+    for capability in options.capabilities() {
+        let target = Target::<A>::new(capability);
+        compiled.extend(graph_compiler.compile_graph(graph, lowering, &target, mode, force)?);
+    }
+    Ok(compiled)
 }
