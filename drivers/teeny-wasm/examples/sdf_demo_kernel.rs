@@ -19,7 +19,7 @@
 //!   cargo run -p teeny-wasm --example sdf_demo_kernel
 //!
 //! Layout the page expects: 64-wide padded input (a 33-wide sin/cos encoding fits), 64-wide
-//! hidden layers (48 used), 16-wide output (1 used), 8 rows per program.
+//! hidden layers (48 used), 16-wide output (1 used), 2 rows per program.
 
 use teeny_core::device::program::Kernel;
 use teeny_kernels::nn::mlp::fused_mlp::FusedMlp4TanhForward;
@@ -27,7 +27,7 @@ use teeny_wasm::compiler::compile_kernel;
 use teeny_wasm::compiler::target::{Capability, Target};
 
 fn main() -> anyhow::Result<()> {
-    let kernel = FusedMlp4TanhForward::new(8, 64, 64, 16);
+    let kernel = FusedMlp4TanhForward::new(2, 64, 64, 16);
     let path = compile_kernel(&kernel, &Target::new(Capability::Simd128), false, false)?;
     let demo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("demo");
     std::fs::copy(&path, demo.join("fused_mlp.wasm"))?;

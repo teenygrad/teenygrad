@@ -159,7 +159,7 @@ fn pad(v: &[f32], len: usize) -> Vec<f32> {
 #[test]
 fn fused_sdf_mlp_on_wasm_matches_reference() -> anyhow::Result<()> {
     use teeny_kernels::nn::mlp::fused_mlp::FusedMlp4TanhForward;
-    const BM: i32 = 8;
+    const BM: i32 = 2;
     const IN: usize = 16;
     const HID: usize = 64;
     const OUT: usize = 16;
