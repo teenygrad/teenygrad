@@ -21,7 +21,6 @@ use teeny_core::device::Device;
 use teeny_core::device::program::Kernel;
 #[cfg(not(target_arch = "riscv64"))]
 use teeny_core::device::topology::MemoryDomain;
-#[cfg(target_arch = "riscv64")]
 use teeny_core::device::topology::UnitId;
 use teeny_core::device::topology::{Finished, UnitInfo};
 use teeny_core::dtype::Num;
@@ -92,6 +91,11 @@ impl<'a> Device<'a> for RiscvDevice<'a> {
     /// Runs `program` once for every program id in `cfg.grid`, natively in this process --
     /// spread over every core, or `TEENY_RISCV_THREADS` threads.
     ///
+    /// A kernel whose vectors are wider than this process's cores' (`spacemit-k3-a100`'s, on
+    /// the K3's X100 cores) would return wrong results there, so it runs on the core group
+    /// compiled for its capability instead (the K3's `a100`), and fails if there is none.
+    /// The program's capability is the one it records, else `TEENYC_CAPABILITY`'s.
+    ///
     /// Every pointer in `args` must address memory that stays valid for the whole launch, e.g.
     /// a buffer allocated by this device.
     #[cfg(target_arch = "riscv64")]
@@ -101,10 +105,31 @@ impl<'a> Device<'a> for RiscvDevice<'a> {
         cfg: &Self::LaunchConfig,
         args: K::Args<'a>,
     ) -> Result<()> {
-        teeny_elf::launcher::launch::<crate::compiler::target::RiscvArch, _>(
+        use crate::compiler::target::RiscvArch;
+        let unit = match program_capability(program.capability())? {
+            Some(capability) => whole_device_unit(
+                capability,
+                crate::host::vlen_bits(),
+                &teeny_elf::launcher::units::<RiscvArch>()?,
+            )?,
+            None => UnitId::WHOLE_DEVICE,
+        };
+        if unit == UnitId::WHOLE_DEVICE {
+            return teeny_elf::launcher::launch::<RiscvArch, _>(
+                &self.libraries,
+                program.path(),
+                program.entry_point(),
+                cfg.grid,
+                &args,
+            );
+        }
+        let capability = program_capability(program.capability())?.map(|c| c.to_string());
+        teeny_elf::launcher::launch_on::<RiscvArch, _>(
             &self.libraries,
+            unit,
             program.path(),
             program.entry_point(),
+            capability.as_deref(),
             cfg.grid,
             &args,
         )
@@ -186,8 +211,98 @@ impl<'a> Device<'a> for RiscvDevice<'a> {
     }
 }
 
+/// The capability a program was compiled for: the one it records, else `TEENYC_CAPABILITY`'s,
+/// else unknown (`None`).
+#[cfg_attr(not(target_arch = "riscv64"), allow(dead_code))]
+fn program_capability(
+    recorded: Option<&str>,
+) -> Result<Option<crate::compiler::target::Capability>> {
+    let env = std::env::var("TEENYC_CAPABILITY").ok();
+    let Some(name) = recorded.or(env.as_deref()) else {
+        return Ok(None);
+    };
+    name.parse()
+        .map(Some)
+        .map_err(|e| anyhow::anyhow!("capability `{name}`: {e}"))
+}
+
+/// The unit a whole-device launch of a kernel compiled for `capability` runs on, from a
+/// thread whose core has `vlen`-bit vectors: unit 0, unless the kernel assumes wider vectors
+/// than that core's, which would give wrong results there (#348). Then the unit whose core
+/// group runs `capability`, such as the K3's `a100` for `spacemit-k3-a100`; and an error,
+/// naming both widths, when no group does.
+#[cfg_attr(not(target_arch = "riscv64"), allow(dead_code))]
+fn whole_device_unit(
+    capability: crate::compiler::target::Capability,
+    vlen: usize,
+    units: &[UnitInfo],
+) -> Result<UnitId> {
+    let min = capability.min_vlen_bits();
+    if min <= vlen {
+        return Ok(UnitId::WHOLE_DEVICE);
+    }
+    let name = capability.to_string();
+    match units
+        .iter()
+        .find(|u| u.id != UnitId::WHOLE_DEVICE && u.capability.as_deref() == Some(name.as_str()))
+    {
+        Some(unit) => Ok(unit.id),
+        None => anyhow::bail!(
+            "kernels compiled for {name} assume {min}-bit vectors, but this process's cores \
+             have {vlen}-bit vectors and no core group runs {name}, so they would return wrong \
+             results here; compile for this CPU's capability instead (TEENYC_CAPABILITY=host)"
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use crate::compiler::target::Capability;
+    use teeny_core::device::topology::MemoryDomain as Domain;
+
+    /// A K3's units: the whole device, `x100` and `a100`.
+    fn k3_units() -> Vec<UnitInfo> {
+        let group = |id, name: &str, capability: &str| UnitInfo {
+            id: UnitId(id),
+            name: name.to_string(),
+            capability: Some(capability.to_string()),
+            threads: 8,
+            domain: Domain::Host,
+        };
+        vec![
+            UnitInfo::whole_device(8, Domain::Host),
+            group(1, "x100", "spacemit-k3-x100"),
+            group(2, "a100", "spacemit-k3-a100"),
+        ]
+    }
+
+    #[test]
+    fn test_a100_kernels_launched_from_x100_cores_run_on_the_a100_group() {
+        let unit = super::whole_device_unit(Capability::SpacemitK3A100, 256, &k3_units());
+        assert_eq!(unit.unwrap(), UnitId(2));
+        // From an A100 core (a process moved with /proc/set_ai_thread) they run where they are.
+        let unit = super::whole_device_unit(Capability::SpacemitK3A100, 1024, &k3_units());
+        assert_eq!(unit.unwrap(), UnitId::WHOLE_DEVICE);
+    }
+
+    #[test]
+    fn test_kernels_any_core_runs_stay_on_the_whole_device() {
+        for capability in [Capability::SpacemitK3, Capability::SpacemitK3X100] {
+            let unit = super::whole_device_unit(capability, 256, &k3_units()).unwrap();
+            assert_eq!(unit, UnitId::WHOLE_DEVICE);
+        }
+    }
+
+    #[test]
+    fn test_wide_kernels_without_a_group_name_both_widths() {
+        let units = vec![UnitInfo::whole_device(8, Domain::Host)];
+        let err = super::whole_device_unit(Capability::SpacemitK3A100, 256, &units)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("1024-bit") && err.contains("256-bit"), "{err}");
+        assert!(err.contains("spacemit-k3-a100"), "{err}");
+    }
+
     use super::*;
     use crate::device::buffer::Region;
     use crate::device::context::Riscv;
