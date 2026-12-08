@@ -133,3 +133,107 @@ fn test_training_ignores_placement() {
     off.backward(&device, &[(c, &seed)]).unwrap();
     seq.backward(&device, &[(c, &seed)]).unwrap();
 }
+
+/// `x [5, 8]`, then `depth` Linear 8->8 + ReLU pairs, with a skip `+ x` every other pair:
+/// activations of several lifetimes, and parameters in every Linear.
+fn deep_graph(depth: usize) -> (Graph, usize) {
+    let mut g = Graph::new();
+    let shape = vec![Some(ROWS), Some(IN)];
+    let x = g.add_node(Op::Input, vec![], DtypeRepr::F32, shape.clone());
+    let mut last = x;
+    for layer in 0..depth {
+        let linear = g.add_node(
+            Op::Linear {
+                in_features: IN,
+                out_features: IN,
+                has_bias: true,
+            },
+            vec![last],
+            DtypeRepr::F32,
+            shape.clone(),
+        );
+        last = g.add_node(Op::Relu, vec![linear], DtypeRepr::F32, shape.clone());
+        if layer % 2 == 1 {
+            last = g.add_node(Op::Add, vec![last, x], DtypeRepr::F32, shape.clone());
+        }
+    }
+    (g, last)
+}
+
+#[test]
+fn test_sequential_arena_matches_pool_results() {
+    dotenv::dotenv().ok();
+    let (graph, last) = deep_graph(6);
+    let (device, target) = device_and_target();
+    let mut off = compile(&device, &target, &graph, ROWS, LoweringMode::Inference);
+    let mut seq = compile(&device, &target, &graph, ROWS, LoweringMode::Inference);
+    load_params(&mut off);
+    load_params(&mut seq);
+    seq.set_placement(Placement::Sequential);
+    let out = [off.graph_to_dag()[last]];
+    for salt in 0..3 {
+        let x = vals(ROWS * IN, salt);
+        let want = off.run(&device, &[&x], &out).unwrap();
+        assert_eq!(seq.run(&device, &[&x], &out).unwrap(), want, "feed {salt}");
+    }
+    // The arena shares storage between buffers whose lifetimes don't meet. Its peak also
+    // counts padded staging rows and kernel scratch, which `off` keeps in buffers each op
+    // holds outside its pool, so the two peaks aren't compared.
+    let arena = seq.buffer_stats();
+    assert!(arena.peak_words > 0 && arena.reused > 0, "{arena:?}");
+    assert!(arena.peak_words <= arena.allocated_words, "{arena:?}");
+}
+
+#[test]
+fn test_arena_does_not_reuse_a_parameter_buffer() {
+    dotenv::dotenv().ok();
+    let (graph, last) = deep_graph(4);
+    let (device, target) = device_and_target();
+    let mut seq = compile(&device, &target, &graph, ROWS, LoweringMode::Inference);
+    load_params(&mut seq);
+    seq.set_placement(Placement::Sequential);
+    let slots: Vec<(usize, usize)> = (0..seq.graph_to_dag().len())
+        .flat_map(|node| {
+            let seq = &seq;
+            (0..)
+                .take_while(move |&param| seq.param_shape(node, param).is_some())
+                .map(move |param| (node, param))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert!(!slots.is_empty());
+    let before: Vec<Vec<f32>> = slots
+        .iter()
+        .map(|&(node, param)| seq.read_param_f32(node, param).unwrap())
+        .collect();
+    let out = [seq.graph_to_dag()[last]];
+    for salt in 0..3 {
+        seq.run(&device, &[&vals(ROWS * IN, salt)], &out).unwrap();
+    }
+    for (&(node, param), want) in slots.iter().zip(&before) {
+        assert_eq!(
+            &seq.read_param_f32(node, param).unwrap(),
+            want,
+            "node {node} param {param} changed across scheduled runs"
+        );
+    }
+}
+
+/// `off`'s pool is untouched by the arena: the same fixture costs what it always has.
+#[test]
+fn test_off_peak_words_unchanged() {
+    dotenv::dotenv().ok();
+    let (graph, last) = deep_graph(6);
+    let (device, target) = device_and_target();
+    let mut off = compile(&device, &target, &graph, ROWS, LoweringMode::Inference);
+    load_params(&mut off);
+    let out = [off.graph_to_dag()[last]];
+    off.run(&device, &[&vals(ROWS * IN, 1)], &out).unwrap();
+    let stats = off.buffer_stats();
+    assert_eq!(stats, off.planned_buffer_stats(&out));
+    eprintln!("off: {stats:?}");
+    assert_eq!(stats.peak_words, OFF_PEAK_WORDS, "{stats:?}");
+}
+
+/// What `test_off_peak_words_unchanged`'s fixture cost before the arena.
+const OFF_PEAK_WORDS: usize = 80;

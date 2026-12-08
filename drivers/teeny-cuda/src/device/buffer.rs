@@ -87,4 +87,18 @@ impl<'a, N: Num> Buffer<'a, N> for CudaBuffer<'a, N> {
         // SAFETY: dst slice is valid for dst.len() writes by construction.
         unsafe { mem::copy_d_to_h(dst.as_mut_ptr(), self.ptr, dst.len()) }
     }
+
+    fn to_host_at(&self, offset: usize, dst: &mut [N]) -> teeny_core::errors::Result<()> {
+        if offset + dst.len() > self.count {
+            return Err(Error::BufferOverflow {
+                src: offset + dst.len(),
+                buf: self.count,
+            }
+            .into());
+        }
+        let src = self.ptr + (offset * usize::from(N::BITS) / 8) as DevicePtr;
+        // SAFETY: dst slice is valid for dst.len() writes, and the range read lies within
+        // this buffer's allocation, checked above.
+        unsafe { mem::copy_d_to_h(dst.as_mut_ptr(), src, dst.len()) }
+    }
 }

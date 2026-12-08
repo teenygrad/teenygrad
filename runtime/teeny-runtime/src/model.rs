@@ -1776,6 +1776,7 @@ impl<'a> RuntimeModel<'a> {
             }
         };
         let result = self.run_captured_feeds(device, &schedule, inputs);
+        self.buffers = schedule.buffer_stats();
         self.schedule = Some(schedule);
         result
     }
@@ -2197,8 +2198,9 @@ struct ForwardPlan<'a> {
     /// one of `buffers`. Read by a backward pass.
     #[cfg(feature = "training")]
     at: Vec<RawPtr>,
-    /// For each output asked for, its buffer in `buffers`, or `None` for an `Input`.
-    output_buffers: Vec<Option<usize>>,
+    /// For each output asked for, its buffer in `buffers` and its offset there in words,
+    /// or `None` for an `Input`.
+    output_buffers: Vec<Option<(usize, usize)>>,
     stats: BufferStats,
 }
 
@@ -2220,9 +2222,9 @@ pub struct Capture<'a> {
     rows: usize,
     /// The nodes a replay returns, in order.
     outputs: Vec<usize>,
-    /// For each output, its buffer in `buffers`, or `None` for an `Input` node, whose
-    /// buffer is the model's.
-    output_buffers: Vec<Option<usize>>,
+    /// For each output, its buffer in `buffers` and its offset there in words (an arena
+    /// holds several), or `None` for an `Input` node, whose buffer is the model's.
+    output_buffers: Vec<Option<(usize, usize)>>,
     /// Activations and kernel scratch, held for as long as the capture is.
     buffers: Vec<Buffer<'a, f32>>,
     steps: Vec<Step>,
@@ -2350,6 +2352,9 @@ impl<'a> RuntimeModel<'a> {
             .collect();
         let feeds: Vec<Feed<'_>> = words.iter().map(|w| Feed::Copy(w)).collect();
         self.check_runnable(&feeds)?;
+        if activations == Activations::Reuse {
+            return self.plan_forward_arena(device, outputs);
+        }
 
         let pinned: BTreeSet<usize> = outputs.iter().copied().collect();
         let mut pool = BufferPool::default();
@@ -2443,7 +2448,10 @@ impl<'a> RuntimeModel<'a> {
         }
         buffers.extend(pool.free.into_values().flatten());
         buffers.extend(scratch);
-        let output_buffers = outputs.iter().map(|o| index_of.get(o).copied()).collect();
+        let output_buffers = outputs
+            .iter()
+            .map(|o| index_of.get(o).map(|&b| (b, 0)))
+            .collect();
 
         Ok(ForwardPlan {
             steps,
@@ -2456,6 +2464,188 @@ impl<'a> RuntimeModel<'a> {
                 reused: stats.reused,
                 allocated_words: stats.allocated_words,
                 peak_words: stats.allocated_words,
+            },
+        })
+    }
+
+    /// [`Self::plan_forward`] for [`Activations::Reuse`]: every activation, every padded output's staging rows, and every kernel's scratch live in one
+    /// arena, each at an offset [`crate::memplan::plan`] chose from the steps it is live
+    /// over. An output asked for stays live past the last step, and a replay reads it back
+    /// at its offset.
+    /// Parameters and the model's input buffers are never arena memory.
+    fn plan_forward_arena(
+        &self,
+        device: &Device<'a>,
+        outputs: &[usize],
+    ) -> Result<ForwardPlan<'a>> {
+        use crate::memplan::{Request, plan};
+        /// Offsets are multiples of 64 words: 256 bytes, enough for any kernel's loads.
+        const ALIGN: usize = 64;
+
+        let pinned: BTreeSet<usize> = outputs.iter().copied().collect();
+        let null: RawPtr = core::ptr::null_mut();
+        // What each node needs from the arena: its output (unless asked for), its padded
+        // staging rows, and each launch's scratch, as indices into `requests`.
+        let mut requests: Vec<Request> = Vec::new();
+        let mut output_at: HashMap<usize, usize> = HashMap::new();
+        let mut padded_at: HashMap<usize, usize> = HashMap::new();
+        let mut scratch_at: HashMap<(usize, usize), usize> = HashMap::new();
+        for (step, &idx) in self.topo.iter().enumerate() {
+            let node = &self.nodes[idx];
+            let Some(op) = node.op.as_ref() else {
+                continue;
+            };
+            {
+                // An output asked for is read back after the last step.
+                let last = if pinned.contains(&idx) {
+                    usize::MAX
+                } else {
+                    node.last_reader.unwrap_or(step).max(step)
+                };
+                output_at.insert(idx, requests.len());
+                requests.push(Request {
+                    words: node.words.max(1),
+                    first: step,
+                    last,
+                });
+            }
+            if let Some(p) = &op.padded {
+                padded_at.insert(idx, requests.len());
+                requests.push(Request {
+                    words: p.n_rows * p.required_stride,
+                    first: step,
+                    last: step,
+                });
+            }
+            let nulls = vec![null; self.parents[idx].len()];
+            for launch in self.node_launches(idx, &nulls, null) {
+                let cfg = crate::launch_config_grid(launch.grid, op.program());
+                let bytes = op.program().scratch_bytes(&cfg);
+                if bytes > 0 {
+                    scratch_at.insert((idx, launch.index), requests.len());
+                    requests.push(Request {
+                        words: bytes.div_ceil(4),
+                        first: step,
+                        last: step,
+                    });
+                }
+            }
+        }
+        let layout = plan(&requests, ALIGN);
+        let arena = device.buffer::<f32>(layout.words.max(1))?;
+        let base = ptr(&arena);
+        let in_arena = |request: usize| -> RawPtr {
+            base.cast::<u8>()
+                .wrapping_add(layout.offsets[request] * 4)
+                .cast()
+        };
+
+        let at: Vec<RawPtr> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(idx, n)| match (&n.op, &n.output) {
+                (None, Some(buffer)) => ptr(buffer),
+                (Some(_), _) => output_at.get(&idx).map_or(null, |&r| in_arena(r)),
+                _ => null,
+            })
+            .collect();
+
+        let mut steps = Vec::new();
+        for &idx in &self.topo {
+            let node = &self.nodes[idx];
+            let Some(op) = node.op.as_ref() else {
+                continue;
+            };
+            let words = node.words.max(1);
+            // Cleared as a run's pool clears it, unless every word is written anyway: by
+            // a kernel that stores its whole output, or by the unpad copy.
+            if !op.runtime_op.overwrites_output() && op.padded.is_none() {
+                steps.push(Step::Zero {
+                    dst: at[idx],
+                    bytes: words * 4,
+                });
+            }
+            let input_ptrs: Vec<RawPtr> = self.parents[idx].iter().map(|&p| at[p]).collect();
+            let staging = padded_at.get(&idx).map(|&r| in_arena(r));
+            let out_ptr = staging.unwrap_or(at[idx]);
+            for launch in self.node_launches(idx, &input_ptrs, out_ptr) {
+                let cfg = crate::launch_config_grid(launch.grid, op.program());
+                let bytes = op.program().scratch_bytes(&cfg);
+                let scratch = match scratch_at.get(&(idx, launch.index)) {
+                    Some(&r) => {
+                        let p = in_arena(r);
+                        // Triton's TMA descriptors expect clean scratch on every launch.
+                        steps.push(Step::Zero { dst: p, bytes });
+                        p
+                    }
+                    None => null,
+                };
+                steps.push(Step::Launch {
+                    what: "forward",
+                    node: idx,
+                    program: Arc::clone(op.program()),
+                    launch,
+                    scratch,
+                });
+            }
+            if let (Some(p), Some(src)) = (&op.padded, staging) {
+                steps.push(Step::Copy2d {
+                    src,
+                    src_pitch: p.required_stride * 4,
+                    dst: at[idx],
+                    dst_pitch: p.natural_stride * 4,
+                    width: p.natural_stride * 4,
+                    height: p.n_rows,
+                });
+            }
+        }
+
+        let reused = (0..requests.len())
+            .filter(|&i| {
+                let (lo, hi) = (layout.offsets[i], layout.offsets[i] + requests[i].words);
+                (0..requests.len()).any(|j| {
+                    requests[j].last < requests[i].first
+                        && layout.offsets[j] < hi
+                        && lo < layout.offsets[j] + requests[j].words
+                })
+            })
+            .count();
+        let acquired = output_at.len();
+        let allocated_words = layout.words.max(1);
+        // The most words live at one step, before alignment and fragmentation.
+        let mut changes: Vec<(usize, isize)> = Vec::with_capacity(2 * requests.len());
+        for request in &requests {
+            changes.push((request.first, request.words as isize));
+            if let Some(end) = request.last.checked_add(1) {
+                changes.push((end, -(request.words as isize)));
+            }
+        }
+        changes.sort_unstable_by_key(|&(at, delta)| (at, delta));
+        let (mut live, mut peak_words) = (0isize, 0usize);
+        for (_, delta) in changes {
+            live += delta;
+            peak_words = peak_words.max(live as usize);
+        }
+        let output_buffers = outputs
+            .iter()
+            .map(|o| {
+                let &r = output_at.get(o)?;
+                Some((0, layout.offsets[r]))
+            })
+            .collect();
+        let buffers = vec![arena];
+        Ok(ForwardPlan {
+            steps,
+            buffers,
+            #[cfg(feature = "training")]
+            at,
+            output_buffers,
+            stats: BufferStats {
+                acquired,
+                reused,
+                allocated_words,
+                peak_words,
             },
         })
     }
@@ -2522,10 +2712,12 @@ impl<'a> RuntimeModel<'a> {
             .iter()
             .zip(&capture.output_buffers)
             .map(|(&idx, buffer)| match buffer {
-                Some(b) => {
+                Some((b, offset)) => {
                     let node = &self.nodes[idx];
                     let n: usize = node.output_shape.iter().product();
-                    read_words(&capture.buffers[*b], data_words(n, node.dtype))
+                    let mut out = vec![0.0f32; data_words(n, node.dtype)];
+                    capture.buffers[*b].to_host_at(*offset, &mut out)?;
+                    Ok(out)
                 }
                 None => self.read_output_f32(idx),
             })
