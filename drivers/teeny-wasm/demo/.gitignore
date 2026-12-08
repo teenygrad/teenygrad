@@ -1,0 +1,4 @@
+# Built by `cargo run -p teeny-wasm --example sdf_demo_kernel`; fields come from the site.
+fused_mlp.wasm
+fused_mlp.entry
+*.sdf

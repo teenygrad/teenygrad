@@ -137,3 +137,89 @@ fn sdf_mlp_forward_on_wasm_matches_reference() -> anyhow::Result<()> {
     assert!(max_err < 1e-4, "max error {max_err}");
     Ok(())
 }
+
+
+/// Zero-pads a `[n, k]` (output-major) weight matrix into a `[kp, np]` input-major tile.
+fn pad_kn(w: &[f32], n: usize, k: usize, np: usize, kp: usize) -> Vec<f32> {
+    let mut out = vec![0f32; kp * np];
+    for j in 0..n {
+        for kk in 0..k {
+            out[kk * np + j] = w[j * k + kk];
+        }
+    }
+    out
+}
+
+fn pad(v: &[f32], len: usize) -> Vec<f32> {
+    let mut out = v.to_vec();
+    out.resize(len, 0.0);
+    out
+}
+
+#[test]
+fn fused_sdf_mlp_on_wasm_matches_reference() -> anyhow::Result<()> {
+    use teeny_kernels::nn::mlp::fused_mlp::FusedMlp4TanhForward;
+    const BM: i32 = 16;
+    const IN: usize = 16;
+    const HID: usize = 64;
+    const OUT: usize = 16;
+    dotenv().ok();
+    let kernel = FusedMlp4TanhForward::new(BM, IN as i32, HID as i32, OUT as i32);
+    let path = compile_kernel(&kernel, &Target::new(Capability::Simd128), true, false)?;
+    eprintln!("{path}: {} bytes", std::fs::metadata(&path)?.len());
+
+    let x = values(POINTS * LAYERS[0], 1, 1.0);
+    let params: Vec<(Vec<f32>, Vec<f32>)> = LAYERS
+        .windows(2)
+        .enumerate()
+        .map(|(l, io)| {
+            let scale = 1.0 / (io[0] as f32).sqrt();
+            (values(io[1] * io[0], 10 + l as u64, scale), values(io[1], 20 + l as u64, 0.1))
+        })
+        .collect();
+    let want = reference(&x, &params);
+
+    let mut xp = vec![0f32; POINTS * IN];
+    for m in 0..POINTS {
+        xp[m * IN..m * IN + 3].copy_from_slice(&x[m * 3..m * 3 + 3]);
+    }
+    let dims = [(IN, HID), (HID, HID), (HID, HID), (HID, OUT)];
+    let mut args = vec![Arg::f32s(&xp)];
+    for (l, (w, b)) in params.iter().enumerate() {
+        let (kp, np) = dims[l];
+        args.push(Arg::f32s(&pad_kn(w, LAYERS[l + 1], LAYERS[l], np, kp)));
+        args.push(Arg::f32s(&pad(b, np)));
+    }
+    args.push(Arg::f32_out(POINTS * OUT));
+    args.push(Arg::I32(POINTS as i32));
+    let grid = [(POINTS as u32).div_ceil(BM as u32), 1, 1];
+    let run = launch(path.as_ref(), &kernel.entry_point_name(), grid, &args, 50)?;
+    eprintln!("fused wasm MLP, {POINTS} points: {:.3} ms per launch", run.millis);
+    let y = to_f32s(&run.outputs[0]);
+    let max_err = (0..POINTS)
+        .map(|m| (f64::from(y[m * OUT]) - want[m]).abs())
+        .fold(0.0, f64::max);
+    eprintln!("max |fused wasm - reference| = {max_err:e}");
+    assert!(max_err < 1e-4, "max error {max_err}");
+    Ok(())
+}
+
+/// f64 forward pass of the MLP.
+fn reference(x: &[f32], params: &[(Vec<f32>, Vec<f32>)]) -> Vec<f64> {
+    let mut want: Vec<f64> = x.iter().map(|&v| f64::from(v)).collect();
+    for (l, (w, b)) in params.iter().enumerate() {
+        let (k, n) = (LAYERS[l], LAYERS[l + 1]);
+        let mut y = vec![0f64; POINTS * n];
+        for m in 0..POINTS {
+            for j in 0..n {
+                let mut acc = f64::from(b[j]);
+                for kk in 0..k {
+                    acc += want[m * k + kk] * f64::from(w[j * k + kk]);
+                }
+                y[m * n + j] = if l + 2 < LAYERS.len() { acc.tanh() } else { acc };
+            }
+        }
+        want = y;
+    }
+    want
+}

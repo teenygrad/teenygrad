@@ -1,0 +1,147 @@
+<!doctype html>
+<!-- Copyright (c) 2026 teenygrad (https://teenygrad.org). Licensed under the Apache License, Version 2.0. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>teeny-wasm SDF slice</title>
+<style>
+  :root { color-scheme: light dark; --bg: #fafafa; --fg: #1a1a1a; --muted: #666; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #111; --fg: #eee; --muted: #999; } }
+  body { margin: 0; padding: 16px; background: var(--bg); color: var(--fg); font: 14px/1.5 system-ui, sans-serif; }
+  canvas { width: min(512px, 100%); image-rendering: pixelated; border: 1px solid var(--muted); }
+  .row { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; margin: 8px 0; }
+  pre { color: var(--muted); white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h1>Neural SDF slice, one fused teenygrad kernel in WebAssembly</h1>
+<div class="row">
+  <label>Field <select id="field"><option>model.sdf</option><option>chip.sdf</option><option>terrain.sdf</option></select></label>
+  <label>Slice axis <select id="axis"><option value="2">z</option><option value="1">y</option><option value="0">x</option></select></label>
+  <label>Position <input id="pos" type="range" min="-1" max="1" step="0.01" value="0"></label>
+  <label>Size <select id="size"><option>128</option><option selected>256</option><option>512</option></select></label>
+</div>
+<canvas id="c" width="256" height="256"></canvas>
+<pre id="log">loading…</pre>
+<script type="module">
+import { TeenyWasm } from '../js/teeny-wasm.mjs';
+
+const BM = 16, D_IN = 64, D_HID = 64, D_OUT = 16;
+const $ = (id) => document.getElementById(id);
+const log = (s) => { $('log').textContent = s; };
+
+function f16(h) {
+  const s = h & 0x8000 ? -1 : 1, e = (h >> 10) & 31, m = h & 1023;
+  if (e === 0) return s * m * 2 ** -24;
+  if (e === 31) return m ? NaN : s * Infinity;
+  return s * (1 + m / 1024) * 2 ** (e - 15);
+}
+
+/** Parses the site's SDF1 format: header, then each layer's w (out x in) and b as f16. */
+function parseSdf(buf) {
+  const dv = new DataView(buf);
+  if (String.fromCharCode(...new Uint8Array(buf, 0, 4)) !== 'SDF1') throw new Error('not an SDF1 file');
+  const bands = dv.getUint32(4, true), n = dv.getUint32(8, true);
+  const shapes = [];
+  for (let i = 0; i < n; i++) shapes.push([dv.getUint32(12 + 8 * i, true), dv.getUint32(16 + 8 * i, true)]);
+  let at = 12 + 8 * n;
+  const take = (k) => { const a = new Float32Array(k); for (let i = 0; i < k; i++, at += 2) a[i] = f16(dv.getUint16(at, true)); return a; };
+  const layers = shapes.map(([inputs, outputs]) => ({ inputs, outputs, w: take(inputs * outputs), b: take(outputs) }));
+  return { bands, layers };
+}
+
+function encode(p, bands, out, off) {
+  out[off] = p[0]; out[off + 1] = p[1]; out[off + 2] = p[2];
+  let k = off + 3, f = Math.PI;
+  for (let b = 0; b < bands; b++, f *= 2)
+    for (let i = 0; i < 3; i++) { out[k++] = Math.sin(p[i] * f); out[k++] = Math.cos(p[i] * f); }
+}
+
+/** Plain-JS forward pass, as the site's Rust `Field::eval`. */
+function evalRef(field, x) {
+  let a = Array.from(x);
+  field.layers.forEach((l, li) => {
+    const b = [];
+    for (let o = 0; o < l.outputs; o++) {
+      let s = l.b[o];
+      for (let i = 0; i < l.inputs; i++) s += l.w[o * l.inputs + i] * a[i];
+      b.push(li === field.layers.length - 1 ? s : Math.tanh(s));
+    }
+    a = b;
+  });
+  return a[0];
+}
+
+const rt = new TeenyWasm();
+const kernel = await rt.load(await (await fetch('fused_mlp.wasm')).arrayBuffer());
+const entry = (await (await fetch('fused_mlp.entry')).text()).trim();
+const fields = {};
+let params = null, current = null;
+
+async function useField(name) {
+  fields[name] ??= parseSdf(await (await fetch(name)).arrayBuffer());
+  current = fields[name];
+  rt.reset();
+  const dims = [[D_IN, D_HID], [D_HID, D_HID], [D_HID, D_HID], [D_HID, D_OUT]];
+  params = current.layers.flatMap((l, i) => {
+    const [kp, np] = dims[i];
+    const w = new Float32Array(kp * np), b = new Float32Array(np);
+    for (let o = 0; o < l.outputs; o++) for (let k = 0; k < l.inputs; k++) w[k * np + o] = l.w[o * l.inputs + k];
+    b.set(l.b);
+    return [rt.upload(w), rt.upload(b)];
+  });
+}
+
+function render() {
+  const n = +$('size').value, axis = +$('axis').value, pos = +$('pos').value, M = n * n;
+  const top = rt.top;
+  const xs = new Float32Array(M * D_IN);
+  const p = [0, 0, 0], pts = [];
+  for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
+    const u = (i + 0.5) / n * 2 - 1, v = 1 - (j + 0.5) / n * 2;
+    const q = axis === 2 ? [u, v, pos] : axis === 1 ? [u, pos, v] : [pos, u, v];
+    encode(q, current.bands, xs, (j * n + i) * D_IN);
+    pts.push(q);
+  }
+  const t0 = performance.now();
+  const x = rt.upload(xs), y = rt.alloc(M * D_OUT * 4);
+  const t1 = performance.now();
+  rt.launch(kernel, entry, [x, ...params, y, M], [Math.ceil(M / BM), 1, 1]);
+  const t2 = performance.now();
+  const out = rt.view(Float32Array, y, M * D_OUT);
+
+  const c = $('c'); c.width = c.height = n;
+  const ctx = c.getContext('2d'), img = ctx.createImageData(n, n);
+  for (let k = 0; k < M; k++) {
+    const d = out[k * D_OUT], band = 0.5 + 0.5 * Math.cos(d * 60), t = Math.min(1, Math.abs(d) * 3);
+    const col = d < 0 ? [235, 120 + 80 * t, 40] : [40, 110 + 90 * t, 220];
+    const edge = Math.abs(d) < 0.006 ? 0 : 1;
+    for (let ch = 0; ch < 3; ch++) img.data[4 * k + ch] = edge * col[ch] * (0.75 + 0.25 * band);
+    img.data[4 * k + 3] = 255;
+  }
+  ctx.putImageData(img, 0, 0);
+
+  let maxErr = 0, checked = 0;
+  for (let k = 0; k < M; k += 97, checked++) {
+    maxErr = Math.max(maxErr, Math.abs(out[k * D_OUT] - evalRef(current, xs.subarray(k * D_IN, k * D_IN + 33))));
+  }
+  const tr0 = performance.now();
+  for (let k = 0; k < M; k++) evalRef(current, xs.subarray(k * D_IN, k * D_IN + 33));
+  const tr = performance.now() - tr0;
+  rt.top = top; // free this frame's buffers
+  log(`${M} points, ${Math.ceil(M / BM)} programs\n` +
+      `fused wasm kernel: ${(t2 - t1).toFixed(1)} ms (${((t2 - t1) * 1e3 / M).toFixed(2)} µs/point), upload ${(t1 - t0).toFixed(1)} ms\n` +
+      `plain JS forward pass: ${tr.toFixed(1)} ms\n` +
+      `max |kernel - JS reference| over ${checked} points: ${maxErr.toExponential(2)}\n` +
+      `kernel module: ${(kernel.instance ? 'loaded' : '?')}, simd128: ${WebAssembly.validate(new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,123,3,2,1,0,10,10,1,8,0,65,0,253,15,253,98,11])) ? 'yes' : 'no'}`);
+  window.__teenyResult = { M, kernelMs: t2 - t1, jsMs: tr, maxErr };
+}
+
+async function update() { await useField($('field').value); render(); }
+for (const id of ['field']) $(id).onchange = update;
+for (const id of ['axis', 'pos', 'size']) $(id).oninput = render;
+try { await update(); } catch (e) { log(String(e.stack || e)); }
+</script>
+</body>
+</html>
