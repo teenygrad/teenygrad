@@ -37,6 +37,9 @@ use teeny_core::device::topology::UnitId;
 use teeny_core::graph::{DtypeRepr, Graph, Shape};
 use teeny_core::model::{Lowering, LoweringMode, ParamBinding, RawPtr, RuntimeOp};
 
+mod lanes;
+pub use lanes::UnitTiming;
+
 /// One recorded kernel argument -- see [`PackedArgs`].
 #[derive(Debug, Clone, Copy)]
 enum Arg {
@@ -1176,10 +1179,12 @@ impl<'a> RuntimeModel<'a> {
                      shape depends on (an unpinned width), so a schedule can't fix them"
                 ));
             }
-            (op.unit != UnitId::WHOLE_DEVICE).then(|| {
+            // The CPU backends run pinned nodes in a lane per unit; a recording backend
+            // has only unit 0.
+            (crate::capture::CAPTURES && op.unit != UnitId::WHOLE_DEVICE).then(|| {
                 format!(
-                    "node {idx} ({name}) is pinned to {}, and a schedule runs every node on \
-                     unit 0",
+                    "node {idx} ({name}) is pinned to {}, and a schedule on this backend runs \
+                     every node on unit 0",
                     op.unit
                 )
             })
@@ -1797,6 +1802,14 @@ impl<'a> RuntimeModel<'a> {
         self.schedule_refusal.as_deref()
     }
 
+    /// The units the held schedule runs on at once, unit 0's lane first, and when each of
+    /// its launches ran in the last replay ([`Capture::units`], [`Capture::unit_timings`]).
+    /// `None` before a [`Placement::Sequential`] run.
+    pub fn schedule_units(&self) -> Option<(Vec<UnitId>, Vec<UnitTiming>)> {
+        let schedule = self.schedule.as_ref()?;
+        Some((schedule.units(), schedule.unit_timings()))
+    }
+
     /// [`Self::run_feeds`], holding every op's output afterwards when `keep_all`, as
     /// [`Self::backward`] needs.
     fn run_inner(
@@ -2243,13 +2256,10 @@ enum Step {
         src: RawPtr,
         words: usize,
     },
-    /// Wait until event `event` has been signalled `count` times: a launch on this unit
-    /// needs another unit's output. Nothing produces it until schedules run on several
-    /// units at once (#372).
-    #[allow(dead_code, reason = "produced by multi-unit schedules (#372)")]
-    Wait { event: usize, count: u64 },
-    /// Signal event `event` once: this unit's output is ready for another's.
-    #[allow(dead_code, reason = "produced by multi-unit schedules (#372)")]
+    /// Wait until event `event` has been signalled in this replay: a launch in this lane
+    /// needs another unit's output ([`lanes`]).
+    Wait { event: usize },
+    /// Signal event `event`: this lane's output is ready for another's.
     Signal { event: usize },
 }
 
@@ -2257,6 +2267,8 @@ enum Step {
 /// buffers they use.
 struct ForwardPlan<'a> {
     steps: Vec<Step>,
+    /// The steps split by unit, for a schedule holding pinned nodes: `steps` is then empty.
+    lanes: Option<lanes::Lanes>,
     /// Activations and kernel scratch.
     buffers: Vec<Buffer<'a, f32>>,
     /// Where each node's output is: an `Input`'s in the model's own buffer, an op's in
@@ -2293,6 +2305,8 @@ pub struct Capture<'a> {
     /// Activations and kernel scratch, held for as long as the capture is.
     buffers: Vec<Buffer<'a, f32>>,
     steps: Vec<Step>,
+    /// The steps split by unit, when the pass holds pinned nodes; `steps` is then empty.
+    lanes: Option<lanes::Lanes>,
     stream: crate::capture::Stream<'a>,
     /// What the stream recorded: `None` where the backend records nothing.
     recording: Option<crate::capture::Recording<'a>>,
@@ -2318,10 +2332,33 @@ impl Capture<'_> {
         self.stats
     }
 
+    /// The units a replay runs on at once, unit 0's lane first: just unit 0 when no node is
+    /// pinned to another.
+    pub fn units(&self) -> Vec<UnitId> {
+        match &self.lanes {
+            Some(lanes) => lanes.lanes.iter().map(|l| l.unit).collect(),
+            None => vec![UnitId::WHOLE_DEVICE],
+        }
+    }
+
+    /// The events a replay's lanes signal one another with: one per node whose output
+    /// another unit reads.
+    pub fn unit_events(&self) -> usize {
+        self.lanes.as_ref().map_or(0, |l| l.events())
+    }
+
+    /// When each launch of the last replay ran, and on which unit, for a capture that runs
+    /// on several units; empty otherwise.
+    pub fn unit_timings(&self) -> Vec<UnitTiming> {
+        self.lanes.as_ref().map_or_else(Vec::new, |l| l.timings())
+    }
+
     /// Kernel launches in a replay.
     pub fn launches(&self) -> usize {
+        let lanes = self.lanes.iter().flat_map(|l| &l.lanes);
         self.steps
             .iter()
+            .chain(lanes.flat_map(|lane| &lane.steps))
             .filter(|s| matches!(s, Step::Launch { .. }))
             .count()
     }
@@ -2340,10 +2377,14 @@ impl<'a> RuntimeModel<'a> {
     /// Fails if a slot that holds an operand's value has not been loaded, as `run` does,
     /// or if an output is not a node of this model.
     pub fn capture(&mut self, device: &Device<'a>, outputs: &[usize]) -> Result<Capture<'a>> {
-        if let Some((idx, unit)) = self.nodes.iter().enumerate().find_map(|(idx, node)| {
-            let unit = node.op.as_ref()?.unit;
-            (unit != UnitId::WHOLE_DEVICE).then_some((idx, unit))
-        }) {
+        // A recording backend records one stream; the CPU backends run pinned nodes in a
+        // lane per unit.
+        if crate::capture::CAPTURES
+            && let Some((idx, unit)) = self.nodes.iter().enumerate().find_map(|(idx, node)| {
+                let unit = node.op.as_ref()?.unit;
+                (unit != UnitId::WHOLE_DEVICE).then_some((idx, unit))
+            })
+        {
             bail!(
                 "node {idx} ({}) is pinned to {unit}, and a capture runs every node on unit 0; \
                  capture this model without TEENY_PLACE",
@@ -2360,6 +2401,7 @@ impl<'a> RuntimeModel<'a> {
             output_buffers: plan.output_buffers,
             buffers: plan.buffers,
             steps: plan.steps,
+            lanes: plan.lanes,
             stream,
             recording,
             stats: plan.stats,
@@ -2534,6 +2576,7 @@ impl<'a> RuntimeModel<'a> {
 
         Ok(ForwardPlan {
             steps,
+            lanes: None,
             buffers,
             #[cfg(feature = "training")]
             at,
@@ -2563,6 +2606,15 @@ impl<'a> RuntimeModel<'a> {
 
         let pinned: BTreeSet<usize> = outputs.iter().copied().collect();
         let null: RawPtr = core::ptr::null_mut();
+        // Nodes pinned to units other than 0 run in lanes, at the same time as other units'
+        // (`lanes`), so the order of the steps no longer says when a buffer is free:
+        // until happens-before lifetimes (#373), every buffer keeps bytes of its own.
+        let in_lanes = self.topo.iter().any(|&idx| {
+            self.nodes[idx]
+                .op
+                .as_ref()
+                .is_some_and(|op| op.unit != UnitId::WHOLE_DEVICE)
+        });
         // What each node needs from the arena: its output (unless asked for), its padded
         // staging rows, and each launch's scratch, as indices into `requests`.
         let mut requests: Vec<Request> = Vec::new();
@@ -2598,8 +2650,8 @@ impl<'a> RuntimeModel<'a> {
             }
             let nulls = vec![null; self.parents[idx].len()];
             for launch in self.node_launches(idx, &nulls, null) {
-                let cfg = crate::launch_config_grid(launch.grid, op.program());
-                let bytes = op.program().scratch_bytes(&cfg);
+                let cfg = crate::launch_config_grid(launch.grid, op.placed().1);
+                let bytes = op.placed().1.scratch_bytes(&cfg);
                 if bytes > 0 {
                     scratch_at.insert((idx, launch.index), requests.len());
                     requests.push(Request {
@@ -2608,6 +2660,11 @@ impl<'a> RuntimeModel<'a> {
                         last: step,
                     });
                 }
+            }
+        }
+        if in_lanes {
+            for request in &mut requests {
+                (request.first, request.last) = (0, usize::MAX);
             }
         }
         let layout = plan(&requests, ALIGN);
@@ -2630,12 +2687,15 @@ impl<'a> RuntimeModel<'a> {
             })
             .collect();
 
-        let mut steps = Vec::new();
+        // Each node's steps, with the unit it runs on.
+        let mut per_node: Vec<(usize, UnitId, Vec<Step>)> = Vec::new();
         for &idx in &self.topo {
             let node = &self.nodes[idx];
             let Some(op) = node.op.as_ref() else {
                 continue;
             };
+            let (unit, program) = op.placed();
+            let mut steps = Vec::new();
             let words = node.words.max(1);
             // Cleared as a run's pool clears it, unless every word is written anyway: by
             // a kernel that stores its whole output, or by the unpad copy.
@@ -2649,8 +2709,8 @@ impl<'a> RuntimeModel<'a> {
             let staging = padded_at.get(&idx).map(|&r| in_arena(r));
             let out_ptr = staging.unwrap_or(at[idx]);
             for launch in self.node_launches(idx, &input_ptrs, out_ptr) {
-                let cfg = crate::launch_config_grid(launch.grid, op.program());
-                let bytes = op.program().scratch_bytes(&cfg);
+                let cfg = crate::launch_config_grid(launch.grid, op.placed().1);
+                let bytes = op.placed().1.scratch_bytes(&cfg);
                 let scratch = match scratch_at.get(&(idx, launch.index)) {
                     Some(&r) => {
                         let p = in_arena(r);
@@ -2663,7 +2723,7 @@ impl<'a> RuntimeModel<'a> {
                 steps.push(Step::Launch {
                     what: "forward",
                     node: idx,
-                    program: Arc::clone(op.program()),
+                    program: Arc::clone(program),
                     launch,
                     scratch,
                     repack: self.repack(idx, &input_ptrs, out_ptr),
@@ -2679,7 +2739,15 @@ impl<'a> RuntimeModel<'a> {
                     height: p.n_rows,
                 });
             }
+            per_node.push((idx, unit, steps));
         }
+        let (steps, lanes) = if in_lanes {
+            let lanes = lanes::Lanes::partition(per_node, &self.parents);
+            (Vec::new(), Some(lanes))
+        } else {
+            let steps = per_node.into_iter().flat_map(|(_, _, s)| s).collect();
+            (steps, None)
+        };
 
         let reused = (0..requests.len())
             .filter(|&i| {
@@ -2717,6 +2785,7 @@ impl<'a> RuntimeModel<'a> {
         let buffers = vec![arena];
         Ok(ForwardPlan {
             steps,
+            lanes,
             buffers,
             #[cfg(feature = "training")]
             at,
@@ -2781,9 +2850,10 @@ impl<'a> RuntimeModel<'a> {
 
     /// Runs `capture`'s steps, waits for them, and reads back its outputs.
     fn replay(&self, device: &Device<'a>, capture: &Capture<'a>) -> Result<Vec<Vec<f32>>> {
-        match &capture.recording {
-            Some(recording) => capture.stream.replay(recording)?,
-            None => self.issue(device, &capture.stream, &capture.steps)?,
+        match (&capture.lanes, &capture.recording) {
+            (Some(lanes), _) => self.replay_lanes(device, lanes)?,
+            (None, Some(recording)) => capture.stream.replay(recording)?,
+            (None, None) => self.issue(device, &capture.stream, &capture.steps)?,
         }
         capture.stream.synchronize()?;
 
@@ -2802,6 +2872,42 @@ impl<'a> RuntimeModel<'a> {
                 None => self.read_output_f32(idx),
             })
             .collect()
+    }
+
+    /// Runs `lanes` at once ([`lanes`]): packs the per-step arguments of their launches
+    /// here, then hands every lane to a thread. With `TEENY_RUNTIME_PROFILE` each node's time
+    /// is what its own unit measured, and the replay's total is the wall time it took, not
+    /// the sum of the units' times.
+    fn replay_lanes(&self, device: &Device<'a>, lanes: &lanes::Lanes) -> Result<()> {
+        let mut repacked = HashMap::new();
+        let mut names = HashMap::new();
+        for (l, lane) in lanes.lanes.iter().enumerate() {
+            for (i, step) in lane.steps.iter().enumerate() {
+                if let Step::Launch {
+                    node,
+                    launch,
+                    repack,
+                    ..
+                } = step
+                {
+                    names
+                        .entry(*node)
+                        .or_insert_with(|| self.node_name(*node).unwrap_or("unnamed").to_string());
+                    if let Some(repack) = repack {
+                        repacked.insert((l, i), self.repacked_args(*node, launch, repack)?);
+                    }
+                }
+            }
+        }
+        let started = Instant::now();
+        lanes.run(device, &repacked, &names)?;
+        if self.profile {
+            for timing in lanes.timings() {
+                Self::profile_add(&names[&timing.node], timing.end - timing.start);
+            }
+            Self::profile_add("(replay) total", started.elapsed());
+        }
+        Ok(())
     }
 
     /// Issues `steps` on `stream`.
@@ -3038,6 +3144,7 @@ impl<'a> RuntimeModel<'a> {
                 output_buffers: plan.output_buffers,
                 buffers,
                 steps,
+                lanes: None,
                 stream,
                 recording,
                 stats: plan.stats,

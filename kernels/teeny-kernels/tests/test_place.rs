@@ -149,16 +149,23 @@ fn test_place_unknown_unit_names_the_known_ones() {
     assert!(err.contains("device, v2, v3"), "{err}");
 }
 
+/// A capture of a pinned model runs in a lane per unit (#372), and gives what a run does.
 #[test]
-fn test_a_pinned_model_refuses_to_be_captured() {
+fn test_a_pinned_model_captures_into_lanes() {
     init();
     let (device, target) = device_and_target();
-    let mut pinned = compile(&device, &target, "proj=v2").unwrap();
+    let x: Vec<f32> = (0..ROWS * IN).map(|i| i as f32 * 0.25 - 2.0).collect();
+    let mut pinned = compile(&device, &target, "proj=v3").unwrap();
+    let want = run(&device, &mut pinned, &x);
     let out = pinned.graph_to_dag()[graph().1[1]];
-    let err = pinned
-        .capture(&device, &[out])
-        .err()
-        .expect("captured")
-        .to_string();
-    assert!(err.contains("pinned to unit 1"), "{err}");
+    let capture = pinned.capture(&device, &[out]).expect("capture");
+    assert_eq!(capture.units(), [UnitId(0), UnitId(2)]);
+    assert_eq!(capture.unit_events(), 1);
+    // Other tests run alongside, so only the pinned group's count is known to move.
+    let v3 = teeny_x86::device::group_launches("v3");
+    let got = pinned
+        .run_captured(&device, &capture, &[&x])
+        .expect("replay");
+    assert_eq!(got, vec![want]);
+    assert!(teeny_x86::device::group_launches("v3") > v3);
 }
