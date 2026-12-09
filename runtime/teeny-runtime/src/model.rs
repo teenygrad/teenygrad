@@ -1850,6 +1850,145 @@ impl<'a> RuntimeModel<'a> {
         ))
     }
 
+    /// Times every variant of node `node`'s kernel on its unit, launch by launch, on random
+    /// inputs ([`Self::bench_inputs`]), and checks each against the reference unit's
+    /// output ([`crate::tune::TuneOptions::reference`], else the node's first variant).
+    ///
+    /// The inputs are allocated and filled once, and every unit's variant reads the same
+    /// buffers: a weight-sized operand isn't copied per unit. On the CPU backends the caches
+    /// are flushed before each timed launch ([`crate::tune::flush_caches`]), so weights come
+    /// from memory as in a decode step. Each launch is `launch_on` then `synchronize`, the
+    /// other units idle. A variant whose output disagrees with the reference's is returned
+    /// invalid, naming the kernel, the unit and the worst error.
+    pub fn tune_node(
+        &self,
+        device: &Device<'a>,
+        node: usize,
+        rng: &mut crate::tune::Rng,
+        options: &crate::tune::TuneOptions,
+    ) -> Result<Vec<crate::tune::Measured>> {
+        use crate::tune::{Measured, Verdict, compare, time_runs};
+        let Some(op) = self.nodes.get(node).and_then(|n| n.op.as_ref()) else {
+            bail!("node {node} has no kernel to tune");
+        };
+        let slots = match self.bench_inputs(node, rng) {
+            Some(slots) => slots?,
+            None => bail!("node {node} has no kernel to tune"),
+        };
+        let mut buffers: Vec<Buffer<'a, f32>> = Vec::with_capacity(slots.len());
+        for values in &slots {
+            let mut buffer = device.buffer::<f32>(values.len().max(1))?;
+            buffer.to_device(values)?;
+            buffers.push(buffer);
+        }
+        crate::tune::count_bench_words(slots.iter().map(Vec::len).sum());
+        let n_inputs = self.parents[node].len();
+        let inputs: Vec<RawPtr> = buffers[..n_inputs].iter().map(ptr).collect();
+        let params: Vec<RawPtr> = buffers[n_inputs..].iter().map(ptr).collect();
+        let out_words = match &op.padded {
+            Some(p) => p.n_rows * p.required_stride,
+            None => self.nodes[node].words.max(1),
+        };
+        let mut output = device.buffer::<f32>(out_words)?;
+        let out_ptr = ptr(&output);
+        let launches = self.node_launches_with(node, &inputs, &params, out_ptr);
+        let keys: Vec<crate::tune::KernelKey> = self
+            .kernel_keys()
+            .nodes
+            .into_iter()
+            .find(|(n, _)| *n == node)
+            .map(|(_, k)| k)
+            .unwrap_or_default();
+        let name = format!("node {node} ({})", self.display_name(node));
+        let zeros = vec![0.0f32; out_words];
+
+        // Each unit's output from one run, from a zeroed buffer, every launch in order.
+        let mut outputs: Vec<(UnitId, Result<Vec<f32>>)> = Vec::new();
+        for (unit, program) in &op.variants {
+            let mut run = || -> Result<Vec<f32>> {
+                output.to_device(&zeros)?;
+                for launch in &launches {
+                    let cfg = crate::launch_config_grid(launch.grid, program);
+                    let event = device.launch_on(*unit, program, &cfg, launch.args.clone(), &[])?;
+                    device.synchronize(&event)?;
+                }
+                let mut got = vec![0.0f32; out_words];
+                output.to_host(&mut got)?;
+                Ok(got)
+            };
+            outputs.push((*unit, run()));
+        }
+        let reference = options
+            .reference
+            .filter(|r| op.variants.iter().any(|(u, _)| u == r))
+            .unwrap_or(op.variants[0].0);
+        let exact = matches!(
+            self.nodes[node].dtype,
+            DtypeRepr::Bool
+                | DtypeRepr::I8
+                | DtypeRepr::I16
+                | DtypeRepr::I32
+                | DtypeRepr::I64
+                | DtypeRepr::U8
+                | DtypeRepr::U16
+                | DtypeRepr::U32
+        );
+        let want = match outputs.iter().find(|(u, _)| *u == reference) {
+            Some((_, Ok(want))) => want.clone(),
+            Some((_, Err(e))) => {
+                bail!("{name}: the reference variant on {reference} failed: {e:#}")
+            }
+            None => bail!("{name}: no variant for the reference unit {reference}"),
+        };
+
+        let mut measured = Vec::new();
+        for ((unit, program), (_, got)) in op.variants.iter().zip(outputs) {
+            let verdict = match got {
+                Err(e) => Verdict::Invalid(format!("{name} failed on {unit}: {e:#}")),
+                Ok(mut got) if *unit != reference => {
+                    if options.corrupt == Some(*unit)
+                        && let Some(first) = got.first_mut()
+                    {
+                        *first += 1.0;
+                    }
+                    match compare(&got, &want, exact) {
+                        Ok(()) => Verdict::Valid,
+                        Err(worst) => Verdict::Invalid(format!(
+                            "{name}'s kernel {} on {unit} disagrees with {reference}: {worst}",
+                            op.kernel
+                        )),
+                    }
+                }
+                Ok(_) => Verdict::Valid,
+            };
+            for (launch, key) in launches.iter().zip(&keys) {
+                let timing = match &verdict {
+                    Verdict::Valid => Some(time_runs(options, || {
+                        if !crate::capture::CAPTURES {
+                            crate::tune::flush_caches();
+                        }
+                        let cfg = crate::launch_config_grid(launch.grid, program);
+                        let started = Instant::now();
+                        let event =
+                            device.launch_on(*unit, program, &cfg, launch.args.clone(), &[])?;
+                        device.synchronize(&event)?;
+                        Ok(started.elapsed())
+                    })?),
+                    Verdict::Invalid(_) => None,
+                };
+                measured.push(Measured {
+                    node,
+                    unit: *unit,
+                    key: key.clone(),
+                    timing,
+                    verdict: verdict.clone(),
+                });
+            }
+        }
+        drop(buffers);
+        Ok(measured)
+    }
+
     /// Every forward launch of this model at its current row count, as
     /// [`crate::tune::KernelKey`]s, node by node in the order a run launches them.
     /// Arguments that change from step to step aren't part of a key, so a key is the same
@@ -2138,6 +2277,22 @@ impl<'a> RuntimeModel<'a> {
     /// `input_ptrs` (one per parent, in order) and it writes to `out_ptr` (its padded
     /// buffer, if it has one). Launches with nothing to do are left out.
     fn node_launches(&self, idx: usize, input_ptrs: &[RawPtr], out_ptr: RawPtr) -> Vec<Launch> {
+        let Some(op) = self.nodes[idx].op.as_ref() else {
+            return Vec::new();
+        };
+        let param_ptrs: Vec<RawPtr> = op.params.iter().map(ptr).collect();
+        self.node_launches_with(idx, input_ptrs, &param_ptrs, out_ptr)
+    }
+
+    /// [`Self::node_launches`] with parameters at `param_ptrs` instead of the node's own:
+    /// a tuner's random weights.
+    fn node_launches_with(
+        &self,
+        idx: usize,
+        input_ptrs: &[RawPtr],
+        param_ptrs: &[RawPtr],
+        out_ptr: RawPtr,
+    ) -> Vec<Launch> {
         let node = &self.nodes[idx];
         let Some(op) = node.op.as_ref() else {
             return Vec::new();
@@ -2148,7 +2303,6 @@ impl<'a> RuntimeModel<'a> {
             .map(|(&p, &input)| (input, self.nodes[p].output_shape.as_slice()))
             .collect();
         let input_shapes: Vec<&[usize]> = act_inputs.iter().map(|(_, s)| *s).collect();
-        let param_ptrs: Vec<RawPtr> = op.params.iter().map(ptr).collect();
         let row_stride = match &op.padded {
             Some(p) => p.required_stride,
             None => op.runtime_op.forward_output_row_stride(&node.output_shape),
@@ -2161,7 +2315,7 @@ impl<'a> RuntimeModel<'a> {
             let grid = if n_launches == 1 {
                 op.runtime_op.pack_args(
                     &act_inputs,
-                    &param_ptrs,
+                    param_ptrs,
                     out_ptr,
                     &node.output_shape,
                     row_stride as i32,
@@ -2172,7 +2326,7 @@ impl<'a> RuntimeModel<'a> {
                 op.runtime_op.pack_args_for_launch(
                     launch_idx,
                     &act_inputs,
-                    &param_ptrs,
+                    param_ptrs,
                     out_ptr,
                     &node.output_shape,
                     row_stride as i32,

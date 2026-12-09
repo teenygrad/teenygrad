@@ -57,7 +57,10 @@ impl KernelKeys {
     }
 }
 
+use std::time::Duration;
+
 use anyhow::{Result, bail};
+use teeny_core::device::topology::UnitId;
 use teeny_core::model::{IndexWords, InputDist, RuntimeOp};
 
 /// A small, seeded generator: bench inputs are random but the same every run.
@@ -305,4 +308,187 @@ mod tests {
             assert!(pair[0].to_bits() < 7 && pair[1].to_bits() == 0);
         }
     }
+}
+
+/// How [`crate::model::RuntimeModel::tune_node`] times and checks a kernel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TuneOptions {
+    /// Untimed runs first.
+    pub warmup: usize,
+    /// Timed runs at least, before the median may settle.
+    pub min_runs: usize,
+    /// Timed runs at most.
+    pub max_runs: usize,
+    /// How long one launch's timing may take, after the warm-up.
+    pub budget: Duration,
+    /// The unit whose variant the others are checked against: `x100` on the K3. `None`, or
+    /// a unit the node has no variant for, means the node's first variant (unit 0's).
+    pub reference: Option<UnitId>,
+    /// A test double: adds 1 to the first output of this unit's variant before it's checked.
+    #[doc(hidden)]
+    pub corrupt: Option<UnitId>,
+}
+
+impl Default for TuneOptions {
+    fn default() -> Self {
+        Self {
+            warmup: 2,
+            min_runs: 7,
+            max_runs: 101,
+            budget: Duration::from_secs(2),
+            reference: None,
+            corrupt: None,
+        }
+    }
+}
+
+/// One launch's times on one unit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Timing {
+    /// The median.
+    pub median: Duration,
+    /// The 10th percentile.
+    pub p10: Duration,
+    /// The 90th percentile.
+    pub p90: Duration,
+    /// Timed runs.
+    pub runs: usize,
+}
+
+/// Whether a unit's variant gave the reference's output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verdict {
+    /// It did, within the tolerance.
+    Valid,
+    /// It didn't, or failed to run: it's never placed. Says which kernel, unit and how far.
+    Invalid(String),
+}
+
+/// One launch of one node's kernel on one unit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Measured {
+    /// The node.
+    pub node: usize,
+    /// The unit it ran on.
+    pub unit: UnitId,
+    /// The launch.
+    pub key: KernelKey,
+    /// Its times; `None` for an invalid variant.
+    pub timing: Option<Timing>,
+    /// Whether the variant is valid on this unit.
+    pub verdict: Verdict,
+}
+
+/// Times `run` after `options.warmup` untimed calls, until the median of the last runs
+/// stops moving (within 2% across five runs) after `min_runs`, or `max_runs` or the
+/// budget is reached.
+pub fn time_runs(
+    options: &TuneOptions,
+    mut run: impl FnMut() -> Result<Duration>,
+) -> Result<Timing> {
+    for _ in 0..options.warmup {
+        run()?;
+    }
+    let started = std::time::Instant::now();
+    let mut times: Vec<Duration> = Vec::new();
+    let mut medians: Vec<Duration> = Vec::new();
+    loop {
+        times.push(run()?);
+        let mut sorted = times.clone();
+        sorted.sort_unstable();
+        medians.push(sorted[sorted.len() / 2]);
+        let settled = medians.len() >= options.min_runs.max(5) && {
+            let last = &medians[medians.len() - 5..];
+            let (lo, hi) = (last.iter().min().unwrap(), last.iter().max().unwrap());
+            hi.as_secs_f64() - lo.as_secs_f64() <= 0.02 * hi.as_secs_f64()
+        };
+        if settled || times.len() >= options.max_runs || started.elapsed() >= options.budget {
+            break;
+        }
+    }
+    times.sort_unstable();
+    let at = |q: f64| times[((times.len() - 1) as f64 * q).round() as usize];
+    Ok(Timing {
+        median: at(0.5),
+        p10: at(0.1),
+        p90: at(0.9),
+        runs: times.len(),
+    })
+}
+
+/// Checks `got` against the reference's `want`: bit for bit when `exact` (an integer
+/// output), else each element within 1e-3 of the reference's, relative to its magnitude
+/// (at least 1), since a wider vector reorders a reduction. On a mismatch, says where and
+/// by how much the worst element is off.
+pub fn compare(got: &[f32], want: &[f32], exact: bool) -> std::result::Result<(), String> {
+    if got.len() != want.len() {
+        return Err(format!(
+            "{} outputs, the reference {}",
+            got.len(),
+            want.len()
+        ));
+    }
+    let mut worst: Option<(usize, f32)> = None;
+    for (i, (g, w)) in got.iter().zip(want).enumerate() {
+        let off = if exact {
+            if g.to_bits() == w.to_bits() {
+                0.0
+            } else {
+                f32::INFINITY
+            }
+        } else if g.is_nan() != w.is_nan() {
+            f32::INFINITY
+        } else if g.is_nan() {
+            0.0
+        } else {
+            (g - w).abs() / w.abs().max(1.0)
+        };
+        if off > if exact { 0.0 } else { 1e-3 } && worst.is_none_or(|(_, o)| off > o) {
+            worst = Some((i, off));
+        }
+    }
+    match worst {
+        None => Ok(()),
+        Some((i, off)) => Err(format!(
+            "worst at output {i}: {} against {} (relative error {off:.3e})",
+            got[i], want[i]
+        )),
+    }
+}
+
+/// How many bytes [`flush_caches`] streams through: enough to evict every cache level a
+/// tuned kernel's weights could sit in. A guess until the per-cluster cache sizes are
+/// measured (plan question Q10).
+pub const fn flush_bytes() -> usize {
+    64 << 20
+}
+
+/// Evicts the CPU's caches by writing [`flush_bytes`] of other memory, so the next launch
+/// reads its weights from memory, as a decode step does. The buffer is allocated once.
+pub fn flush_caches() {
+    use std::sync::Mutex;
+    static FLUSH: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+    let mut buffer = FLUSH
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if buffer.is_empty() {
+        buffer.resize(flush_bytes(), 0);
+    }
+    for (i, chunk) in buffer.chunks_mut(64).enumerate() {
+        chunk[0] = chunk[0].wrapping_add(i as u8);
+    }
+    std::hint::black_box(&*buffer);
+}
+
+static BENCH_WORDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Counts words a tune allocated for inputs ([`bench_words`]).
+pub(crate) fn count_bench_words(words: usize) {
+    BENCH_WORDS.fetch_add(words, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Words the tunes in this process have allocated for inputs, so a test can see a
+/// weight-sized operand allocated once, whatever the number of units.
+pub fn bench_words() -> usize {
+    BENCH_WORDS.load(std::sync::atomic::Ordering::Relaxed)
 }
