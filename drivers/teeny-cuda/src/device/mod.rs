@@ -350,6 +350,18 @@ impl<'a> Device<'a> for CudaDevice<'a> {
         CudaBuffer::try_new(count)
     }
 
+    /// One unit, the whole GPU, in the GPU's own memory: a CPU unit can't read its buffers,
+    /// nor its kernels a host pointer.
+    fn units(&self) -> teeny_core::errors::Result<Vec<teeny_core::device::topology::UnitInfo>> {
+        use teeny_core::device::topology::{MemoryDomain, UnitInfo};
+        let ordinal = u16::try_from(self.info.id)
+            .map_err(|_| anyhow::anyhow!("CUDA device ordinal {} is negative", self.info.id))?;
+        Ok(vec![UnitInfo::whole_device(
+            1,
+            MemoryDomain::Device(ordinal),
+        )])
+    }
+
     fn launch<K: Kernel>(
         &self,
         program: &Self::Program<K>,

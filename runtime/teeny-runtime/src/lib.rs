@@ -222,6 +222,7 @@ mod memplan;
 pub mod model;
 pub mod place;
 pub mod tune;
+pub mod unit;
 
 #[cfg(feature = "training")]
 pub use exec_kernel::ExecBackwardKernel;

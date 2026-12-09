@@ -389,7 +389,12 @@ pub(crate) mod tests {
             std::thread::available_parallelism().map_or(1, Into::into)
         );
         assert_eq!(*delay, Duration::ZERO);
-        let err = configure::<RiscvArch>(Some("x100:6,a100:7"), None).unwrap_err();
-        assert!(err.contains("no core group `x100`"), "{err}");
+        // Off a RISC-V board, a group may be named after any known chip's (QEMU's fake
+        // groups); a name no chip has is still refused.
+        let fake = configure::<RiscvArch>(Some("x100:6,a100:7"), None).unwrap();
+        assert_eq!(fake.len(), 2);
+        assert_eq!(fake[0].0.capability.as_deref(), Some("spacemit-k3-x100"));
+        let err = configure::<RiscvArch>(Some("big:2"), None).unwrap_err();
+        assert!(err.contains("no core group `big`"), "{err}");
     }
 }

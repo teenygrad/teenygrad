@@ -984,7 +984,10 @@ pub fn program_loads() -> u64 {
 ///
 /// The program records `target`, which compiled it: a path is one target's artifact, so a
 /// cached program's recorded target is the one asked for.
-fn loaded_program<'a, B: Backend>(path: &str, target: &Target<B>) -> Result<SharedProgram<'a, B>> {
+pub(crate) fn loaded_program<'a, B: Backend>(
+    path: &str,
+    target: &Target<B>,
+) -> Result<SharedProgram<'a, B>> {
     let (program, loaded) = B::shared_program::<PackedKernel>(path, target)
         .with_context(|| format!("loading {path}"))?;
     if loaded {

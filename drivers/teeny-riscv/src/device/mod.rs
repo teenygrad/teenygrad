@@ -137,7 +137,10 @@ impl<'a> Device<'a> for RiscvDevice<'a> {
 
     /// Unit 0, the launcher's pool, then on a riscv64 host a unit per core group: on a chip
     /// [`crate::chips`] knows, one per kind of core, such as the K3's `x100` and `a100`.
-    /// Under QEMU, unit 0 alone.
+    ///
+    /// Under QEMU, unit 0 alone, unless `TEENY_RISCV_GROUPS` names groups: then a fake unit
+    /// per group, as x86's are, which QEMU runs at the vector width of the group's capability.
+    /// `TEENY_RISCV_GROUPS=x100:1,a100:1` tests the K3's groups without the board.
     fn units(&self) -> Result<Vec<UnitInfo>> {
         #[cfg(target_arch = "riscv64")]
         {
@@ -145,8 +148,41 @@ impl<'a> Device<'a> for RiscvDevice<'a> {
         }
         #[cfg(not(target_arch = "riscv64"))]
         {
-            Ok(vec![UnitInfo::whole_device(1, MemoryDomain::Host)])
+            if std::env::var_os("TEENY_RISCV_GROUPS").is_none() {
+                return Ok(vec![UnitInfo::whole_device(1, MemoryDomain::Host)]);
+            }
+            teeny_elf::launcher::units::<crate::compiler::target::RiscvArch>()
         }
+    }
+
+    /// Under QEMU, runs `program` as [`Self::launch`] does, on any unit [`Self::units`] lists.
+    /// A fake group refuses a program compiled for another capability, as a real one does.
+    #[cfg(all(feature = "qemu", not(target_arch = "riscv64")))]
+    fn launch_on<K: Kernel>(
+        &self,
+        unit: UnitId,
+        program: &Self::Program<K>,
+        cfg: &Self::LaunchConfig,
+        args: K::Args<'a>,
+        _wait: &[Finished],
+    ) -> Result<Finished> {
+        let units = self.units()?;
+        let Some(info) = units.iter().find(|u| u.id == unit) else {
+            anyhow::bail!(
+                "this device has no {unit}; it has units 0 to {}",
+                units.len() - 1
+            );
+        };
+        if unit != UnitId::WHOLE_DEVICE && program.capability() != info.capability.as_deref() {
+            anyhow::bail!(
+                "core group `{}` runs kernels compiled for {}, and this one was compiled for {}",
+                info.name,
+                info.capability.as_deref().unwrap_or("the process's target"),
+                program.capability().unwrap_or("the process's target")
+            );
+        }
+        self.launch(program, cfg, args)?;
+        Ok(Finished)
     }
 
     /// Runs `program` on `unit`, as [`Self::launch`] for unit 0 and on a core group's workers
