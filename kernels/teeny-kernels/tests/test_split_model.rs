@@ -28,7 +28,7 @@ use teeny_core::model::LoweringMode;
 use teeny_kernels::graph::TritonLowering;
 use teeny_runtime::backends::{Cuda, X86};
 use teeny_runtime::model::{BackendModel, CompileOptions, Pins};
-use teeny_runtime::split::{Kept, OnDevice, SplitDevice, SplitModel, keep_split};
+use teeny_runtime::split::{Captured, Kept, OnDevice, SplitDevice, SplitModel, keep_split};
 
 const ROWS: usize = 4;
 const IN: usize = 32;
@@ -327,4 +327,96 @@ fn test_the_gate_keeps_the_faster_of_the_split_and_the_gpu_alone() {
         .run(&[&input()], &[n.out])
         .expect("running the kept model");
     assert_close("out, kept", &got[0], &want[2]);
+}
+
+/// A different input for each `salt`.
+fn input_n(salt: usize) -> Vec<f32> {
+    (0..ROWS * IN).map(|i| value(i, 7 + salt)).collect()
+}
+
+#[test]
+fn test_gpu_stretches_replay_as_cuda_graphs_around_the_cpu_ops() {
+    dotenv::dotenv().ok();
+    let gpu = teeny_runtime::open().expect("opening the GPU");
+    let cpu = <X86 as Backend>::Device::new(Default::default());
+    let gpu_side = OnDevice::<Cuda>::new(
+        &gpu,
+        <Cuda as Backend>::default_target(&gpu).expect("the GPU's target"),
+    )
+    .expect("naming the GPU");
+    let cpu_side = OnDevice::<X86>::new(
+        &cpu,
+        <X86 as Backend>::default_target(&cpu).expect("the CPU's target"),
+    )
+    .expect("naming the CPU");
+    let devices: [&dyn SplitDevice<'_>; 2] = [&gpu_side, &cpu_side];
+
+    // GPU [up, skip], CPU [act, down], GPU [out]: two GPU stretches, a graph each.
+    let (mut model, n) = split(&devices, "act=x86, down=x86");
+    let outputs = [n.up, n.out];
+    let direct: Vec<Vec<Vec<f32>>> = (0..3)
+        .map(|salt| {
+            model
+                .run(&[&input_n(salt)], &outputs)
+                .expect("a direct run")
+        })
+        .collect();
+    assert_eq!(model.replayed(), 0);
+    let captured = model
+        .capture(&outputs, teeny_runtime::split::MIN_GRAPH_LAUNCHES)
+        .expect("capturing");
+    assert_eq!(
+        captured,
+        Captured {
+            graphs: 2,
+            direct: 0,
+            unrecordable: 0
+        }
+    );
+    // Replays with new inputs match the direct runs, several times over.
+    for round in 0..2 {
+        for (salt, want) in direct.iter().enumerate() {
+            let got = model.run(&[&input_n(salt)], &outputs).expect("a replay");
+            assert_eq!(model.replayed(), 2, "both GPU stretches replay");
+            assert_close(
+                &format!("up, round {round}, input {salt}"),
+                &got[0],
+                &want[0],
+            );
+            assert_close(
+                &format!("out, round {round}, input {salt}"),
+                &got[1],
+                &want[1],
+            );
+        }
+    }
+    // A run for `act` needs only the first stretch, which returns what it was captured
+    // for (`up` and `skip`, which the CPU reads), so it replays; the last isn't run.
+    let got = model
+        .run(&[&input_n(0)], &[n.act])
+        .expect("a run for `act`");
+    assert_eq!(model.replayed(), 1);
+    assert!(got[0].iter().all(|&v| v >= 0.0), "act is a ReLU");
+
+    // Stretches shorter than the threshold launch directly.
+    let captured = model.capture(&outputs, usize::MAX).expect("capturing");
+    assert_eq!(
+        captured,
+        Captured {
+            graphs: 0,
+            direct: 2,
+            unrecordable: 0
+        }
+    );
+    let got = model.run(&[&input_n(1)], &outputs).expect("a direct run");
+    assert_eq!(model.replayed(), 0);
+    assert_close("out, uncaptured", &got[1], &direct[1][1]);
+
+    // With nothing on the CPU, the whole step is one graph.
+    let (mut alone, n) = split(&devices, "");
+    let captured = alone.capture(&[n.out], 1).expect("capturing");
+    assert_eq!(captured.graphs, 1);
+    let got = alone.run(&[&input_n(2)], &[n.out]).expect("a replay");
+    assert_eq!(alone.replayed(), 1);
+    assert_close("out, one graph", &got[0], &direct[2][1]);
 }

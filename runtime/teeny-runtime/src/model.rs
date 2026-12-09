@@ -55,7 +55,7 @@ type Stream<'a, B> = <Device<'a, B> as teeny_core::device::Device<'a>>::Stream;
 type Recording<'a, B> = <Stream<'a, B> as teeny_core::device::stream::Stream<'a>>::Recording;
 
 /// Whether backend `B`'s stream records work for a replay; see [`crate::capture::CAPTURES`].
-fn captures<B: Backend>() -> bool {
+pub(crate) fn captures<B: Backend>() -> bool {
     <Stream<'static, B> as teeny_core::device::stream::Stream<'static>>::RECORDS
 }
 
@@ -3201,6 +3201,13 @@ pub struct Capture<'a, B: Backend = crate::Backend> {
 }
 
 impl<B: Backend> Capture<'_, B> {
+    /// Whether the pass was recorded for replay, as a CUDA graph is: `false` where the
+    /// backend records nothing, or a launch takes per-step arguments, so a replay issues
+    /// the launches again.
+    pub fn recorded(&self) -> bool {
+        self.recording.is_some()
+    }
+
     /// The nodes [`RuntimeModel::run_captured`] returns, in that order.
     pub fn outputs(&self) -> &[usize] {
         &self.outputs
