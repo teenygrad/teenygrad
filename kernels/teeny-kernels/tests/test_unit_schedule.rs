@@ -159,3 +159,36 @@ fn test_borrowed_feed_is_not_passed_to_cuda() {
         assert_close("relu", &on_gpu, &on_cpu);
     });
 }
+
+#[test]
+fn test_a_cuda_graph_refuses_a_cpu_task() {
+    const GPU: usize = 0;
+    const CPU: usize = 1;
+    with_units(|units| {
+        let (dag, relu, selu) = lowered();
+        let shape = vec![ROWS, COLS];
+        let tasks = [
+            Task {
+                op: dag.node(relu).value.as_ref(),
+                unit: CPU,
+                inputs: vec![Source::Feed(0)],
+                output_shape: shape.clone(),
+            },
+            Task {
+                op: dag.node(selu).value.as_ref(),
+                unit: GPU,
+                inputs: vec![Source::Task(0)],
+                output_shape: shape.clone(),
+            },
+        ];
+        let mut schedule = Schedule::build(units, &tasks, &[shape]).expect("building");
+        let err = schedule
+            .lower_to_cuda_graph()
+            .expect_err("a CPU task in a CUDA graph");
+        assert!(format!("{err:#}").contains("GPU"), "{err:#}");
+        assert_eq!(schedule.cuda_streams(), 0);
+        // Still runs launch by launch.
+        let out = schedule.run(&[&input()], 1).expect("running");
+        assert_close("unrecorded", &out, &reference());
+    });
+}

@@ -106,6 +106,21 @@ pub struct Schedule<'u, 'a> {
     buffers: Vec<(usize, UnitBuffer<'a>)>,
     /// The input pointers each task's launch got in the last run.
     last_inputs: Vec<Vec<RawPtr>>,
+    /// The launches, as one CUDA graph, once [`Self::lower_to_cuda_graph`] made it.
+    #[cfg(feature = "cuda")]
+    graph: Option<cuda_graph::CudaGraph>,
+}
+
+/// Whether [`Schedule::pack`] waits for the units that wrote a task's inputs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Wait {
+    ForOtherUnits,
+    /// The inputs' writers are ordered before the launch some other way (a graph's edges).
+    #[cfg_attr(
+        not(feature = "cuda"),
+        allow(dead_code, reason = "only a CUDA graph waits so")
+    )]
+    No,
 }
 
 impl<'u, 'a> Schedule<'u, 'a> {
@@ -125,6 +140,8 @@ impl<'u, 'a> Schedule<'u, 'a> {
             steps: Vec::new(),
             buffers: Vec::new(),
             last_inputs: vec![Vec::new(); tasks.len()],
+            #[cfg(feature = "cuda")]
+            graph: None,
         };
         // The copy of each value into each domain, made once and shared by every reader there.
         let mut copies: Vec<(Source, MemoryDomain, usize)> = Vec::new();
@@ -227,6 +244,129 @@ impl<'u, 'a> Schedule<'u, 'a> {
         Ok(schedule)
     }
 
+    /// Records every launch into one CUDA graph, with a CUDA stream per unit, which
+    /// [`Self::run`] then replays in place of the launches (teenygrad#392). A task waits, in
+    /// the graph, for the tasks on other streams whose outputs it reads, and nothing else, so
+    /// two units' tasks with no edge between them run at once.
+    ///
+    /// Each run still copies the feeds into the GPU first, on the legacy default stream,
+    /// which the graph's streams wait for.
+    ///
+    /// Refused unless every task runs on a GPU unit, and every copy is a feed's into a GPU
+    /// (the graph has no host steps), and for a kernel that needs scratch.
+    #[cfg(feature = "cuda")]
+    pub fn lower_to_cuda_graph(&mut self) -> Result<()> {
+        use teeny_cuda::device::event::{CudaEvent, StreamRef, stream_wait_event};
+        use teeny_cuda::device::stream::CudaStream;
+
+        for step in &self.steps {
+            match *step {
+                Step::Copy { unit, from, .. } => ensure!(
+                    matches!(from, Slot::Feed(_))
+                        && matches!(self.unit(unit)?.domain(), MemoryDomain::Device(_)),
+                    "a CUDA graph's schedule copies only feeds into the GPU, and this one copies \
+                     a task's output between domains"
+                ),
+                Step::Launch { task } => {
+                    let unit = self.unit(self.tasks[task].unit)?;
+                    ensure!(
+                        matches!(unit.domain(), MemoryDomain::Device(_)),
+                        "task {task} runs on {} ({}), in {:?}; a CUDA graph holds GPU tasks only",
+                        unit.info().id,
+                        unit.info().name,
+                        unit.domain()
+                    );
+                }
+            }
+        }
+        ensure!(
+            !self.tasks.is_empty(),
+            "a schedule with no tasks has nothing to record"
+        );
+
+        // A stream per unit, in the order the units' first tasks come; the first unit's is the
+        // one the graph is captured and launched on.
+        let mut units: Vec<usize> = Vec::new();
+        let mut lane = Vec::with_capacity(self.tasks.len());
+        for task in &self.tasks {
+            let at = match units.iter().position(|&u| u == task.unit) {
+                Some(at) => at,
+                None => {
+                    units.push(task.unit);
+                    units.len() - 1
+                }
+            };
+            lane.push(at);
+        }
+        let mut streams = units
+            .iter()
+            .map(|_| CudaStream::try_new())
+            .collect::<Result<Vec<_>>>()?;
+        // Events are made before the capture, which can't make them: the fork, one per task
+        // and one per joining stream.
+        let fork = CudaEvent::new()?;
+        let done = (0..self.tasks.len())
+            .map(|_| CudaEvent::new())
+            .collect::<Result<Vec<_>>>()?;
+        let joins = (1..streams.len())
+            .map(|_| CudaEvent::new())
+            .collect::<Result<Vec<_>>>()?;
+        let packed = (0..self.tasks.len())
+            .map(|task| self.pack(task, &[], Wait::No))
+            .collect::<Result<Vec<_>>>()?;
+
+        streams[0].begin_capture()?;
+        let recorded = (|| -> Result<()> {
+            let (origin, others) = streams.split_first().expect("a stream per unit");
+            fork.record(StreamRef::Capture(origin))?;
+            for stream in others {
+                stream_wait_event(StreamRef::Capture(stream), &fork)?;
+            }
+            for (task, (args, _)) in packed.into_iter().enumerate() {
+                let planned = &self.tasks[task];
+                let stream = &streams[lane[task]];
+                for (slot, _) in &planned.inputs {
+                    let Slot::Buffer(buffer) = *slot else {
+                        continue;
+                    };
+                    let producer = self.tasks.iter().position(|t| t.output == buffer);
+                    if let Some(producer) = producer.filter(|&p| lane[p] != lane[task]) {
+                        stream_wait_event(StreamRef::Capture(stream), &done[producer])?;
+                    }
+                }
+                self.unit(planned.unit)?
+                    .launch_on_cuda_stream(
+                        stream,
+                        planned.program,
+                        planned.op.grid(&planned.output_shape),
+                        args,
+                    )
+                    .with_context(|| format!("recording task {task}"))?;
+                done[task].record(StreamRef::Capture(stream))?;
+            }
+            for (stream, join) in others.iter().zip(&joins) {
+                join.record(StreamRef::Capture(stream))?;
+                stream_wait_event(StreamRef::Capture(origin), join)?;
+            }
+            Ok(())
+        })();
+        if let Err(err) = recorded {
+            streams[0].abandon_capture();
+            return Err(err);
+        }
+        let exec = streams[0]
+            .end_capture()
+            .context("instantiating the schedule's CUDA graph")?;
+        self.graph = Some(cuda_graph::CudaGraph { streams, exec });
+        Ok(())
+    }
+
+    /// The CUDA streams [`Self::lower_to_cuda_graph`] recorded on, or 0 before it has.
+    #[cfg(feature = "cuda")]
+    pub fn cuda_streams(&self) -> usize {
+        self.graph.as_ref().map_or(0, |graph| graph.streams.len())
+    }
+
     /// The copies the schedule makes each run.
     pub fn copies(&self) -> usize {
         self.steps
@@ -248,11 +388,27 @@ impl<'u, 'a> Schedule<'u, 'a> {
             self.tasks.len()
         );
         let result = self.issue(feeds);
+        #[cfg(feature = "cuda")]
+        if let Some(graph) = &self.graph {
+            // The copies into the GPU ran on the legacy default stream, which the streams the
+            // graph launches on wait for.
+            let result = result.and_then(|()| graph.replay());
+            for unit in self.units.iter() {
+                unit.finish()?;
+            }
+            result?;
+            return self.read(output);
+        }
         // Every copy into a device reads a feed or a host buffer, which must outlive it.
         for unit in self.units.iter() {
             unit.finish()?;
         }
         result?;
+        self.read(output)
+    }
+
+    /// Task `output`'s output, copied to the host.
+    fn read(&self, output: usize) -> Result<Vec<f32>> {
         let task = &self.tasks[output];
         let (unit, buffer) = &self.buffers[task.output];
         let mut out = vec![0.0; task.output_shape.iter().product()];
@@ -270,6 +426,8 @@ impl<'u, 'a> Schedule<'u, 'a> {
                     to,
                     words,
                 } => self.copy(unit, from, to, words, feeds)?,
+                #[cfg(feature = "cuda")]
+                Step::Launch { .. } if self.graph.is_some() => {}
                 Step::Launch { task } => self.launch(task, feeds)?,
             }
         }
@@ -325,8 +483,23 @@ impl<'u, 'a> Schedule<'u, 'a> {
 
     /// Packs task `task`'s arguments, its feeds' pointers patched in, and queues it.
     fn launch(&mut self, task: usize, feeds: &[&[f32]]) -> Result<()> {
+        let (args, pointers) = self.pack(task, feeds, Wait::ForOtherUnits)?;
         let planned = &self.tasks[task];
-        let unit = self.unit(planned.unit)?;
+        self.unit(planned.unit)?
+            .queue(
+                planned.program,
+                planned.op.grid(&planned.output_shape),
+                args,
+            )
+            .with_context(|| format!("task {task}"))?;
+        self.last_inputs[task] = pointers;
+        Ok(())
+    }
+
+    /// Task `task`'s arguments, its feeds' pointers patched in, and its input pointers.
+    /// `wait` says whether to wait for the units that wrote its inputs.
+    fn pack(&self, task: usize, feeds: &[&[f32]], wait: Wait) -> Result<(PackedArgs, Vec<RawPtr>)> {
+        let planned = &self.tasks[task];
         let mut pointers = Vec::with_capacity(planned.inputs.len());
         for (slot, _) in &planned.inputs {
             pointers.push(match *slot {
@@ -339,7 +512,7 @@ impl<'u, 'a> Schedule<'u, 'a> {
                 Slot::Buffer(b) => {
                     let (owner, buffer) = &self.buffers[b];
                     // A CPU input is complete once its unit has finished what it queued.
-                    if *owner != planned.unit {
+                    if *owner != planned.unit && wait == Wait::ForOtherUnits {
                         self.unit(*owner)?.finish()?;
                     }
                     buffer.as_raw_ptr()
@@ -361,10 +534,7 @@ impl<'u, 'a> Schedule<'u, 'a> {
             planned.op.forward_output_row_stride(shape) as i32,
             &mut args,
         );
-        unit.queue(planned.program, planned.op.grid(shape), args)
-            .with_context(|| format!("task {task}"))?;
-        self.last_inputs[task] = pointers;
-        Ok(())
+        Ok((args, pointers))
     }
 
     /// Unit `index` of the schedule's units.
@@ -406,5 +576,29 @@ mod tests {
         assert_eq!(items, [3, 2, 1]);
         let (a, b) = two(&mut items, 0, 1);
         assert_eq!((*a, *b), (3, 2));
+    }
+}
+
+/// A schedule's launches as a CUDA graph.
+#[cfg(feature = "cuda")]
+mod cuda_graph {
+    use anyhow::Result;
+    use teeny_core::device::stream::Stream as _;
+    use teeny_cuda::device::stream::{CudaGraphExec, CudaStream};
+
+    /// The graph, and the streams it was recorded on: one per unit, the first the one it is
+    /// launched on.
+    pub(super) struct CudaGraph {
+        // Field order is drop order: the graph before the streams it was captured on.
+        pub(super) exec: CudaGraphExec,
+        pub(super) streams: Vec<CudaStream>,
+    }
+
+    impl CudaGraph {
+        /// Launches the graph and waits for it.
+        pub(super) fn replay(&self) -> Result<()> {
+            self.exec.launch(&self.streams[0])?;
+            self.streams[0].synchronize()
+        }
     }
 }
