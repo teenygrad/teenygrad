@@ -127,6 +127,9 @@ job_riscv_qemu() {
         --features qemu,hardware,training --no-fail-fast \
         --test test_batched_matmul --test test_linear_ragged --test test_einsum \
         --test test_capture -- --test-threads=1
+    # One model on x86 and on RISC-V under QEMU, in one process (#333).
+    ./scripts/test.sh -p teeny-kernels --no-default-features \
+        --features x86,qemu,hardware,training --test test_two_backends
 }
 
 job_book() {

@@ -67,8 +67,14 @@ impl Backend for CudaBackend {
         crate::compiler::compile_kernel(kernel, target, force, debug)
     }
 
+    fn narrow_program<'a, K: Kernel>(
+        program: std::sync::Arc<CudaProgram<'static, K>>,
+    ) -> std::sync::Arc<CudaProgram<'a, K>> {
+        program
+    }
+
     /// Reads the PTX at `path` and loads it.
-    fn load_program<K: Kernel>(path: &str) -> Result<CudaProgram<'static, K>> {
+    fn load_program<'a, K: Kernel>(path: &str) -> Result<CudaProgram<'a, K>> {
         let ptx = std::fs::read(path)?;
         CudaProgram::<K>::try_from_ptx(&ptx)
     }

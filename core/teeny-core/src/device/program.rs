@@ -236,4 +236,10 @@ pub trait Program<'a, K: Kernel>: Sized {
     fn scratch_bytes(&self, _cfg: &Self::LaunchConfig) -> usize {
         0
     }
+
+    /// The name of the file the program was loaded from, as a placement plan names it, when
+    /// the program keeps it. Default: `None` (a CUDA module doesn't).
+    fn binary_name(&self) -> Option<String> {
+        None
+    }
 }

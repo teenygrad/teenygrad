@@ -15,6 +15,7 @@
  */
 
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::{
@@ -22,6 +23,9 @@ use crate::{
     device::{Device, context::Context, program::Kernel, topology::UnitId},
     errors::Result,
 };
+
+/// Kernel `K` loaded on a device of backend `B` that lives for `'a`.
+pub type ProgramOf<'a, B, K> = <<B as Backend>::Device<'a> as Device<'a>>::Program<K>;
 
 /// A backend as a whole: what code written once against any backend needs beyond a
 /// [`Device`] -- opening one, choosing what to compile for, compiling a kernel and loading
@@ -75,18 +79,47 @@ pub trait Backend: 'static {
     ) -> Result<String>;
 
     /// Loads the artifact [`Self::compile_kernel`] wrote at `path`, ready to launch.
-    fn load_program<K: Kernel>(
+    ///
+    /// Generic over the device's lifetime, so code generic over the backend can launch it on
+    /// a `Device<'a>`.
+    fn load_program<'a, K: Kernel>(
         path: &str,
-    ) -> Result<<Self::Device<'static> as Device<'static>>::Program<K>>;
+    ) -> Result<<Self::Device<'a> as Device<'a>>::Program<K>>;
 
     /// Loads the artifact [`Self::compile_kernel`] wrote at `path` for `target`, recording the
     /// target, so a unit that runs only kernels for its own capability can check it
     /// ([`Device::launch_on`]). Default: [`Self::load_program`], for a backend of one unit.
-    fn load_program_for<K: Kernel>(
+    fn load_program_for<'a, K: Kernel>(
         path: &str,
         target: &Self::Target,
-    ) -> Result<<Self::Device<'static> as Device<'static>>::Program<K>> {
+    ) -> Result<<Self::Device<'a> as Device<'a>>::Program<K>> {
         let _ = target;
         Self::load_program(path)
+    }
+
+    /// `program`, loaded for no device in particular, as a program of a device that lives for
+    /// `'a`: every driver's program type is covariant in its lifetime, which code generic over
+    /// the backend can't see.
+    fn narrow_program<'a, K: Kernel>(
+        program: Arc<ProgramOf<'static, Self, K>>,
+    ) -> Arc<ProgramOf<'a, Self, K>>;
+
+    /// The program at `path` for `target`, and whether this call loaded it from disk.
+    ///
+    /// Default: loaded afresh by every call, for a backend whose programs belong to one
+    /// context (a CUDA module dies with its device, so a program cached for one device is an
+    /// invalid handle on the next). The CPU backends override it to load each path once per
+    /// process and share it between every thread, model and device: a model built as one
+    /// graph per layer has the same kernels in every layer.
+    fn shared_program<'a, K: Kernel + Send + Sync + 'static>(
+        path: &str,
+        target: &Self::Target,
+    ) -> Result<(Arc<ProgramOf<'a, Self, K>>, bool)> {
+        #[allow(
+            clippy::arc_with_non_send_sync,
+            reason = "a program of this default never leaves its context's thread"
+        )]
+        let program = Arc::new(Self::load_program_for(path, target)?);
+        Ok((program, true))
     }
 }
