@@ -157,17 +157,96 @@ matrix extension available to the compiler. Its kernels give wrong results on an
 only for a process moved to the A100 cores as above, with a cache packaged for it. Its speed has
 not been measured yet; using IME2 in the kernels is teenygrad#239.
 
-#### All 16 cores in one chat
+#### Core groups
 
-`TEENY_RISCV_AI_THREADS=<n>` moves the launcher pool's last `n` threads to the A100 cores at
-startup, so one chat uses both clusters; slower A100 threads simply take fewer chunks of work:
+The runtime sees the K3 as units. Unit 0 is the launcher's own pool, which runs the portable
+`spacemit-k3` kernels. After it come two core groups:
+
+- `x100`, on CPUs 0–7, with kernels compiled for `spacemit-k3-x100`;
+- `a100`, on CPUs 8–15, with kernels compiled for `spacemit-k3-a100`.
+
+Each group has its own worker threads and a lead thread, and only runs kernels compiled for its
+own capability. `TEENY_RISCV_GROUPS=x100:6,a100:7` sets each group's worker count, in the form
+`name:workers[:capability]`.
+
+The K3 profile packages every group's kernels next to unit 0's. `cargo teeny package` passes
+`units=spacemit-k3-x100,spacemit-k3-a100`, the groups' capabilities, to the AOT step, so a
+package can run any node on any unit without compiling. The group names below (`x100`, `a100`)
+are the board's own, from the K3's chip table.
+
+`TEENY_PLACE` pins nodes to a group by name pattern. For example, `TEENY_PLACE='*=a100'` runs
+everything on the A100s. Each line below gave the same answer, for FunctionGemma 270M:
+
+| `TEENY_PLACE` | Prompt | Decode |
+|---|---|---|
+| unset (unit 0) | 111 tok/s | 14.0 tok/s |
+| `*=x100` | 66 tok/s | 6.2 tok/s |
+| `*=a100` | 37 tok/s | 4.8 tok/s |
+
+Pinning everything costs speed. Each launch hands its work to the group's lead and waits for it.
+Pins exist to try a placement by hand. `TEENY_PLACEMENT=auto`, below, chooses one.
+
+`TEENY_RISCV_AI_THREADS` mixes X100 and A100 threads in one pool. It is deprecated: use the
+groups instead.
+
+#### Placement: `off`, `sequential` and `auto`
+
+`TEENY_PLACEMENT` says how a forward run issues its launches:
+
+- **`off`** (the default) plans each run as it comes, on unit 0 unless a node is pinned.
+- **`sequential`** lays a run out once as a schedule and replays it. A schedule holding pinned
+  nodes runs each unit's nodes on that unit's own thread, at the same time as the others'.
+- **`auto`** looks up a plan for the graph and its row count under the kernel cache
+  (`cache/plans/`).
+  - On a hit, it runs the plan.
+  - On a miss, it times each kernel on each group on random inputs, within `TEENY_TUNE_BUDGET`
+    seconds (60 by default). The times go into the Tune DB, `cache/tune/<fingerprint>/kernels.jsonl`.
+  - It then places the nodes with HEFT and corrects for contention over two or three measured
+    rounds.
+  - It writes a plan only if the placed step doesn't lose to `sequential` by more than the
+    noise. If it loses, it writes a plan that says `sequential`.
+  - When there's no plan (the budget ran out, or a group's kernels are missing), it runs `off`
+    and says why once.
+
+Each kernel variant is checked against the reference unit's output before it can be placed.
+Wider vectors sum in a different order, so a placed run can differ from `off` in the last bits.
+Token-exact comparisons belong under `off`.
+
+#### Two package passes
+
+Tuning runs on the board, because only the board can time its cores. `cargo teeny tune` runs a
+deployed package there with `TEENY_PLACEMENT=auto`. It then copies the Tune DB and the plans back
+into the local package. A second package, built with `--plan`, keeps every kernel of unit 0 but
+only the placed kernels of each group, and carries the plans:
 
 ```bash
-ssh -t board "cd teeny-llm-chat && TEENY_RISCV_THREADS=16 TEENY_RISCV_AI_THREADS=8 TEENYC_PATH=/nonexistent/teenyc TEENYC_CACHE_DIR=\$PWD/cache TEENYC_CAPABILITY=spacemit-k3 bin/chat --model $MODEL --model-dir data/model"
+# 1. Every group's kernels, deployed.
+cargo teeny package --target spacemit-k3 -p teeny-llm --example chat \
+  --no-default-features --features $MODEL,riscv --model $MODEL --dest dist/$MODEL-k3
+cargo teeny deploy --package dist/$MODEL-k3 --host board --dest teeny-llm-chat
+
+# 2. Tune on the board: one prompt runs the prompt and the one-token step.
+MODEL_DIR_ON_BOARD=$(cd dist/$MODEL-k3 && echo data/models/$MODEL/*)
+cargo teeny tune --package dist/$MODEL-k3 --host board --dest teeny-llm-chat -- \
+  --model $MODEL --model-dir $MODEL_DIR_ON_BOARD --prompt "Hello" --max-tokens 4
+
+# 3. The placed package, into a new --dest, deployed and run.
+cargo teeny package --target spacemit-k3 -p teeny-llm --example chat \
+  --no-default-features --features $MODEL,riscv --model $MODEL \
+  --plan dist/$MODEL-k3 --dest dist/$MODEL-k3-placed
+cargo teeny deploy --package dist/$MODEL-k3-placed --host board --dest teeny-llm-placed
+ssh -t board "cd teeny-llm-placed && TEENY_PLACEMENT=auto TEENYC_PATH=/nonexistent/teenyc TEENYC_CACHE_DIR=\$PWD/cache bin/chat --model $MODEL --model-dir $MODEL_DIR_ON_BOARD"
 ```
 
-Both clusters share one memory bus (about 21 GB/s for either alone, 24 GB/s together), and decode
-reads every weight for every token, so extra cores help decode only a little.
+The third step loads the plans it carries and doesn't tune. `teeny-bench` prints which plans a
+run used, on its `placement:` line.
+
+**Baseline.** Every test binary passes natively on the K3 for both capabilities, 817 tests each:
+`spacemit-k3` on CPUs 0–7 and `spacemit-k3-a100` on CPUs 8–15. This is teenygrad#350.
+
+**Not measured yet.** The comparison that matters is `pp` faster than an X100-only run by more
+than the noise, with `tg` no slower. It waits for the A100's IME kernels (teenygrad#385). With f32
+kernels alone, the stored plan is expected to be `sequential`, or within noise of it.
 
 ## Supported models
 

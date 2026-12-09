@@ -715,6 +715,41 @@ fn note_missing_variant_once(e: &anyhow::Error) {
     });
 }
 
+/// The placements `auto` chose in this process, by plan id.
+static PLACEMENTS: std::sync::Mutex<BTreeMap<String, &'static str>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+fn record_placement(id: String, how: &'static str) {
+    PLACEMENTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(id, how);
+}
+
+/// How this process places its models, for a benchmark's report: `off` or `sequential`
+/// from `TEENY_PLACEMENT`, or under `auto` each graph's plan id (`0123abcd/rows=16`) and
+/// what it ran as (`placed`, `sequential` or `off`), in order of id.
+pub fn placement_report() -> String {
+    match Placement::from_env() {
+        Ok(Placement::Off) => "off".into(),
+        Ok(Placement::Sequential) => "sequential".into(),
+        Ok(Placement::Auto) => {
+            let placements = PLACEMENTS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if placements.is_empty() {
+                return "auto (nothing ran)".into();
+            }
+            let plans: Vec<String> = placements
+                .iter()
+                .map(|(id, how)| format!("{id} {how}"))
+                .collect();
+            format!("auto: {}", plans.join(", "))
+        }
+        Err(e) => format!("unknown ({e:#})"),
+    }
+}
+
 /// `TEENY_TUNE_BUDGET`, in seconds; 60 when unset.
 fn tune_budget() -> Result<Duration> {
     match std::env::var("TEENY_TUNE_BUDGET") {
@@ -1916,6 +1951,17 @@ impl<'a> RuntimeModel<'a> {
             if let AutoState::Off(why) = &state {
                 explain_auto_once(why);
             }
+            let id = self
+                .plan_id(device)
+                .unwrap_or_else(|_| format!("rows={}", self.rows));
+            record_placement(
+                id,
+                match &state {
+                    AutoState::Placed(_) => "placed",
+                    AutoState::Sequential => "sequential",
+                    AutoState::Off(_) => "off",
+                },
+            );
             self.auto.insert(self.rows, state);
         }
         let units: Option<Vec<(usize, UnitId)>> = match &self.auto[&self.rows] {
@@ -1960,6 +2006,15 @@ impl<'a> RuntimeModel<'a> {
             Ok(state) => state,
             Err(e) => AutoState::Off(format!("{e:#}")),
         }
+    }
+
+    /// This graph's plan id at its row count: the graph hash's first eight digits and the
+    /// bucket, as `0123abcd/rows=16`.
+    fn plan_id(&self, device: &Device<'a>) -> Result<String> {
+        use teeny_core::device::Device as _;
+        let units: Vec<String> = device.units()?.into_iter().map(|u| u.name).collect();
+        let hash = self.graph_identity(&units).hash();
+        Ok(format!("{}/rows={}", &hash[..8.min(hash.len())], self.rows))
     }
 
     fn resolve_auto_inner(&mut self, device: &Device<'a>) -> Result<AutoState> {
