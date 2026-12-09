@@ -52,9 +52,10 @@ use crate::models::scope::Scope;
 /// On RISC-V the loop's six live tensors (`x`, a weight row, four accumulators) must fit
 /// in the 32 vector registers, which kernels are compiled to assume are 128 bits wide: 16
 /// lanes is 4 registers per tensor. At 128 lanes every iteration spills; 16 made decode
-/// on a SpacemiT K3 13% faster and prompt processing 35% faster. CUDA keeps 128 lanes
-/// (16 is unmeasured there).
-const LINEAR_BLOCK: i32 = if cfg!(feature = "cuda") { 128 } else { 16 };
+/// on a SpacemiT K3 13% faster and prompt processing 35% faster. A GPU, whose kernels can't
+/// read host memory ([`teeny_runtime::HOST_MEMORY`]), keeps 128 lanes (16 is unmeasured
+/// there); the CPU backends take 16.
+const LINEAR_BLOCK: i32 = if teeny_runtime::HOST_MEMORY { 16 } else { 128 };
 
 fn wrap(like: &SymTensor, node_id: usize, shape: Shape) -> SymTensor {
     SymTensor {
@@ -92,12 +93,12 @@ fn linear<D: FloatBytes + Send + Sync + 'static>(
     n: usize,
 ) -> SymTensor {
     let op = Linear4Op::<D>::new(k, n, LINEAR_BLOCK);
-    // On RISC-V, number programs down the rows so a prompt chunk's rows reuse each
-    // weight from cache (1.5-1.9x faster at 16-64 rows on a K3); a GPU wants the default.
-    let op = if cfg!(feature = "cuda") {
-        op
-    } else {
+    // On a CPU, number programs down the rows so a prompt chunk's rows reuse each weight
+    // from cache (1.5-1.9x faster at 16-64 rows on a K3); a GPU wants the default.
+    let op = if teeny_runtime::HOST_MEMORY {
         op.with_weight_reuse()
+    } else {
+        op
     };
     x.record_custom(CustomData::new(op), &[], None).named(name)
 }
