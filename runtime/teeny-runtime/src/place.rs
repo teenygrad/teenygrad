@@ -19,6 +19,12 @@
 //!
 //! A node is placed whole: its cost on a unit is the sum of its launches' medians. Units
 //! are named (`x100`, `a100`) in everything written down; ids exist only in a process.
+//!
+//! A dependency between two units of one memory domain costs a wake-up; between domains
+//! (a discrete GPU and the CPU) it costs a copy, by the bytes it moves over the [`Link`],
+//! made once per destination domain whatever reads it there (teenygrad#472). After HEFT, a
+//! refinement pass moves each node to a neighbour's unit when the step finishes sooner,
+//! which keeps chains of ops on one device when copies cost more than splitting saves.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -51,6 +57,36 @@ pub struct Task {
     pub preds: Vec<usize>,
     /// Where it may run.
     pub constraint: Constraint,
+    /// The bytes of its output: what a copy of it to another memory domain moves.
+    pub out_bytes: u64,
+}
+
+/// What a copy between two memory domains costs: a fixed latency plus its bytes over the
+/// link's bandwidth.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Link {
+    /// Each copy's fixed cost, in ns.
+    pub latency_ns: f64,
+    /// Bytes moved per ns (GB/s).
+    pub bytes_per_ns: f64,
+}
+
+impl Link {
+    /// A copy of `bytes` bytes, in ns.
+    pub fn copy_ns(&self, bytes: u64) -> f64 {
+        self.latency_ns + bytes as f64 / self.bytes_per_ns.max(f64::MIN_POSITIVE)
+    }
+}
+
+impl Default for Link {
+    /// PCIe 4.0 x16 as host copies see it: 10 µs per copy and 10 GB/s. Measure the
+    /// machine's own where it matters.
+    fn default() -> Self {
+        Self {
+            latency_ns: 10_000.0,
+            bytes_per_ns: 10.0,
+        }
+    }
 }
 
 /// A graph to place, on these units: unit 0, the owner of the buffers, first.
@@ -60,9 +96,162 @@ pub struct Problem {
     pub units: Vec<String>,
     /// The nodes, in an order where every task follows its predecessors.
     pub tasks: Vec<Task>,
-    /// What a dependency between two units costs, in ns: the consumer waking on the
-    /// producer's signal. Memory is shared, so no bytes move.
+    /// What a dependency between two units of one memory domain costs, in ns: the
+    /// consumer waking on the producer's signal. Memory is shared, so no bytes move.
     pub cross_unit_ns: f64,
+    /// Each unit's memory domain, as a number; empty when every unit shares one.
+    pub domains: Vec<usize>,
+    /// What a copy between two domains costs.
+    pub link: Link,
+}
+
+impl Problem {
+    /// Unit `u`'s memory domain.
+    fn domain(&self, u: usize) -> usize {
+        self.domains.get(u).copied().unwrap_or(0)
+    }
+
+    /// Whether the units span more than one memory domain.
+    fn spans_domains(&self) -> bool {
+        self.domains.windows(2).any(|w| w[0] != w[1])
+    }
+
+    /// What reading task `t`'s output costs a task on unit `to`, when `t` ran on unit
+    /// `from`: nothing on the same unit, a wake-up in the same domain, a copy across.
+    fn edge_ns(&self, t: usize, from: usize, to: usize) -> f64 {
+        if from == to {
+            0.0
+        } else if self.domain(from) == self.domain(to) {
+            self.cross_unit_ns
+        } else {
+            self.link.copy_ns(self.tasks[t].out_bytes)
+        }
+    }
+}
+
+/// How many copies between memory domains `unit` (each task's unit) makes: one per task and
+/// other domain that reads it.
+pub fn copies(problem: &Problem, unit: &[usize]) -> usize {
+    let mut made = BTreeSet::new();
+    for (t, task) in problem.tasks.iter().enumerate() {
+        for &p in &task.preds {
+            let to = problem.domain(unit[t]);
+            if problem.domain(unit[p]) != to {
+                made.insert((p, to));
+            }
+        }
+    }
+    made.len()
+}
+
+/// Each task's start and finish when every task runs on its unit in `unit`, scheduled in
+/// `order`: each starts once its unit is free and its inputs have arrived, a copy into a
+/// domain made once, when its first reader there needs it.
+fn simulate(
+    problem: &Problem,
+    cost: &[Vec<(usize, f64)>],
+    unit: &[usize],
+    order: &[usize],
+) -> (Vec<f64>, Vec<f64>) {
+    let n = problem.tasks.len();
+    let mut unit_free = vec![0.0f64; problem.units.len()];
+    let mut start = vec![0.0f64; n];
+    let mut finish = vec![0.0f64; n];
+    let mut arrived: std::collections::HashMap<(usize, usize), f64> =
+        std::collections::HashMap::new();
+    for &t in order {
+        let u = unit[t];
+        let ready = problem.tasks[t]
+            .preds
+            .iter()
+            .map(|&p| arrival(problem, &mut arrived, &finish, unit, p, u, true))
+            .fold(0.0, f64::max);
+        let c = cost[t]
+            .iter()
+            .find(|(v, _)| *v == u)
+            .map_or(0.0, |&(_, c)| c);
+        start[t] = ready.max(unit_free[u]);
+        finish[t] = start[t] + c;
+        unit_free[u] = finish[t];
+    }
+    (start, finish)
+}
+
+/// When task `p`'s output is ready for a task on unit `u`. A copy into `u`'s domain that an
+/// earlier reader made is reused; `record` makes this read's copy the one later readers
+/// reuse.
+fn arrival(
+    problem: &Problem,
+    arrived: &mut std::collections::HashMap<(usize, usize), f64>,
+    finish: &[f64],
+    unit: &[usize],
+    p: usize,
+    u: usize,
+    record: bool,
+) -> f64 {
+    let from = unit[p];
+    let to = problem.domain(u);
+    if from == u || problem.domain(from) == to {
+        return finish[p] + problem.edge_ns(p, from, u);
+    }
+    if let Some(&at) = arrived.get(&(p, to)) {
+        return at;
+    }
+    let at = finish[p] + problem.edge_ns(p, from, u);
+    if record {
+        arrived.insert((p, to), at);
+    }
+    at
+}
+
+/// Moves tasks, one at a time, to the unit of a task they read or that reads them, while
+/// that shortens the step; at most `passes` sweeps. A chain split across domains to save
+/// less than its copies cost comes back together.
+fn refine(
+    problem: &Problem,
+    allowed: &[Vec<(usize, f64)>],
+    succs: &[Vec<usize>],
+    unit: &mut [usize],
+    order: &[usize],
+    passes: usize,
+) {
+    let makespan = |unit: &[usize]| {
+        simulate(problem, allowed, unit, order)
+            .1
+            .into_iter()
+            .fold(0.0, f64::max)
+    };
+    let mut best = makespan(unit);
+    for _ in 0..passes {
+        let mut improved = false;
+        for &t in order {
+            if allowed[t].len() < 2 {
+                continue;
+            }
+            let neighbours: BTreeSet<usize> = problem.tasks[t]
+                .preds
+                .iter()
+                .chain(&succs[t])
+                .map(|&v| unit[v])
+                .filter(|&v| v != unit[t] && allowed[t].iter().any(|&(a, _)| a == v))
+                .collect();
+            for v in neighbours {
+                let was = unit[t];
+                unit[t] = v;
+                let m = makespan(unit);
+                // A move must win by more than rounding.
+                if m < best * (1.0 - 1e-9) {
+                    best = m;
+                    improved = true;
+                } else {
+                    unit[t] = was;
+                }
+            }
+        }
+        if !improved {
+            break;
+        }
+    }
 }
 
 /// Where HEFT put each task, and when it expects it to run.
@@ -161,14 +350,22 @@ pub fn heft(problem: &Problem, cost: impl Fn(usize, usize) -> Option<f64>) -> Re
         .iter()
         .map(|a| a.iter().map(|(_, c)| c).sum::<f64>() / a.len() as f64)
         .collect();
-    let comm = if units > 1 {
-        problem.cross_unit_ns
-    } else {
-        0.0
+    // An edge's cost in the rank: a copy where the units span domains, else a wake-up.
+    let comm = |t: usize| {
+        if units < 2 {
+            0.0
+        } else if problem.spans_domains() {
+            problem.link.copy_ns(problem.tasks[t].out_bytes)
+        } else {
+            problem.cross_unit_ns
+        }
     };
     let mut rank = vec![0.0f64; n];
     for t in (0..n).rev() {
-        let tail = succs[t].iter().map(|&s| comm + rank[s]).fold(0.0, f64::max);
+        let tail = succs[t]
+            .iter()
+            .map(|&s| comm(t) + rank[s])
+            .fold(0.0, f64::max);
         rank[t] = mean[t] + tail;
     }
     let mut order: Vec<usize> = (0..n).collect();
@@ -179,28 +376,34 @@ pub fn heft(problem: &Problem, cost: impl Fn(usize, usize) -> Option<f64>) -> Re
 
     let mut unit_free = vec![0.0f64; units];
     let mut unit = vec![usize::MAX; n];
-    let mut start = vec![0.0f64; n];
     let mut finish = vec![0.0f64; n];
+    let mut arrived: std::collections::HashMap<(usize, usize), f64> =
+        std::collections::HashMap::new();
     for &t in &order {
-        let mut best: Option<(f64, f64, usize)> = None;
+        let mut best: Option<(f64, usize)> = None;
         for &(u, c) in &allowed[t] {
             let ready = problem.tasks[t]
                 .preds
                 .iter()
-                .map(|&p| finish[p] + if unit[p] == u { 0.0 } else { comm })
+                .map(|&p| arrival(problem, &mut arrived, &finish, &unit, p, u, false))
                 .fold(0.0, f64::max);
-            let s = ready.max(unit_free[u]);
-            let f = s + c;
-            if best.is_none_or(|(bf, _, _)| f < bf) {
-                best = Some((f, s, u));
+            let f = ready.max(unit_free[u]) + c;
+            if best.is_none_or(|(bf, _)| f < bf) {
+                best = Some((f, u));
             }
         }
-        let (f, s, u) = best.expect("every task has a unit");
+        let (f, u) = best.expect("every task has a unit");
         unit[t] = u;
-        start[t] = s;
+        for &p in &problem.tasks[t].preds {
+            arrival(problem, &mut arrived, &finish, &unit, p, u, true);
+        }
         finish[t] = f;
         unit_free[u] = f;
     }
+    if units > 1 {
+        refine(problem, &allowed, &succs, &mut unit, &order, 4);
+    }
+    let (start, finish) = simulate(problem, &allowed, &unit, &order);
     Ok(Placed {
         unit,
         start,
@@ -527,6 +730,7 @@ mod tests {
             keys: Vec::new(),
             preds: preds.to_vec(),
             constraint: Constraint::Free,
+            out_bytes: 0,
         }
     }
 
@@ -535,7 +739,123 @@ mod tests {
             units: vec!["x100".into(), "a100".into()],
             tasks,
             cross_unit_ns: 10.0,
+            domains: Vec::new(),
+            link: Link::default(),
         }
+    }
+
+    /// A GPU and the CPU, each its own memory domain: `units` in order, `domains` matching.
+    fn split_problem(units: &[(&str, usize)], tasks: Vec<Task>, link: Link) -> Problem {
+        Problem {
+            units: units.iter().map(|(u, _)| u.to_string()).collect(),
+            tasks,
+            cross_unit_ns: 10.0,
+            domains: units.iter().map(|&(_, d)| d).collect(),
+            link,
+        }
+    }
+
+    fn sized(name: &str, preds: &[usize], out_bytes: u64) -> Task {
+        Task {
+            out_bytes,
+            ..task(name, preds)
+        }
+    }
+
+    fn owner(name: &str, out_bytes: u64) -> Task {
+        Task {
+            constraint: Constraint::Owner,
+            ..sized(name, &[], out_bytes)
+        }
+    }
+
+    #[test]
+    fn test_chain_stays_on_the_cpu_when_copies_cost_more_than_the_gpu_saves() {
+        // The GPU runs each op in half the time, but a megabyte each way over the link costs
+        // far more than the 150 ns it would save.
+        let tasks = vec![
+            owner("in", 1 << 20),
+            sized("a", &[0], 1 << 20),
+            sized("b", &[1], 1 << 20),
+            sized("c", &[2], 1 << 20),
+        ];
+        let costs = [[0.0, 0.0], [100.0, 50.0], [100.0, 50.0], [100.0, 50.0]];
+        let cost = |t: usize, u: usize| Some(costs[t][u]);
+        let p = split_problem(&[("cpu", 0), ("cuda", 1)], tasks.clone(), Link::default());
+        let placed = heft(&p, cost).unwrap();
+        assert_eq!(placed.unit, vec![0, 0, 0, 0]);
+        assert_eq!(copies(&p, &placed.unit), 0);
+
+        // With shared memory, the same chain goes to the faster unit.
+        let shared = problem(tasks);
+        assert_eq!(heft(&shared, cost).unwrap().unit[1..], [1, 1, 1]);
+    }
+
+    #[test]
+    fn test_one_cpu_only_op_keeps_the_gpu_ops_around_it_on_the_gpu() {
+        // `mid` runs only on the CPU; the GPU ops before and after it stay on the GPU, so
+        // exactly two copies: to the CPU and back.
+        let tasks = vec![
+            owner("in", 4096),
+            sized("a", &[0], 4096),
+            sized("b", &[1], 4096),
+            sized("mid", &[2], 4096),
+            sized("c", &[3], 4096),
+            sized("d", &[4], 4096),
+        ];
+        let inf = f64::INFINITY;
+        // The GPU ops take 100 µs on the CPU, far more than a 10 µs copy.
+        let costs = [
+            [0.0, 0.0],
+            [10.0, 100_000.0],
+            [10.0, 100_000.0],
+            [inf, 10.0],
+            [10.0, 100_000.0],
+            [10.0, 100_000.0],
+        ];
+        let p = split_problem(&[("cuda", 1), ("cpu", 0)], tasks, Link::default());
+        let placed = heft(&p, |t, u| Some(costs[t][u])).unwrap();
+        assert_eq!(placed.unit, vec![0, 0, 0, 1, 0, 0]);
+        assert_eq!(copies(&p, &placed.unit), 2);
+    }
+
+    #[test]
+    fn test_a_copy_into_a_domain_is_charged_once_for_all_its_readers() {
+        // Two CPU-only readers of a GPU value: one copy, so the step is the copy then the two.
+        let tasks = vec![
+            owner("in", 10_000),
+            sized("a", &[0], 0),
+            sized("b", &[0], 0),
+        ];
+        let inf = f64::INFINITY;
+        let costs = [[0.0, 0.0], [inf, 10.0], [inf, 10.0]];
+        let link = Link {
+            latency_ns: 1000.0,
+            bytes_per_ns: 1.0,
+        };
+        let p = split_problem(&[("cuda", 1), ("cpu", 0)], tasks, link);
+        let placed = heft(&p, |t, u| Some(costs[t][u])).unwrap();
+        assert_eq!(placed.unit, vec![0, 1, 1]);
+        assert_eq!(copies(&p, &placed.unit), 1);
+        assert_eq!(placed.makespan(), 11_000.0 + 20.0);
+    }
+
+    #[test]
+    fn test_refinement_brings_back_an_op_greedy_placement_split_off() {
+        // `a` finishes first on the GPU, so HEFT's greedy step puts it there, not seeing that
+        // `b`, CPU-only, must then wait for a 1000-byte copy back. Moving `a` back to the CPU
+        // finishes the step at 101 ns rather than 1002.
+        let tasks = vec![owner("in", 0), sized("a", &[0], 1000), sized("b", &[1], 0)];
+        let inf = f64::INFINITY;
+        let costs = [[0.0, 0.0], [100.0, 1.0], [1.0, inf]];
+        let link = Link {
+            latency_ns: 0.0,
+            bytes_per_ns: 1.0,
+        };
+        let p = split_problem(&[("cpu", 0), ("cuda", 1)], tasks, link);
+        let placed = heft(&p, |t, u| Some(costs[t][u])).unwrap();
+        assert_eq!(placed.unit, vec![0, 0, 0]);
+        assert_eq!(placed.makespan(), 101.0);
     }
 
     #[test]
