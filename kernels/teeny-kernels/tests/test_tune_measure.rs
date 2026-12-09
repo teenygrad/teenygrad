@@ -30,7 +30,8 @@ const OUT: usize = 64;
 
 /// Units 1 and 2, `fast` and `slow`, both `x86-64-v3` on two workers; every launch on
 /// `slow` sleeps 3 ms more.
-/// Also serialises the tests: timings and the allocation count are per process.
+/// Also serialises the tests: timings and the allocation count are per process. Each process
+/// gets a kernel and plan cache of its own.
 fn init() -> MutexGuard<'static, ()> {
     static SERIAL: Mutex<()> = Mutex::new(());
     let guard = SERIAL
@@ -44,6 +45,13 @@ fn init() -> MutexGuard<'static, ()> {
         unsafe {
             std::env::set_var("TEENY_X86_GROUPS", "fast:2:x86-64-v3,slow:2:x86-64-v3");
             std::env::set_var("TEENY_X86_GROUP_DELAY_US", "slow:3000");
+            // A cache of this process's own: nextest runs each test in a process, and the
+            // plans one writes would otherwise be found by another, mid-test.
+            std::env::set_var(
+                "TEENYC_CACHE_DIR",
+                std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+                    .join(format!("tune-measure-{}", std::process::id())),
+            );
         };
     });
     guard
@@ -51,6 +59,20 @@ fn init() -> MutexGuard<'static, ()> {
 
 /// `x [8, 64] -> Linear 64->64`, compiled for every unit; the Linear's node.
 fn model(device: &teeny_runtime::Device<'static>) -> (RuntimeModel<'static>, usize) {
+    model_with(
+        device,
+        &CompileOptions {
+            policy: VariantPolicy::All,
+            ..Default::default()
+        },
+    )
+}
+
+/// [`model`] compiled with `options`.
+fn model_with(
+    device: &teeny_runtime::Device<'static>,
+    options: &CompileOptions,
+) -> (RuntimeModel<'static>, usize) {
     let (_, target) = device_and_target();
     let mut g = Graph::new();
     let x = g.add_node(
@@ -77,10 +99,7 @@ fn model(device: &teeny_runtime::Device<'static>) -> (RuntimeModel<'static>, usi
         &target,
         ROWS,
         false,
-        &CompileOptions {
-            policy: VariantPolicy::All,
-            ..Default::default()
-        },
+        options,
     )
     .expect("compile");
     let node = model.graph_to_dag()[linear];
@@ -299,4 +318,92 @@ fn test_kept_plan_is_written_and_avoids_the_delayed_unit() {
     // The model runs as before.
     assert_eq!(model.node_unit(node), Some(UnitId::WHOLE_DEVICE));
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The units' names, unit 0 first.
+fn unit_names(device: &teeny_runtime::Device<'static>) -> Vec<String> {
+    use teeny_core::device::Device as _;
+    device
+        .units()
+        .unwrap()
+        .into_iter()
+        .map(|u| u.name)
+        .collect()
+}
+
+/// Compiles the model for `TEENY_PLACEMENT=auto` with `pins`, and removes any plan an
+/// earlier run left for it.
+fn auto_model(
+    device: &teeny_runtime::Device<'static>,
+    pins: &str,
+) -> (RuntimeModel<'static>, usize) {
+    use teeny_runtime::model::{Pins, Placement};
+    let (model, node) = model_with(
+        device,
+        &CompileOptions {
+            policy: VariantPolicy::All,
+            pins: Pins::parse(pins).unwrap(),
+            placement: Placement::Auto,
+            ..Default::default()
+        },
+    );
+    let path = teeny_runtime::place::Plan::path(
+        &teeny_runtime::tune::cache_dir(),
+        &model.graph_identity(&unit_names(device)).hash(),
+        &format!("rows={ROWS}"),
+    );
+    let _ = std::fs::remove_file(path);
+    (model, node)
+}
+
+#[test]
+fn test_second_load_does_not_tune() {
+    use teeny_runtime::model::auto_tunes;
+    let _serial = init();
+    let (device, _) = device_and_target();
+    let x = vec![0.5f32; ROWS * IN];
+    let (mut first, node) = auto_model(&device, "");
+    let tunes = auto_tunes();
+    let want = first.run(&device, &[&x], &[node]).expect("first run");
+    assert_eq!(auto_tunes(), tunes + 1, "the first load tunes");
+    let placed_on = first.node_unit(node);
+    // A second load of the same graph: the plan is on disk now.
+    let (mut second, node) = model_with(
+        &device,
+        &CompileOptions {
+            policy: VariantPolicy::All,
+            placement: teeny_runtime::model::Placement::Auto,
+            ..Default::default()
+        },
+    );
+    let got = second.run(&device, &[&x], &[node]).expect("second run");
+    assert_eq!(auto_tunes(), tunes + 1, "the second load found the plan");
+    assert_eq!(second.node_unit(node), placed_on);
+    assert_eq!(got, want);
+}
+
+#[test]
+fn test_pinned_plan_does_not_load_unpinned() {
+    use teeny_runtime::model::auto_tunes;
+    let _serial = init();
+    let (device, _) = device_and_target();
+    let x = vec![0.25f32; ROWS * IN];
+    let (mut pinned, node) = auto_model(&device, "*=fast");
+    let (mut unpinned, _) = auto_model(&device, "");
+    let units = unit_names(&device);
+    assert_ne!(
+        pinned.graph_identity(&units).hash(),
+        unpinned.graph_identity(&units).hash()
+    );
+    let tunes = auto_tunes();
+    pinned.run(&device, &[&x], &[node]).expect("pinned run");
+    assert_eq!(pinned.node_unit(node), Some(UnitId(1)), "the pin holds");
+    assert_eq!(auto_tunes(), tunes + 1);
+    // The pinned plan is on disk; the unpinned model doesn't take it, and tunes its own.
+    unpinned.run(&device, &[&x], &[node]).expect("unpinned run");
+    assert_eq!(
+        auto_tunes(),
+        tunes + 2,
+        "the unpinned load tuned for its own plan"
+    );
 }

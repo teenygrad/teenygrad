@@ -25,7 +25,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::{Buffer, Device, ExecKernel, Program, Target};
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -556,11 +556,18 @@ impl CompileOptions {
     /// What [`RuntimeModel::compile`] uses: [`VariantPolicy::Single`], the pins
     /// `TEENY_PLACE` sets ([`Pins::from_env`]), and `TEENY_PLACEMENT`'s
     /// [`Placement`].
+    /// [`Placement::Auto`] compiles with [`VariantPolicy::All`], since it may place a node
+    /// on any unit.
     pub fn from_env() -> Result<Self> {
+        let placement = Placement::from_env()?;
         Ok(Self {
-            policy: VariantPolicy::Single,
+            policy: if placement == Placement::Auto {
+                VariantPolicy::All
+            } else {
+                VariantPolicy::Single
+            },
             pins: Pins::from_env()?,
-            placement: Placement::from_env()?,
+            placement,
             arena_cap_words: match std::env::var("TEENY_ARENA_CAP_WORDS") {
                 Ok(v) => Some(v.trim().parse().with_context(|| {
                     format!("TEENY_ARENA_CAP_WORDS={v:?} is not a number of words")
@@ -584,10 +591,17 @@ pub enum Placement {
     /// ([`teeny_core::model::RuntimeOp::per_step_slots`]), or a pinned node, runs as `off`
     /// ([`RuntimeModel::schedule_refusal`] says why).
     Sequential,
+    /// Run each row count by its plan (`plans/` under the kernel cache): `auto`. The first
+    /// run at a row count without one tunes the launches the Tune DB is missing, inside
+    /// `TEENY_TUNE_BUDGET` seconds (60 by default), places the nodes, and writes the plan
+    /// [`crate::place::keep_gate`] allows. A placed plan runs as a schedule across the
+    /// units, a `sequential` one as [`Self::Sequential`]; with no plan the run is
+    /// [`Self::Off`], and says why once per process. Compiles every unit's variants.
+    Auto,
 }
 
 impl Placement {
-    /// `TEENY_PLACEMENT`: `off` (or unset) or `sequential`.
+    /// `TEENY_PLACEMENT`: `off` (or unset), `sequential` or `auto`.
     pub fn from_env() -> Result<Self> {
         match std::env::var("TEENY_PLACEMENT") {
             Ok(value) => value.parse(),
@@ -603,7 +617,10 @@ impl std::str::FromStr for Placement {
         match s.trim() {
             "" | "off" => Ok(Self::Off),
             "sequential" => Ok(Self::Sequential),
-            other => bail!("TEENY_PLACEMENT={other:?}: the placements are `off` and `sequential`"),
+            "auto" => Ok(Self::Auto),
+            other => bail!(
+                "TEENY_PLACEMENT={other:?}: the placements are `off`, `sequential` and `auto`"
+            ),
         }
     }
 }
@@ -657,6 +674,42 @@ impl Pins {
             .iter()
             .find(|(pattern, _)| glob_matches(pattern, name))
             .map(|(_, unit)| unit.as_str())
+    }
+}
+
+/// [`Placement::Auto`]'s decision for one row count.
+#[derive(Debug, Clone)]
+enum AutoState {
+    /// Run each listed node on its unit, the rest on unit 0.
+    Placed(Vec<(usize, UnitId)>),
+    /// Run as [`Placement::Sequential`].
+    Sequential,
+    /// Run as [`Placement::Off`], for this reason.
+    Off(String),
+}
+
+/// How many times [`Placement::Auto`] has tuned in this process: a test's way to see that
+/// a second load found the plan the first wrote.
+static AUTO_TUNES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// How many times [`Placement::Auto`] has tuned a model in this process.
+pub fn auto_tunes() -> usize {
+    AUTO_TUNES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Says, once per process, why [`Placement::Auto`] runs a model as `off`.
+fn explain_auto_once(why: &str) {
+    static EXPLAINED: std::sync::Once = std::sync::Once::new();
+    EXPLAINED.call_once(|| eprintln!("TEENY_PLACEMENT=auto: running as `off`: {why}"));
+}
+
+/// `TEENY_TUNE_BUDGET`, in seconds; 60 when unset.
+fn tune_budget() -> Result<Duration> {
+    match std::env::var("TEENY_TUNE_BUDGET") {
+        Ok(v) => Ok(Duration::from_secs_f64(v.trim().parse().with_context(
+            || format!("TEENY_TUNE_BUDGET={v:?} is not a number of seconds"),
+        )?)),
+        Err(_) => Ok(Duration::from_secs(60)),
     }
 }
 
@@ -718,8 +771,10 @@ struct NodeOp<'a> {
     kernel: Arc<str>,
     /// The forward kernel compiled for each unit, unit 0 first.
     variants: Vec<(UnitId, SharedProgram)>,
-    /// The unit this node runs on: unit 0, unless a pin placed it.
+    /// The unit this node runs on: unit 0, unless a pin or an `auto` plan placed it.
     unit: UnitId,
+    /// The unit `TEENY_PLACE` pinned the node to, or unit 0: what an `auto` plan can't move.
+    pinned: UnitId,
     runtime_op: Arc<dyn RuntimeOp>,
     params: Vec<Buffer<'a, f32>>,
     param_shapes: Vec<Vec<usize>>,
@@ -791,6 +846,8 @@ pub struct RuntimeModel<'a> {
     /// recorded it: its kernels read this model's inputs and weights.
     id: u64,
     /// How forward runs issue their launches.
+    /// [`Placement::Auto`]'s decision for each row count it has run at.
+    auto: HashMap<usize, AutoState>,
     /// The pins it was compiled with, for its graph hash.
     pins: Pins,
     /// The variant policy it was compiled with, for its graph hash.
@@ -1141,6 +1198,7 @@ impl<'a> RuntimeModel<'a> {
                     kernel,
                     variants,
                     unit: placed_unit,
+                    pinned: placed_unit,
                     runtime_op,
                     params,
                     param_shapes,
@@ -1267,6 +1325,7 @@ impl<'a> RuntimeModel<'a> {
             unloaded,
             id: NEXT_MODEL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             placement: options.placement,
+            auto: HashMap::new(),
             pins: options.pins.clone(),
             policy: options.policy,
             arena_cap_words: options.arena_cap_words,
@@ -1812,7 +1871,137 @@ impl<'a> RuntimeModel<'a> {
         if self.placement == Placement::Sequential && self.schedule_refusal.is_none() {
             return self.run_scheduled(device, inputs, outputs);
         }
+        if self.placement == Placement::Auto {
+            return self.run_auto(device, inputs, outputs);
+        }
         self.run_inner(device, inputs, outputs, false)
+    }
+
+    /// [`Self::run_feeds`] for [`Placement::Auto`]: decides this row count's placement the
+    /// first time ([`Self::resolve_auto`]), puts the nodes on its units, and runs.
+    fn run_auto(
+        &mut self,
+        device: &Device<'a>,
+        inputs: &[Feed<'_>],
+        outputs: &[usize],
+    ) -> Result<Vec<Vec<f32>>> {
+        if !self.auto.contains_key(&self.rows) {
+            let state = self.resolve_auto(device);
+            if let AutoState::Off(why) = &state {
+                explain_auto_once(why);
+            }
+            self.auto.insert(self.rows, state);
+        }
+        let units: Option<Vec<(usize, UnitId)>> = match &self.auto[&self.rows] {
+            AutoState::Placed(units) => Some(units.clone()),
+            AutoState::Sequential => Some(Vec::new()),
+            AutoState::Off(_) => None,
+        };
+        let Some(units) = units else {
+            return self.run_inner(device, inputs, outputs, false);
+        };
+        let mut changed = false;
+        for &idx in &self.topo {
+            let planned = units.iter().find(|(n, _)| *n == idx).map(|(_, u)| *u);
+            if let Some(op) = self.nodes[idx].op.as_mut() {
+                // A pin wins over the plan, and a node neither places runs on unit 0.
+                let want = if op.pinned != UnitId::WHOLE_DEVICE {
+                    op.pinned
+                } else {
+                    planned.unwrap_or(UnitId::WHOLE_DEVICE)
+                };
+                if op.unit != want {
+                    op.unit = want;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.schedule = None;
+        }
+        if self.schedule_refusal.is_some() {
+            return self.run_inner(device, inputs, outputs, false);
+        }
+        self.run_scheduled(device, inputs, outputs)
+    }
+
+    /// The placement [`Placement::Auto`] runs this row count with: the plan for this graph
+    /// and row count if one was written and its binaries are in the kernel cache; else,
+    /// tuning what the Tune DB lacks and placing, inside `TEENY_TUNE_BUDGET`, what
+    /// [`crate::place::keep_gate`] decided; else `off`, and why.
+    fn resolve_auto(&mut self, device: &Device<'a>) -> AutoState {
+        match self.resolve_auto_inner(device) {
+            Ok(state) => state,
+            Err(e) => AutoState::Off(format!("{e:#}")),
+        }
+    }
+
+    fn resolve_auto_inner(&mut self, device: &Device<'a>) -> Result<AutoState> {
+        use crate::place::{Decision, Plan, PlanBody};
+        use teeny_core::device::Device as _;
+        let started = Instant::now();
+        let budget = tune_budget()?;
+        let cache = crate::tune::cache_dir();
+        let infos = device.units()?;
+        let units: Vec<String> = infos.iter().map(|u| u.name.clone()).collect();
+        let id_of = |name: &str| infos.iter().find(|u| u.name == name).map(|u| u.id);
+        let bucket = format!("rows={}", self.rows);
+        let graph = self.graph_identity(&units).hash();
+        let to_state = |plan: &Plan| -> Result<AutoState> {
+            plan.check_binaries(|b| plan_binary_present(&cache, b))?;
+            Ok(match &plan.body {
+                PlanBody::Sequential => AutoState::Sequential,
+                PlanBody::Placed { nodes, .. } => AutoState::Placed(
+                    nodes
+                        .iter()
+                        .map(|n| {
+                            let unit = id_of(&n.unit).with_context(|| {
+                                format!(
+                                    "the plan places node {} on `{}`, not a unit here",
+                                    n.node, n.unit
+                                )
+                            })?;
+                            Ok((n.node, unit))
+                        })
+                        .collect::<Result<_>>()?,
+                ),
+            })
+        };
+        if let Some(plan) = Plan::read(&cache, &graph, &bucket)? {
+            return to_state(&plan);
+        }
+        if units.len() < 2 {
+            bail!("the device has one unit, so there's nothing to place");
+        }
+        let fingerprint = crate::tune::Fingerprint::of(device)?;
+        let mut db = crate::tune::TuneDb::open(&cache, &fingerprint)?;
+        AUTO_TUNES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tuned = self.tune_into_until(
+            device,
+            &mut db,
+            &mut crate::tune::Rng::new(0x7e11_7e11),
+            &crate::tune::TuneOptions::default(),
+            Some(started + budget),
+        )?;
+        if tuned.stopped {
+            bail!(
+                "TEENY_TUNE_BUDGET ({budget:?}) ran out tuning {bucket}; the Tune DB keeps the \
+                 {} launches measured, and the next load continues",
+                tuned.written
+            );
+        }
+        let keep = crate::place::KeepOptions {
+            budget: budget.saturating_sub(started.elapsed()),
+            ..Default::default()
+        };
+        let (decision, _) = self.plan_auto(device, &db, &bucket, &cache, &keep, 20_000.0)?;
+        match &decision {
+            Decision::NoPlan(why) => bail!("{why}"),
+            _ => match Plan::read(&cache, &graph, &bucket)? {
+                Some(plan) => to_state(&plan),
+                None => bail!("the plan for {bucket} wasn't written"),
+            },
+        }
     }
 
     /// [`Self::run_feeds`] for [`Placement::Sequential`]: lays out the schedule if the one
@@ -2037,6 +2226,19 @@ impl<'a> RuntimeModel<'a> {
         rng: &mut crate::tune::Rng,
         options: &crate::tune::TuneOptions,
     ) -> Result<crate::tune::TuneReport> {
+        self.tune_into_until(device, db, rng, options, None)
+    }
+
+    /// [`Self::tune_into`], stopping before a node once `deadline` has passed
+    /// ([`crate::tune::TuneReport::stopped`]); the lines written so far stay.
+    pub fn tune_into_until(
+        &self,
+        device: &Device<'a>,
+        db: &mut crate::tune::TuneDb,
+        rng: &mut crate::tune::Rng,
+        options: &crate::tune::TuneOptions,
+        deadline: Option<Instant>,
+    ) -> Result<crate::tune::TuneReport> {
         use teeny_core::device::Device as _;
         let names: std::collections::HashMap<UnitId, String> = device
             .units()?
@@ -2059,6 +2261,10 @@ impl<'a> RuntimeModel<'a> {
             if known {
                 report.skipped += 1;
                 continue;
+            }
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                report.stopped = true;
+                break;
             }
             let measured = self.tune_node(device, node, rng, options)?;
             let records: Vec<crate::tune::Record> = measured

@@ -770,4 +770,6 @@ pub struct TuneReport {
     pub skipped: usize,
     /// Lines written.
     pub written: usize,
+    /// Whether it stopped at its deadline with nodes left to tune.
+    pub stopped: bool,
 }
