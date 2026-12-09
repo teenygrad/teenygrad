@@ -660,6 +660,15 @@ impl Pins {
     }
 }
 
+/// What [`RuntimeModel::plan_heft`] and [`RuntimeModel::plan_auto`] place: the problem,
+/// each task's cost per unit, the units' ids, and the launches not yet measured.
+struct PlacementInputs {
+    problem: crate::place::Problem,
+    costs: Vec<Vec<Option<f64>>>,
+    ids: Vec<UnitId>,
+    missing: Vec<String>,
+}
+
 /// The kernel cache file a variant was loaded from, as a plan names it: on the CPU
 /// backends the file's name. CUDA programs don't keep their path, so there it's the kernel
 /// id and the backend, which every cache that compiled the kernel has.
@@ -2089,6 +2098,104 @@ impl<'a> RuntimeModel<'a> {
         }
     }
 
+    /// The HEFT problem for this model on `device`'s units: tasks in run order, and each
+    /// task's cost on each unit from `db` (`None` where it has no variant, or its variant
+    /// isn't measured or valid there). Also every (node, unit) with a variant whose launch
+    /// keys `db` hasn't measured at all, by name.
+    fn placement_inputs(
+        &self,
+        device: &Device<'a>,
+        db: &crate::tune::TuneDb,
+        cross_unit_ns: f64,
+    ) -> Result<PlacementInputs> {
+        use crate::place::{Constraint, Problem, Task};
+        use teeny_core::device::Device as _;
+        let infos = device.units()?;
+        let units: Vec<String> = infos.iter().map(|u| u.name.clone()).collect();
+        let ids: Vec<UnitId> = infos.iter().map(|u| u.id).collect();
+        let keys: HashMap<usize, Vec<crate::tune::KernelKey>> =
+            self.kernel_keys().nodes.into_iter().collect();
+        // Tasks in run order, so every task follows its inputs.
+        let position: HashMap<usize, usize> = self
+            .topo
+            .iter()
+            .enumerate()
+            .map(|(t, &idx)| (idx, t))
+            .collect();
+        let mut missing = Vec::new();
+        let mut costs = Vec::with_capacity(self.topo.len());
+        let mut tasks = Vec::with_capacity(self.topo.len());
+        for &idx in &self.topo {
+            let name = format!("node {idx} ({})", self.display_name(idx));
+            let node_keys = keys.get(&idx).cloned().unwrap_or_default();
+            let constraint = match &self.nodes[idx].op {
+                None => Constraint::Owner,
+                Some(_) => match self
+                    .pins
+                    .unit_for(self.names.get(&idx).map_or("", String::as_str))
+                {
+                    Some(unit) => Constraint::Pinned(unit.to_string()),
+                    None => Constraint::Free,
+                },
+            };
+            let row: Vec<Option<f64>> = (0..units.len())
+                .map(|u| {
+                    let op = self.nodes[idx].op.as_ref()?;
+                    op.variants
+                        .iter()
+                        .any(|(unit, _)| *unit == ids[u])
+                        .then_some(())?;
+                    if node_keys.iter().any(|k| db.get(&units[u], k).is_none()) {
+                        missing.push(format!("{name} on {}", units[u]));
+                    }
+                    crate::place::node_cost(db, &units[u], &node_keys)
+                })
+                .collect();
+            costs.push(row);
+            tasks.push(Task {
+                name,
+                keys: node_keys,
+                preds: self.parents[idx]
+                    .iter()
+                    .filter_map(|p| position.get(p).copied())
+                    .collect(),
+                constraint,
+            });
+        }
+        Ok(PlacementInputs {
+            problem: Problem {
+                units,
+                tasks,
+                cross_unit_ns,
+            },
+            costs,
+            ids,
+            missing,
+        })
+    }
+
+    /// The placed nodes of `placed`, each with the binary its unit's variant runs.
+    fn placed_nodes(
+        &self,
+        inputs: &PlacementInputs,
+        placed: &crate::place::Placed,
+    ) -> Vec<crate::place::PlacedNode> {
+        self.topo
+            .iter()
+            .enumerate()
+            .filter_map(|(t, &idx)| {
+                let op = self.nodes[idx].op.as_ref()?;
+                let unit = placed.unit[t];
+                let (_, program) = op.variants.iter().find(|(u, _)| *u == inputs.ids[unit])?;
+                Some(crate::place::PlacedNode {
+                    node: idx,
+                    unit: inputs.problem.units[unit].clone(),
+                    binary: program_binary(&op.kernel, program),
+                })
+            })
+            .collect()
+    }
+
     /// Places this model's nodes on `device`'s units with HEFT
     /// ([`crate::place::heft`]), each node's cost on a unit the sum of its launches' medians
     /// in `db`, and where it has no variant, none. A pinned node stays on its pin's unit,
@@ -2104,86 +2211,121 @@ impl<'a> RuntimeModel<'a> {
         bucket: &str,
         cross_unit_ns: f64,
     ) -> Result<(crate::place::Placed, crate::place::Plan)> {
-        use crate::place::{Constraint, PlacedNode, Plan, PlanBody, Problem, Task};
-        use teeny_core::device::Device as _;
-        let infos = device.units()?;
-        let units: Vec<String> = infos.iter().map(|u| u.name.clone()).collect();
-        let ids: Vec<UnitId> = infos.iter().map(|u| u.id).collect();
-        let keys: HashMap<usize, Vec<crate::tune::KernelKey>> =
-            self.kernel_keys().nodes.into_iter().collect();
-        // Tasks in run order, so every task follows its inputs.
-        let position: HashMap<usize, usize> = self
-            .topo
-            .iter()
-            .enumerate()
-            .map(|(t, &idx)| (idx, t))
-            .collect();
-        let tasks: Vec<Task> = self
-            .topo
-            .iter()
-            .map(|&idx| {
-                let name = self.display_name(idx);
-                let constraint = match &self.nodes[idx].op {
-                    None => Constraint::Owner,
-                    Some(_) => match self
-                        .pins
-                        .unit_for(self.names.get(&idx).map_or("", String::as_str))
-                    {
-                        Some(unit) => Constraint::Pinned(unit.to_string()),
-                        None => Constraint::Free,
-                    },
-                };
-                Task {
-                    name: format!("node {idx} ({name})"),
-                    keys: keys.get(&idx).cloned().unwrap_or_default(),
-                    preds: self.parents[idx]
-                        .iter()
-                        .filter_map(|p| position.get(p).copied())
-                        .collect(),
-                    constraint,
-                }
-            })
-            .collect();
-        let problem = Problem {
-            units: units.clone(),
-            tasks,
-            cross_unit_ns,
-        };
-        let placed = crate::place::heft(&problem, |t, u| {
-            let idx = self.topo[t];
-            let op = self.nodes[idx].op.as_ref()?;
-            op.variants
-                .iter()
-                .any(|(unit, _)| *unit == ids[u])
-                .then_some(())?;
-            crate::place::node_cost(db, &units[u], &problem.tasks[t].keys)
-        })?;
-        let nodes = self
-            .topo
-            .iter()
-            .enumerate()
-            .filter_map(|(t, &idx)| {
-                let op = self.nodes[idx].op.as_ref()?;
-                let unit = placed.unit[t];
-                let (_, program) = op.variants.iter().find(|(u, _)| *u == ids[unit])?;
-                Some(PlacedNode {
-                    node: idx,
-                    unit: units[unit].clone(),
-                    binary: program_binary(&op.kernel, program),
-                })
-            })
-            .collect();
-        let plan = Plan {
+        let inputs = self.placement_inputs(device, db, cross_unit_ns)?;
+        let placed = crate::place::heft(&inputs.problem, |t, u| inputs.costs[t][u])?;
+        let plan = crate::place::Plan {
             format: crate::tune::PLAN_FORMAT,
-            graph: self.graph_identity(&units).hash(),
+            graph: self.graph_identity(&inputs.problem.units).hash(),
             bucket: bucket.to_string(),
-            units,
-            body: PlanBody::Placed {
-                nodes,
+            units: inputs.problem.units.clone(),
+            body: crate::place::PlanBody::Placed {
+                nodes: self.placed_nodes(&inputs, &placed),
                 expected_ns: placed.makespan() as u64,
             },
         };
         Ok((placed, plan))
+    }
+
+    /// Places this model with HEFT and corrects for contention
+    /// ([`crate::place::keep_gate`]), measuring each round's step, and the sequential step
+    /// on unit 0, on zeroed inputs (a legal token id, and a legal float). Writes the plan
+    /// the decision calls for under `cache` (`plans/<graph-hash>-<bucket>.json`), and
+    /// returns the decision and the plan's path.
+    ///
+    /// No plan is written when the budget runs out or a key `db` hasn't measured is
+    /// needed ([`crate::place::Decision::NoPlan`] says which); `db` keeps what it has.
+    /// The model's units and placement are as they were afterwards.
+    pub fn plan_auto(
+        &mut self,
+        device: &Device<'a>,
+        db: &crate::tune::TuneDb,
+        bucket: &str,
+        cache: &std::path::Path,
+        keep: &crate::place::KeepOptions,
+        cross_unit_ns: f64,
+    ) -> Result<(crate::place::Decision, Option<std::path::PathBuf>)> {
+        use crate::place::Decision;
+        let started = Instant::now();
+        let inputs = self.placement_inputs(device, db, cross_unit_ns)?;
+        if let Some(first) = inputs.missing.first() {
+            let why = format!(
+                "{} launches the Tune DB hasn't measured, {first} first",
+                inputs.missing.len()
+            );
+            return Ok((Decision::NoPlan(why), None));
+        }
+        let saved: Vec<(usize, UnitId)> = self
+            .topo
+            .iter()
+            .filter_map(|&idx| Some((idx, self.nodes[idx].op.as_ref()?.unit)))
+            .collect();
+        let placement = self.placement;
+        let zeros: Vec<Vec<f32>> = self
+            .feeds
+            .iter()
+            .map(|&idx| {
+                let node = &self.nodes[idx];
+                let elems: usize = node.output_shape.iter().product();
+                vec![0.0f32; (elems * dtype_bytes(node.dtype)).div_ceil(4)]
+            })
+            .collect();
+        let outputs: Vec<usize> = (0..self.nodes.len())
+            .filter(|&idx| !self.parents.iter().any(|ps| ps.contains(&idx)))
+            .collect();
+        let topo = self.topo.clone();
+        let ids = inputs.ids.clone();
+        let timing = crate::tune::TuneOptions {
+            warmup: 1,
+            min_runs: 5,
+            max_runs: 21,
+            budget: keep.budget / 8,
+            ..Default::default()
+        };
+        let decision = {
+            let model = std::cell::RefCell::new(&mut *self);
+            let mut measure =
+                |placed: Option<&crate::place::Placed>| -> Result<crate::tune::Timing> {
+                    let mut model = model.borrow_mut();
+                    for (t, &idx) in topo.iter().enumerate() {
+                        if let Some(op) = model.nodes[idx].op.as_mut() {
+                            op.unit = match placed {
+                                Some(p) => ids[p.unit[t]],
+                                None => UnitId::WHOLE_DEVICE,
+                            };
+                        }
+                    }
+                    model.set_placement(Placement::Sequential);
+                    let feeds: Vec<Feed<'_>> = zeros.iter().map(|z| Feed::Copy(z)).collect();
+                    crate::tune::time_runs(&timing, || {
+                        let at = Instant::now();
+                        model.run_feeds(device, &feeds, &outputs)?;
+                        Ok(at.elapsed())
+                    })
+                };
+            crate::place::keep_gate(
+                &inputs.problem,
+                &inputs.costs,
+                keep,
+                &|| started.elapsed(),
+                &mut measure,
+            )
+        };
+        for (idx, unit) in saved {
+            if let Some(op) = self.nodes[idx].op.as_mut() {
+                op.unit = unit;
+            }
+        }
+        self.set_placement(placement);
+        let decision = decision?;
+        let graph = self.graph_identity(&inputs.problem.units).hash();
+        let plan = decision.plan(&graph, bucket, &inputs.problem.units, |placed| {
+            self.placed_nodes(&inputs, placed)
+        });
+        let path = match plan {
+            Some(plan) => Some(plan.write(cache)?),
+            None => None,
+        };
+        Ok((decision, path))
     }
 
     /// Every forward launch of this model at its current row count, as
