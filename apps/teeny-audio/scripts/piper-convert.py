@@ -57,6 +57,7 @@ def main() -> None:
         return ""
 
     producer = {out: node for node in graph.node for out in node.output}
+    node_outputs = {node.name: list(node.output) for node in graph.node}
 
     def affine_scale(name: str) -> str:
         """`X.exp` when `name` multiplies the output of a node that subtracts `X.m`."""
@@ -104,6 +105,13 @@ def main() -> None:
             weighted = [(n, op, s) for n, op, s in uses if op in ("Conv", "ConvTranspose", "MatMul", "Gemm") and s in SLOT]
             # Older exports leave the duration flow's exp(logs) unnamed: `(x - flows.0.m) * it`.
             affine = affine_scale(init.name)
+            # Some exports (en_GB-cori-high, en_US-ljspeech-high) keep `logs` and take its exp at
+            # run time: `(x - flows.0.m) * Exp(it)`. Fold the exp here, as other exports do.
+            exps = [producer_out for n, op, s in uses if op == "Exp" for producer_out in node_outputs[n]]
+            if not affine and exps:
+                affine = next((a for a in map(affine_scale, exps) if a), "")
+                if affine:
+                    value = np.exp(value.astype(np.float32))
             if affine:
                 key = affine
             elif not weighted:
