@@ -1989,6 +1989,52 @@ impl<'a> RuntimeModel<'a> {
         Ok(measured)
     }
 
+    /// Tunes every node whose launch keys aren't all in `db` on every one of its units,
+    /// appending each node's lines as it finishes ([`crate::tune::TuneDb`]), at the
+    /// model's current row count. A key already measured, by an earlier tune or by an
+    /// earlier node of this one (a repeated layer), isn't timed again.
+    pub fn tune_into(
+        &self,
+        device: &Device<'a>,
+        db: &mut crate::tune::TuneDb,
+        rng: &mut crate::tune::Rng,
+        options: &crate::tune::TuneOptions,
+    ) -> Result<crate::tune::TuneReport> {
+        use teeny_core::device::Device as _;
+        let names: std::collections::HashMap<UnitId, String> = device
+            .units()?
+            .into_iter()
+            .map(|u| (u.id, u.name))
+            .collect();
+        let name = |unit: UnitId| {
+            names
+                .get(&unit)
+                .cloned()
+                .unwrap_or_else(|| format!("unit{}", unit.0))
+        };
+        let mut report = crate::tune::TuneReport::default();
+        for (node, keys) in self.kernel_keys().nodes {
+            let units = self.variant_units(node).unwrap_or_default();
+            let known = units.iter().all(|&unit| {
+                let unit = name(unit);
+                keys.iter().all(|key| db.get(&unit, key).is_some())
+            });
+            if known {
+                report.skipped += 1;
+                continue;
+            }
+            let measured = self.tune_node(device, node, rng, options)?;
+            let records: Vec<crate::tune::Record> = measured
+                .iter()
+                .map(|m| crate::tune::Record::of(m, &name(m.unit)))
+                .collect();
+            db.append(&records)?;
+            report.tuned += 1;
+            report.written += records.len();
+        }
+        Ok(report)
+    }
+
     /// Every forward launch of this model at its current row count, as
     /// [`crate::tune::KernelKey`]s, node by node in the order a run launches them.
     /// Arguments that change from step to step aren't part of a key, so a key is the same

@@ -322,6 +322,106 @@ impl Builder {
     }
 }
 
+/// One layer's graph, as the engine compiles it: the token count left to the row count.
+pub(crate) struct LayerGraph {
+    builder: Builder,
+    out: super::model::Layer,
+}
+
+impl LayerGraph {
+    /// Layer `layer`'s graph, attending over `n_states` block states ([`block_counts`])
+    /// and a KV cache of `capacity` rows.
+    pub(crate) fn build(
+        cfg: &Inkling2TextConfig,
+        layer: usize,
+        n_states: usize,
+        capacity: usize,
+        past: &PastLen,
+    ) -> Self {
+        let hid = cfg.hidden_size;
+        let kv = cfg.num_key_value_heads * cfg.head_dim;
+        let kw = cfg.sconv_kernel_size - 1;
+        let core = cfg.loop_config.core_start..cfg.loop_config.core_end;
+        let t = None;
+        let b = Builder::new_dyn(&[t, Some(hid)]);
+        let boundary = layer.is_multiple_of(cfg.n_layers_per_attn_res_block);
+        let mlp_states = n_states + usize::from(boundary);
+        // [T, n, hidden]: the same bytes as the [T * n, hidden] the block
+        // attention reads, with the token count leading so it follows the rows.
+        let block_states = b.input_dyn(&[t, Some(n_states), Some(hid)]);
+        let mlp_block_states = b.input_dyn(&[t, Some(mlp_states), Some(hid)]);
+        let k_hist = b.input(&[kw, kv]);
+        let v_hist = b.input(&[kw, kv]);
+        let attn_hist = b.input(&[kw, hid]);
+        let mlp_hist = b.input(&[kw, hid]);
+        let k_cache = b.input(&[capacity, kv]);
+        let v_cache = b.input(&[capacity, kv]);
+        let msgs: Option<Vec<SymTensor>> = core
+            .contains(&layer)
+            .then(|| (0..4).map(|_| b.input_dyn(&[t, Some(hid)])).collect());
+        let scale = msgs.as_ref().map(|_| b.input_dyn(&[t, Some(hid)]));
+        let msg_refs: Option<[&SymTensor; 4]> = msgs.as_ref().map(|m| [&m[0], &m[1], &m[2], &m[3]]);
+        let inputs = LayerInputs {
+            x: &b.first,
+            block_states: &block_states,
+            n_states,
+            mlp_block_states: &mlp_block_states,
+            mlp_n_states: mlp_states,
+            k_hist: &k_hist,
+            v_hist: &v_hist,
+            attn_hist: &attn_hist,
+            mlp_hist: &mlp_hist,
+            k_cache: &k_cache,
+            v_cache: &v_cache,
+            messages: msg_refs,
+            msg_scale: scale.as_ref(),
+            // One graph serves the whole sequence, so the bias has to be as wide
+            // as the cache can ever be rather than as wide as it is today.
+            bias_width: Some(capacity),
+        };
+        let out = build_layer::<f32>(cfg, layer, &inputs, past.clone());
+        Self { builder: b, out }
+    }
+
+    /// The outputs, in the order the engine reads them.
+    fn outputs(&self) -> [&SymTensor; 7] {
+        [
+            &self.out.out,
+            &self.out.k,
+            &self.out.v,
+            &self.out.conv_in[0],
+            &self.out.conv_in[1],
+            &self.out.conv_in[2],
+            &self.out.conv_in[3],
+        ]
+    }
+
+    /// Compiles the graph with every unit's variant, for `rows` tokens at most, its
+    /// parameters left to the tuner's random ones.
+    pub(crate) fn compile_for_tuning<'d>(
+        &self,
+        device: &runtime::Device<'d>,
+        rows: usize,
+    ) -> anyhow::Result<RuntimeModel<'d>> {
+        let lowering = TritonLowering::new();
+        let target = runtime::default_target(device)?;
+        let g: &Graph = &self.builder.graph.borrow();
+        RuntimeModel::compile_with(
+            device,
+            g,
+            &lowering,
+            LoweringMode::Inference,
+            &target,
+            rows,
+            false,
+            &runtime::model::CompileOptions {
+                policy: runtime::model::VariantPolicy::All,
+                ..Default::default()
+            },
+        )
+    }
+}
+
 /// How many committed block states each layer sees, by walking the action sequence.
 ///
 /// This has to agree across a core layer's three passes or the graph could not be
@@ -460,11 +560,8 @@ impl<'d> Engine<'d> {
         capacity: usize,
     ) -> anyhow::Result<Self> {
         let hid = cfg.hidden_size;
-        let kv = cfg.num_key_value_heads * cfg.head_dim;
-        let kw = cfg.sconv_kernel_size - 1;
         let blocks = block_counts(&cfg)?;
         let past = PastLen::default();
-        let core = cfg.loop_config.core_start..cfg.loop_config.core_end;
 
         // Every graph that runs per token leaves the token count unknown (`None`) and
         // is compiled for MAX_TOKENS, so one step can take a whole chunk of a prompt.
@@ -543,55 +640,9 @@ impl<'d> Engine<'d> {
 
             let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
             for (layer, &n_states) in blocks.iter().enumerate().take(cfg.num_hidden_layers) {
-                let b = Builder::new_dyn(&[t, Some(hid)]);
-                let boundary = layer % cfg.n_layers_per_attn_res_block == 0;
-                let mlp_states = n_states + usize::from(boundary);
-                // [T, n, hidden]: the same bytes as the [T * n, hidden] the block
-                // attention reads, with the token count leading so it follows the rows.
-                let block_states = b.input_dyn(&[t, Some(n_states), Some(hid)]);
-                let mlp_block_states = b.input_dyn(&[t, Some(mlp_states), Some(hid)]);
-                let k_hist = b.input(&[kw, kv]);
-                let v_hist = b.input(&[kw, kv]);
-                let attn_hist = b.input(&[kw, hid]);
-                let mlp_hist = b.input(&[kw, hid]);
-                let k_cache = b.input(&[capacity, kv]);
-                let v_cache = b.input(&[capacity, kv]);
-                let msgs: Option<Vec<SymTensor>> = core
-                    .contains(&layer)
-                    .then(|| (0..4).map(|_| b.input_dyn(&[t, Some(hid)])).collect());
-                let scale = msgs.as_ref().map(|_| b.input_dyn(&[t, Some(hid)]));
-                let msg_refs: Option<[&SymTensor; 4]> =
-                    msgs.as_ref().map(|m| [&m[0], &m[1], &m[2], &m[3]]);
-                let inputs = LayerInputs {
-                    x: &b.first,
-                    block_states: &block_states,
-                    n_states,
-                    mlp_block_states: &mlp_block_states,
-                    mlp_n_states: mlp_states,
-                    k_hist: &k_hist,
-                    v_hist: &v_hist,
-                    attn_hist: &attn_hist,
-                    mlp_hist: &mlp_hist,
-                    k_cache: &k_cache,
-                    v_cache: &v_cache,
-                    messages: msg_refs,
-                    msg_scale: scale.as_ref(),
-                    // One graph serves the whole sequence, so the bias has to be as wide
-                    // as the cache can ever be rather than as wide as it is today.
-                    bias_width: Some(capacity),
-                };
-                let out = build_layer::<f32>(&cfg, layer, &inputs, past.clone());
-                let g: &Graph = &b.graph.borrow();
-                let outs = [
-                    &out.out,
-                    &out.k,
-                    &out.v,
-                    &out.conv_in[0],
-                    &out.conv_in[1],
-                    &out.conv_in[2],
-                    &out.conv_in[3],
-                ];
-                layers.push(stage(g, &outs, layer)?);
+                let built = LayerGraph::build(&cfg, layer, n_states, capacity, &past);
+                let g: &Graph = &built.builder.graph.borrow();
+                layers.push(stage(g, &built.outputs(), layer)?);
             }
 
             let messages = {
@@ -967,4 +1018,68 @@ fn interleave_blocks(blocks: &[Vec<f32>], tokens: usize, hidden: usize) -> Vec<f
         }
     }
     out
+}
+
+/// The graphs `teeny-bench tune` measures for a `prompt`-token prompt: every layer's
+/// [`GraphKey`](super::session::GraphKey) at each step size the prompt runs at
+/// ([`crate::models::tune::step_rows`] in chunks of [`MAX_TOKENS`]) and at one token, with
+/// messages only for the layers that take them. A step size the prompt doesn't run at
+/// isn't among them.
+pub fn tune_keys(cfg: &Inkling2TextConfig, prompt: usize) -> Vec<super::session::GraphKey> {
+    let mut keys = Vec::new();
+    for rows in crate::models::tune::step_rows(prompt, MAX_TOKENS) {
+        for key in super::session::graph_keys(cfg, rows) {
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+    }
+    keys
+}
+
+/// Measures every kernel of [`tune_keys`]'s graphs into `db`, on random weights: no
+/// checkpoint is read. A layer's graph is the same with and without messages in the
+/// engine (it always has their inputs), so its second key is all hits.
+#[allow(clippy::too_many_arguments)]
+pub fn tune(
+    device: &runtime::Device<'_>,
+    cfg: &Inkling2TextConfig,
+    capacity: usize,
+    prompt: usize,
+    db: &mut runtime::tune::TuneDb,
+    rng: &mut runtime::tune::Rng,
+    options: &runtime::tune::TuneOptions,
+    progress: &dyn Fn(&str),
+) -> anyhow::Result<runtime::tune::TuneReport> {
+    let blocks = block_counts(cfg)?;
+    let past = PastLen::default();
+    let keys = tune_keys(cfg, prompt);
+    let mut report = runtime::tune::TuneReport::default();
+    for (layer, &n_states) in blocks.iter().enumerate().take(cfg.num_hidden_layers) {
+        let mut rows: Vec<usize> = keys
+            .iter()
+            .filter(|k| k.layer == layer)
+            .map(|k| k.tokens)
+            .collect();
+        rows.sort_unstable_by(|a, b| b.cmp(a));
+        rows.dedup();
+        let Some(&most) = rows.first() else {
+            continue;
+        };
+        let graph = LayerGraph::build(cfg, layer, n_states, capacity, &past);
+        let mut model = graph
+            .compile_for_tuning(device, most)
+            .with_context(|| format!("compiling layer {layer} to tune it"))?;
+        for tokens in rows {
+            progress(&format!("tuning layer {layer} at {tokens} tokens"));
+            model.set_rows(tokens)?;
+            let got = model
+                .tune_into(device, db, rng, options)
+                .with_context(|| format!("tuning layer {layer} at {tokens} tokens"))?;
+            report.tuned += got.tuned;
+            report.skipped += got.skipped;
+            report.written += got.written;
+        }
+    }
+    Ok(report)
 }

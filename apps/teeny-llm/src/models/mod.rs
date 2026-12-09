@@ -35,6 +35,8 @@ mod load;
 // Only model graph builders use it.
 #[cfg(feature = "functiongemma3")]
 mod scope;
+#[cfg(any(feature = "functiongemma3", feature = "inkling2"))]
+pub mod tune;
 
 pub use load::{Download, LoadOptions, LoadedModel, Progress};
 
