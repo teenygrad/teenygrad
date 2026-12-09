@@ -59,6 +59,8 @@ pub struct Task {
     pub constraint: Constraint,
     /// The bytes of its output: what a copy of it to another memory domain moves.
     pub out_bytes: u64,
+    /// The bytes of its weights, held in the memory domain of the unit it runs on.
+    pub param_bytes: u64,
 }
 
 /// What a copy between two memory domains costs: a fixed latency plus its bytes over the
@@ -103,12 +105,33 @@ pub struct Problem {
     pub domains: Vec<usize>,
     /// What a copy between two domains costs.
     pub link: Link,
+    /// The most weight bytes each domain may hold, by domain number; a domain past the end,
+    /// or `None`, is unlimited (teenygrad#475).
+    pub domain_limits: Vec<Option<u64>>,
 }
 
 impl Problem {
     /// Unit `u`'s memory domain.
     fn domain(&self, u: usize) -> usize {
         self.domains.get(u).copied().unwrap_or(0)
+    }
+
+    /// Domain `d`'s weight limit, `None` for unlimited.
+    fn limit(&self, d: usize) -> Option<u64> {
+        self.domain_limits.get(d).copied().flatten()
+    }
+
+    /// Whether `unit` (each task's unit, `usize::MAX` for one not placed yet) keeps every
+    /// domain's weights within its limit.
+    fn fits(&self, unit: &[usize]) -> bool {
+        let mut held: std::collections::HashMap<usize, u64> = std::collections::HashMap::new();
+        for (t, &u) in unit.iter().enumerate() {
+            if u != usize::MAX {
+                *held.entry(self.domain(u)).or_default() += self.tasks[t].param_bytes;
+            }
+        }
+        held.iter()
+            .all(|(&d, &bytes)| self.limit(d).is_none_or(|limit| bytes <= limit))
     }
 
     /// Whether the units span more than one memory domain.
@@ -238,6 +261,10 @@ fn refine(
             for v in neighbours {
                 let was = unit[t];
                 unit[t] = v;
+                if !problem.fits(unit) {
+                    unit[t] = was;
+                    continue;
+                }
                 let m = makespan(unit);
                 // A move must win by more than rounding.
                 if m < best * (1.0 - 1e-9) {
@@ -379,9 +406,19 @@ pub fn heft(problem: &Problem, cost: impl Fn(usize, usize) -> Option<f64>) -> Re
     let mut finish = vec![0.0f64; n];
     let mut arrived: std::collections::HashMap<(usize, usize), f64> =
         std::collections::HashMap::new();
+    // The weight bytes each domain holds so far.
+    let mut held: std::collections::HashMap<usize, u64> = std::collections::HashMap::new();
     for &t in &order {
         let mut best: Option<(f64, usize)> = None;
+        let bytes = problem.tasks[t].param_bytes;
         for &(u, c) in &allowed[t] {
+            let d = problem.domain(u);
+            if problem
+                .limit(d)
+                .is_some_and(|limit| held.get(&d).copied().unwrap_or(0) + bytes > limit)
+            {
+                continue;
+            }
             let ready = problem.tasks[t]
                 .preds
                 .iter()
@@ -392,7 +429,30 @@ pub fn heft(problem: &Problem, cost: impl Fn(usize, usize) -> Option<f64>) -> Re
                 best = Some((f, u));
             }
         }
-        let (f, u) = best.expect("every task has a unit");
+        let Some((f, u)) = best else {
+            let room: Vec<String> = allowed[t]
+                .iter()
+                .map(|&(u, _)| {
+                    let d = problem.domain(u);
+                    format!(
+                        "{} holds {} of {}",
+                        problem.units[u],
+                        crate::memory::gib(held.get(&d).copied().unwrap_or(0)),
+                        problem
+                            .limit(d)
+                            .map_or("no limit".to_string(), crate::memory::gib)
+                    )
+                })
+                .collect();
+            bail!(
+                "{} has {} of weights, and no unit it can run on has room for them under the \
+                 memory limit (TEENY_MEMORY): {}",
+                problem.tasks[t].name,
+                crate::memory::gib(bytes),
+                room.join("; ")
+            );
+        };
+        *held.entry(problem.domain(u)).or_default() += bytes;
         unit[t] = u;
         for &p in &problem.tasks[t].preds {
             arrival(problem, &mut arrived, &finish, &unit, p, u, true);
@@ -425,6 +485,9 @@ pub struct GraphIdentity {
     pub pins: Vec<(String, String)>,
     /// The variant policy's name.
     pub policy: String,
+    /// The memory limits placement ran under, as `(domain, bytes)`: a plan made under one
+    /// limit isn't reused under another. Empty without limits, which hashes as before.
+    pub memory: Vec<(String, u64)>,
 }
 
 impl GraphIdentity {
@@ -433,6 +496,9 @@ impl GraphIdentity {
         let mut text = format!("v{PLAN_FORMAT}|{}|{}|", self.policy, self.units.join(","));
         for (pattern, unit) in &self.pins {
             text.push_str(&format!("pin {pattern}={unit}|"));
+        }
+        for (domain, bytes) in &self.memory {
+            text.push_str(&format!("memory {domain}={bytes}|"));
         }
         for (kernel, shapes, preds) in &self.nodes {
             text.push_str(&format!("{kernel}:{shapes:?}:{preds:?}|"));
@@ -731,6 +797,7 @@ mod tests {
             preds: preds.to_vec(),
             constraint: Constraint::Free,
             out_bytes: 0,
+            param_bytes: 0,
         }
     }
 
@@ -741,6 +808,7 @@ mod tests {
             cross_unit_ns: 10.0,
             domains: Vec::new(),
             link: Link::default(),
+            domain_limits: Vec::new(),
         }
     }
 
@@ -752,6 +820,7 @@ mod tests {
             cross_unit_ns: 10.0,
             domains: units.iter().map(|&(_, d)| d).collect(),
             link,
+            domain_limits: Vec::new(),
         }
     }
 
@@ -859,6 +928,67 @@ mod tests {
     }
 
     #[test]
+    fn test_the_gpu_limit_puts_the_weights_that_dont_fit_on_the_cpu() {
+        // Four independent layers, each faster on the GPU, with 3 GiB of weights each; the
+        // GPU's 8 GiB holds two of them, so the other two run on the CPU.
+        let layer = |name: &str| Task {
+            param_bytes: 3 << 30,
+            ..sized(name, &[0], 0)
+        };
+        let tasks = vec![
+            owner("in", 0),
+            layer("a"),
+            layer("b"),
+            layer("c"),
+            layer("d"),
+        ];
+        let costs = [
+            [0.0, 0.0],
+            [10.0, 100.0],
+            [10.0, 100.0],
+            [10.0, 100.0],
+            [10.0, 100.0],
+        ];
+        let cost = |t: usize, u: usize| Some(costs[t][u]);
+        let mut p = split_problem(&[("cuda", 1), ("cpu", 0)], tasks, Link::default());
+        let unlimited = heft(&p, cost).unwrap();
+        assert_eq!(
+            unlimited.unit,
+            vec![0, 0, 0, 0, 0],
+            "no limit: all on the GPU"
+        );
+
+        p.domain_limits = vec![None, Some(8 << 30)];
+        let placed = heft(&p, cost).unwrap();
+        let on_gpu = placed.unit[1..].iter().filter(|&&u| u == 0).count();
+        assert_eq!(on_gpu, 2, "{:?}", placed.unit);
+        assert!(p.fits(&placed.unit));
+
+        // No room anywhere: the error names the task and each domain's room.
+        p.domain_limits = vec![Some(1 << 30), Some(1 << 30)];
+        let err = heft(&p, cost).unwrap_err().to_string();
+        assert!(
+            err.contains("has 3.00 GiB of weights") && err.contains("TEENY_MEMORY"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_two_units_in_one_domain_share_its_limit() {
+        // The K3's groups share DRAM: 5 GiB of weights don't fit its 4 GiB on either.
+        let layer = |name: &str| Task {
+            param_bytes: 2 << 30,
+            ..sized(name, &[0], 0)
+        };
+        let tasks = vec![owner("in", 0), layer("a"), layer("b"), layer("c")];
+        let costs = [[0.0, 0.0], [10.0, 10.0], [10.0, 10.0], [10.0, 10.0]];
+        let mut p = problem(tasks);
+        p.domain_limits = vec![Some(4 << 30)];
+        let err = heft(&p, |t, u| Some(costs[t][u])).unwrap_err().to_string();
+        assert!(err.contains("c has 2.00 GiB"), "{err}");
+    }
+
+    #[test]
     fn test_single_variant_node_stays_on_that_unit() {
         // b runs only on a100: the other cost is infinite, and the rank stays finite.
         let p = problem(vec![task("a", &[]), task("b", &[0]), task("c", &[1])]);
@@ -953,7 +1083,19 @@ mod tests {
             units: vec!["x100".into(), "a100".into()],
             pins: Vec::new(),
             policy: "all".into(),
+            memory: Vec::new(),
         }
+    }
+
+    #[test]
+    fn test_a_memory_limit_changes_the_graph_hash() {
+        let base = identity();
+        let mut limited = identity();
+        limited.memory = vec![("host".into(), 8 << 30)];
+        let mut tighter = identity();
+        tighter.memory = vec![("host".into(), 4 << 30)];
+        assert_ne!(base.hash(), limited.hash());
+        assert_ne!(limited.hash(), tighter.hash());
     }
 
     #[test]

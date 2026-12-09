@@ -222,6 +222,24 @@ runs through host memory. FunctionGemma's `CompiledStep::new_split` runs a step 
 `new_split_if_faster` keeps the split only if it beats the GPU alone. The split is chosen by the
 pins; `TEENY_PLACEMENT=auto` doesn't choose one yet.
 
+#### A memory limit per device
+
+`TEENY_MEMORY` caps what the runtime may hold in each memory domain, such as
+`TEENY_MEMORY=host:12GiB,cuda:0:8GiB` (sizes in bytes, `KiB`, `MiB`, `GiB` or `TiB`; `cuda`
+alone covers every GPU). Units that share memory share the limit, as the K3's groups do. Every
+model in the process counts against it.
+
+- Loading fails before allocating anything when the weights don't fit, naming the domain, the
+  limit and what is needed, by weights, inputs and padded outputs.
+- A run's activations, a schedule's arena and a capture's buffers grow against the same limit,
+  and fail with the same kind of error rather than an opaque one from the driver.
+- Placement doesn't put weights in a domain past its limit, and plans are filed under the limits
+  they were made with.
+- Each GPU counts 256 MiB for its driver and runtime.
+
+Unset, nothing is limited. For an ahead-of-time build, give the target's limit as
+`memory=host:12GiB` in `--options`, once per domain; the build's models compile under it.
+
 #### Two package passes
 
 Tuning runs on the board, because only the board can time its cores. `cargo teeny tune` runs a

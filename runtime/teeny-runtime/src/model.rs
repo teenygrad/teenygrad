@@ -28,6 +28,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::ExecKernel;
+use crate::memory::{MemoryLimits, Reservation};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use teeny_core::device::Device as _;
 use teeny_core::device::backend::Backend;
@@ -393,6 +394,9 @@ struct BufferPool<'a, B: Backend> {
     /// Zeros to clear an acquired buffer from, grown to the largest request, so a
     /// clear copies rather than allocating a vector of zeros every time.
     zeros: Vec<f32>,
+    /// The memory its buffers hold, against the domain's limit: a model's pool holds its
+    /// weights and inputs too.
+    memory: Reservation,
 }
 
 impl<B: Backend> Default for BufferPool<'_, B> {
@@ -405,6 +409,7 @@ impl<B: Backend> Default for BufferPool<'_, B> {
             live_words: 0,
             peak_words: 0,
             zeros: Vec::new(),
+            memory: Reservation::default(),
         }
     }
 }
@@ -467,6 +472,7 @@ impl<'a, B: Backend> BufferPool<'a, B> {
             buf.to_device(self.zeros(words))?;
             return Ok((buf, capacity));
         }
+        self.memory.reserve(&[("activations", words as u64 * 4)])?;
         self.allocated_words += words;
         self.live_words += words;
         self.peak_words = self.peak_words.max(self.live_words);
@@ -586,6 +592,9 @@ pub struct CompileOptions {
     /// The most words a schedule's arena may take: laying out a bigger one fails, before
     /// anything runs. `None`, the default, sets no limit.
     pub arena_cap_words: Option<usize>,
+    /// The most memory each memory domain may hold ([`crate::memory`]): checked before the
+    /// model allocates anything, and as its buffers grow. Empty, the default: unlimited.
+    pub memory: MemoryLimits,
 }
 
 impl CompileOptions {
@@ -610,6 +619,7 @@ impl CompileOptions {
                 })?),
                 Err(_) => None,
             },
+            memory: MemoryLimits::from_env()?,
         })
     }
 }
@@ -1020,9 +1030,86 @@ impl<'a, B: Backend> BackendModel<'a, B> {
         Some(op.variants.iter().map(|(unit, _)| *unit).collect())
     }
 
+    /// The memory domain the model's buffers are in, as limits name it (`host`, `cuda:0`).
+    pub fn memory_domain(&self) -> &str {
+        self.pool.memory.domain()
+    }
+
+    /// The bytes the model holds in its domain, counted against the domain's memory limit:
+    /// its weights and inputs, and the activation buffers its runs have grown its pool to.
+    /// Captures, schedules among them, count their own ([`Capture::memory_bytes`]).
+    pub fn memory_bytes(&self) -> u64 {
+        self.pool.memory.bytes()
+    }
+
     /// Which DAG node each graph node lowered to, as the lowering reported it.
     pub fn graph_to_dag(&self) -> &[usize] {
         &self.graph_to_dag
+    }
+
+    /// Reserves, against `device`'s memory domain's limit in `limits`, the memory a model of
+    /// `op_dag` allocates at load: its weights (and their gradients and moments, to train),
+    /// its input buffers, and the staging rows of padded outputs. Fails before anything is
+    /// allocated, naming the domain, the limit and the need, if they don't fit.
+    #[allow(clippy::too_many_arguments)]
+    fn reserve_load(
+        device: &Device<'a, B>,
+        op_dag: &teeny_core::utils::dag::Dag<Box<dyn teeny_core::model::ExecutableOp>>,
+        topo: &[usize],
+        parents: &[Vec<usize>],
+        dag_shapes: &HashMap<usize, Vec<usize>>,
+        batch_size: usize,
+        mode: LoweringMode,
+        limits: &MemoryLimits,
+    ) -> Result<Reservation> {
+        let domain = device
+            .units()
+            .ok()
+            .and_then(|units| units.first().map(|u| u.domain))
+            .unwrap_or(teeny_core::device::topology::MemoryDomain::Host);
+        let domain = crate::memory::domain_name(B::NAME, domain);
+        let mut memory = Reservation::new(&domain, limits.limit(&domain));
+        let bytes = |elems: usize, dtype| buffer_words(elems, dtype) as u64 * 4;
+        let (mut weights, mut inputs, mut staging) = (0u64, 0u64, 0u64);
+        let mut shapes: Vec<Vec<usize>> = vec![Vec::new(); op_dag.len()];
+        for &idx in topo {
+            let op = op_dag.node(idx).value.as_ref();
+            let raw = node_shape(op.output_shape(), dag_shapes.get(&idx), batch_size);
+            let dtype = op.output_dtype();
+            let Some(runtime_op) = op.runtime_op().filter(|_| !op.is_input()) else {
+                inputs += bytes(raw.iter().product(), dtype);
+                shapes[idx] = raw;
+                continue;
+            };
+            let parent_shapes: Vec<&[usize]> =
+                parents[idx].iter().map(|&p| shapes[p].as_slice()).collect();
+            let out = runtime_op.compute_concrete_output_shape(&parent_shapes, &raw);
+            for ps in runtime_op.param_shapes(&parent_shapes, &out) {
+                weights += bytes(ps.iter().product(), dtype);
+            }
+            let natural = runtime_op.forward_output_row_elems(&out);
+            let required = runtime_op.forward_output_row_stride(&out);
+            if required > natural {
+                let rows = out.iter().product::<usize>() / natural.max(1);
+                staging += bytes(rows * required, dtype);
+            }
+            shapes[idx] = out;
+        }
+        // Training keeps a gradient and two AdamW moments per weight.
+        let training = if matches!(mode, LoweringMode::Training) {
+            3 * weights
+        } else {
+            0
+        };
+        memory
+            .reserve(&[
+                ("weights", weights),
+                ("gradients and moments", training),
+                ("inputs", inputs),
+                ("padded outputs", staging),
+            ])
+            .with_context(|| format!("loading a model of {} nodes", op_dag.len()))?;
+        Ok(memory)
     }
 
     /// Lowers `graph`, compiles every op's forward kernel for `target`, and allocates all
@@ -1124,6 +1211,16 @@ impl<'a, B: Backend> BackendModel<'a, B> {
         }
 
         let dag_shapes = concrete_dag_shapes(graph, &graph_to_dag, batch_size);
+        let memory = Self::reserve_load(
+            device,
+            &op_dag,
+            &topo,
+            &parents,
+            &dag_shapes,
+            batch_size,
+            mode,
+            &options.memory,
+        )?;
         let mut shapes: Vec<Vec<usize>> = vec![Vec::new(); n];
         let mut nodes: Vec<Option<Node<'a, B>>> = (0..n).map(|_| None).collect();
 
@@ -1382,7 +1479,10 @@ impl<'a, B: Backend> BackendModel<'a, B> {
             profile: std::env::var_os("TEENY_RUNTIME_PROFILE").is_some(),
             buffers: BufferStats::default(),
             borrowed: HashMap::new(),
-            pool: BufferPool::default(),
+            pool: BufferPool {
+                memory,
+                ..BufferPool::default()
+            },
             max_rows: batch_size,
             rows: batch_size,
             graph: {
@@ -2391,6 +2491,13 @@ impl<'a, B: Backend> BackendModel<'a, B> {
             units: units.to_vec(),
             pins: self.pins.0.clone(),
             policy: format!("{:?}", self.policy),
+            memory: self
+                .pool
+                .memory
+                .limit()
+                .map(|bytes| (self.memory_domain().to_string(), bytes))
+                .into_iter()
+                .collect(),
         }
     }
 
@@ -2458,6 +2565,14 @@ impl<'a, B: Backend> BackendModel<'a, B> {
                 constraint,
                 out_bytes: (self.nodes[idx].output_shape.iter().product::<usize>()
                     * std::mem::size_of::<f32>()) as u64,
+                param_bytes: self.nodes[idx].op.as_ref().map_or(0, |op| {
+                    op.param_shapes
+                        .iter()
+                        .map(|ps| {
+                            buffer_words(ps.iter().product(), self.nodes[idx].dtype) as u64 * 4
+                        })
+                        .sum()
+                }),
             });
         }
         Ok(PlacementInputs {
@@ -2468,6 +2583,8 @@ impl<'a, B: Backend> BackendModel<'a, B> {
                 // One device's units share its memory.
                 domains: Vec::new(),
                 link: crate::place::Link::default(),
+                // The weights are loaded already, and every unit shares them.
+                domain_limits: Vec::new(),
             },
             costs,
             ids,
@@ -3157,6 +3274,8 @@ struct ForwardPlan<'a, B: Backend> {
     lanes: Option<lanes::Lanes<'a, B>>,
     /// Activations and kernel scratch.
     buffers: Vec<Buffer<'a, B, f32>>,
+    /// The memory `buffers` hold, against the domain's limit.
+    memory: Reservation,
     /// Where each node's output is: an `Input`'s in the model's own buffer, an op's in
     /// one of `buffers`. Read by a backward pass.
     #[cfg(feature = "training")]
@@ -3198,9 +3317,16 @@ pub struct Capture<'a, B: Backend = crate::Backend> {
     recording: Option<Recording<'a, B>>,
     /// The activation buffers the capture holds.
     stats: BufferStats,
+    /// The memory its buffers hold, against the domain's limit; released with them.
+    memory: Reservation,
 }
 
 impl<B: Backend> Capture<'_, B> {
+    /// The bytes its buffers hold, counted against its domain's memory limit.
+    pub fn memory_bytes(&self) -> u64 {
+        self.memory.bytes()
+    }
+
     /// Whether the pass was recorded for replay, as a CUDA graph is: `false` where the
     /// backend records nothing, or a launch takes per-step arguments, so a replay issues
     /// the launches again.
@@ -3298,6 +3424,7 @@ impl<'a, B: Backend> BackendModel<'a, B> {
             stream,
             recording,
             stats: plan.stats,
+            memory: plan.memory,
         })
     }
 
@@ -3370,7 +3497,10 @@ impl<'a, B: Backend> BackendModel<'a, B> {
         }
 
         let pinned: BTreeSet<usize> = outputs.iter().copied().collect();
-        let mut pool = BufferPool::<B>::default();
+        let mut pool = BufferPool::<B> {
+            memory: self.pool.memory.child(),
+            ..BufferPool::default()
+        };
         let mut held: Vec<Option<(Buffer<'a, B, f32>, usize)>> =
             (0..self.nodes.len()).map(|_| None).collect();
         // Where each node's output is: an input's in the model's own buffer, and an op's
@@ -3412,6 +3542,8 @@ impl<'a, B: Backend> BackendModel<'a, B> {
                 let scratch_ptr = if bytes == 0 {
                     core::ptr::null_mut()
                 } else {
+                    pool.memory
+                        .reserve(&[("scratch", bytes.div_ceil(4) as u64 * 4)])?;
                     let buffer = device.buffer::<f32>(bytes.div_ceil(4))?;
                     let p = ptr::<B>(&buffer);
                     scratch.push(buffer);
@@ -3471,6 +3603,7 @@ impl<'a, B: Backend> BackendModel<'a, B> {
             steps,
             lanes: None,
             buffers,
+            memory: pool.memory,
             #[cfg(feature = "training")]
             at,
             output_buffers,
@@ -3604,6 +3737,8 @@ impl<'a, B: Backend> BackendModel<'a, B> {
                 layout.words
             );
         }
+        let mut memory = self.pool.memory.child();
+        memory.reserve(&[("arena", layout.words.max(1) as u64 * 4)])?;
         let arena = device.buffer::<f32>(layout.words.max(1))?;
         let base = ptr::<B>(&arena);
         let in_arena = |request: usize| -> RawPtr {
@@ -3750,6 +3885,7 @@ impl<'a, B: Backend> BackendModel<'a, B> {
             steps,
             lanes,
             buffers,
+            memory,
             #[cfg(feature = "training")]
             at,
             output_buffers,
@@ -4145,6 +4281,7 @@ impl<'a, B: Backend> BackendModel<'a, B> {
                 stream,
                 recording,
                 stats: plan.stats,
+                memory: plan.memory,
             },
             seeds: seed_buffers,
             hyper,
