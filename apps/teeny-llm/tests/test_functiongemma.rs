@@ -256,3 +256,105 @@ async fn test_functiongemma_serves_chat_with_tool_calls() -> anyhow::Result<()> 
     );
     Ok(())
 }
+
+/// FunctionGemma across the GPU and the CPU (teenygrad#474): a whole layer and another's MLP
+/// pinned to the x86 CPU, the rest on CUDA, must match PyTorch as the GPU alone does.
+#[cfg(all(feature = "cuda", feature = "x86"))]
+#[test]
+#[ignore = "needs GEMMA_MODEL_DIR and GEMMA_FIXTURES (gated model, fixtures not committed)"]
+fn test_functiongemma_split_across_gpu_and_cpu_matches_pytorch() -> anyhow::Result<()> {
+    use teeny_core::device::backend::Backend;
+    use teeny_runtime::backends::{Cuda, X86};
+    use teeny_runtime::model::Pins;
+    use teeny_runtime::split::{OnDevice, SplitDevice};
+
+    let model_dir = PathBuf::from(std::env::var("GEMMA_MODEL_DIR").expect("set GEMMA_MODEL_DIR"));
+    let fix = PathBuf::from(std::env::var("GEMMA_FIXTURES").expect("set GEMMA_FIXTURES"));
+    let steps: usize = std::env::var("GEMMA_STEPS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(8);
+
+    let cfg = GemmaConfig::load(&model_dir.join("config.json"))?;
+    let weights = Weights::load(&model_dir.join("model.safetensors"))?;
+    let prompt = ids(&fix.join("prompt_ids.txt"));
+    let want_ids = ids(&fix.join("generated_ids.txt"));
+    let steps = steps.min(want_ids.len());
+
+    let gpu = runtime::open()?;
+    let cpu = <X86 as Backend>::Device::new(Default::default());
+    let gpu_side = OnDevice::<Cuda>::new(&gpu, <Cuda as Backend>::default_target(&gpu)?);
+    let cpu_side = OnDevice::<X86>::new(&cpu, <X86 as Backend>::default_target(&cpu)?);
+    let devices: [&dyn SplitDevice<'_>; 2] = [&gpu_side, &cpu_side];
+    let pins = Pins::parse("model.layers.1.*=x86, model.layers.4.mlp.*=x86")?;
+
+    let capacity = (prompt.len() + want_ids.len()).next_multiple_of(64);
+    let mut session = Session::new(cfg.clone(), capacity);
+    let mut prefill = CompiledStep::new_split(
+        &devices,
+        &cfg,
+        &weights,
+        prompt.len(),
+        capacity,
+        &session.past(),
+        &pins,
+    )?;
+    let mut decode = CompiledStep::new_split(
+        &devices,
+        &cfg,
+        &weights,
+        1,
+        capacity,
+        &session.past(),
+        &pins,
+    )?;
+    let split = decode.split().expect("a split step");
+    println!(
+        "segments {:?}, {} values passed between them per step",
+        split.segments(),
+        split.crossings()
+    );
+    assert!(
+        split.segments().iter().any(|&(d, _)| d == "x86"),
+        "some ops run on the CPU: {:?}",
+        split.segments()
+    );
+    assert!(split.crossings() >= 2, "values cross to the CPU and back");
+
+    let mut worst = 0.0f32;
+    let mut logits = session.step(&gpu, &mut prefill, &prompt)?;
+    for (i, &want_id) in want_ids.iter().enumerate().take(steps) {
+        let want = f32s(&fix.join(format!("logits_{i}.bin")));
+        let (d, scale) = diff(&logits, &want);
+        let tok = argmax(&logits);
+        println!(
+            "step {i}: max |split - torch| = {d:e} (max |logit| {scale:.2}), token {tok} (torch {want_id})"
+        );
+        worst = worst.max(d);
+        assert_eq!(tok, want_id, "step {i}: greedy token differs");
+        assert!(d < 1e-2, "step {i}: logits off by {d:e}");
+        if i + 1 < steps {
+            logits = session.step(&gpu, &mut decode, &[tok])?;
+        }
+    }
+    println!("worst logit difference over {steps} steps: {worst:e}");
+
+    // The gate keeps the split only if it beats the GPU alone; on this split, whose CPU
+    // segments wait on every crossing, it is not expected to.
+    let (_, kept) = CompiledStep::new_split_if_faster(
+        &devices,
+        &cfg,
+        &weights,
+        1,
+        capacity,
+        &session.past(),
+        &pins,
+        5,
+    )?;
+    println!("decode step: {kept:?}");
+    match kept {
+        teeny_runtime::split::Kept::Split { split, alone } => assert!(split < alone),
+        teeny_runtime::split::Kept::Alone { split, alone } => assert!(split >= alone),
+    }
+    Ok(())
+}

@@ -212,6 +212,15 @@ Each kernel variant is checked against the reference unit's output before it can
 Wider vectors sum in a different order, so a placed run can differ from `off` in the last bits.
 Token-exact comparisons belong under `off`.
 
+#### A GPU and the CPU together
+
+A build with both `cuda` and `x86` can split one model across the GPU and the CPU, with
+`teeny_runtime::split::SplitModel`. Pins name a device (`cuda`, `x86`) as well as a unit. Each
+run of ops on one device compiles as an ordinary model on that device. Values pass between the
+runs through host memory. FunctionGemma's `CompiledStep::new_split` runs a step this way, and
+`new_split_if_faster` keeps the split only if it beats the GPU alone. The split is chosen by the
+pins; `TEENY_PLACEMENT=auto` doesn't choose one yet.
+
 #### Two package passes
 
 Tuning runs on the board, because only the board can time its cores. `cargo teeny tune` runs a

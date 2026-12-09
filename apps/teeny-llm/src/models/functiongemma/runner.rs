@@ -25,7 +25,8 @@ use teeny_core::model::LoweringMode;
 use teeny_kernels::graph::TritonLowering;
 use teeny_kvcache::{HostKvCache, KvCache, KvLayout, PrefixCache};
 use teeny_runtime as runtime;
-use teeny_runtime::model::RuntimeModel;
+use teeny_runtime::model::{Pins, RuntimeModel};
+use teeny_runtime::split::{Kept, SplitDevice, SplitModel, keep_split};
 
 use super::model::{StepGraph, build_step};
 use super::{GemmaConfig, PastLen};
@@ -72,9 +73,42 @@ fn trace() -> bool {
     *TRACE.get_or_init(|| std::env::var_os("TEENY_GEMMA_TRACE").is_some_and(|v| v != "0"))
 }
 
+/// The model a [`CompiledStep`] runs.
+enum StepModel<'d> {
+    /// On the runtime's device.
+    One(Box<RuntimeModel<'d>>),
+    /// Across several devices (teenygrad#474).
+    Split(SplitModel<'d>),
+}
+
+/// Loads every named parameter slot of a step from `weights`, failing if a slot has no
+/// tensor or a tensor no slot.
+fn load_weights(
+    weights: &Weights,
+    slots: &[String],
+    mut load: impl FnMut(usize, &[f32]) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let mut used = std::collections::HashSet::new();
+    for (i, slot) in slots.iter().enumerate() {
+        load(i, &weights.for_slot(slot)?)?;
+        used.insert(slot.as_str());
+    }
+    let unused: Vec<String> = weights
+        .names()
+        .into_iter()
+        .filter(|k| !used.contains(k.as_str()))
+        .collect();
+    anyhow::ensure!(
+        unused.is_empty(),
+        "checkpoint tensors not loaded into the graph: {unused:?}"
+    );
+    Ok(())
+}
+
 /// A step graph for a fixed token count, compiled and loaded.
 pub struct CompiledStep<'d> {
-    model: RuntimeModel<'d>,
+    model: StepModel<'d>,
+    /// The outputs: DAG indices for a model on one device, graph indices for a split one.
     out_idx: Vec<usize>,
     /// Tokens per step.
     pub tokens: usize,
@@ -93,25 +127,110 @@ impl<'d> CompiledStep<'d> {
         let (mut model, out_idx) = Self::compile(device, cfg, tokens, cache, past, false)?;
         model.set_trace(trace());
         let slots: Vec<(String, usize, usize)> = model.param_info_named().collect();
-        let mut used = std::collections::HashSet::new();
-        for (slot, node, idx) in &slots {
-            model.load_param_f32(*node, *idx, &weights.for_slot(slot)?)?;
-            used.insert(slot.as_str());
-        }
-        let unused: Vec<String> = weights
-            .names()
-            .into_iter()
-            .filter(|k| !used.contains(k.as_str()))
-            .collect();
-        anyhow::ensure!(
-            unused.is_empty(),
-            "checkpoint tensors not loaded into the graph: {unused:?}"
-        );
+        let keys: Vec<String> = slots.iter().map(|(key, _, _)| key.clone()).collect();
+        load_weights(weights, &keys, |i, data| {
+            model.load_param_f32(slots[i].1, slots[i].2, data)
+        })?;
         Ok(Self {
-            model,
+            model: StepModel::One(Box::new(model)),
             out_idx,
             tokens,
         })
+    }
+
+    /// Records, compiles and loads the step graph for `tokens` tokens across `devices`
+    /// (teenygrad#474): the ops `pins` name run on the device or unit they name, the rest on
+    /// the first device. See [`teeny_runtime::split`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_split(
+        devices: &[&dyn SplitDevice<'d>],
+        cfg: &GemmaConfig,
+        weights: &Weights,
+        tokens: usize,
+        cache: usize,
+        past: &PastLen,
+        pins: &Pins,
+    ) -> anyhow::Result<Self> {
+        let (model, out_idx) = Self::load_split(devices, cfg, weights, tokens, cache, past, pins)?;
+        Ok(Self {
+            model: StepModel::Split(model),
+            out_idx,
+            tokens,
+        })
+    }
+
+    /// [`Self::new_split`], kept only if it runs faster than the step on the first device
+    /// alone: both are compiled, loaded and timed `runs` times
+    /// ([`teeny_runtime::split::keep_split`]), and the slower is dropped. Returns the step
+    /// kept, and what was measured.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_split_if_faster(
+        devices: &[&dyn SplitDevice<'d>],
+        cfg: &GemmaConfig,
+        weights: &Weights,
+        tokens: usize,
+        cache: usize,
+        past: &PastLen,
+        pins: &Pins,
+        runs: usize,
+    ) -> anyhow::Result<(Self, Kept)> {
+        let (mut split, out_idx) =
+            Self::load_split(devices, cfg, weights, tokens, cache, past, pins)?;
+        let (mut alone, _) =
+            Self::load_split(devices, cfg, weights, tokens, cache, past, &Pins::default())?;
+        let kept = keep_split(&mut split, &mut alone, &out_idx, runs)?;
+        let model = match kept {
+            Kept::Split { .. } => split,
+            Kept::Alone { .. } => alone,
+        };
+        Ok((
+            Self {
+                model: StepModel::Split(model),
+                out_idx,
+                tokens,
+            },
+            kept,
+        ))
+    }
+
+    /// The step graph compiled across `devices` by `pins` and loaded, with its outputs'
+    /// graph indices.
+    #[allow(clippy::too_many_arguments)]
+    fn load_split(
+        devices: &[&dyn SplitDevice<'d>],
+        cfg: &GemmaConfig,
+        weights: &Weights,
+        tokens: usize,
+        cache: usize,
+        past: &PastLen,
+        pins: &Pins,
+    ) -> anyhow::Result<(SplitModel<'d>, Vec<usize>)> {
+        let StepGraph { graph, outputs } = build_step::<f32>(cfg, tokens, cache, past);
+        let graph: &Graph = &graph.borrow();
+        let mut model = SplitModel::compile(
+            devices,
+            graph,
+            &TritonLowering::new(),
+            LoweringMode::Inference,
+            tokens,
+            false,
+            pins,
+        )?;
+        model.set_trace(trace());
+        let slots = model.param_info_named();
+        let keys: Vec<String> = slots.iter().map(|(key, _)| key.clone()).collect();
+        load_weights(weights, &keys, |i, data| {
+            model.load_param_f32(slots[i].1, data)
+        })?;
+        Ok((model, outputs.iter().map(|(_, t)| t.node_id).collect()))
+    }
+
+    /// The split model this step runs, if it runs across devices.
+    pub fn split(&self) -> Option<&SplitModel<'d>> {
+        match &self.model {
+            StepModel::Split(model) => Some(model),
+            StepModel::One(_) => None,
+        }
     }
 
     /// Compiles the step graph for `tokens` tokens into the kernel cache without loading
@@ -193,11 +312,15 @@ impl<'d> CompiledStep<'d> {
         device: &runtime::Device<'d>,
         inputs: &[&[f32]],
     ) -> anyhow::Result<Vec<Vec<f32>>> {
-        if !trace() {
-            return self.model.run(device, inputs, &self.out_idx);
-        }
         let started = std::time::Instant::now();
-        let out = self.model.run(device, inputs, &self.out_idx);
+        let out = match &mut self.model {
+            StepModel::One(model) => model.run(device, inputs, &self.out_idx),
+            // A split model runs on the devices it was compiled for.
+            StepModel::Split(model) => model.run(inputs, &self.out_idx),
+        };
+        if !trace() {
+            return out;
+        }
         eprintln!(
             "[step {} tokens] total {:.2?}",
             self.tokens,

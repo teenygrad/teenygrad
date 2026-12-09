@@ -704,8 +704,18 @@ impl Pins {
         self.0.is_empty()
     }
 
+    /// The pins, as `(node pattern, unit)` pairs, in order.
+    pub(crate) fn pairs(&self) -> &[(String, String)] {
+        &self.0
+    }
+
+    /// Pins from `(node pattern, unit)` pairs.
+    pub(crate) fn from_pairs(pairs: Vec<(String, String)>) -> Self {
+        Self(pairs)
+    }
+
     /// The unit the first pin matching node name `name` names.
-    fn unit_for(&self, name: &str) -> Option<&str> {
+    pub(crate) fn unit_for(&self, name: &str) -> Option<&str> {
         self.0
             .iter()
             .find(|(pattern, _)| glob_matches(pattern, name))
@@ -823,7 +833,7 @@ pub fn plan_binary_present(cache: &std::path::Path, binary: &str) -> bool {
 
 /// Whether `name` matches `pattern`, where `*` matches any run of characters (none included)
 /// and every other character itself.
-fn glob_matches(pattern: &str, name: &str) -> bool {
+pub(crate) fn glob_matches(pattern: &str, name: &str) -> bool {
     let mut parts = pattern.split('*');
     let first = parts.next().unwrap_or("");
     let Some(mut rest) = name.strip_prefix(first) else {
@@ -1017,7 +1027,7 @@ impl<'a, B: Backend> BackendModel<'a, B> {
 
     /// Lowers `graph`, compiles every op's forward kernel for `target`, and allocates all
     /// parameter and activation buffers on `device` for `batch_size`.
-    pub fn compile<'l, L: Lowering<'l>>(
+    pub fn compile<'l, L: Lowering<'l> + ?Sized>(
         device: &Device<'a, B>,
         graph: &Graph,
         lowering: &L,
@@ -1045,7 +1055,7 @@ impl<'a, B: Backend> BackendModel<'a, B> {
     ///
     /// Fails if a pin names a unit `device` doesn't have, listing the ones it has.
     #[allow(clippy::too_many_arguments)]
-    pub fn compile_with<'l, L: Lowering<'l>>(
+    pub fn compile_with<'l, L: Lowering<'l> + ?Sized>(
         device: &Device<'a, B>,
         graph: &Graph,
         lowering: &L,
