@@ -36,6 +36,8 @@ use crate::{
 pub mod buffer;
 /// Device/context management.
 pub mod context;
+
+pub mod event;
 /// Memory-related helpers.
 pub mod mem;
 /// Compiled kernel programs.

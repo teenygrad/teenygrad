@@ -56,6 +56,46 @@ impl<'a, N: Num> CudaBuffer<'a, N> {
     pub fn count(&self) -> usize {
         self.count
     }
+
+    /// Copies `src` in, from the start of the buffer, on `stream` after the work issued to it
+    /// before, without waiting for the copy (`cuMemcpyHtoDAsync`).
+    ///
+    /// # Safety
+    /// `src` must stay valid and unchanged until `stream` has done the copy: until a
+    /// synchronize of the stream, or of an event recorded on it after this call, returns.
+    pub unsafe fn to_device_async(
+        &mut self,
+        src: &[N],
+        stream: crate::device::event::StreamRef<'_>,
+    ) -> teeny_core::errors::Result<()> {
+        if src.len() > self.count {
+            return Err(Error::BufferOverflow {
+                src: src.len(),
+                buf: self.count,
+            }
+            .into());
+        }
+        // SAFETY: `src` is valid for its length, and the caller keeps it so until the copy.
+        unsafe { mem::copy_h_to_d_async(self.ptr, src.as_ptr(), src.len(), stream.raw()) }
+    }
+
+    /// Copies the buffer's first `dst.len()` elements out, on `stream` after the work issued
+    /// to it before, and waits for the copy.
+    pub fn to_host_on(
+        &self,
+        dst: &mut [N],
+        stream: crate::device::event::StreamRef<'_>,
+    ) -> teeny_core::errors::Result<()> {
+        if dst.len() > self.count {
+            return Err(Error::BufferOverflow {
+                src: dst.len(),
+                buf: self.count,
+            }
+            .into());
+        }
+        // SAFETY: `dst` is valid for its length, and the copy is done before this returns.
+        unsafe { mem::copy_d_to_h_on(dst.as_mut_ptr(), self.ptr, dst.len(), stream.raw()) }
+    }
 }
 
 impl<'a, N: Num> Drop for CudaBuffer<'a, N> {

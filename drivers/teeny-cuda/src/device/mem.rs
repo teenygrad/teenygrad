@@ -72,6 +72,51 @@ pub unsafe fn copy_d_to_h<T>(dst: *mut T, src: DevicePtr, count: usize) -> Resul
     Ok(())
 }
 
+/// Copy `count` elements of type `T` from host memory to device memory on `stream`, after
+/// the work issued to it before, without waiting for the copy.
+///
+/// # Safety
+/// `src` must be valid for `count` reads, and stay valid and unchanged until `stream` has
+/// done the copy. `dst` must be a valid device allocation of at least
+/// `count * size_of::<T>()` bytes.
+pub(crate) unsafe fn copy_h_to_d_async<T>(
+    dst: DevicePtr,
+    src: *const T,
+    count: usize,
+    stream: cuda::CUstream,
+) -> Result<()> {
+    let bytes = count * std::mem::size_of::<T>();
+    let status = unsafe { cuda::cuMemcpyHtoDAsync_v2(dst, src.cast(), bytes, stream) };
+    if status != cuda::cudaError_enum_CUDA_SUCCESS {
+        return Err(Error::from_cuda_error(status).into());
+    }
+    Ok(())
+}
+
+/// Copy `count` elements of type `T` from device memory to host memory on `stream`, after
+/// the work issued to it before, and wait for the stream to get there.
+///
+/// # Safety
+/// `dst` must be valid for `count` writes. `src` must be a valid device allocation of at
+/// least `count * size_of::<T>()` bytes.
+pub(crate) unsafe fn copy_d_to_h_on<T>(
+    dst: *mut T,
+    src: DevicePtr,
+    count: usize,
+    stream: cuda::CUstream,
+) -> Result<()> {
+    let bytes = count * std::mem::size_of::<T>();
+    let status = unsafe { cuda::cuMemcpyDtoHAsync_v2(dst.cast(), src, bytes, stream) };
+    if status != cuda::cudaError_enum_CUDA_SUCCESS {
+        return Err(Error::from_cuda_error(status).into());
+    }
+    let status = unsafe { cuda::cuStreamSynchronize(stream) };
+    if status != cuda::cudaError_enum_CUDA_SUCCESS {
+        return Err(Error::from_cuda_error(status).into());
+    }
+    Ok(())
+}
+
 /// Allocate `n_elems` elements of `T` in page-locked (pinned) host memory.
 ///
 /// Pinned memory enables direct DMA for `cuMemcpyHtoD`/`cuMemcpyDtoH`,
