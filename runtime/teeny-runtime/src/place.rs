@@ -354,6 +354,33 @@ impl Plan {
     }
 }
 
+/// The binaries the plans under `dir` place (`dir/plans/*.json`, or `dir/*.json` when
+/// `dir` is the plans folder): what a package built from a board's tune keeps of the units
+/// other than the reference. A `sequential` plan places none.
+pub fn placed_binaries(dir: &Path) -> Result<BTreeSet<String>> {
+    let plans = if dir.join("plans").is_dir() {
+        dir.join("plans")
+    } else {
+        dir.to_path_buf()
+    };
+    let mut placed = BTreeSet::new();
+    let entries = std::fs::read_dir(&plans)
+        .map_err(|e| anyhow::anyhow!("reading the plans in {}: {e}", plans.display()))?;
+    for entry in entries {
+        let path = entry?.path();
+        if path.extension().is_none_or(|e| e != "json") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path)?;
+        let plan: Plan = serde_json::from_str(&text)
+            .map_err(|e| anyhow::anyhow!("the plan {} doesn't parse: {e}", path.display()))?;
+        if let PlanBody::Placed { nodes, .. } = plan.body {
+            placed.extend(nodes.into_iter().map(|n| n.binary));
+        }
+    }
+    Ok(placed)
+}
+
 /// How [`keep_gate`] decides.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeepOptions {
@@ -807,5 +834,36 @@ mod tests {
         .unwrap();
         assert_ne!(placements[0][0], placements[0][1], "{placements:?}");
         assert_ne!(placements[1], placements[0], "{placements:?}");
+    }
+
+    #[test]
+    fn test_placed_binaries_reads_every_plan() {
+        let dir = std::env::temp_dir().join(format!("teeny-placed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let placed = |bucket: &str, binary: &str| Plan {
+            format: PLAN_FORMAT,
+            graph: "g".into(),
+            bucket: bucket.into(),
+            units: vec!["x100".into(), "a100".into()],
+            body: PlanBody::Placed {
+                nodes: vec![PlacedNode {
+                    node: 1,
+                    unit: "a100".into(),
+                    binary: binary.into(),
+                }],
+                expected_ns: 1,
+            },
+        };
+        placed("rows=16", "a.so").write(&dir).unwrap();
+        placed("rows=1", "b.so").write(&dir).unwrap();
+        Plan {
+            body: PlanBody::Sequential,
+            ..placed("rows=4", "c.so")
+        }
+        .write(&dir)
+        .unwrap();
+        let got = placed_binaries(&dir).unwrap();
+        assert_eq!(got.into_iter().collect::<Vec<_>>(), vec!["a.so", "b.so"]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

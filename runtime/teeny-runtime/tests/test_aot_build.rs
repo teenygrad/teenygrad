@@ -14,17 +14,27 @@
  * limitations under the License.
  */
 
-// `teeny_runtime::aot::build` sets `TEENYC_CACHE_DIR`, so its test runs in a binary of its
-// own rather than beside the library's tests, which may read it.
+// `teeny_runtime::aot::build` sets `TEENYC_CACHE_DIR` and `TEENYC_CAPABILITY`, so its tests
+// run in a binary of their own rather than beside the library's tests, which may read them,
+// and one at a time.
 
 use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard};
+
+/// Keeps this binary's tests off the environment while another runs.
+fn serial() -> MutexGuard<'static, ()> {
+    static ENV: Mutex<()> = Mutex::new(());
+    ENV.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 #[test]
 fn test_build_runs_a_pass_per_capability_into_the_cache() {
+    let _env = serial();
     let dir = std::env::temp_dir().join(format!("teeny-aot-build-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let mut seen = Vec::new();
-    // SAFETY: this binary's only test; nothing else touches the environment.
+    // SAFETY: `serial` keeps this binary's other test off the environment.
     let built = unsafe {
         teeny_runtime::aot::build("cuda", None, Some(&dir), |capability| {
             seen.push((
@@ -45,4 +55,61 @@ fn test_build_runs_a_pass_per_capability_into_the_cache() {
     assert_eq!(built.passes.len(), 1);
     assert_eq!(built.passes[0].output, 7);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// With `plans=`, a group's pass keeps only the binaries a plan places; the first pass, the
+/// reference unit's, keeps everything.
+#[cfg(feature = "x86")]
+#[test]
+fn test_build_leaves_out_what_no_plan_places() {
+    let _env = serial();
+    let root = std::env::temp_dir().join(format!("teeny-aot-plans-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (plans, cache) = (root.join("tuned"), root.join("cache"));
+    std::fs::create_dir_all(plans.join("plans")).unwrap();
+    std::fs::write(
+        plans.join("plans/0123abcd-rows=16.json"),
+        r#"{"format":1,"graph":"0123abcd","bucket":"rows=16","units":["v3","v4"],
+           "body":{"placed":{"nodes":[{"node":3,"unit":"v4","binary":"matmul_x86-64-v4.so"}],
+           "expected_ns":1200}}}"#,
+    )
+    .unwrap();
+    let options = format!(
+        "capability=x86-64-v3,units=x86-64-v4,plans={}",
+        plans.display()
+    );
+    // Each pass "compiles" two kernels, a binary and its `.s` each.
+    // SAFETY: `serial` keeps this binary's other test off the environment.
+    let built = unsafe {
+        teeny_runtime::aot::build("x86", Some(&options), Some(&cache), |capability| {
+            let dir = PathBuf::from(std::env::var_os("TEENYC_CACHE_DIR").unwrap());
+            let capability = capability.unwrap();
+            for kernel in ["matmul", "rms"] {
+                for ext in ["so", "s"] {
+                    std::fs::write(dir.join(format!("{kernel}_{capability}.{ext}")), "").unwrap();
+                }
+            }
+            Ok(())
+        })
+    }
+    .unwrap();
+    let left_out: Vec<usize> = built.passes.iter().map(|p| p.left_out).collect();
+    assert_eq!(left_out, [0, 1], "v3 kept whole; v4's rms placed nowhere");
+    let mut files: Vec<String> = std::fs::read_dir(&built.cache_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    files.sort();
+    assert_eq!(
+        files,
+        [
+            "matmul_x86-64-v3.s",
+            "matmul_x86-64-v3.so",
+            "matmul_x86-64-v4.s",
+            "matmul_x86-64-v4.so",
+            "rms_x86-64-v3.s",
+            "rms_x86-64-v3.so",
+        ]
+    );
+    std::fs::remove_dir_all(&root).unwrap();
 }

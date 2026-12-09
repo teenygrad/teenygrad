@@ -30,6 +30,10 @@ pub struct Options<A: CpuArch> {
     pub units: Vec<A::Capability>,
     /// `teenyc` pipeline-stage log level.
     pub log_level: Option<LogLevel>,
+    /// `plans=<dir>`: a kernel cache (or its `plans/`) holding the plans a board's tune
+    /// wrote. The groups' kernels are then only those the plans place; the device's
+    /// (`capability`, the reference unit's) are all kept.
+    pub plans: Option<std::path::PathBuf>,
 }
 
 impl<A: CpuArch> Clone for Options<A> {
@@ -38,6 +42,7 @@ impl<A: CpuArch> Clone for Options<A> {
             capability: self.capability.clone(),
             units: self.units.clone(),
             log_level: self.log_level,
+            plans: self.plans.clone(),
         }
     }
 }
@@ -48,6 +53,7 @@ impl<A: CpuArch> std::fmt::Debug for Options<A> {
             .field("capability", &self.capability)
             .field("units", &self.units)
             .field("log_level", &self.log_level)
+            .field("plans", &self.plans)
             .finish()
     }
 }
@@ -57,6 +63,7 @@ impl<A: CpuArch> PartialEq for Options<A> {
         self.capability == other.capability
             && self.units == other.units
             && self.log_level == other.log_level
+            && self.plans == other.plans
     }
 }
 
@@ -83,6 +90,7 @@ impl<A: CpuArch> Options<A> {
         let mut capability: Option<A::Capability> = None;
         let mut units: Vec<A::Capability> = Vec::new();
         let mut log_level: Option<LogLevel> = None;
+        let mut plans: Option<std::path::PathBuf> = None;
         // Whether the last key was `units`, whose list continues over the commas after it.
         let mut in_units = false;
         let parse_unit = |item: &str| -> std::result::Result<A::Capability, String> {
@@ -119,6 +127,7 @@ impl<A: CpuArch> Options<A> {
                     in_units = true;
                 }
                 "log-level" => log_level = Some(value?.parse::<LogLevel>().map_err(invalid)?),
+                "plans" => plans = Some(value?.into()),
                 other => return Err(invalid(format!("unknown option '{other}'")).into()),
             }
         }
@@ -133,6 +142,7 @@ impl<A: CpuArch> Options<A> {
             capability,
             units,
             log_level,
+            plans,
         })
     }
 

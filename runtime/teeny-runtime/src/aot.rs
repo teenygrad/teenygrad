@@ -36,6 +36,9 @@ pub struct Pass<T> {
     pub output: T,
     /// How long the precompile took.
     pub elapsed: Duration,
+    /// With `plans=`, the kernels this pass compiled that no plan places, left out of the
+    /// cache. Always 0 for the first pass, the reference unit's, which is kept whole.
+    pub left_out: usize,
 }
 
 /// What [`build`] did.
@@ -47,11 +50,26 @@ pub struct Build<T> {
     pub passes: Vec<Pass<T>>,
 }
 
+/// What an `--options` string asks an ahead-of-time build for, by [`parse`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AotOptions {
+    /// The capabilities to compile for, each once: see [`capabilities`].
+    pub capabilities: Vec<Option<String>>,
+    /// `plans=<dir>`: a kernel cache (or its `plans/`) holding a board's plans, which limit
+    /// the groups' kernels to those they place. CPU backends only.
+    pub plans: Option<PathBuf>,
+}
+
 /// Compiles a model's kernels for `device` once per capability `options` names
 /// ([`capabilities`]), into `cache_dir` (default: `TEENYC_CACHE_DIR`, else
 /// `/tmp/teenyc_cache`). `precompile` compiles them, given the pass's capability; it reads
 /// the target and cache from `TEENYC_CAPABILITY` and `TEENYC_CACHE_DIR`, which this sets for
 /// each pass, as the runtime's compile does.
+///
+/// With `plans=<dir>` in `options`, a board's plans ([`crate::place::placed_binaries`]): after
+/// each pass but the first (the reference unit's, kept whole), the kernel binaries it added
+/// to the cache that no plan places are deleted, with their `.s`. A pass's kernels are told
+/// by the files it adds, so the cache should start empty.
 ///
 /// # Safety
 /// It sets environment variables: no other thread may read or write the environment while
@@ -62,7 +80,14 @@ pub unsafe fn build<T>(
     cache_dir: Option<&Path>,
     mut precompile: impl FnMut(Option<&str>) -> Result<T>,
 ) -> Result<Build<T>> {
-    let capabilities = capabilities(device, options)?;
+    let AotOptions {
+        capabilities,
+        plans,
+    } = parse(device, options)?;
+    let placed = plans
+        .as_deref()
+        .map(crate::place::placed_binaries)
+        .transpose()?;
     let cache_dir = match cache_dir {
         Some(dir) => {
             std::fs::create_dir_all(dir)
@@ -76,11 +101,12 @@ pub unsafe fn build<T>(
             .map_or_else(|| PathBuf::from("/tmp/teenyc_cache"), PathBuf::from),
     };
     let mut passes = Vec::with_capacity(capabilities.len());
-    for capability in capabilities {
+    for (i, capability) in capabilities.into_iter().enumerate() {
         if let Some(capability) = &capability {
             // SAFETY: as above; each pass's compiles finish before the next sets it.
             unsafe { std::env::set_var("TEENYC_CAPABILITY", capability) };
         }
+        let before = cache_files(&cache_dir);
         let t0 = Instant::now();
         let output = precompile(capability.as_deref()).with_context(|| {
             format!(
@@ -88,13 +114,39 @@ pub unsafe fn build<T>(
                 capability.as_deref().unwrap_or("the default capability")
             )
         })?;
+        let elapsed = t0.elapsed();
+        let mut left_out = 0;
+        if let Some(placed) = placed.as_ref().filter(|_| i > 0) {
+            for name in cache_files(&cache_dir).difference(&before) {
+                let path = cache_dir.join(name);
+                // A kernel binary: the file teeny-runtime loads, and a plan names; its `.s`
+                // sits next to it.
+                let binary = matches!(path.extension().and_then(|e| e.to_str()), Some("so" | "o"));
+                if binary && !placed.contains(name.to_string_lossy().as_ref()) {
+                    std::fs::remove_file(&path)
+                        .with_context(|| format!("leaving out {}", path.display()))?;
+                    let _ = std::fs::remove_file(path.with_extension("s"));
+                    left_out += 1;
+                }
+            }
+        }
         passes.push(Pass {
             capability,
             output,
-            elapsed: t0.elapsed(),
+            elapsed,
+            left_out,
         });
     }
     Ok(Build { cache_dir, passes })
+}
+
+/// The files in `dir`, by name.
+fn cache_files(dir: &Path) -> std::collections::BTreeSet<std::ffi::OsString> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .filter_map(|e| Some(e.ok()?.file_name()))
+        .collect()
 }
 
 /// The capabilities `options` compiles for on `device` (`cuda`, `riscv`, `x86` or `host`),
@@ -103,20 +155,34 @@ pub unsafe fn build<T>(
 /// the same. No `options` gives `[None]`, the backend's default, except on `host`, which
 /// defaults to `capability=host` ([`host_options`]).
 pub fn capabilities(device: &str, options: Option<&str>) -> Result<Vec<Option<String>>> {
+    Ok(parse(device, options)?.capabilities)
+}
+
+/// `options` for an ahead-of-time build on `device`, parsed by the backend's own parser:
+/// the capabilities, as [`capabilities`] gives them, and `plans=`.
+pub fn parse(device: &str, options: Option<&str>) -> Result<AotOptions> {
     let options = options.map(str::trim).filter(|o| !o.is_empty());
     let options = match (device, options) {
         ("host", options) => host_options(options.unwrap_or_default()),
-        (_, None) => return Ok(vec![None]),
+        (_, None) => {
+            return Ok(AotOptions {
+                capabilities: vec![None],
+                plans: None,
+            });
+        }
         (_, Some(options)) => options.to_string(),
     };
     let options = options.as_str();
-    let named: Vec<String> = match device {
+    let (named, plans): (Vec<String>, Option<PathBuf>) = match device {
         #[cfg(feature = "cuda")]
-        "cuda" => vec![
-            teeny_cuda::compiler::options::Options::parse(options)?
-                .gpu_name
-                .to_string(),
-        ],
+        "cuda" => (
+            vec![
+                teeny_cuda::compiler::options::Options::parse(options)?
+                    .gpu_name
+                    .to_string(),
+            ],
+            None,
+        ),
         #[cfg(feature = "riscv")]
         "riscv" => riscv_capabilities(options)?,
         #[cfg(feature = "x86")]
@@ -139,7 +205,10 @@ pub fn capabilities(device: &str, options: Option<&str>) -> Result<Vec<Option<St
             ));
         }
     };
-    Ok(named.into_iter().map(Some).collect())
+    Ok(AotOptions {
+        capabilities: named.into_iter().map(Some).collect(),
+        plans,
+    })
 }
 
 /// The devices this build can compile for, as [`capabilities`] names them.
@@ -158,23 +227,25 @@ pub fn devices() -> Vec<&'static str> {
 }
 
 #[cfg(any(feature = "riscv", feature = "host"))]
-fn riscv_capabilities(options: &str) -> Result<Vec<String>> {
+fn riscv_capabilities(options: &str) -> Result<(Vec<String>, Option<PathBuf>)> {
     let options = teeny_riscv::compiler::options::Options::parse(options)?;
-    Ok(options
+    let capabilities = options
         .capabilities()
         .iter()
         .map(ToString::to_string)
-        .collect())
+        .collect();
+    Ok((capabilities, options.plans))
 }
 
 #[cfg(any(feature = "x86", feature = "host"))]
-fn x86_capabilities(options: &str) -> Result<Vec<String>> {
+fn x86_capabilities(options: &str) -> Result<(Vec<String>, Option<PathBuf>)> {
     let options = teeny_x86::compiler::options::Options::parse(options)?;
-    Ok(options
+    let capabilities = options
         .capabilities()
         .iter()
         .map(ToString::to_string)
-        .collect())
+        .collect();
+    Ok((capabilities, options.plans))
 }
 
 /// `options` for `--device host`: `capability=host` unless they name a capability already.
@@ -252,6 +323,22 @@ mod tests {
             .is_err()
         );
         assert!(capabilities("riscv", Some("capability=spacemit-k3,maxnreg=16")).is_err());
+    }
+
+    #[cfg(feature = "x86")]
+    #[test]
+    fn test_plans_comes_from_the_backend_options() {
+        let parsed = parse(
+            "x86",
+            Some("capability=x86-64-v3,units=x86-64-v4,plans=/tmp/k"),
+        )
+        .unwrap();
+        assert_eq!(parsed.plans, Some(PathBuf::from("/tmp/k")));
+        assert_eq!(parsed.capabilities.len(), 2);
+        assert_eq!(
+            parse("x86", Some("capability=x86-64-v3")).unwrap().plans,
+            None
+        );
     }
 
     #[cfg(feature = "x86")]

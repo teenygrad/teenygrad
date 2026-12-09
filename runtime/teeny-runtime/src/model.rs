@@ -703,6 +703,18 @@ fn explain_auto_once(why: &str) {
     EXPLAINED.call_once(|| eprintln!("TEENY_PLACEMENT=auto: running as `off`: {why}"));
 }
 
+/// Says, once per process, that `auto` left a unit's variant out because it couldn't be
+/// compiled.
+fn note_missing_variant_once(e: &anyhow::Error) {
+    static NOTED: std::sync::Once = std::sync::Once::new();
+    NOTED.call_once(|| {
+        eprintln!(
+            "TEENY_PLACEMENT=auto: leaving out variants that aren't in the kernel cache and \
+             can't be compiled here, first: {e:#}"
+        );
+    });
+}
+
 /// `TEENY_TUNE_BUDGET`, in seconds; 60 when unset.
 fn tune_budget() -> Result<Duration> {
     match std::env::var("TEENY_TUNE_BUDGET") {
@@ -1125,8 +1137,22 @@ impl<'a> RuntimeModel<'a> {
             for unit in node_units {
                 let unit_target = target_for(unit);
                 let t_lookup = Instant::now();
-                let path = crate::compile_kernel(&ExecKernel(op), unit_target, force, false)
-                    .with_context(|| format!("compiling node {idx} ({}) for {unit}", op.name()))?;
+                let compiled = crate::compile_kernel(&ExecKernel(op), unit_target, force, false)
+                    .with_context(|| format!("compiling node {idx} ({}) for {unit}", op.name()));
+                // Under `auto`, a variant only the policy asked for (not unit 0's, not a pin's)
+                // may be missing: a package built from a board's plans keeps only the placed
+                // variants, and a board has no compiler. The node runs where it has one.
+                let path = match compiled {
+                    Err(e)
+                        if options.placement == Placement::Auto
+                            && unit != UnitId::WHOLE_DEVICE
+                            && unit != placed_unit =>
+                    {
+                        note_missing_variant_once(&e);
+                        continue;
+                    }
+                    other => other?,
+                };
                 Self::profile_add("\0compile:lookup", t_lookup.elapsed());
                 let t_program = Instant::now();
                 variants.push((unit, loaded_program(&path, unit_target)?));

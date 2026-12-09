@@ -18,6 +18,7 @@ teeny-core.workspace = true
 teeny-compiler.workspace = true
 thiserror.workspace = true
 anyhow.workspace = true
+serde_json.workspace = true
 libloading.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
