@@ -1,0 +1,527 @@
+/*
+ * Copyright (c) 2026 teenygrad (https://teenygrad.org).
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+//! Placing a graph's nodes on a device's units (teenygrad#378): HEFT over the DAG with
+//! the Tune DB's costs, the graph hash a plan is filed under, and the plan file.
+//!
+//! A node is placed whole: its cost on a unit is the sum of its launches' medians. Units
+//! are named (`x100`, `a100`) in everything written down; ids exist only in a process.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Result, bail, ensure};
+
+use crate::tune::{KernelKey, PLAN_FORMAT, TuneDb, fnv1a};
+
+/// Where a node may run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Constraint {
+    /// Wherever it's cheapest.
+    Free,
+    /// On this unit, by name: a pin (`TEENY_PLACE`).
+    Pinned(String),
+    /// On the unit that owns the buffers: a copy or a zeroing, or a node without a kernel.
+    Owner,
+}
+
+/// One node of the graph to place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Task {
+    /// The node's name, for messages.
+    pub name: String,
+    /// Its launches' keys; empty for a node without a kernel.
+    pub keys: Vec<KernelKey>,
+    /// The tasks it reads, by index; each comes before it.
+    pub preds: Vec<usize>,
+    /// Where it may run.
+    pub constraint: Constraint,
+}
+
+/// A graph to place, on these units: unit 0, the owner of the buffers, first.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Problem {
+    /// The units, by name.
+    pub units: Vec<String>,
+    /// The nodes, in an order where every task follows its predecessors.
+    pub tasks: Vec<Task>,
+    /// What a dependency between two units costs, in ns: the consumer waking on the
+    /// producer's signal. Memory is shared, so no bytes move.
+    pub cross_unit_ns: f64,
+}
+
+/// Where HEFT put each task, and when it expects it to run.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Placed {
+    /// Each task's unit, as an index into [`Problem::units`].
+    pub unit: Vec<usize>,
+    /// Each task's expected start and finish, in ns from the step's start.
+    pub start: Vec<f64>,
+    pub finish: Vec<f64>,
+    /// The order the tasks were scheduled in: by decreasing upward rank.
+    pub order: Vec<usize>,
+}
+
+impl Placed {
+    /// The expected step time: the last finish.
+    pub fn makespan(&self) -> f64 {
+        self.finish.iter().copied().fold(0.0, f64::max)
+    }
+}
+
+/// A node's cost on a unit: the sum of its launches' medians in `db`, in ns. `None` when
+/// a launch wasn't measured there or its variant is invalid there. A node without
+/// launches costs 0 anywhere.
+pub fn node_cost(db: &TuneDb, unit: &str, keys: &[KernelKey]) -> Option<f64> {
+    keys.iter().try_fold(0.0, |sum, key| {
+        let record = db.get(unit, key)?;
+        match (record.invalid.as_ref(), record.median_ns) {
+            (None, Some(ns)) => Some(sum + ns as f64),
+            _ => None,
+        }
+    })
+}
+
+/// HEFT: ranks the tasks by upward rank (each task's mean cost over the units where it
+/// is finite, plus its costliest path to the end), then puts each, in that order, on the
+/// unit where it would finish first. `cost(task, unit)` is `None` where it can't run.
+///
+/// A pinned task goes to its unit, a buffer owner's task to unit 0, and a task with one
+/// finite cost to that unit. Fails naming the task when it can run nowhere, or its pin
+/// names no unit.
+pub fn heft(problem: &Problem, cost: impl Fn(usize, usize) -> Option<f64>) -> Result<Placed> {
+    let n = problem.tasks.len();
+    let units = problem.units.len();
+    ensure!(units > 0, "there are no units to place {n} nodes on");
+    // Where each task may go, and its cost there.
+    let mut allowed: Vec<Vec<(usize, f64)>> = Vec::with_capacity(n);
+    for (t, task) in problem.tasks.iter().enumerate() {
+        let finite: Vec<(usize, f64)> = (0..units)
+            .filter_map(|u| cost(t, u).filter(|c| c.is_finite()).map(|c| (u, c)))
+            .collect();
+        let here: Vec<(usize, f64)> = match &task.constraint {
+            Constraint::Free => finite,
+            Constraint::Owner => vec![(0, cost(t, 0).filter(|c| c.is_finite()).unwrap_or(0.0))],
+            Constraint::Pinned(name) => {
+                let Some(u) = problem.units.iter().position(|unit| unit == name) else {
+                    bail!(
+                        "{} is pinned to `{name}`, which isn't a unit here ({})",
+                        task.name,
+                        problem.units.join(", ")
+                    );
+                };
+                match finite.iter().find(|(v, _)| *v == u) {
+                    Some(&found) => vec![found],
+                    None => bail!(
+                        "{} is pinned to `{name}`, where it has no measured, valid variant",
+                        task.name
+                    ),
+                }
+            }
+        };
+        ensure!(
+            !here.is_empty(),
+            "{} has no measured, valid variant on any unit ({})",
+            task.name,
+            problem.units.join(", ")
+        );
+        allowed.push(here);
+    }
+
+    // Successors, for the upward rank.
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (t, task) in problem.tasks.iter().enumerate() {
+        for &p in &task.preds {
+            ensure!(
+                p < t,
+                "{} reads task {p}, which doesn't come before it",
+                task.name
+            );
+            succs[p].push(t);
+        }
+    }
+    // The mean over the units where the task may run, so an infinite cost elsewhere
+    // doesn't make the rank infinite.
+    let mean: Vec<f64> = allowed
+        .iter()
+        .map(|a| a.iter().map(|(_, c)| c).sum::<f64>() / a.len() as f64)
+        .collect();
+    let comm = if units > 1 {
+        problem.cross_unit_ns
+    } else {
+        0.0
+    };
+    let mut rank = vec![0.0f64; n];
+    for t in (0..n).rev() {
+        let tail = succs[t].iter().map(|&s| comm + rank[s]).fold(0.0, f64::max);
+        rank[t] = mean[t] + tail;
+    }
+    let mut order: Vec<usize> = (0..n).collect();
+    // Decreasing rank; ties in graph order. A predecessor's rank is at least its
+    // successor's plus a non-negative cost, so this keeps every task after its inputs
+    // except on exact ties, which the index order then settles.
+    order.sort_by(|&a, &b| rank[b].total_cmp(&rank[a]).then(a.cmp(&b)));
+
+    let mut unit_free = vec![0.0f64; units];
+    let mut unit = vec![usize::MAX; n];
+    let mut start = vec![0.0f64; n];
+    let mut finish = vec![0.0f64; n];
+    for &t in &order {
+        let mut best: Option<(f64, f64, usize)> = None;
+        for &(u, c) in &allowed[t] {
+            let ready = problem.tasks[t]
+                .preds
+                .iter()
+                .map(|&p| finish[p] + if unit[p] == u { 0.0 } else { comm })
+                .fold(0.0, f64::max);
+            let s = ready.max(unit_free[u]);
+            let f = s + c;
+            if best.is_none_or(|(bf, _, _)| f < bf) {
+                best = Some((f, s, u));
+            }
+        }
+        let (f, s, u) = best.expect("every task has a unit");
+        unit[t] = u;
+        start[t] = s;
+        finish[t] = f;
+        unit_free[u] = f;
+    }
+    Ok(Placed {
+        unit,
+        start,
+        finish,
+        order,
+    })
+}
+
+/// What a plan is filed under: the lowered DAG's structure, every node's kernel id and
+/// shapes, the units by name, the pins, and the variant policy. A plan made with pins never
+/// loads for an unpinned run, nor one for other units.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GraphIdentity {
+    /// Each node's kernel id (empty without one), its shapes and its inputs.
+    pub nodes: Vec<(String, Vec<Vec<usize>>, Vec<usize>)>,
+    /// The units, by name.
+    pub units: Vec<String>,
+    /// `TEENY_PLACE`'s pins, as given.
+    pub pins: Vec<(String, String)>,
+    /// The variant policy's name.
+    pub policy: String,
+}
+
+impl GraphIdentity {
+    /// A stable hash of everything, as hex.
+    pub fn hash(&self) -> String {
+        let mut text = format!("v{PLAN_FORMAT}|{}|{}|", self.policy, self.units.join(","));
+        for (pattern, unit) in &self.pins {
+            text.push_str(&format!("pin {pattern}={unit}|"));
+        }
+        for (kernel, shapes, preds) in &self.nodes {
+            text.push_str(&format!("{kernel}:{shapes:?}:{preds:?}|"));
+        }
+        format!("{:016x}", fnv1a(text.as_bytes()))
+    }
+}
+
+/// One node's place in a plan.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PlacedNode {
+    /// The node, in the lowered DAG.
+    pub node: usize,
+    /// Its unit, by name.
+    pub unit: String,
+    /// The binary it runs there: the kernel cache's file name, without the extension.
+    pub binary: String,
+}
+
+/// What a plan says to do.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanBody {
+    /// Run sequentially on unit 0: tuning found nothing that beats it.
+    Sequential,
+    /// Run each node on its unit.
+    Placed {
+        /// Every kernel node.
+        nodes: Vec<PlacedNode>,
+        /// The step time HEFT expected, in ns.
+        expected_ns: u64,
+    },
+}
+
+/// A placement, as `plans/<graph-hash>-<bucket>.json` holds it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Plan {
+    /// [`PLAN_FORMAT`].
+    pub format: u32,
+    /// [`GraphIdentity::hash`].
+    pub graph: String,
+    /// The shape bucket: `rows=16`, or inkling2's `layer=3,tokens=1,messages=false`.
+    pub bucket: String,
+    /// The units, by name, as the graph hash has them.
+    pub units: Vec<String>,
+    /// What to do.
+    pub body: PlanBody,
+}
+
+impl Plan {
+    /// Its file under `cache`.
+    pub fn path(cache: &Path, graph: &str, bucket: &str) -> PathBuf {
+        let bucket: String = bucket
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '=' || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        cache.join("plans").join(format!("{graph}-{bucket}.json"))
+    }
+
+    /// Writes it under `cache`, under the file's lock, atomically (a temporary file
+    /// renamed into place).
+    pub fn write(&self, cache: &Path) -> Result<PathBuf> {
+        let path = Self::path(cache, &self.graph, &self.bucket);
+        let dir = path.parent().expect("a plan's path has a directory");
+        std::fs::create_dir_all(dir)
+            .map_err(|e| anyhow::anyhow!("creating {}: {e}", dir.display()))?;
+        let lock_path = path.with_extension("json.lock");
+        let mut lock = fd_lock::RwLock::new(std::fs::File::create(&lock_path)?);
+        let _guard = lock.write()?;
+        let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+        std::fs::write(&tmp, serde_json::to_string_pretty(self)?)?;
+        std::fs::rename(&tmp, &path)?;
+        Ok(path)
+    }
+
+    /// The plan for `graph` and `bucket` under `cache`, if one was written.
+    pub fn read(cache: &Path, graph: &str, bucket: &str) -> Result<Option<Self>> {
+        let path = Self::path(cache, graph, bucket);
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => bail!("reading the plan {}: {e}", path.display()),
+        };
+        let plan: Self = serde_json::from_str(&text)
+            .map_err(|e| anyhow::anyhow!("the plan {} doesn't parse: {e}", path.display()))?;
+        ensure!(
+            plan.format == PLAN_FORMAT && plan.graph == graph,
+            "the plan {} is for format {} and graph {}, not {PLAN_FORMAT} and {graph}",
+            path.display(),
+            plan.format,
+            plan.graph
+        );
+        Ok(Some(plan))
+    }
+
+    /// Fails, naming the first, when a placed node's binary isn't in the kernel cache:
+    /// such a plan is refused, and the run goes the `off` way.
+    pub fn check_binaries(&self, present: impl Fn(&str) -> bool) -> Result<()> {
+        if let PlanBody::Placed { nodes, .. } = &self.body {
+            let missing: BTreeSet<&str> = nodes
+                .iter()
+                .map(|n| n.binary.as_str())
+                .filter(|b| !present(b))
+                .collect();
+            if let Some(first) = missing.first() {
+                bail!(
+                    "the plan for graph {} ({}) needs {} binaries the kernel cache doesn't have, \
+                     {first} first; it's refused",
+                    self.graph,
+                    self.bucket,
+                    missing.len()
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn task(name: &str, preds: &[usize]) -> Task {
+        Task {
+            name: name.into(),
+            keys: Vec::new(),
+            preds: preds.to_vec(),
+            constraint: Constraint::Free,
+        }
+    }
+
+    fn problem(tasks: Vec<Task>) -> Problem {
+        Problem {
+            units: vec!["x100".into(), "a100".into()],
+            tasks,
+            cross_unit_ns: 10.0,
+        }
+    }
+
+    #[test]
+    fn test_single_variant_node_stays_on_that_unit() {
+        // b runs only on a100: the other cost is infinite, and the rank stays finite.
+        let p = problem(vec![task("a", &[]), task("b", &[0]), task("c", &[1])]);
+        let costs = [[100.0, 300.0], [f64::INFINITY, 900.0], [100.0, 300.0]];
+        let placed = heft(&p, |t, u| Some(costs[t][u])).unwrap();
+        assert_eq!(placed.unit[1], 1);
+        assert!(placed.makespan().is_finite(), "{placed:?}");
+    }
+
+    #[test]
+    fn test_independent_nodes_spread_over_units() {
+        let p = problem(vec![task("a", &[]), task("b", &[]), task("c", &[0, 1])]);
+        let placed = heft(&p, |_, _| Some(100.0)).unwrap();
+        assert_ne!(placed.unit[0], placed.unit[1], "{placed:?}");
+        assert!(placed.makespan() < 300.0, "{placed:?}");
+    }
+
+    #[test]
+    fn test_pins_and_owners_win() {
+        let mut tasks = vec![task("a", &[]), task("copy", &[0]), task("b", &[1])];
+        tasks[0].constraint = Constraint::Pinned("a100".into());
+        tasks[1].constraint = Constraint::Owner;
+        let p = problem(tasks);
+        // a100 is ten times slower, yet the pin holds; the copy stays on unit 0.
+        let placed = heft(&p, |_, u| Some(if u == 1 { 1000.0 } else { 100.0 })).unwrap();
+        assert_eq!(&placed.unit[..2], &[1, 0]);
+        let mut bad = p.clone();
+        bad.tasks[0].constraint = Constraint::Pinned("v3".into());
+        let err = heft(&bad, |_, _| Some(1.0)).unwrap_err().to_string();
+        assert!(err.contains("`v3`") && err.contains("x100, a100"), "{err}");
+    }
+
+    #[test]
+    fn test_node_with_no_variant_anywhere_fails() {
+        let p = problem(vec![task("lm_head", &[])]);
+        let err = heft(&p, |_, _| None).unwrap_err().to_string();
+        assert!(err.contains("lm_head"), "{err}");
+    }
+
+    fn key(kernel: &str, launch: usize) -> KernelKey {
+        KernelKey {
+            kernel: kernel.into(),
+            launch,
+            shapes: vec![vec![1, 8]],
+            grid: [1, 1, 1],
+        }
+    }
+
+    #[test]
+    fn test_node_cost_sums_its_launches() {
+        use crate::tune::{Fingerprint, Record};
+        let dir = std::env::temp_dir().join(format!("teeny-place-cost-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let fingerprint = Fingerprint {
+            chip: "test".into(),
+            units: vec![("x100".into(), None, 1)],
+            compiler: "test".into(),
+        };
+        let mut db = TuneDb::open(&dir, &fingerprint).unwrap();
+        let record = |k: &KernelKey, ns: Option<u64>, invalid: Option<&str>| Record {
+            unit: "x100".into(),
+            key: k.clone(),
+            median_ns: ns,
+            p10_ns: ns,
+            p90_ns: ns,
+            runs: 1,
+            invalid: invalid.map(Into::into),
+        };
+        let (k0, k1, k2) = (key("split", 0), key("split", 1), key("bad", 0));
+        db.append(&[
+            record(&k0, Some(300), None),
+            record(&k1, Some(200), None),
+            record(&k2, None, Some("disagrees")),
+        ])
+        .unwrap();
+        assert_eq!(
+            node_cost(&db, "x100", &[k0.clone(), k1.clone()]),
+            Some(500.0)
+        );
+        assert_eq!(node_cost(&db, "x100", &[k0.clone(), k2]), None);
+        assert_eq!(node_cost(&db, "a100", &[k0]), None);
+        assert_eq!(node_cost(&db, "a100", &[]), Some(0.0));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn identity() -> GraphIdentity {
+        GraphIdentity {
+            nodes: vec![
+                (String::new(), vec![vec![1, 8]], vec![]),
+                ("abc".into(), vec![vec![1, 8], vec![1, 8]], vec![0]),
+            ],
+            units: vec!["x100".into(), "a100".into()],
+            pins: Vec::new(),
+            policy: "all".into(),
+        }
+    }
+
+    #[test]
+    fn test_pins_change_the_graph_hash() {
+        let mut pinned = identity();
+        pinned.pins.push(("*linear*".into(), "a100".into()));
+        assert_ne!(pinned.hash(), identity().hash());
+        let mut units = identity();
+        units.units.reverse();
+        assert_ne!(units.hash(), identity().hash());
+        let mut shapes = identity();
+        shapes.nodes[1].1[0][0] = 16;
+        assert_ne!(shapes.hash(), identity().hash());
+        assert_eq!(identity().hash(), identity().hash());
+    }
+
+    #[test]
+    fn test_plan_names_units() {
+        let dir = std::env::temp_dir().join(format!("teeny-place-plan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let graph = identity().hash();
+        let plan = Plan {
+            format: PLAN_FORMAT,
+            graph: graph.clone(),
+            bucket: "rows=16".into(),
+            units: identity().units,
+            body: PlanBody::Placed {
+                nodes: vec![PlacedNode {
+                    node: 1,
+                    unit: "a100".into(),
+                    binary: "abc_spacemit-k3-a100_0123".into(),
+                }],
+                expected_ns: 1500,
+            },
+        };
+        let path = plan.write(&dir).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"unit\": \"a100\""), "{text}");
+        assert_eq!(
+            Plan::read(&dir, &graph, "rows=16").unwrap(),
+            Some(plan.clone())
+        );
+        assert_eq!(Plan::read(&dir, &graph, "rows=1").unwrap(), None);
+        // Its binary isn't in the cache: refused.
+        let err = plan.check_binaries(|_| false).unwrap_err().to_string();
+        assert!(err.contains("abc_spacemit-k3-a100_0123"), "{err}");
+        plan.check_binaries(|_| true).unwrap();
+        // A sequential plan needs no binaries.
+        let sequential = Plan {
+            body: PlanBody::Sequential,
+            ..plan
+        };
+        sequential.check_binaries(|_| false).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

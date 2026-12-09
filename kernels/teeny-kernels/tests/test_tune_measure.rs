@@ -193,3 +193,33 @@ fn test_second_tune_skips_a_key_already_present() {
     assert_eq!(second.skipped, first.tuned + first.skipped);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn test_heft_plan_avoids_the_delayed_unit() {
+    use teeny_runtime::place::PlanBody;
+    let _serial = init();
+    let (device, _) = device_and_target();
+    let (model, node) = model(&device);
+    let dir = std::env::temp_dir().join(format!("teeny-heft-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut db = TuneDb::open(&dir, &Fingerprint::of(&device).expect("fingerprint")).expect("db");
+    model
+        .tune_into(&device, &mut db, &mut Rng::new(6), &quick())
+        .expect("tune");
+    let (_, plan) = model
+        .plan_heft(&device, &db, "rows=8", 20_000.0)
+        .expect("plan");
+    let PlanBody::Placed { nodes, expected_ns } = &plan.body else {
+        panic!("not a placed plan: {plan:?}");
+    };
+    let linear = nodes
+        .iter()
+        .find(|n| n.node == node)
+        .expect("the Linear is placed");
+    assert_ne!(linear.unit, "slow", "{plan:?}");
+    assert!(*expected_ns > 0);
+    let cache = teeny_runtime::tune::cache_dir();
+    plan.check_binaries(|b| teeny_runtime::model::plan_binary_present(&cache, b))
+        .expect("the plan's binaries are in the kernel cache");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
