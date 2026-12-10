@@ -21,7 +21,7 @@ use std::{net::SocketAddr, sync::Arc};
 use anyhow::Context;
 use axum::http::{HeaderName, HeaderValue};
 use clap::Parser;
-#[cfg(feature = "llm")]
+#[cfg(any(feature = "llm", feature = "piper"))]
 use teeny_api::ServerEvent;
 use teeny_api::{Engine, Events, ModelEngine, ServedModel};
 #[cfg(feature = "audio")]
@@ -81,6 +81,120 @@ struct Args {
     /// `teeny-echo-image` for images, which paints the prompt as a colour (with `image`).
     #[arg(long)]
     echo: bool,
+
+    /// A Piper voice to speak in, by name (`ru_RU-irina-medium`): `<name>.safetensors` and
+    /// `<name>.json` in `--piper-dir`, converted from Piper's ONNX. Repeat it for several;
+    /// the first is the default. They are served as the speech model `piper`.
+    #[cfg(feature = "piper")]
+    #[arg(long = "piper-voice", value_name = "NAME")]
+    piper_voices: Vec<String>,
+
+    /// The folder of converted Piper voices.
+    #[cfg(feature = "piper")]
+    #[arg(long, default_value = "models/piper")]
+    piper_dir: std::path::PathBuf,
+
+    /// A Vosk TTS model to serve as the speech model `vosk` (`vosk-model-tts-ru-0.9-multi`),
+    /// converted by `vosk-convert.py` into `--vosk-dir`. Its speakers are the voices
+    /// `ru_RU-vosk-0` .. `ru_RU-vosk-4`.
+    #[cfg(feature = "vosk")]
+    #[arg(long, value_name = "NAME")]
+    vosk_model: Option<String>,
+
+    /// The folder of converted Vosk models.
+    #[cfg(feature = "vosk")]
+    #[arg(long, default_value = "models/vosk")]
+    vosk_dir: std::path::PathBuf,
+
+    /// The default Vosk speaker (3 and 4 are male, 0 to 2 female).
+    #[cfg(feature = "vosk")]
+    #[arg(long, default_value_t = 4)]
+    vosk_speaker: usize,
+
+    /// espeak-ng's data folder (Piper ships one); defaults to `<piper-dir>/espeak-ng-data`
+    /// if it exists, else libespeak-ng's own.
+    #[cfg(feature = "piper")]
+    #[arg(long)]
+    espeak_data: Option<std::path::PathBuf>,
+}
+
+/// Compiles the Vosk model `args` names on a blocking thread and adds it to `engine` as the
+/// speech model `vosk`.
+#[cfg(feature = "vosk")]
+async fn load_vosk(args: &Args, engine: &ModelEngine, events: &Events) -> anyhow::Result<()> {
+    use teeny_audio::speech::vosk::{VoskLimits, VoskSpeech};
+    let Some(name) = args.vosk_model.clone() else { return Ok(()) };
+    let dir = args.vosk_dir.clone();
+    let speaker = args.vosk_speaker;
+    tracing::info!(model = %name, dir = %dir.display(), "loading vosk");
+    events.publish(ServerEvent::ModelLoading {
+        model: VoskSpeech::MODEL_ID.to_owned(),
+        detail: format!("compiling {name}"),
+    });
+    let loaded = tokio::task::spawn_blocking(move || VoskSpeech::load(dir, name, VoskLimits::default(), speaker))
+        .await
+        .context("the vosk loading thread panicked")
+        .and_then(|r| r.context("loading the vosk model"));
+    let speech = match loaded {
+        Ok(s) => s,
+        Err(e) => {
+            events.publish(ServerEvent::ModelFailed {
+                model: VoskSpeech::MODEL_ID.to_owned(),
+                error: format!("{e:#}"),
+            });
+            return Err(e);
+        }
+    };
+    let served = ServedModel::from_speech(Arc::new(speech));
+    let info = served.info.clone();
+    engine.add(served)?;
+    tracing::info!("vosk loaded");
+    events.publish(ServerEvent::ModelAdded { model: info.into() });
+    Ok(())
+}
+
+/// Compiles the Piper voices `args` names on a blocking thread and adds them to `engine`
+/// as the speech model `piper`. The server is already listening.
+#[cfg(feature = "piper")]
+async fn load_piper(args: &Args, engine: &ModelEngine, events: &Events) -> anyhow::Result<()> {
+    use teeny_audio::speech::piper::{EspeakNg, Limits, PiperSpeech};
+    if args.piper_voices.is_empty() {
+        return Ok(());
+    }
+    let dir = args.piper_dir.clone();
+    let names = args.piper_voices.clone();
+    let espeak = args.espeak_data.clone().or_else(|| {
+        let d = dir.join("espeak-ng-data");
+        d.is_dir().then_some(d)
+    });
+    tracing::info!(voices = ?names, dir = %dir.display(), "loading piper");
+    events.publish(ServerEvent::ModelLoading {
+        model: PiperSpeech::MODEL_ID.to_owned(),
+        detail: format!("compiling {}", names.join(", ")),
+    });
+    let loaded = tokio::task::spawn_blocking(move || {
+        let phonemizer = EspeakNg::new(espeak.as_deref())?;
+        PiperSpeech::load(dir, names, Limits::default(), Arc::new(phonemizer))
+    })
+    .await
+    .context("the piper loading thread panicked")
+    .and_then(|r| r.context("loading the piper voices"));
+    let speech = match loaded {
+        Ok(s) => s,
+        Err(e) => {
+            events.publish(ServerEvent::ModelFailed {
+                model: PiperSpeech::MODEL_ID.to_owned(),
+                error: format!("{e:#}"),
+            });
+            return Err(e);
+        }
+    };
+    let served = ServedModel::from_speech(Arc::new(speech));
+    let info = served.info.clone();
+    engine.add(served)?;
+    tracing::info!("piper loaded");
+    events.publish(ServerEvent::ModelAdded { model: info.into() });
+    Ok(())
 }
 
 #[cfg(feature = "llm")]
@@ -195,6 +309,14 @@ fn check_args(args: &Args) -> anyhow::Result<()> {
             return Ok(());
         }
     }
+    #[cfg(feature = "piper")]
+    if !args.piper_voices.is_empty() {
+        return Ok(());
+    }
+    #[cfg(feature = "vosk")]
+    if args.vosk_model.is_some() {
+        return Ok(());
+    }
     anyhow::ensure!(args.echo, "nothing to serve: {}", nothing_to_serve());
     Ok(())
 }
@@ -249,15 +371,16 @@ async fn main() -> anyhow::Result<()> {
     });
     // The models load while the server listens, so `/v1/events` shows their progress;
     // one failing to load stops the server, as it would have before listening.
-    #[cfg(feature = "llm")]
     let loading = async {
+        #[cfg(feature = "piper")]
+        load_piper(&args, &engine, &events).await?;
+        #[cfg(feature = "vosk")]
+        load_vosk(&args, &engine, &events).await?;
+        #[cfg(feature = "llm")]
         load_models(&args, &engine, &events).await?;
-        // Loaded: never finish, so `select!` keeps serving until the server stops.
+        let _ = (&engine, &events);
         std::future::pending::<anyhow::Result<()>>().await
     };
-    // Nothing to load: a branch that never finishes, so only the server ends `select!`.
-    #[cfg(not(feature = "llm"))]
-    let loading = std::future::pending::<anyhow::Result<()>>();
     tokio::select! {
         served = serve => served.context("server error"),
         failed = loading => failed,
