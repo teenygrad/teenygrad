@@ -1,0 +1,914 @@
+/*
+ * Copyright (c) 2026 teenygrad (https://teenygrad.org).
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+//! One model across devices of different backends, such as a CUDA GPU and the CPU
+//! (teenygrad#474).
+//!
+//! A [`crate::model::BackendModel`] runs on one backend. [`SplitModel`] places each op of a
+//! graph on one of several devices, cuts the graph, in topological order, into **segments**:
+//! maximal runs of ops on one device, and compiles each segment as an ordinary
+//! `BackendModel` on its device's backend. So everything a model does on one backend, a
+//! segment does: parameters (weights), ops that launch several kernels, padded outputs,
+//! per-step arguments such as a KV cache's past length, and its own placement on the
+//! device's units.
+//!
+//! A value one segment computes and a later one reads crosses devices once per run: the
+//! producer's segment returns it to host memory, and the reader's segment takes it as a
+//! feed, borrowed in place by a CPU and copied in by a GPU. A value read by several later
+//! segments is returned once. Inputs and constants are given to every segment that reads
+//! them.
+//!
+//! Where each op runs comes from [`Pins`] (`TEENY_PLACE`): a pin names a device (`cuda:1`,
+//! `x86`, `riscv`: see [`OnDevice::new`], or the name it was given; `cuda` means `cuda:0`)
+//! or a unit of one (`x100`),
+//! and an op matching it runs there. An op no pin matches runs on the first device, unless
+//! it has no name, in which case it runs where its first computed input did, so the
+//! unnamed glue between named ops stays with them.
+//!
+//! The values crossing devices must survive lowering as nodes of their own, which they do
+//! with a lowering that doesn't fuse ops (`TritonLowering` without an optimizer).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, Result, anyhow, bail, ensure};
+use teeny_core::device::backend::Backend;
+use teeny_core::device::topology::MemoryDomain;
+use teeny_core::graph::{Graph, Op};
+use teeny_core::model::{Lowering, LoweringMode};
+
+use crate::model::{BackendModel, CompileOptions, Feed, Pins, glob_matches};
+
+/// A device a [`SplitModel`] can place ops on: a device of some enabled backend, and the
+/// target its kernels are compiled for.
+pub trait SplitDevice<'a> {
+    /// The device's name, which pins use: the backend's, unless it was given another.
+    fn name(&self) -> &str;
+
+    /// The names of the device's units (`device`, or core groups such as `x100`).
+    fn unit_names(&self) -> Result<Vec<String>>;
+
+    /// Compiles `graph` on the device: [`BackendModel::compile_with`].
+    #[allow(clippy::too_many_arguments)]
+    fn compile<'l>(
+        &self,
+        graph: &Graph,
+        lowering: &dyn Lowering<'l>,
+        mode: LoweringMode,
+        rows: usize,
+        force: bool,
+        options: &CompileOptions,
+    ) -> Result<Box<dyn Segment<'a> + 'a>>;
+}
+
+/// A device of backend `B`, with the target its kernels are compiled for.
+pub struct OnDevice<'a, B: Backend> {
+    name: String,
+    device: &'a B::Device<'a>,
+    target: B::Target,
+}
+
+/// The device `name` names: the one of that name, or for a name without a number (`cuda`),
+/// its device 0 (`cuda:0`).
+fn device_named(names: &[String], name: &str) -> Option<usize> {
+    names.iter().position(|n| n == name).or_else(|| {
+        if name.contains(':') {
+            return None;
+        }
+        let first = format!("{name}:0");
+        names.iter().position(|n| *n == first)
+    })
+}
+
+impl<'a, B: Backend> OnDevice<'a, B> {
+    /// `device`, named after its backend and, for a device with its own memory, its number:
+    /// `cuda:0`, `cuda:1`, but `x86` and `riscv` for a CPU. A pin to the backend's bare name
+    /// (`cuda`) means its device 0.
+    ///
+    /// Fails where the device can't list its units.
+    pub fn new(device: &'a B::Device<'a>, target: B::Target) -> Result<Self> {
+        let units = teeny_core::device::Device::units(device)
+            .with_context(|| format!("listing {}'s units", B::NAME))?;
+        let name = match units.first().map(|unit| unit.domain) {
+            Some(MemoryDomain::Device(index)) => format!("{}:{index}", B::NAME),
+            _ => B::NAME.to_string(),
+        };
+        Ok(Self::named(&name, device, target))
+    }
+
+    /// `device`, under `name`.
+    pub fn named(name: &str, device: &'a B::Device<'a>, target: B::Target) -> Self {
+        Self {
+            name: name.to_string(),
+            device,
+            target,
+        }
+    }
+}
+
+impl<'a, B: Backend + 'a> SplitDevice<'a> for OnDevice<'a, B> {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn unit_names(&self) -> Result<Vec<String>> {
+        Ok(teeny_core::device::Device::units(self.device)
+            .with_context(|| format!("listing {}'s units", self.name))?
+            .into_iter()
+            .map(|unit| unit.name)
+            .collect())
+    }
+
+    fn compile<'l>(
+        &self,
+        graph: &Graph,
+        lowering: &dyn Lowering<'l>,
+        mode: LoweringMode,
+        rows: usize,
+        force: bool,
+        options: &CompileOptions,
+    ) -> Result<Box<dyn Segment<'a> + 'a>> {
+        let model = BackendModel::<B>::compile_with(
+            self.device,
+            graph,
+            lowering,
+            mode,
+            &self.target,
+            rows,
+            force,
+            options,
+        )?;
+        Ok(Box::new(Typed {
+            device: self.device,
+            model,
+        }))
+    }
+}
+
+/// One segment's model, its backend erased: the parts of [`BackendModel`] a
+/// [`SplitModel`] uses. Node indices are the segment's own DAG's.
+pub trait Segment<'a> {
+    /// The segment's backend.
+    fn backend(&self) -> &'static str;
+    /// [`BackendModel::graph_to_dag`].
+    fn graph_to_dag(&self) -> &[usize];
+    /// [`BackendModel::feed_nodes`].
+    fn feed_nodes(&self) -> &[usize];
+    /// [`BackendModel::operand_inputs`].
+    fn operand_inputs(&self) -> Vec<usize>;
+    /// [`BackendModel::param_info_named`].
+    fn param_info_named(&self) -> Vec<(String, usize, usize)>;
+    /// [`BackendModel::load_param_f32`].
+    fn load_param_f32(&mut self, node: usize, param: usize, data: &[f32]) -> Result<()>;
+    /// [`BackendModel::load_operand_f32`].
+    fn load_operand_f32(&mut self, input: usize, data: &[f32]) -> Result<()>;
+    /// [`BackendModel::run_feeds`] on the segment's device.
+    fn run(&mut self, feeds: &[Feed<'_>], outputs: &[usize]) -> Result<Vec<Vec<f32>>>;
+    /// [`BackendModel::set_rows`].
+    fn set_rows(&mut self, rows: usize) -> Result<()>;
+    /// [`BackendModel::rows`].
+    fn rows(&self) -> usize;
+    /// [`BackendModel::set_trace`].
+    fn set_trace(&mut self, trace: bool);
+}
+
+/// A segment on backend `B`.
+struct Typed<'a, B: Backend> {
+    device: &'a B::Device<'a>,
+    model: BackendModel<'a, B>,
+}
+
+impl<'a, B: Backend> Segment<'a> for Typed<'a, B> {
+    fn backend(&self) -> &'static str {
+        B::NAME
+    }
+
+    fn graph_to_dag(&self) -> &[usize] {
+        self.model.graph_to_dag()
+    }
+
+    fn feed_nodes(&self) -> &[usize] {
+        self.model.feed_nodes()
+    }
+
+    fn operand_inputs(&self) -> Vec<usize> {
+        self.model.operand_inputs().collect()
+    }
+
+    fn param_info_named(&self) -> Vec<(String, usize, usize)> {
+        self.model.param_info_named().collect()
+    }
+
+    fn load_param_f32(&mut self, node: usize, param: usize, data: &[f32]) -> Result<()> {
+        self.model.load_param_f32(node, param, data)
+    }
+
+    fn load_operand_f32(&mut self, input: usize, data: &[f32]) -> Result<()> {
+        self.model.load_operand_f32(input, data)
+    }
+
+    fn run(&mut self, feeds: &[Feed<'_>], outputs: &[usize]) -> Result<Vec<Vec<f32>>> {
+        self.model.run_feeds(self.device, feeds, outputs)
+    }
+
+    fn set_rows(&mut self, rows: usize) -> Result<()> {
+        self.model.set_rows(rows)
+    }
+
+    fn rows(&self) -> usize {
+        self.model.rows()
+    }
+
+    fn set_trace(&mut self, trace: bool) {
+        self.model.set_trace(trace);
+    }
+}
+
+/// Where a segment's feed comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Source {
+    /// Feed `i` of [`SplitModel::run_feeds`].
+    Feed(usize),
+    /// The value of node `i` of the graph, computed by an earlier segment.
+    Value(usize),
+}
+
+/// A segment of a [`SplitModel`].
+struct Part<'a> {
+    /// The device it runs on, as an index into [`SplitModel::devices`].
+    device: usize,
+    model: Box<dyn Segment<'a> + 'a>,
+    /// What each of its feeds reads, in the order its model takes them.
+    sources: Vec<Source>,
+    /// The graph's nodes it computes that a later segment reads.
+    exports: Vec<usize>,
+    /// The graph's operand inputs it reads, each with its DAG index in the segment.
+    operands: Vec<(usize, usize)>,
+    /// How many of the graph's ops it computes.
+    ops: usize,
+}
+
+/// A parameter slot of a [`SplitModel`], as [`SplitModel::param_info_named`] lists it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParamSlot {
+    segment: usize,
+    node: usize,
+    param: usize,
+}
+
+/// A graph's ops placed on several devices, each run of ops on one device compiled as a
+/// model on its backend; see the module docs.
+pub struct SplitModel<'a> {
+    /// The devices' names, in the order given.
+    devices: Vec<String>,
+    parts: Vec<Part<'a>>,
+    /// The graph's `Input` nodes a run takes a feed for, in the order it takes them: the
+    /// order a model of the whole graph on one device takes them in.
+    feeds: Vec<usize>,
+    /// Each feed's length in values at the compiled row count, in [`Self::feeds`] order.
+    feed_lens: Vec<usize>,
+    /// The graph's names.
+    names: BTreeMap<usize, String>,
+    /// Each op of the graph: its segment, and its DAG index there.
+    computed: HashMap<usize, (usize, usize)>,
+}
+
+impl<'a> SplitModel<'a> {
+    /// Places `graph`'s ops on `devices` by `pins` (see the module docs), and compiles each
+    /// segment on its device for `rows` rows. Unit pins go to the segment of the device
+    /// that has the unit.
+    ///
+    /// Fails for a pin naming neither a device nor a unit of one, for devices with the
+    /// same name, for a graph without ops, and where a segment would load a value another
+    /// device computes as a parameter.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compile<'l>(
+        devices: &[&dyn SplitDevice<'a>],
+        graph: &Graph,
+        lowering: &dyn Lowering<'l>,
+        mode: LoweringMode,
+        rows: usize,
+        force: bool,
+        pins: &Pins,
+    ) -> Result<Self> {
+        ensure!(
+            !devices.is_empty(),
+            "a split model needs at least one device"
+        );
+        let names: Vec<String> = devices.iter().map(|d| d.name().to_string()).collect();
+        for (i, name) in names.iter().enumerate() {
+            ensure!(
+                !names[..i].contains(name),
+                "two devices are named `{name}`; give one another name"
+            );
+        }
+        let units: Vec<Vec<String>> = devices
+            .iter()
+            .map(|d| d.unit_names())
+            .collect::<Result<_>>()?;
+
+        // Each pin's device, in pin order; a unit pin also goes to its device's segments.
+        let mut targets: Vec<(&str, usize)> = Vec::new();
+        let mut unit_pins: Vec<Vec<(String, String)>> = vec![Vec::new(); devices.len()];
+        for (pattern, unit) in pins.pairs() {
+            let device =
+                match device_named(&names, unit) {
+                    Some(device) => device,
+                    None => {
+                        let device = units.iter().position(|u| u.contains(unit)).ok_or_else(|| {
+                        anyhow!(
+                            "TEENY_PLACE pins nodes to `{unit}`, which is neither a device ({}) \
+                             nor a unit of one ({})",
+                            names.join(", "),
+                            units.iter().flatten().cloned().collect::<Vec<_>>().join(", ")
+                        )
+                    })?;
+                        unit_pins[device].push((pattern.clone(), unit.clone()));
+                        device
+                    }
+                };
+            targets.push((pattern.as_str(), device));
+        }
+
+        let n = graph.nodes.len();
+        let is_leaf = |i: usize| matches!(graph.nodes[i].op, Op::Input | Op::Constant { .. });
+        let display = |i: usize| {
+            graph
+                .names
+                .get(&i)
+                .cloned()
+                .unwrap_or_else(|| format!("#{i}"))
+        };
+
+        // Each op's device.
+        let order = graph.topological_sort();
+        let mut device_of: Vec<Option<usize>> = vec![None; n];
+        for &i in &order {
+            if is_leaf(i) {
+                continue;
+            }
+            let name = display(i);
+            let pinned = targets
+                .iter()
+                .find(|(pattern, _)| glob_matches(pattern, &name))
+                .map(|&(_, device)| device);
+            device_of[i] = Some(match pinned {
+                Some(device) => device,
+                None if !graph.names.contains_key(&i) => graph.nodes[i]
+                    .inputs
+                    .iter()
+                    .find_map(|&j| device_of[j])
+                    .unwrap_or(0),
+                None => 0,
+            });
+        }
+
+        // Segments: runs of ops on one device. The ops are ordered as a ready list that
+        // stays on the current device while it has a ready op, so independent ops on
+        // different devices don't interleave into more segments than the graph needs.
+        let mut runs: Vec<(usize, Vec<usize>)> = Vec::new();
+        {
+            let mut waiting: Vec<usize> = (0..n)
+                .map(|i| {
+                    graph.nodes[i]
+                        .inputs
+                        .iter()
+                        .filter(|&&j| device_of[j].is_some())
+                        .count()
+                })
+                .collect();
+            let mut readers: Vec<Vec<usize>> = vec![Vec::new(); n];
+            for i in 0..n {
+                if device_of[i].is_none() {
+                    continue;
+                }
+                for &j in &graph.nodes[i].inputs {
+                    if device_of[j].is_some() {
+                        readers[j].push(i);
+                    }
+                }
+            }
+            let mut ready: BTreeSet<usize> = (0..n)
+                .filter(|&i| device_of[i].is_some() && waiting[i] == 0)
+                .collect();
+            let mut current = None;
+            while let Some(&first) = ready.iter().next() {
+                let i = ready
+                    .iter()
+                    .copied()
+                    .find(|&i| device_of[i] == current)
+                    .unwrap_or(first);
+                ready.remove(&i);
+                let device = device_of[i].expect("only ops are scheduled");
+                match runs.last_mut() {
+                    Some((d, ops)) if *d == device => ops.push(i),
+                    _ => runs.push((device, vec![i])),
+                }
+                current = Some(device);
+                for &r in &readers[i] {
+                    waiting[r] -= 1;
+                    if waiting[r] == 0 {
+                        ready.insert(r);
+                    }
+                }
+            }
+        }
+        ensure!(!runs.is_empty(), "the graph has no ops to run");
+        let mut segment_of: Vec<Option<usize>> = vec![None; n];
+        for (s, (_, ops)) in runs.iter().enumerate() {
+            for &i in ops {
+                segment_of[i] = Some(s);
+            }
+        }
+
+        let mut parts: Vec<Part<'a>> = Vec::with_capacity(runs.len());
+        let mut computed: HashMap<usize, (usize, usize)> = HashMap::new();
+        for (s, (device, ops)) in runs.iter().enumerate() {
+            let mut sub = Graph::new();
+            let mut local: HashMap<usize, usize> = HashMap::new();
+            // Each of the segment graph's `Input` nodes, and what it reads.
+            let mut inputs: Vec<(usize, Source)> = Vec::new();
+            for &i in ops {
+                let node = &graph.nodes[i];
+                let mut operands = Vec::with_capacity(node.inputs.len());
+                for &j in &node.inputs {
+                    let at = match local.get(&j) {
+                        Some(&at) => at,
+                        None => {
+                            let src = &graph.nodes[j];
+                            let at = if is_leaf(j) {
+                                let at = sub.add_node(
+                                    src.op.clone(),
+                                    vec![],
+                                    src.dtype,
+                                    src.shape.clone(),
+                                );
+                                if matches!(src.op, Op::Input) {
+                                    inputs.push((at, Source::Feed(j)));
+                                }
+                                at
+                            } else {
+                                // Computed by an earlier segment: fed to this one.
+                                let at =
+                                    sub.add_node(Op::Input, vec![], src.dtype, src.shape.clone());
+                                inputs.push((at, Source::Value(j)));
+                                at
+                            };
+                            if let Some(name) = graph.names.get(&j) {
+                                sub.names.insert(at, name.clone());
+                            }
+                            local.insert(j, at);
+                            at
+                        }
+                    };
+                    operands.push(at);
+                }
+                let at = sub.add_node(node.op.clone(), operands, node.dtype, node.shape.clone());
+                if let Some(name) = graph.names.get(&i) {
+                    sub.names.insert(at, name.clone());
+                }
+                local.insert(i, at);
+            }
+
+            let options = CompileOptions {
+                pins: Pins::from_pairs(unit_pins[*device].clone()),
+                ..CompileOptions::default()
+            };
+            let model = devices[*device]
+                .compile(&sub, lowering, mode, rows, force, &options)
+                .with_context(|| {
+                    format!(
+                        "compiling segment {s} ({} ops, from {}) on {}",
+                        ops.len(),
+                        display(ops[0]),
+                        names[*device]
+                    )
+                })?;
+
+            let to_dag = model.graph_to_dag();
+            let by_dag: HashMap<usize, Source> = inputs
+                .iter()
+                .map(|&(at, source)| (to_dag[at], source))
+                .collect();
+            let sources = model
+                .feed_nodes()
+                .iter()
+                .map(|dag| {
+                    by_dag.get(dag).copied().ok_or_else(|| {
+                        anyhow!(
+                            "segment {s} on {} takes a feed for node {dag}, which reads nothing",
+                            names[*device]
+                        )
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let mut operands = Vec::new();
+            for dag in model.operand_inputs() {
+                match by_dag.get(&dag) {
+                    Some(&Source::Feed(input)) => operands.push((input, dag)),
+                    Some(&Source::Value(j)) => bail!(
+                        "segment {s} on {} loads {} as a parameter, and another device computes \
+                         it; a split model can't load a computed value into a parameter slot",
+                        names[*device],
+                        display(j)
+                    ),
+                    None => {}
+                }
+            }
+            for &i in ops {
+                computed.insert(i, (s, to_dag[local[&i]]));
+            }
+            let mut exports: Vec<usize> = ops
+                .iter()
+                .copied()
+                .filter(|&i| {
+                    graph.nodes.iter().enumerate().any(|(c, consumer)| {
+                        consumer.inputs.contains(&i) && segment_of[c].is_some_and(|cs| cs != s)
+                    })
+                })
+                .collect();
+            exports.sort_unstable();
+            parts.push(Part {
+                device: *device,
+                model,
+                sources,
+                exports,
+                operands,
+                ops: ops.len(),
+            });
+        }
+
+        // The feeds, in the order a model of the whole graph on one device takes them.
+        let fed: BTreeSet<usize> = parts
+            .iter()
+            .flat_map(|p| p.sources.iter())
+            .filter_map(|s| match *s {
+                Source::Feed(i) => Some(i),
+                Source::Value(_) => None,
+            })
+            .collect();
+        let (dag, graph_to_dag) = lowering
+            .lower_with_mapping(graph, mode)
+            .context("lowering the whole graph, for its feed order")?;
+        let inputs_by_dag: HashMap<usize, usize> = (0..n)
+            .filter(|&i| fed.contains(&i))
+            .map(|i| (graph_to_dag[i], i))
+            .collect();
+        let mut feeds: Vec<usize> = dag
+            .topological_sort()
+            .into_iter()
+            .filter_map(|d| inputs_by_dag.get(&d).copied())
+            .collect();
+        for &i in &fed {
+            if !feeds.contains(&i) {
+                feeds.push(i);
+            }
+        }
+        for part in &mut parts {
+            for source in &mut part.sources {
+                if let Source::Feed(i) = *source {
+                    let at = feeds
+                        .iter()
+                        .position(|&f| f == i)
+                        .expect("every fed input is a feed");
+                    *source = Source::Feed(at);
+                }
+            }
+        }
+
+        let feed_lens = feeds
+            .iter()
+            .map(|&i| {
+                graph.nodes[i]
+                    .shape
+                    .iter()
+                    .map(|d| d.unwrap_or(rows))
+                    .product()
+            })
+            .collect();
+        Ok(Self {
+            devices: names,
+            parts,
+            feeds,
+            feed_lens,
+            names: graph.names.clone(),
+            computed,
+        })
+    }
+
+    /// The devices' names, in the order given.
+    pub fn devices(&self) -> &[String] {
+        &self.devices
+    }
+
+    /// Each segment's device and how many ops it runs, in run order.
+    pub fn segments(&self) -> Vec<(&str, usize)> {
+        self.parts
+            .iter()
+            .map(|p| (self.devices[p.device].as_str(), p.ops))
+            .collect()
+    }
+
+    /// The device node `node` of the graph runs on, if it is an op.
+    pub fn node_device(&self, node: usize) -> Option<&str> {
+        let &(segment, _) = self.computed.get(&node)?;
+        Some(&self.devices[self.parts[segment].device])
+    }
+
+    /// How many values pass between segments through host memory each run: one per value
+    /// and later segment that reads it, which includes a value a later segment on the
+    /// same device reads.
+    pub fn crossings(&self) -> usize {
+        self.parts
+            .iter()
+            .flat_map(|p| p.sources.iter())
+            .filter(|s| matches!(s, Source::Value(_)))
+            .count()
+    }
+
+    /// The graph's `Input` nodes a run takes a feed for, in the order it takes them.
+    pub fn feed_nodes(&self) -> &[usize] {
+        &self.feeds
+    }
+
+    /// [`Self::feed_nodes`]' names, or `#index` for an unnamed one.
+    pub fn feed_names(&self) -> Vec<String> {
+        self.feeds.iter().map(|&i| self.display(i)).collect()
+    }
+
+    /// How many values each feed takes at the compiled row count, in
+    /// [`Self::feed_nodes`] order.
+    pub fn feed_lens(&self) -> &[usize] {
+        &self.feed_lens
+    }
+
+    /// The median time of `runs` runs on zeroed feeds, after one run to warm up.
+    pub fn time(&mut self, outputs: &[usize], runs: usize) -> Result<Duration> {
+        let zeros: Vec<Vec<f32>> = self.feed_lens.iter().map(|&n| vec![0.0; n]).collect();
+        let inputs: Vec<&[f32]> = zeros.iter().map(Vec::as_slice).collect();
+        self.run(&inputs, outputs).context("the warm-up run")?;
+        let mut times = Vec::with_capacity(runs.max(1));
+        for _ in 0..runs.max(1) {
+            let started = Instant::now();
+            self.run(&inputs, outputs)?;
+            times.push(started.elapsed());
+        }
+        times.sort_unstable();
+        Ok(times[times.len() / 2])
+    }
+
+    /// The graph's `Input` nodes whose values ops read from parameter slots; load each with
+    /// [`Self::load_operand_f32`].
+    pub fn operand_inputs(&self) -> Vec<usize> {
+        let inputs: BTreeSet<usize> = self
+            .parts
+            .iter()
+            .flat_map(|p| p.operands.iter().map(|&(input, _)| input))
+            .collect();
+        inputs.into_iter().collect()
+    }
+
+    /// Loads `data` as operand input `input`'s value (a graph node index), in every segment
+    /// that reads it.
+    pub fn load_operand_f32(&mut self, input: usize, data: &[f32]) -> Result<()> {
+        let mut found = false;
+        for (s, part) in self.parts.iter_mut().enumerate() {
+            for &(i, dag) in &part.operands {
+                if i == input {
+                    found = true;
+                    part.model
+                        .load_operand_f32(dag, data)
+                        .with_context(|| format!("loading operand {input} into segment {s}"))?;
+                }
+            }
+        }
+        ensure!(
+            found,
+            "node {input} ({}) is not an operand input",
+            self.display(input)
+        );
+        Ok(())
+    }
+
+    /// Every named parameter slot, keyed `<node name>.<slot name>` as
+    /// [`BackendModel::param_info_named`] keys them, with where to load it.
+    pub fn param_info_named(&self) -> Vec<(String, ParamSlot)> {
+        self.parts
+            .iter()
+            .enumerate()
+            .flat_map(|(segment, part)| {
+                part.model
+                    .param_info_named()
+                    .into_iter()
+                    .map(move |(name, node, param)| {
+                        (
+                            name,
+                            ParamSlot {
+                                segment,
+                                node,
+                                param,
+                            },
+                        )
+                    })
+            })
+            .collect()
+    }
+
+    /// Uploads `data` into parameter slot `slot`, on its segment's device.
+    pub fn load_param_f32(&mut self, slot: ParamSlot, data: &[f32]) -> Result<()> {
+        let part = self
+            .parts
+            .get_mut(slot.segment)
+            .ok_or_else(|| anyhow!("no segment {}", slot.segment))?;
+        part.model.load_param_f32(slot.node, slot.param, data)
+    }
+
+    /// Makes later runs use `rows` rows, in every segment; see [`BackendModel::set_rows`].
+    /// On failure, every segment is back at the rows it had.
+    pub fn set_rows(&mut self, rows: usize) -> Result<()> {
+        let before: Vec<usize> = self.parts.iter().map(|p| p.model.rows()).collect();
+        for s in 0..self.parts.len() {
+            if let Err(err) = self.parts[s].model.set_rows(rows) {
+                for (part, &was) in self.parts[..s].iter_mut().zip(&before) {
+                    part.model.set_rows(was).ok();
+                }
+                return Err(err.context(format!("segment {s}")));
+            }
+        }
+        Ok(())
+    }
+
+    /// Prints every segment's node times, as [`BackendModel::set_trace`] does.
+    pub fn set_trace(&mut self, trace: bool) {
+        for part in &mut self.parts {
+            part.model.set_trace(trace);
+        }
+    }
+
+    /// [`Self::run_feeds`] with every input copied.
+    pub fn run(&mut self, inputs: &[&[f32]], outputs: &[usize]) -> Result<Vec<Vec<f32>>> {
+        let feeds: Vec<Feed<'_>> = inputs.iter().map(|d| Feed::Copy(d)).collect();
+        self.run_feeds(&feeds, outputs)
+    }
+
+    /// Runs one forward pass: each segment in turn, on its device. `inputs` are matched to
+    /// [`Self::feed_nodes`], in that order; returns the values of the graph nodes in
+    /// `outputs` (graph indices, each an op), in that order.
+    pub fn run_feeds(&mut self, inputs: &[Feed<'_>], outputs: &[usize]) -> Result<Vec<Vec<f32>>> {
+        ensure!(
+            inputs.len() == self.feeds.len(),
+            "the model takes {} feeds ({}), and was given {}",
+            self.feeds.len(),
+            self.feed_names().join(", "),
+            inputs.len()
+        );
+        for &o in outputs {
+            ensure!(
+                self.computed.contains_key(&o),
+                "node {o} ({}) is not an op of the model, so it has no output to return",
+                self.display(o)
+            );
+        }
+        let Self {
+            parts,
+            computed,
+            devices,
+            ..
+        } = self;
+        let mut values: HashMap<usize, Vec<f32>> = HashMap::new();
+        for (s, part) in parts.iter_mut().enumerate() {
+            let mut wanted = part.exports.clone();
+            for &o in outputs {
+                if computed[&o].0 == s && !wanted.contains(&o) {
+                    wanted.push(o);
+                }
+            }
+            if wanted.is_empty() {
+                continue;
+            }
+            let dags: Vec<usize> = wanted.iter().map(|o| computed[o].1).collect();
+            let out = {
+                let feeds: Vec<Feed<'_>> = part
+                    .sources
+                    .iter()
+                    .map(|source| match *source {
+                        Source::Feed(i) => inputs[i],
+                        Source::Value(j) => Feed::Borrow(&values[&j]),
+                    })
+                    .collect();
+                part.model
+                    .run(&feeds, &dags)
+                    .with_context(|| format!("running segment {s} on {}", devices[part.device]))?
+            };
+            for (node, value) in wanted.into_iter().zip(out) {
+                values.insert(node, value);
+            }
+        }
+        Ok(outputs.iter().map(|o| values[o].clone()).collect())
+    }
+
+    /// Node `i`'s name, or `#i`.
+    fn display(&self, i: usize) -> String {
+        self.names
+            .get(&i)
+            .cloned()
+            .unwrap_or_else(|| format!("#{i}"))
+    }
+}
+
+/// What [`keep_split`] decided, with the times it measured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kept {
+    /// The split ran faster than the graph on its first device alone.
+    Split {
+        /// The split's median time.
+        split: Duration,
+        /// The first device's median time.
+        alone: Duration,
+    },
+    /// The graph on its first device alone ran at least as fast.
+    Alone {
+        /// The split's median time.
+        split: Duration,
+        /// The first device's median time.
+        alone: Duration,
+    },
+}
+
+/// Measures `split` against `alone`, the same graph with every op on the first device, both
+/// loaded, on zeroed feeds, `runs` times each; the split is kept only if its median time is
+/// lower. `outputs` are the graph nodes a run returns, the same for both.
+///
+/// The keep-only-if-it-wins gate of teenygrad#379, for a split across devices: a split pays
+/// for every value that crosses devices, which no cost of the ops alone shows.
+pub fn keep_split(
+    split: &mut SplitModel<'_>,
+    alone: &mut SplitModel<'_>,
+    outputs: &[usize],
+    runs: usize,
+) -> Result<Kept> {
+    ensure!(
+        split.feeds == alone.feeds,
+        "the split and the first device's model take different feeds, so they aren't the same graph"
+    );
+    let alone_time = alone
+        .time(outputs, runs)
+        .context("timing the first device alone")?;
+    let split_time = split.time(outputs, runs).context("timing the split")?;
+    Ok(if split_time < alone_time {
+        Kept::Split {
+            split: split_time,
+            alone: alone_time,
+        }
+    } else {
+        Kept::Alone {
+            split: split_time,
+            alone: alone_time,
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::device_named;
+
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|n| n.to_string()).collect()
+    }
+
+    #[test]
+    fn test_a_bare_backend_name_means_its_device_0() {
+        let devices = names(&["cuda:1", "cuda:0", "x86"]);
+        assert_eq!(device_named(&devices, "cuda"), Some(1));
+        assert_eq!(device_named(&devices, "cuda:0"), Some(1));
+        assert_eq!(device_named(&devices, "cuda:1"), Some(0));
+        assert_eq!(device_named(&devices, "x86"), Some(2));
+    }
+
+    #[test]
+    fn test_a_device_name_not_given_is_not_found() {
+        let devices = names(&["cuda:1", "x86"]);
+        assert_eq!(device_named(&devices, "cuda"), None, "no cuda:0");
+        assert_eq!(device_named(&devices, "cuda:2"), None);
+        assert_eq!(device_named(&devices, "x86:0"), None);
+    }
+
+    #[test]
+    fn test_a_device_given_the_bare_name_is_found_by_it() {
+        let devices = names(&["cuda", "x86"]);
+        assert_eq!(device_named(&devices, "cuda"), Some(0));
+    }
+}

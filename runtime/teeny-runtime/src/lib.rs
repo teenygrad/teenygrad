@@ -221,6 +221,7 @@ mod exec_kernel;
 mod memplan;
 pub mod model;
 pub mod place;
+pub mod split;
 pub mod tune;
 pub mod unit;
 
