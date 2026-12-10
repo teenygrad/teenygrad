@@ -40,6 +40,8 @@
 //!
 //! The values crossing devices must survive lowering as nodes of their own, which they do
 //! with a lowering that doesn't fuse ops (`TritonLowering` without an optimizer).
+//!
+//! [`SplitModel::capture`] records each GPU segment as a CUDA graph (teenygrad#473).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{Duration, Instant};
@@ -50,7 +52,7 @@ use teeny_core::device::topology::MemoryDomain;
 use teeny_core::graph::{Graph, Op};
 use teeny_core::model::{Lowering, LoweringMode};
 
-use crate::model::{BackendModel, CompileOptions, Feed, Pins, glob_matches};
+use crate::model::{BackendModel, Capture, CompileOptions, Feed, Pins, captures, glob_matches};
 
 /// A device a [`SplitModel`] can place ops on: a device of some enabled backend, and the
 /// target its kernels are compiled for.
@@ -154,6 +156,8 @@ impl<'a, B: Backend + 'a> SplitDevice<'a> for OnDevice<'a, B> {
         Ok(Box::new(Typed {
             device: self.device,
             model,
+            captured: None,
+            replayed: false,
         }))
     }
 }
@@ -183,12 +187,24 @@ pub trait Segment<'a> {
     fn rows(&self) -> usize;
     /// [`BackendModel::set_trace`].
     fn set_trace(&mut self, trace: bool);
+    /// Whether the segment's backend records a pass for replay, as CUDA does.
+    fn records(&self) -> bool;
+    /// Records the pass that returns `outputs` ([`BackendModel::capture`]), which later
+    /// runs for the same outputs at the same rows replay. Returns whether it was recorded
+    /// (not when a launch takes per-step arguments) and its launches.
+    fn capture(&mut self, outputs: &[usize]) -> Result<(bool, usize)>;
+    /// Drops the capture, so runs issue each launch again.
+    fn release(&mut self);
+    /// Whether the last run replayed the capture.
+    fn replayed(&self) -> bool;
 }
 
 /// A segment on backend `B`.
 struct Typed<'a, B: Backend> {
     device: &'a B::Device<'a>,
     model: BackendModel<'a, B>,
+    captured: Option<Capture<'a, B>>,
+    replayed: bool,
 }
 
 impl<'a, B: Backend> Segment<'a> for Typed<'a, B> {
@@ -221,7 +237,34 @@ impl<'a, B: Backend> Segment<'a> for Typed<'a, B> {
     }
 
     fn run(&mut self, feeds: &[Feed<'_>], outputs: &[usize]) -> Result<Vec<Vec<f32>>> {
+        self.replayed = false;
+        if let Some(capture) = &self.captured
+            && capture.outputs() == outputs
+            && capture.rows() == self.model.rows()
+        {
+            self.replayed = true;
+            return self.model.run_captured_feeds(self.device, capture, feeds);
+        }
         self.model.run_feeds(self.device, feeds, outputs)
+    }
+
+    fn records(&self) -> bool {
+        captures::<B>()
+    }
+
+    fn capture(&mut self, outputs: &[usize]) -> Result<(bool, usize)> {
+        let capture = self.model.capture(self.device, outputs)?;
+        let found = (capture.recorded(), capture.launches());
+        self.captured = Some(capture);
+        Ok(found)
+    }
+
+    fn release(&mut self) {
+        self.captured = None;
+    }
+
+    fn replayed(&self) -> bool {
+        self.replayed
     }
 
     fn set_rows(&mut self, rows: usize) -> Result<()> {
@@ -284,6 +327,8 @@ pub struct SplitModel<'a> {
     names: BTreeMap<usize, String>,
     /// Each op of the graph: its segment, and its DAG index there.
     computed: HashMap<usize, (usize, usize)>,
+    /// How many segments replayed a capture in the last run.
+    replayed: usize,
 }
 
 impl<'a> SplitModel<'a> {
@@ -606,6 +651,7 @@ impl<'a> SplitModel<'a> {
             feed_lens,
             names: graph.names.clone(),
             computed,
+            replayed: 0,
         })
     }
 
@@ -786,16 +832,13 @@ impl<'a> SplitModel<'a> {
             parts,
             computed,
             devices,
+            replayed,
             ..
         } = self;
+        *replayed = 0;
         let mut values: HashMap<usize, Vec<f32>> = HashMap::new();
         for (s, part) in parts.iter_mut().enumerate() {
-            let mut wanted = part.exports.clone();
-            for &o in outputs {
-                if computed[&o].0 == s && !wanted.contains(&o) {
-                    wanted.push(o);
-                }
-            }
+            let wanted = wanted(part, s, computed, outputs);
             if wanted.is_empty() {
                 continue;
             }
@@ -813,11 +856,69 @@ impl<'a> SplitModel<'a> {
                     .run(&feeds, &dags)
                     .with_context(|| format!("running segment {s} on {}", devices[part.device]))?
             };
+            *replayed += usize::from(part.model.replayed());
             for (node, value) in wanted.into_iter().zip(out) {
                 values.insert(node, value);
             }
         }
         Ok(outputs.iter().map(|o| values[o].clone()).collect())
+    }
+
+    /// Records the pass that returns `outputs` (graph indices) in every segment on a
+    /// backend that records, as CUDA does (teenygrad#473): each stretch of GPU ops becomes
+    /// a CUDA graph, replayed by later runs for the same outputs, with the CPU segments run
+    /// between replays. A stretch of fewer than `min_launches` launches is left to launch
+    /// directly, where a graph's own launch would cost more than it saves; a stretch with a
+    /// launch that takes per-step arguments (an attention op's past length) can't be
+    /// recorded, and is issued again at each run.
+    ///
+    /// Replaces any earlier capture. A run for other outputs, or after [`Self::set_rows`]
+    /// changes the row count, launches directly.
+    pub fn capture(&mut self, outputs: &[usize], min_launches: usize) -> Result<Captured> {
+        for &o in outputs {
+            ensure!(
+                self.computed.contains_key(&o),
+                "node {o} ({}) is not an op of the model, so it has no output to capture",
+                self.display(o)
+            );
+        }
+        let mut found = Captured::default();
+        let Self {
+            parts,
+            computed,
+            devices,
+            ..
+        } = self;
+        for (s, part) in parts.iter_mut().enumerate() {
+            part.model.release();
+            if !part.model.records() {
+                continue;
+            }
+            let wanted = wanted(part, s, computed, outputs);
+            if wanted.is_empty() {
+                continue;
+            }
+            let dags: Vec<usize> = wanted.iter().map(|o| computed[o].1).collect();
+            let (recorded, launches) = part
+                .model
+                .capture(&dags)
+                .with_context(|| format!("capturing segment {s} on {}", devices[part.device]))?;
+            if !recorded {
+                part.model.release();
+                found.unrecordable += 1;
+            } else if launches < min_launches {
+                part.model.release();
+                found.direct += 1;
+            } else {
+                found.graphs += 1;
+            }
+        }
+        Ok(found)
+    }
+
+    /// How many segments replayed a capture in the last run.
+    pub fn replayed(&self) -> usize {
+        self.replayed
     }
 
     /// Node `i`'s name, or `#i`.
@@ -879,6 +980,40 @@ pub fn keep_split(
             alone: alone_time,
         }
     })
+}
+
+/// The fewest launches a GPU stretch needs for [`SplitModel::capture`] to make it a graph:
+/// one. On an RTX 5070, a stretch of one or two small launches replayed as a graph ran a
+/// toy step in 27 µs where launching it directly took 68 µs (65 against 92 split around
+/// the CPU). A replay also skips planning the pass, so no stretch was too short to gain.
+pub const MIN_GRAPH_LAUNCHES: usize = 1;
+
+/// What [`SplitModel::capture`] recorded.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Captured {
+    /// Segments recorded as a graph each.
+    pub graphs: usize,
+    /// Segments too short to be worth a graph, launched directly.
+    pub direct: usize,
+    /// Segments with a launch that takes per-step arguments, issued again each run.
+    pub unrecordable: usize,
+}
+
+/// The graph nodes segment `s` returns in a run for `outputs`: what later segments read, and
+/// the outputs it computes.
+fn wanted(
+    part: &Part<'_>,
+    s: usize,
+    computed: &HashMap<usize, (usize, usize)>,
+    outputs: &[usize],
+) -> Vec<usize> {
+    let mut wanted = part.exports.clone();
+    for &o in outputs {
+        if computed[&o].0 == s && !wanted.contains(&o) {
+            wanted.push(o);
+        }
+    }
+    wanted
 }
 
 #[cfg(test)]
