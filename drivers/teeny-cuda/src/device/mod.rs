@@ -299,6 +299,26 @@ impl<'a> CudaDevice<'a> {
     pub fn info(&self) -> &CudaDeviceInfo {
         &self.info
     }
+
+    /// Makes this device's context the calling thread's current one, unless it already is.
+    /// Allocations, kernel loads, streams and `cuCtxSynchronize` all use the current
+    /// context, and opening a device makes its context current, so with two devices open the
+    /// first's work would otherwise go to the second's context.
+    pub fn make_current(&self) -> Result<()> {
+        let mut current: cuda::CUcontext = std::ptr::null_mut();
+        let status = unsafe { cuda::cuCtxGetCurrent(&mut current) };
+        if status != cuda::cudaError_enum_CUDA_SUCCESS {
+            return Err(Error::from_cuda_error(status).into());
+        }
+        if current == self.context {
+            return Ok(());
+        }
+        let status = unsafe { cuda::cuCtxSetCurrent(self.context) };
+        if status != cuda::cudaError_enum_CUDA_SUCCESS {
+            return Err(Error::from_cuda_error(status).into());
+        }
+        Ok(())
+    }
 }
 
 impl<'a> Drop for CudaDevice<'a> {
@@ -349,7 +369,12 @@ impl<'a> Device<'a> for CudaDevice<'a> {
     type Event = teeny_core::device::topology::Finished;
 
     fn buffer<N: Num>(&self, count: usize) -> teeny_core::errors::Result<Self::Buffer<N>> {
+        self.make_current()?;
         CudaBuffer::try_new(count)
+    }
+
+    fn make_current(&self) -> teeny_core::errors::Result<()> {
+        CudaDevice::make_current(self)
     }
 
     /// One unit, the whole GPU, in the GPU's own memory: a CPU unit can't read its buffers,
@@ -370,6 +395,7 @@ impl<'a> Device<'a> for CudaDevice<'a> {
         cfg: &Self::LaunchConfig,
         args: K::Args<'a>,
     ) -> teeny_core::errors::Result<()> {
+        self.make_current()?;
         let mut packer = CudaArgPacker::new();
         args.visit_args(&mut packer);
         packer.check_pointer_alignment()?;
@@ -487,6 +513,7 @@ impl<'a> CudaDevice<'a> {
         cfg: &CudaLaunchConfig,
         packer: &mut CudaArgPacker,
     ) -> Result<()> {
+        self.make_current()?;
         packer.check_pointer_alignment()?;
         let num_ctas = (cfg.grid[0] * cfg.grid[1] * cfg.grid[2]) as u64;
         let scratch_total = program.metadata.global_scratch_size * num_ctas;

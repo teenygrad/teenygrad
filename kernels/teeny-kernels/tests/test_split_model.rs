@@ -28,7 +28,9 @@ use teeny_core::model::LoweringMode;
 use teeny_kernels::graph::TritonLowering;
 use teeny_runtime::backends::{Cuda, X86};
 use teeny_runtime::model::{BackendModel, CompileOptions, Pins};
-use teeny_runtime::split::{Captured, Kept, OnDevice, SplitDevice, SplitModel, keep_split};
+use teeny_runtime::split::{
+    Captured, Kept, OnDevice, SplitDevice, SplitDevices, SplitModel, keep_split,
+};
 
 const ROWS: usize = 4;
 const IN: usize = 32;
@@ -419,4 +421,178 @@ fn test_gpu_stretches_replay_as_cuda_graphs_around_the_cpu_ops() {
     let got = alone.run(&[&input_n(2)], &[n.out]).expect("a replay");
     assert_eq!(alone.replayed(), 1);
     assert_close("out, one graph", &got[0], &direct[2][1]);
+}
+
+/// Two CUDA contexts on one GPU, as a machine with two GPUs has (teenygrad#491): opening the
+/// second makes it current, so every call for the first must make the first's current again.
+#[test]
+fn test_a_split_across_two_cuda_contexts_matches_one_gpu() {
+    dotenv::dotenv().ok();
+    let first = teeny_runtime::open().expect("opening the GPU");
+    let second = teeny_runtime::open().expect("opening the GPU again, in a second context");
+    // The first context, used after the second was opened.
+    let want = on_gpu(&first);
+
+    let target = |gpu| <Cuda as Backend>::default_target(gpu).expect("the GPU's target");
+    // The second context stands in for a second GPU, under its name; the same layout as
+    // `test_a_split_across_two_gpus_and_the_cpu_matches_one_gpu`.
+    let cpu = <X86 as Backend>::Device::new(Default::default());
+    let a = OnDevice::<Cuda>::new(&first, target(&first)).expect("naming the GPU");
+    let b = OnDevice::<Cuda>::named("cuda:1", &second, target(&second));
+    let c = OnDevice::<X86>::new(
+        &cpu,
+        <X86 as Backend>::default_target(&cpu).expect("the CPU's target"),
+    )
+    .expect("naming the CPU");
+    let devices: [&dyn SplitDevice<'_>; 3] = [&a, &b, &c];
+
+    // A third context, current while the split compiles, then destroyed: a segment that put
+    // anything in it, rather than in its own device's context, fails from then on.
+    let third = teeny_runtime::open().expect("opening the GPU a third time");
+    let (mut model, n) = split(&devices, "act=x86, down=cuda:1");
+    drop(third);
+    assert_eq!(
+        model.segments(),
+        vec![("cuda:0", 2), ("x86", 1), ("cuda:1", 1), ("cuda:0", 1)],
+        "segments"
+    );
+    for run in 0..2 {
+        let got = model
+            .run(&[&input()], &[n.up, n.act, n.out])
+            .unwrap_or_else(|e| panic!("running across two contexts (run {run}): {e:#}"));
+        assert_close("up", &got[0], &want[0]);
+        assert_close("act", &got[1], &want[1]);
+        assert_close("out", &got[2], &want[2]);
+    }
+
+    // Replayed as a CUDA graph per segment, each in its own context.
+    let captured = model.capture(&[n.out], 1).expect("capturing");
+    assert_eq!(captured.graphs, 3, "{captured:?}");
+    let got = model.run(&[&input()], &[n.out]).expect("replaying");
+    assert_close("out, replayed", &got[0], &want[2]);
+    drop(model);
+}
+
+/// A model on the first of two CUDA contexts keeps its buffers and kernels in the first: it
+/// still runs after the second, current when the model compiled, is destroyed
+/// (teenygrad#491).
+#[test]
+fn test_a_model_lives_in_its_own_devices_cuda_context() {
+    dotenv::dotenv().ok();
+    let first = teeny_runtime::open().expect("opening the GPU");
+    let want = on_gpu(&first);
+
+    let second = teeny_runtime::open().expect("opening the GPU again, in a second context");
+    let (g, n, _) = graph();
+    let target = <Cuda as Backend>::default_target(&first).expect("the GPU's target");
+    let mut model = BackendModel::<Cuda>::compile_with(
+        &first,
+        &g,
+        &TritonLowering::new(),
+        LoweringMode::Inference,
+        &target,
+        ROWS,
+        false,
+        &CompileOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("compiling on the first context: {e:#}"));
+    let slots: Vec<_> = model.param_info_named().collect();
+    for (key, node, idx) in slots {
+        model
+            .load_param_f32(node, idx, &param(&key))
+            .expect("loading a parameter");
+    }
+    let out = model.graph_to_dag()[n.out];
+    let got = model
+        .run(&first, &[&input()], &[out])
+        .unwrap_or_else(|e| panic!("running on the first context: {e:#}"));
+    assert_close("out", &got[0], &want[2]);
+
+    drop(second);
+    let got = model
+        .run(&first, &[&input()], &[out])
+        .unwrap_or_else(|e| panic!("running after the second context is gone: {e:#}"));
+    assert_close("out, second context gone", &got[0], &want[2]);
+}
+
+/// A device list opens its devices in order, named as pins name them (teenygrad#491).
+#[test]
+fn test_a_device_list_opens_its_devices_named_as_pins_name_them() {
+    dotenv::dotenv().ok();
+    let want = on_gpu(&teeny_runtime::open().expect("opening the GPU"));
+    let opened = SplitDevices::open("cuda, x86").expect("opening cuda and x86");
+    let sides = opened.sides().expect("the devices' targets");
+    let names: Vec<&str> = sides.iter().map(|d| d.name()).collect();
+    assert_eq!(names, ["cuda:0", "x86"]);
+
+    let devices: Vec<&dyn SplitDevice<'_>> = sides.iter().map(|d| d.as_ref()).collect();
+    let (mut model, n) = split(&devices, "act=x86, down=x86");
+    assert_eq!(
+        model.segments(),
+        vec![("cuda:0", 2), ("x86", 2), ("cuda:0", 1)]
+    );
+    let got = model.run(&[&input()], &[n.out]).expect("running");
+    assert_close("out", &got[0], &want[2]);
+}
+
+#[test]
+fn test_a_device_list_refuses_what_it_cant_open() {
+    dotenv::dotenv().ok();
+    let refused = |list: &str| match SplitDevices::open(list) {
+        Ok(_) => panic!("`{list}` opened"),
+        Err(e) => format!("{e:#}"),
+    };
+    let msg = refused("cuda:64");
+    assert!(
+        msg.contains("cuda:64") && msg.contains("this machine has"),
+        "{msg}"
+    );
+    let msg = refused("cuda, cuda:0");
+    assert!(msg.contains("cuda:0 twice"), "{msg}");
+    let msg = refused("x86, x86");
+    assert!(msg.contains("x86 twice"), "{msg}");
+    let msg = refused("tpu");
+    assert!(
+        msg.contains("`tpu`") && msg.contains("cuda:<n>, x86"),
+        "{msg}"
+    );
+    let msg = refused("cuda:one");
+    assert!(msg.contains("`cuda:one`"), "{msg}");
+    let msg = refused(" , ");
+    assert!(msg.contains("names no devices"), "{msg}");
+}
+
+/// Two GPUs and the CPU, on a machine with two GPUs; skipped, with a note, on one with fewer
+/// (teenygrad#491).
+#[test]
+fn test_a_split_across_two_gpus_and_the_cpu_matches_one_gpu() {
+    use teeny_core::device::context::Context as _;
+    dotenv::dotenv().ok();
+    let gpus = <Cuda as Backend>::context()
+        .and_then(|c| c.list_devices())
+        .expect("listing the GPUs")
+        .len();
+    if gpus < 2 {
+        println!("skipped: this machine has {gpus} GPU(s), and the test needs two");
+        return;
+    }
+    let want = on_gpu(&teeny_runtime::open().expect("opening the GPU"));
+    let opened = SplitDevices::open("cuda:0, cuda:1, x86").expect("opening two GPUs and x86");
+    let sides = opened.sides().expect("the devices' targets");
+    let devices: Vec<&dyn SplitDevice<'_>> = sides.iter().map(|d| d.as_ref()).collect();
+    let (mut model, n) = split(&devices, "act=x86, down=cuda:1");
+    assert_eq!(
+        model.segments(),
+        vec![("cuda:0", 2), ("x86", 1), ("cuda:1", 1), ("cuda:0", 1)]
+    );
+    let got = model
+        .run(&[&input()], &[n.up, n.act, n.out])
+        .expect("running");
+    assert_close("up", &got[0], &want[0]);
+    assert_close("act", &got[1], &want[1]);
+    assert_close("out", &got[2], &want[2]);
+    let captured = model.capture(&[n.out], 1).expect("capturing");
+    assert_eq!(captured.graphs, 3, "{captured:?}");
+    let got = model.run(&[&input()], &[n.out]).expect("replaying");
+    assert_close("out, replayed", &got[0], &want[2]);
 }

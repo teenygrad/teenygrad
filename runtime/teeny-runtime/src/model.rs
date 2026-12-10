@@ -1152,6 +1152,7 @@ impl<'a, B: Backend> BackendModel<'a, B> {
         force: bool,
         options: &CompileOptions,
     ) -> Result<Self> {
+        teeny_core::device::Device::make_current(device)?;
         let needs_units = options.policy == VariantPolicy::All || !options.pins.is_empty();
         let (units, other_targets) = if needs_units {
             let units = teeny_core::device::Device::units(device)
@@ -1988,6 +1989,7 @@ impl<'a, B: Backend> BackendModel<'a, B> {
         inputs: &[(&str, &[f32])],
         outputs: &[usize],
     ) -> Result<Vec<Vec<f32>>> {
+        teeny_core::device::Device::make_current(device)?;
         let names = self.feed_names();
         let mut ordered: Vec<Option<&[f32]>> = vec![None; names.len()];
         for &(name, data) in inputs {
@@ -2038,6 +2040,7 @@ impl<'a, B: Backend> BackendModel<'a, B> {
         inputs: &[Feed<'_>],
         outputs: &[usize],
     ) -> Result<Vec<Vec<f32>>> {
+        teeny_core::device::Device::make_current(device)?;
         if self.placement == Placement::Sequential && self.schedule_refusal.is_none() {
             return self.run_scheduled(device, inputs, outputs);
         }
@@ -2283,6 +2286,7 @@ impl<'a, B: Backend> BackendModel<'a, B> {
         rng: &mut crate::tune::Rng,
         options: &crate::tune::TuneOptions,
     ) -> Result<Vec<crate::tune::Measured>> {
+        teeny_core::device::Device::make_current(device)?;
         use crate::tune::{Measured, Verdict, compare, time_runs};
         let Some(op) = self.nodes.get(node).and_then(|n| n.op.as_ref()) else {
             bail!("node {node} has no kernel to tune");
@@ -2429,6 +2433,7 @@ impl<'a, B: Backend> BackendModel<'a, B> {
         options: &crate::tune::TuneOptions,
         deadline: Option<Instant>,
     ) -> Result<crate::tune::TuneReport> {
+        teeny_core::device::Device::make_current(device)?;
         use teeny_core::device::Device as _;
         let names: std::collections::HashMap<UnitId, String> = device
             .units()?
@@ -2629,6 +2634,7 @@ impl<'a, B: Backend> BackendModel<'a, B> {
         bucket: &str,
         cross_unit_ns: f64,
     ) -> Result<(crate::place::Placed, crate::place::Plan)> {
+        teeny_core::device::Device::make_current(device)?;
         let inputs = self.placement_inputs(device, db, cross_unit_ns)?;
         let placed = crate::place::heft(&inputs.problem, |t, u| inputs.costs[t][u])?;
         let plan = crate::place::Plan {
@@ -2662,6 +2668,7 @@ impl<'a, B: Backend> BackendModel<'a, B> {
         keep: &crate::place::KeepOptions,
         cross_unit_ns: f64,
     ) -> Result<(crate::place::Decision, Option<std::path::PathBuf>)> {
+        teeny_core::device::Device::make_current(device)?;
         use crate::place::Decision;
         let started = Instant::now();
         let inputs = self.placement_inputs(device, db, cross_unit_ns)?;
@@ -3396,6 +3403,7 @@ impl<'a, B: Backend> BackendModel<'a, B> {
     /// Fails if a slot that holds an operand's value has not been loaded, as `run` does,
     /// or if an output is not a node of this model.
     pub fn capture(&mut self, device: &Device<'a, B>, outputs: &[usize]) -> Result<Capture<'a, B>> {
+        teeny_core::device::Device::make_current(device)?;
         // A recording backend records one stream; the CPU backends run pinned nodes in a
         // lane per unit.
         if captures::<B>()
@@ -3954,6 +3962,7 @@ impl<'a, B: Backend> BackendModel<'a, B> {
         capture: &Capture<'a, B>,
         inputs: &[Feed<'_>],
     ) -> Result<Vec<Vec<f32>>> {
+        teeny_core::device::Device::make_current(device)?;
         ensure!(
             capture.model == self.id,
             "this capture was recorded by another model; replay it with that one"
@@ -4163,6 +4172,7 @@ impl<'a, B: Backend> BackendModel<'a, B> {
         seeds: &[usize],
         optimizer: &AdamwCaptureProgram<B>,
     ) -> Result<TrainingCapture<'a, B>> {
+        teeny_core::device::Device::make_current(device)?;
         self.ensure_trainable("capture_training_step")?;
         for (i, &seed) in seeds.iter().enumerate() {
             ensure!(
@@ -4306,6 +4316,7 @@ impl<'a, B: Backend> BackendModel<'a, B> {
         seeds: &[&[f32]],
         hyper: &AdamW,
     ) -> Result<Vec<Vec<f32>>> {
+        teeny_core::device::Device::make_current(device)?;
         ensure!(
             capture.capture.model == self.id,
             "this capture was recorded by another model; replay it with that one"
@@ -4599,6 +4610,7 @@ impl<'a, B: Backend> BackendModel<'a, B> {
         inputs: &[&[f32]],
         outputs: &[usize],
     ) -> Result<Vec<Vec<f32>>> {
+        teeny_core::device::Device::make_current(device)?;
         self.ensure_trainable("forward_train")?;
         let feeds: Vec<Feed<'_>> = inputs.iter().map(|d| Feed::Copy(d)).collect();
         self.run_inner(device, &feeds, outputs, true)
@@ -4656,6 +4668,7 @@ impl<'a, B: Backend> BackendModel<'a, B> {
     /// Reads the activations of the last [`Self::forward_train`], and fails if they
     /// are gone or if a seed is not the size of its node's output.
     pub fn backward(&mut self, device: &Device<'a, B>, seeds: &[(usize, &[f32])]) -> Result<()> {
+        teeny_core::device::Device::make_current(device)?;
         self.ensure_trainable("backward")?;
         ensure!(
             self.kept,
@@ -4912,6 +4925,7 @@ impl<'a, B: Backend> BackendModel<'a, B> {
         kernel: &AdamwProgram<B>,
         hyper: &AdamW,
     ) -> Result<()> {
+        teeny_core::device::Device::make_current(device)?;
         self.ensure_trainable("adamw_step")?;
         self.optim_step += 1;
         let [step_size, bias_corr2_sqrt, ..] = adamw_values(hyper, self.optim_step);
