@@ -37,6 +37,8 @@ pub mod chat;
 pub mod completion;
 pub mod embedding;
 mod error;
+#[cfg(feature = "gguf")]
+pub mod gguf;
 pub mod tokenizer;
 mod types;
 
