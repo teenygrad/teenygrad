@@ -26,7 +26,7 @@
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
-use teeny_test::model::runtime;
+use teeny_runtime as runtime;
 
 use super::bert::Bert;
 use super::decoder::VoskDecoder;

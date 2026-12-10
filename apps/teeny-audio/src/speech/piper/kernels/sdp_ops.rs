@@ -73,9 +73,6 @@ pub struct DwConvRuntimeOp {
 }
 
 impl RuntimeOp for DwConvRuntimeOp {
-    fn writes_whole_output(&self) -> bool {
-        true
-    }
     fn n_activation_inputs(&self) -> usize {
         1
     }
@@ -149,9 +146,6 @@ pub struct NormGeluRuntimeOp {
 }
 
 impl RuntimeOp for NormGeluRuntimeOp {
-    fn writes_whole_output(&self) -> bool {
-        true
-    }
     fn n_activation_inputs(&self) -> usize {
         if self.residual { 2 } else { 1 }
     }
@@ -234,9 +228,6 @@ pub struct SplineRuntimeOp {
 }
 
 impl RuntimeOp for SplineRuntimeOp {
-    fn writes_whole_output(&self) -> bool {
-        true
-    }
     fn n_activation_inputs(&self) -> usize {
         2
     }

@@ -87,9 +87,6 @@ pub struct GateRuntimeOp {
 }
 
 impl RuntimeOp for GateRuntimeOp {
-    fn writes_whole_output(&self) -> bool {
-        true
-    }
     fn n_activation_inputs(&self) -> usize {
         1
     }
@@ -146,9 +143,6 @@ pub struct RowNormRuntimeOp {
 }
 
 impl RuntimeOp for RowNormRuntimeOp {
-    fn writes_whole_output(&self) -> bool {
-        true
-    }
     fn n_activation_inputs(&self) -> usize {
         1
     }
@@ -213,9 +207,6 @@ pub struct RelAttentionRuntimeOp {
 }
 
 impl RuntimeOp for RelAttentionRuntimeOp {
-    fn writes_whole_output(&self) -> bool {
-        true
-    }
     fn n_activation_inputs(&self) -> usize {
         1
     }
@@ -281,9 +272,6 @@ pub struct EmbedRuntimeOp {
 }
 
 impl RuntimeOp for EmbedRuntimeOp {
-    fn writes_whole_output(&self) -> bool {
-        true
-    }
     fn n_activation_inputs(&self) -> usize {
         1
     }
@@ -327,7 +315,7 @@ pub struct RopeOp<D> {
 impl<D: FloatBytes + Send + Sync + 'static> RopeOp<D> {
     pub fn new(heads: usize, head_dim: usize, rotary: usize, max_len: usize) -> Self {
         assert!(head_dim <= BLOCK as usize, "rope: head width {head_dim} is past one block");
-        assert!(rotary <= head_dim && rotary % 2 == 0, "rope: {rotary} rotary channels of {head_dim}");
+        assert!(rotary <= head_dim && rotary.is_multiple_of(2), "rope: {rotary} rotary channels of {head_dim}");
         Self { heads, head_dim, rotary, max_len, _phantom: PhantomData }
     }
     fn output_shape(&self, input: &Shape) -> Shape {
@@ -350,9 +338,6 @@ pub struct RopeRuntimeOp {
 }
 
 impl RuntimeOp for RopeRuntimeOp {
-    fn writes_whole_output(&self) -> bool {
-        true
-    }
     fn n_activation_inputs(&self) -> usize {
         1
     }
@@ -413,9 +398,6 @@ pub struct AffineRuntimeOp {
 }
 
 impl RuntimeOp for AffineRuntimeOp {
-    fn writes_whole_output(&self) -> bool {
-        true
-    }
     fn n_activation_inputs(&self) -> usize {
         1
     }
@@ -476,9 +458,6 @@ pub struct SpectrumRuntimeOp {
 }
 
 impl RuntimeOp for SpectrumRuntimeOp {
-    fn writes_whole_output(&self) -> bool {
-        true
-    }
     fn n_activation_inputs(&self) -> usize {
         1
     }

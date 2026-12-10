@@ -102,7 +102,7 @@ pub fn norm_gelu_forward<T: Triton, D: Float, const BLOCK: i32, const RES: i32>(
     let b = T::load(b_ptr.add_offsets(c), Some(m), Some(zeros), &[], None, None, None, false);
     let v = diff * rstd * g + b;
     let half = T::full(&[BLOCK], D::from_f64(0.5));
-    let mut y = half * v * (T::full(&[BLOCK], D::from_f64(1.0)) + T::erf(v * T::full(&[BLOCK], D::from_f64(0.7071067811865476))));
+    let mut y = half * v * (T::full(&[BLOCK], D::from_f64(1.0)) + T::erf(v * T::full(&[BLOCK], D::from_f64(core::f64::consts::FRAC_1_SQRT_2))));
     if RES == 1 {
         y = y + T::load(r_ptr.add_offsets(c + t * C), Some(m), Some(zeros), &[], None, None, None, false);
     }

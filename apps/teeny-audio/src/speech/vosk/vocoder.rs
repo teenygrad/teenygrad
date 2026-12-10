@@ -34,7 +34,7 @@ use std::path::Path;
 
 use anyhow::{Result, ensure};
 use teeny_core::graph::{CustomData, DtypeRepr, SymTensor};
-use teeny_test::model::runtime;
+use teeny_runtime as runtime;
 
 use super::decoder::Compiled;
 use super::encoder::Checkpoint;

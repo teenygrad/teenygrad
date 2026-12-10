@@ -153,8 +153,8 @@ impl PiperSpeech {
     }
 }
 
-fn runtime_open<'a>() -> anyhow::Result<teeny_test::model::runtime::Device<'a>> {
-    teeny_test::model::runtime::open()
+fn runtime_open<'a>() -> anyhow::Result<teeny_runtime::Device<'a>> {
+    teeny_runtime::open()
 }
 
 impl SpeechModel for PiperSpeech {

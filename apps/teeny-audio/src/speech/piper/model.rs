@@ -39,7 +39,7 @@ use anyhow::{Context, Result, ensure};
 use teeny_core::graph::{CustomData, DtypeRepr, Graph, SymTensor};
 use teeny_core::model::LoweringMode;
 use teeny_kernels::graph::TritonLowering;
-use teeny_test::model::{RuntimeModel, runtime};
+use {teeny_runtime as runtime, teeny_runtime::model::RuntimeModel};
 
 use super::align::{durations, expand_prior};
 use super::decoder::{DecoderConfig, build_decoder};

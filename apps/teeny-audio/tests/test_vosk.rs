@@ -57,12 +57,12 @@ fn setup() -> Option<(TextFrontEnd, serde_json::Value)> {
 
 fn i64s(t: &SafeTensors, name: &str) -> (Vec<i64>, Vec<usize>) {
     let v = t.tensor(name).unwrap_or_else(|_| panic!("no {name}"));
-    (v.data().chunks_exact(8).map(|b| i64::from_le_bytes(b.try_into().unwrap())).collect(), v.shape().to_vec())
+    (v.data().as_chunks::<8>().0.iter().map(|b| i64::from_le_bytes(*b)).collect(), v.shape().to_vec())
 }
 
 fn f32s(t: &SafeTensors, name: &str) -> (Vec<f32>, Vec<usize>) {
     let v = t.tensor(name).unwrap_or_else(|_| panic!("no {name}"));
-    (v.data().chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect(), v.shape().to_vec())
+    (v.data().as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect(), v.shape().to_vec())
 }
 
 #[test]
@@ -142,12 +142,12 @@ fn test_front_end_refuses_latin_text_by_name() {
 }
 
 /// ruBert on the GPU against ONNX Runtime, stage by stage: the embeddings' LayerNorm and each layer.
-/// Needs `--features vosk,piper,xpu` (or another backend).
-#[cfg(all(feature = "piper", any(feature = "cuda", feature = "x86", feature = "xpu")))]
+/// Needs `--features vosk,piper,x86` (or another backend).
+#[cfg(all(feature = "piper", any(feature = "cuda", feature = "x86")))]
 #[test]
 fn test_bert_matches_onnx_runtime() {
     use teeny_audio::speech::vosk::Bert;
-    use teeny_test::model::runtime;
+    use teeny_runtime as runtime;
     let Some((_, manifest)) = setup() else { return };
     let device = runtime::open().expect("opening the device");
     let start = std::time::Instant::now();
@@ -183,11 +183,13 @@ fn test_bert_matches_onnx_runtime() {
 }
 
 /// `[1, C, T]` (as the reference stores stages) to `[T, C]`.
+#[cfg(all(feature = "piper", any(feature = "cuda", feature = "x86")))]
 fn time_major(v: &[f32], c: usize) -> Vec<f32> {
     let t = v.len() / c;
     (0..t).flat_map(|p| (0..c).map(move |d| v[d * t + p])).collect()
 }
 
+#[cfg(all(feature = "piper", any(feature = "cuda", feature = "x86")))]
 fn worst(got: &[f32], want: &[f32]) -> f32 {
     assert_eq!(got.len(), want.len(), "length");
     let scale = want.iter().fold(1e-6f32, |m, v| m.max(v.abs()));
@@ -197,11 +199,11 @@ fn worst(got: &[f32], want: &[f32]) -> f32 {
 /// The encoder and duration predictor on the GPU against ONNX Runtime, every sentence and speaker:
 /// the prior per phoneme, the durations before rounding, the rounded durations (exactly), and the
 /// prior expanded to frames.
-#[cfg(all(feature = "piper", any(feature = "cuda", feature = "x86", feature = "xpu")))]
+#[cfg(all(feature = "piper", any(feature = "cuda", feature = "x86")))]
 #[test]
 fn test_encoder_matches_onnx_runtime() {
     use teeny_audio::speech::vosk::{VoskEncoder, expand};
-    use teeny_test::model::runtime;
+    use teeny_runtime as runtime;
     let Some((_, manifest)) = setup() else { return };
     let device = runtime::open().expect("opening the device");
     let start = std::time::Instant::now();
@@ -244,11 +246,11 @@ fn test_encoder_matches_onnx_runtime() {
 /// The flow-matching decoder on the GPU against ONNX Runtime, every sentence and speaker, from the
 /// reference prior at noise 0: the first guided velocity, the Euler states after steps 1, 5 and 10,
 /// and the mel.
-#[cfg(all(feature = "piper", any(feature = "cuda", feature = "x86", feature = "xpu")))]
+#[cfg(all(feature = "piper", any(feature = "cuda", feature = "x86")))]
 #[test]
 fn test_decoder_matches_onnx_runtime() {
     use teeny_audio::speech::vosk::VoskDecoder;
-    use teeny_test::model::runtime;
+    use teeny_runtime as runtime;
     let Some((_, manifest)) = setup() else { return };
     let device = runtime::open().expect("opening the device");
     let start = std::time::Instant::now();
@@ -294,12 +296,12 @@ fn test_decoder_matches_onnx_runtime() {
 /// Fewer Euler steps: how far the mel moves from the 10-step result, and how much faster it is.
 /// Informational (the listening test comes with the vocoder); asserts only that 10 equal steps
 /// computed from the formula reproduce the export's schedule.
-#[cfg(all(feature = "piper", any(feature = "cuda", feature = "x86", feature = "xpu")))]
+#[cfg(all(feature = "piper", any(feature = "cuda", feature = "x86")))]
 #[test]
 fn test_decoder_step_counts() {
     use teeny_audio::speech::vosk::VoskDecoder;
     use teeny_audio::speech::vosk::decoder::time_embedding;
-    use teeny_test::model::runtime;
+    use teeny_runtime as runtime;
     let Some((_, manifest)) = setup() else { return };
     let device = runtime::open().expect("opening the device");
     let mut dec = VoskDecoder::open(&device, &models(), &name(), 1024).expect("compiling the decoder");
@@ -332,11 +334,11 @@ fn test_decoder_step_counts() {
 }
 
 /// Vocos on the GPU against ONNX Runtime: the reference mel to audio, every sentence and speaker.
-#[cfg(all(feature = "piper", any(feature = "cuda", feature = "x86", feature = "xpu")))]
+#[cfg(all(feature = "piper", any(feature = "cuda", feature = "x86")))]
 #[test]
 fn test_vocoder_matches_onnx_runtime() {
     use teeny_audio::speech::vosk::VoskVocoder;
-    use teeny_test::model::runtime;
+    use teeny_runtime as runtime;
     let Some((_, manifest)) = setup() else { return };
     let device = runtime::open().expect("opening the device");
     let start = std::time::Instant::now();
@@ -369,12 +371,12 @@ fn test_vocoder_matches_onnx_runtime() {
 
 /// The whole voice from text, against ONNX Runtime's audio at noise 0, every sentence and speaker;
 /// then each speaker at the default noise to WAV files for listening (in `VOSK_SAMPLES`, if set).
-#[cfg(all(feature = "piper", any(feature = "cuda", feature = "x86", feature = "xpu")))]
+#[cfg(all(feature = "piper", any(feature = "cuda", feature = "x86")))]
 #[test]
 fn test_voice_end_to_end() {
     use teeny_audio::speech::vosk::{VoskLimits, VoskSynthesis, VoskVoice};
     use teeny_audio::speech::vosk::normalize::normalize;
-    use teeny_test::model::runtime;
+    use teeny_runtime as runtime;
     let Some((_, manifest)) = setup() else { return };
     let device = runtime::open().expect("opening the device");
     let start = std::time::Instant::now();
@@ -415,14 +417,10 @@ fn test_voice_end_to_end() {
         let pcm: Vec<u8> = all.iter().flat_map(|v| ((v.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes()).collect();
         let mut wav = Vec::new();
         let rate = voice.sample_rate;
-        for (tag, v) in [(b"RIFF", 36 + pcm.len() as u32)] {
-            wav.extend_from_slice(tag);
-            wav.extend_from_slice(&v.to_le_bytes());
-        }
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + pcm.len() as u32).to_le_bytes());
         wav.extend_from_slice(b"WAVEfmt ");
-        for v in [16u32] {
-            wav.extend_from_slice(&v.to_le_bytes());
-        }
+        wav.extend_from_slice(&16u32.to_le_bytes());
         for v in [1u16, 1] {
             wav.extend_from_slice(&v.to_le_bytes());
         }

@@ -55,7 +55,7 @@ use anyhow::{Context, Result, ensure};
 use teeny_core::graph::{CustomData, DtypeRepr, Graph, SymTensor};
 use teeny_core::model::LoweringMode;
 use teeny_kernels::graph::TritonLowering;
-use teeny_test::model::{RuntimeModel, runtime};
+use {teeny_runtime as runtime, teeny_runtime::model::RuntimeModel};
 
 use super::encoder::{Checkpoint, ada_ln, linear, modulated_params, rope_tables, silu};
 use crate::speech::piper::kernels::{AffineOp, Conv1d, Conv1dOp, Pre, RelAttentionOp, RopeOp, RowNormOp};
@@ -243,6 +243,7 @@ pub fn time_embedding(t: f32, dim: usize) -> Vec<f32> {
 /// Each step's FiLM parameters, `[step][block] -> (scale, shift)`: `time_mlp` on the step's time
 /// embedding (`temb`, `[steps, dim]`), then each block's `time_fusion.film` (a width-1 convolution
 /// on one vector).
+#[allow(clippy::type_complexity)]
 fn film_schedule(cfg: &DecoderConfig, ck: &Checkpoint, temb: &[f32], steps: usize) -> Result<Vec<Vec<(Vec<f32>, Vec<f32>)>>> {
     let dim = temb.len() / steps;
     let (w0, b0) = (ck.tensor(&format!("{E}.time_mlp.layer.0.weight"))?, ck.tensor(&format!("{E}.time_mlp.layer.0.bias"))?);
