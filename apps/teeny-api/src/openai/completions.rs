@@ -131,6 +131,7 @@ impl CreateCompletionRequest {
                 logit_bias,
                 seed: self.seed.map(i64::cast_unsigned),
                 stop: self.stop.map(OneOrMany::into_vec).unwrap_or_default(),
+                top_k: None,
             },
             logprobs: self.logprobs,
             include_usage: self

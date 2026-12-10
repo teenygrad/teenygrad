@@ -332,6 +332,12 @@ fn check_supported(model: &str, caps: &Capabilities, r: &ChatRequest) -> Result<
             "the model decodes greedily; leave it out or pass 0".into(),
         ));
     }
+    if !sc.top_p && s.top_k.is_some_and(|k| k != 0) {
+        return Err(unsupported(
+            "top_k",
+            "the model does not do top-k sampling; leave it out or pass 0".into(),
+        ));
+    }
     if !sc.top_p && s.top_p.is_some_and(|p| p != 1.0) {
         return Err(unsupported(
             "top_p",
@@ -722,6 +728,16 @@ mod tests {
                     ..request()
                 },
                 "temperature",
+            ),
+            (
+                ChatRequest {
+                    sampling: Sampling {
+                        top_k: Some(20),
+                        ..Sampling::default()
+                    },
+                    ..request()
+                },
+                "top_k",
             ),
             (
                 ChatRequest {

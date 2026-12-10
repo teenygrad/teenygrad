@@ -29,6 +29,8 @@ use crate::{Error, Result};
 
 #[cfg(feature = "functiongemma3")]
 pub mod functiongemma;
+#[cfg(feature = "qwen4-cuda")]
+mod gguf_chat;
 #[cfg(feature = "inkling2")]
 pub mod inkling2;
 mod load;
@@ -63,6 +65,10 @@ pub enum Model {
     /// Inkling-2-Mini: a looped mixture-of-experts model (`models::inkling2`).
     #[cfg(feature = "inkling2")]
     Inkling2Mini,
+    /// Qwen4 35B-A3B: hyper-connections, GDN, sparse-block attention and an n-gram
+    /// embedding, from a GGUF (`models::qwen4`).
+    #[cfg(feature = "qwen4")]
+    Qwen4,
 }
 
 /// What a [`Model`] is, known without loading it. The exact parameter count and the
@@ -97,6 +103,8 @@ impl Model {
         Model::FunctionGemma3,
         #[cfg(feature = "inkling2")]
         Model::Inkling2Mini,
+        #[cfg(feature = "qwen4")]
+        Model::Qwen4,
     ];
 
     /// What the model is.
@@ -128,6 +136,18 @@ impl Model {
                 hf_repo: "thinkingmachines/Inkling-2-Mini",
                 license: "see the model card",
             },
+            #[cfg(feature = "qwen4")]
+            Model::Qwen4 => ModelSpec {
+                tag: "qwen4:35b",
+                family: "qwen4",
+                size: "35b",
+                display_name: "Qwen4 35B-A3B",
+                architecture: "Qwen4 (hyper-connections, GDN + QSA MoE)",
+                nominal_parameters: 35_000_000_000,
+                context_length: 1_048_576,
+                hf_repo: "Qwen/Qwen4-35B-A3B",
+                license: "Apache 2.0",
+            },
         }
     }
 
@@ -138,6 +158,8 @@ impl Model {
             Model::FunctionGemma3 => true,
             #[cfg(feature = "inkling2")]
             Model::Inkling2Mini => true,
+            #[cfg(feature = "qwen4")]
+            Model::Qwen4 => true,
         }
     }
 
@@ -170,6 +192,9 @@ impl Model {
                 "tokenizer.json",
                 "chat_template.jinja",
             ],
+            // A GGUF, loaded from --model-dir: its file name varies with the quantisation.
+            #[cfg(feature = "qwen4")]
+            Model::Qwen4 => &[],
         }
     }
 
@@ -228,6 +253,8 @@ impl Model {
             Model::FunctionGemma3 => Vec::new(),
             #[cfg(feature = "inkling2")]
             Model::Inkling2Mini => vec![Box::new(inkling2::convert::Inkling2Converter::new())],
+            #[cfg(feature = "qwen4")]
+            Model::Qwen4 => Vec::new(),
         }
     }
 
