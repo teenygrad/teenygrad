@@ -38,7 +38,14 @@ fn test_compile() -> Result<(), Box<dyn Error>> {
     let target = Target::new(Capability::Sm89);
     let output_file = compile_kernel(tensor_add, &target, true, false)?;
 
-    let generated_ptx = std::fs::read_to_string(output_file)?;
+    let generated_ptx = std::fs::read_to_string(&output_file)?;
+    // From its first `.file` on, PTX names its source by absolute path, then spells the path
+    // out again byte by byte in its debug info: cut there, as teeny-test's asm snapshots do,
+    // so the snapshot doesn't depend on where the cache is.
+    let generated_ptx = generated_ptx
+        .split("\t.file\t1")
+        .next()
+        .unwrap_or(&generated_ptx);
     assert_snapshot!("elemwise_add_forward_sm90", generated_ptx.trim());
 
     Ok(())
