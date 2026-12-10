@@ -38,6 +38,8 @@ pub mod buffer;
 pub mod context;
 
 pub mod event;
+/// Step graphs: a step's launches recorded once and replayed as one CUDA graph.
+pub mod graph;
 /// Memory-related helpers.
 pub mod mem;
 /// Compiled kernel programs.
@@ -299,6 +301,49 @@ impl<'a> CudaDevice<'a> {
     pub fn info(&self) -> &CudaDeviceInfo {
         &self.info
     }
+
+    /// Makes this device's context the calling thread's current one.
+    ///
+    /// Allocations, module loads and launches all go to the current context, which
+    /// `try_new` left as the last device opened. A model split across devices must
+    /// switch to each one before touching it.
+    pub fn make_current(&self) -> Result<()> {
+        let status = unsafe { cuda::cuCtxSetCurrent(self.context) };
+        if status != cuda::cudaError_enum_CUDA_SUCCESS {
+            return Err(Error::from_cuda_error(status).into());
+        }
+        Ok(())
+    }
+}
+
+/// Waits for everything queued in the calling thread's current context.
+///
+/// Needed before work in another context reads what this one's kernels write: the
+/// default stream orders a context's own launches and copies, not another's.
+pub fn synchronize() -> Result<()> {
+    let status = unsafe { cuda::cuCtxSynchronize() };
+    if status != cuda::cudaError_enum_CUDA_SUCCESS {
+        return Err(Error::from_cuda_error(status).into());
+    }
+    Ok(())
+}
+
+/// The calling thread's current context, as a number: what a cache of loaded
+/// modules keys on, since a module loaded in one context cannot launch in another.
+///
+/// The context's unique id, not its handle: a context destroyed and another created
+/// can share an address, and a module cached for the first then fails to launch in
+/// the second with "invalid resource handle".
+pub fn current_context_key() -> usize {
+    let mut ctx = cuda::CUcontext::default();
+    let mut id: u64 = 0;
+    // A failure leaves the id 0, which keys the same as having no context.
+    unsafe {
+        if cuda::cuCtxGetCurrent(&mut ctx) == cuda::cudaError_enum_CUDA_SUCCESS && !ctx.is_null() {
+            cuda::cuCtxGetId(ctx, &mut id);
+        }
+    }
+    id as usize
 }
 
 impl<'a> Drop for CudaDevice<'a> {
