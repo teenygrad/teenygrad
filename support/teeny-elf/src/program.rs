@@ -92,11 +92,10 @@ impl<'a, K: Kernel> Program<'a, K> for ElfProgram<'a, K> {
         crate::GridLaunchConfig::new(grid)
     }
 
-    /// The kernel cache file's name.
+    /// The kernel cache file, as plans name it: its path under the cache root
+    /// (`riscv/spacemit-k3-x100/<kernel>_<hash>.so`).
     fn binary_name(&self) -> Option<String> {
-        self.path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
+        Some(teeny_compiler::compiler::cache_name(&self.path))
     }
 
     /// One program id per element. The kernel's block size isn't known here, so this covers

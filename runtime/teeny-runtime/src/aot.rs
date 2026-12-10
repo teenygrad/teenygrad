@@ -140,7 +140,7 @@ pub unsafe fn build<T>(
                 // A kernel binary: the file teeny-runtime loads, and a plan names; its `.s`
                 // sits next to it.
                 let binary = matches!(path.extension().and_then(|e| e.to_str()), Some("so" | "o"));
-                if binary && !placed.contains(name.to_string_lossy().as_ref()) {
+                if binary && !placed.contains(name) {
                     std::fs::remove_file(&path)
                         .with_context(|| format!("leaving out {}", path.display()))?;
                     let _ = std::fs::remove_file(path.with_extension("s"));
@@ -158,13 +158,34 @@ pub unsafe fn build<T>(
     Ok(Build { cache_dir, passes })
 }
 
-/// The files in `dir`, by name.
-fn cache_files(dir: &Path) -> std::collections::BTreeSet<std::ffi::OsString> {
-    std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .filter_map(|e| Some(e.ok()?.file_name()))
-        .collect()
+/// The files under `dir`, each kernel's target folder included, by their path under
+/// `dir` with `/` separators: the names plans give binaries. The tune DB and plans are
+/// left out.
+fn cache_files(dir: &Path) -> std::collections::BTreeSet<String> {
+    fn walk(dir: &Path, prefix: &str, out: &mut std::collections::BTreeSet<String>) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let rel = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            match entry.file_type() {
+                Ok(t) if t.is_dir() => {
+                    if !(prefix.is_empty() && matches!(name.as_str(), "tune" | "plans")) {
+                        walk(&entry.path(), &rel, out);
+                    }
+                }
+                Ok(_) => {
+                    out.insert(rel);
+                }
+                Err(_) => {}
+            }
+        }
+    }
+    let mut out = std::collections::BTreeSet::new();
+    walk(dir, "", &mut out);
+    out
 }
 
 /// The capabilities `options` compiles for on `device` (`cuda`, `riscv`, `x86` or `host`),

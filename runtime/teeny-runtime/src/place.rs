@@ -529,7 +529,8 @@ pub struct PlacedNode {
     pub node: usize,
     /// Its unit, by name.
     pub unit: String,
-    /// The binary it runs there: the kernel cache's file name, without the extension.
+    /// The binary it runs there: the kernel cache file, by its path under the cache root
+    /// (`x86/x86-64-v3/<kernel>_<hash>.so`); on CUDA, the kernel id and backend.
     pub binary: String,
 }
 

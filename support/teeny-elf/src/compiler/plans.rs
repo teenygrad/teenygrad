@@ -23,7 +23,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 
-/// The binaries (kernel cache file names) the plans under `dir` place: `dir/plans/*.json`,
+/// The binaries (kernel cache files, by their path under the cache root) the plans under `dir` place: `dir/plans/*.json`,
 /// or `dir/*.json` when `dir` is the `plans/` folder itself. A `sequential` plan places
 /// none. Fails naming a plan that doesn't parse.
 pub fn placed_binaries(dir: &Path) -> Result<BTreeSet<String>> {
@@ -59,10 +59,7 @@ pub fn placed_binaries(dir: &Path) -> Result<BTreeSet<String>> {
 /// Whether a package keeps the kernel at `library`: always for the reference unit, else
 /// when a plan places its file.
 pub fn keep_variant(reference: bool, library: &Path, placed: &BTreeSet<String>) -> bool {
-    reference
-        || library
-            .file_name()
-            .is_some_and(|name| placed.contains(name.to_string_lossy().as_ref()))
+    reference || placed.contains(&teeny_compiler::compiler::cache_name(library))
 }
 
 #[cfg(test)]
@@ -79,8 +76,8 @@ mod tests {
             dir.join("plans/0123abcd-rows=16.json"),
             r#"{"format":1,"graph":"0123abcd","bucket":"rows=16","units":["x100","a100"],
                "body":{"placed":{"nodes":[
-                 {"node":3,"unit":"a100","binary":"matmul_aa_spacemit-k3-a100.so"},
-                 {"node":5,"unit":"x100","binary":"rms_bb_spacemit-k3-x100.so"}],
+                 {"node":3,"unit":"a100","binary":"riscv/spacemit-k3-a100/matmul_aa.so"},
+                 {"node":5,"unit":"x100","binary":"riscv/spacemit-k3-x100/rms_bb.so"}],
                "expected_ns":1200}}}"#,
         )
         .unwrap();
@@ -95,18 +92,18 @@ mod tests {
         // The reference unit's kernels stay, placed or not.
         assert!(keep_variant(
             true,
-            Path::new("/c/softmax_cc_spacemit-k3.so"),
+            Path::new("/c/riscv/spacemit-k3/softmax_cc.so"),
             &placed
         ));
         // Another unit's stay only when placed.
         assert!(keep_variant(
             false,
-            Path::new("/c/matmul_aa_spacemit-k3-a100.so"),
+            Path::new("/c/riscv/spacemit-k3-a100/matmul_aa.so"),
             &placed
         ));
         assert!(!keep_variant(
             false,
-            Path::new("/c/matmul_aa_spacemit-k3-x100.so"),
+            Path::new("/c/riscv/spacemit-k3-x100/matmul_aa.so"),
             &placed
         ));
         assert_eq!(placed_binaries(&dir.join("plans")).unwrap(), placed);
