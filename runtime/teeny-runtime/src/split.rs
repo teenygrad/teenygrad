@@ -31,8 +31,9 @@
 //! segments is returned once. Inputs and constants are given to every segment that reads
 //! them.
 //!
-//! Where each op runs comes from [`Pins`] (`TEENY_PLACE`): a pin names a device (`cuda`,
-//! `x86`, `riscv`: a backend's name, or the name it was given) or a unit of one (`x100`),
+//! Where each op runs comes from [`Pins`] (`TEENY_PLACE`): a pin names a device (`cuda:1`,
+//! `x86`, `riscv`: see [`OnDevice::new`], or the name it was given; `cuda` means `cuda:0`)
+//! or a unit of one (`x100`),
 //! and an op matching it runs there. An op no pin matches runs on the first device, unless
 //! it has no name, in which case it runs where its first computed input did, so the
 //! unnamed glue between named ops stays with them.
@@ -45,6 +46,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use teeny_core::device::backend::Backend;
+use teeny_core::device::topology::MemoryDomain;
 use teeny_core::graph::{Graph, Op};
 use teeny_core::model::{Lowering, LoweringMode};
 
@@ -79,10 +81,32 @@ pub struct OnDevice<'a, B: Backend> {
     target: B::Target,
 }
 
+/// The device `name` names: the one of that name, or for a name without a number (`cuda`),
+/// its device 0 (`cuda:0`).
+fn device_named(names: &[String], name: &str) -> Option<usize> {
+    names.iter().position(|n| n == name).or_else(|| {
+        if name.contains(':') {
+            return None;
+        }
+        let first = format!("{name}:0");
+        names.iter().position(|n| *n == first)
+    })
+}
+
 impl<'a, B: Backend> OnDevice<'a, B> {
-    /// `device`, named after its backend (`cuda`, `x86`, `riscv`).
-    pub fn new(device: &'a B::Device<'a>, target: B::Target) -> Self {
-        Self::named(B::NAME, device, target)
+    /// `device`, named after its backend and, for a device with its own memory, its number:
+    /// `cuda:0`, `cuda:1`, but `x86` and `riscv` for a CPU. A pin to the backend's bare name
+    /// (`cuda`) means its device 0.
+    ///
+    /// Fails where the device can't list its units.
+    pub fn new(device: &'a B::Device<'a>, target: B::Target) -> Result<Self> {
+        let units = teeny_core::device::Device::units(device)
+            .with_context(|| format!("listing {}'s units", B::NAME))?;
+        let name = match units.first().map(|unit| unit.domain) {
+            Some(MemoryDomain::Device(index)) => format!("{}:{index}", B::NAME),
+            _ => B::NAME.to_string(),
+        };
+        Ok(Self::named(&name, device, target))
     }
 
     /// `device`, under `name`.
@@ -301,7 +325,7 @@ impl<'a> SplitModel<'a> {
         let mut unit_pins: Vec<Vec<(String, String)>> = vec![Vec::new(); devices.len()];
         for (pattern, unit) in pins.pairs() {
             let device =
-                match names.iter().position(|n| n == unit) {
+                match device_named(&names, unit) {
                     Some(device) => device,
                     None => {
                         let device = units.iter().position(|u| u.contains(unit)).ok_or_else(|| {
@@ -855,4 +879,36 @@ pub fn keep_split(
             alone: alone_time,
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::device_named;
+
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|n| n.to_string()).collect()
+    }
+
+    #[test]
+    fn test_a_bare_backend_name_means_its_device_0() {
+        let devices = names(&["cuda:1", "cuda:0", "x86"]);
+        assert_eq!(device_named(&devices, "cuda"), Some(1));
+        assert_eq!(device_named(&devices, "cuda:0"), Some(1));
+        assert_eq!(device_named(&devices, "cuda:1"), Some(0));
+        assert_eq!(device_named(&devices, "x86"), Some(2));
+    }
+
+    #[test]
+    fn test_a_device_name_not_given_is_not_found() {
+        let devices = names(&["cuda:1", "x86"]);
+        assert_eq!(device_named(&devices, "cuda"), None, "no cuda:0");
+        assert_eq!(device_named(&devices, "cuda:2"), None);
+        assert_eq!(device_named(&devices, "x86:0"), None);
+    }
+
+    #[test]
+    fn test_a_device_given_the_bare_name_is_found_by_it() {
+        let devices = names(&["cuda", "x86"]);
+        assert_eq!(device_named(&devices, "cuda"), Some(0));
+    }
 }

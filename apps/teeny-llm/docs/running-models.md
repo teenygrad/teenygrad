@@ -215,7 +215,8 @@ Token-exact comparisons belong under `off`.
 #### A GPU and the CPU together
 
 A build with both `cuda` and `x86` can split one model across the GPU and the CPU, with
-`teeny_runtime::split::SplitModel`. Pins name a device (`cuda`, `x86`) as well as a unit. Each
+`teeny_runtime::split::SplitModel`. Pins name a device as well as a unit: a GPU by its number
+(`cuda:0`, `cuda:1`), with `cuda` short for `cuda:0`, and a CPU by its backend (`x86`). Each
 run of ops on one device compiles as an ordinary model on that device. Values pass between the
 runs through host memory. FunctionGemma's `CompiledStep::new_split` runs a step this way, and
 `new_split_if_faster` keeps the split only if it beats the GPU alone. The split is chosen by the

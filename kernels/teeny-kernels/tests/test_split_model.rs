@@ -199,23 +199,25 @@ fn test_ops_pinned_to_the_cpu_match_the_gpu_alone() {
     let gpu_side = OnDevice::<Cuda>::new(
         &gpu,
         <Cuda as Backend>::default_target(&gpu).expect("the GPU's target"),
-    );
+    )
+    .expect("naming the GPU");
     let cpu_side = OnDevice::<X86>::new(
         &cpu,
         <X86 as Backend>::default_target(&cpu).expect("the CPU's target"),
-    );
+    )
+    .expect("naming the CPU");
     let devices: [&dyn SplitDevice<'_>; 2] = [&gpu_side, &cpu_side];
 
     // `act` and `down` on the CPU: GPU [up, skip], CPU [act, down], GPU [out].
     let (mut model, n) = split(&devices, "act=x86, down=x86");
     assert_eq!(
         model.segments(),
-        vec![("cuda", 2), ("x86", 2), ("cuda", 1)],
+        vec![("cuda:0", 2), ("x86", 2), ("cuda:0", 1)],
         "segments"
     );
     assert_eq!(model.node_device(n.act), Some("x86"));
     assert_eq!(model.node_device(n.down), Some("x86"));
-    assert_eq!(model.node_device(n.up), Some("cuda"));
+    assert_eq!(model.node_device(n.up), Some("cuda:0"));
     // `up` goes to the CPU, and `down` and `skip` to the last GPU segment.
     assert_eq!(model.crossings(), 3, "values passed between segments");
     assert_eq!(model.feed_nodes(), &[n.x]);
@@ -229,6 +231,13 @@ fn test_ops_pinned_to_the_cpu_match_the_gpu_alone() {
     // A second run on the same model gives the same answer.
     let again = model.run(&[&input()], &[n.out]).expect("running again");
     assert_close("out, again", &again[0], &want[2]);
+
+    // `cuda` is shorthand for `cuda:0`.
+    let (model, _) = split(&devices, "act=x86, *=cuda");
+    assert_eq!(
+        model.segments(),
+        vec![("cuda:0", 2), ("x86", 1), ("cuda:0", 2)]
+    );
 
     // Everything on the CPU, by pinning every op there.
     let (mut model, n) = split(&devices, "*=x86");
@@ -248,11 +257,13 @@ fn test_a_pin_to_an_unknown_device_is_refused() {
     let gpu_side = OnDevice::<Cuda>::new(
         &gpu,
         <Cuda as Backend>::default_target(&gpu).expect("the GPU's target"),
-    );
+    )
+    .expect("naming the GPU");
     let cpu_side = OnDevice::<X86>::new(
         &cpu,
         <X86 as Backend>::default_target(&cpu).expect("the CPU's target"),
-    );
+    )
+    .expect("naming the CPU");
     let devices: [&dyn SplitDevice<'_>; 2] = [&gpu_side, &cpu_side];
     let (g, _, _) = graph();
     let err = SplitModel::compile(
@@ -267,7 +278,10 @@ fn test_a_pin_to_an_unknown_device_is_refused() {
     .err()
     .expect("a pin to `tpu` is refused");
     let msg = format!("{err:#}");
-    assert!(msg.contains("`tpu`") && msg.contains("cuda, x86"), "{msg}");
+    assert!(
+        msg.contains("`tpu`") && msg.contains("cuda:0, x86"),
+        "{msg}"
+    );
 }
 
 #[test]
@@ -279,17 +293,19 @@ fn test_the_gate_keeps_the_faster_of_the_split_and_the_gpu_alone() {
     let gpu_side = OnDevice::<Cuda>::new(
         &gpu,
         <Cuda as Backend>::default_target(&gpu).expect("the GPU's target"),
-    );
+    )
+    .expect("naming the GPU");
     let cpu_side = OnDevice::<X86>::new(
         &cpu,
         <X86 as Backend>::default_target(&cpu).expect("the CPU's target"),
-    );
+    )
+    .expect("naming the CPU");
     let devices: [&dyn SplitDevice<'_>; 2] = [&gpu_side, &cpu_side];
     let (mut split_model, n) = split(&devices, "act=x86, down=x86");
     let (mut alone, _) = split(&devices, "");
     assert_eq!(
         alone.segments(),
-        vec![("cuda", 5)],
+        vec![("cuda:0", 5)],
         "no pins: all on the first device"
     );
     assert_eq!(alone.feed_lens(), &[ROWS * IN]);

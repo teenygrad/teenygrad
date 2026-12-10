@@ -283,8 +283,8 @@ fn test_functiongemma_split_across_gpu_and_cpu_matches_pytorch() -> anyhow::Resu
 
     let gpu = runtime::open()?;
     let cpu = <X86 as Backend>::Device::new(Default::default());
-    let gpu_side = OnDevice::<Cuda>::new(&gpu, <Cuda as Backend>::default_target(&gpu)?);
-    let cpu_side = OnDevice::<X86>::new(&cpu, <X86 as Backend>::default_target(&cpu)?);
+    let gpu_side = OnDevice::<Cuda>::new(&gpu, <Cuda as Backend>::default_target(&gpu)?)?;
+    let cpu_side = OnDevice::<X86>::new(&cpu, <X86 as Backend>::default_target(&cpu)?)?;
     let devices: [&dyn SplitDevice<'_>; 2] = [&gpu_side, &cpu_side];
     let pins = Pins::parse("model.layers.1.*=x86, model.layers.4.mlp.*=x86")?;
 
