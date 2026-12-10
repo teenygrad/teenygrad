@@ -34,6 +34,8 @@ use anyhow::{Context as _, Result, anyhow};
 use teeny_core::graph::Graph;
 use teeny_core::model::{Lowering, LoweringMode};
 
+use crate::memory::MemoryLimits;
+
 /// One capability's pass of [`build`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pass<T> {
@@ -65,6 +67,10 @@ pub struct AotOptions {
     /// `plans=<dir>`: a kernel cache (or its `plans/`) holding a board's plans, which limit
     /// the groups' kernels to those they place. CPU backends only.
     pub plans: Option<PathBuf>,
+    /// `memory=<domain>:<size>`, once per domain (`memory=host:12GiB,memory=cuda:0:8GiB`):
+    /// the target's memory limits ([`crate::memory`]), which the build's models are
+    /// compiled and placed under, as `TEENY_MEMORY` sets them at run time. None: unlimited.
+    pub memory: MemoryLimits,
 }
 
 /// Compiles a model's kernels for `device` once per capability `options` names
@@ -90,7 +96,12 @@ pub unsafe fn build<T>(
     let AotOptions {
         capabilities,
         plans,
+        memory,
     } = parse(device, options)?;
+    if !memory.is_empty() {
+        // SAFETY: the caller keeps every other thread off the environment.
+        unsafe { std::env::set_var("TEENY_MEMORY", memory.to_string()) };
+    }
     let placed = plans
         .as_deref()
         .map(crate::place::placed_binaries)
@@ -166,15 +177,35 @@ pub fn capabilities(device: &str, options: Option<&str>) -> Result<Vec<Option<St
 }
 
 /// `options` for an ahead-of-time build on `device`, parsed by the backend's own parser:
-/// the capabilities, as [`capabilities`] gives them, and `plans=`.
+/// the capabilities, as [`capabilities`] gives them, `plans=`, and `memory=`, which is the
+/// runtime's own and taken out before the backend parses the rest.
 pub fn parse(device: &str, options: Option<&str>) -> Result<AotOptions> {
-    let options = options.map(str::trim).filter(|o| !o.is_empty());
+    // `memory=` is the runtime's, not a backend's: take it out before the backend parses
+    // the rest.
+    let mut memory = Vec::new();
+    let rest: Option<String> = options.map(|options| {
+        options
+            .split(',')
+            .filter(|item| match item.trim().strip_prefix("memory=") {
+                Some(limit) => {
+                    memory.push(limit.trim().to_string());
+                    false
+                }
+                None => true,
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    });
+    let memory = MemoryLimits::parse(&memory.join(","))
+        .context("the `memory=` option, as `memory=host:12GiB`")?;
+    let options = rest.as_deref().map(str::trim).filter(|o| !o.is_empty());
     let options = match (device, options) {
         ("host", options) => host_options(options.unwrap_or_default()),
         (_, None) => {
             return Ok(AotOptions {
                 capabilities: vec![None],
                 plans: None,
+                memory,
             });
         }
         (_, Some(options)) => options.to_string(),
@@ -215,6 +246,7 @@ pub fn parse(device: &str, options: Option<&str>) -> Result<AotOptions> {
     Ok(AotOptions {
         capabilities: named.into_iter().map(Some).collect(),
         plans,
+        memory,
     })
 }
 
@@ -437,6 +469,32 @@ mod tests {
             capabilities("x86", Some("capability=x86-64-v3,units=x86-64-v4")).unwrap(),
             [Some("x86-64-v3".to_string()), Some("x86-64-v4".to_string())]
         );
+    }
+
+    #[test]
+    fn test_memory_limits_are_taken_out_before_the_backend_parses() {
+        let parsed = parse("riscv", Some("memory=host:12GiB")).unwrap();
+        assert_eq!(parsed.capabilities, [None]);
+        assert_eq!(parsed.memory.limit("host"), Some(12 << 30));
+        assert!(parse("riscv", None).unwrap().memory.is_empty());
+        let err = parse("riscv", Some("memory=host")).unwrap_err();
+        assert!(format!("{err:#}").contains("memory="), "{err:#}");
+        // What a build sets `TEENY_MEMORY` to parses back to the same limits.
+        let again = MemoryLimits::parse(&parsed.memory.to_string()).unwrap();
+        assert_eq!(again, parsed.memory);
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn test_cuda_memory_limits_sit_beside_the_capability() {
+        let parsed = parse(
+            "cuda",
+            Some("capability=sm_90,memory=cuda:0:8GiB,memory=host:12GiB"),
+        )
+        .unwrap();
+        assert_eq!(parsed.capabilities, [Some("sm_90".to_string())]);
+        assert_eq!(parsed.memory.limit("cuda:0"), Some(8 << 30));
+        assert_eq!(parsed.memory.limit("host"), Some(12 << 30));
     }
 
     #[cfg(feature = "cuda")]

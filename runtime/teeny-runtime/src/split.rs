@@ -52,6 +52,7 @@ use teeny_core::device::topology::MemoryDomain;
 use teeny_core::graph::{Graph, Op};
 use teeny_core::model::{Lowering, LoweringMode};
 
+use crate::memory::MemoryLimits;
 use crate::model::{BackendModel, Capture, CompileOptions, Feed, Pins, captures, glob_matches};
 
 /// A device a [`SplitModel`] can place ops on: a device of some enabled backend, and the
@@ -338,7 +339,8 @@ impl<'a> SplitModel<'a> {
     ///
     /// Fails for a pin naming neither a device nor a unit of one, for devices with the
     /// same name, for a graph without ops, and where a segment would load a value another
-    /// device computes as a parameter.
+    /// device computes as a parameter. Every device's memory limit is `TEENY_MEMORY`'s
+    /// ([`Self::compile_with`] takes them).
     #[allow(clippy::too_many_arguments)]
     pub fn compile<'l>(
         devices: &[&dyn SplitDevice<'a>],
@@ -348,6 +350,24 @@ impl<'a> SplitModel<'a> {
         rows: usize,
         force: bool,
         pins: &Pins,
+    ) -> Result<Self> {
+        let memory = MemoryLimits::from_env()?;
+        Self::compile_with(devices, graph, lowering, mode, rows, force, pins, &memory)
+    }
+
+    /// [`Self::compile`] under the memory limits `memory` ([`crate::memory`]): each segment
+    /// counts against its device's domain, which the segments on one device share, and the
+    /// split fails, naming the domain, if a device's segments don't fit its limit.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compile_with<'l>(
+        devices: &[&dyn SplitDevice<'a>],
+        graph: &Graph,
+        lowering: &dyn Lowering<'l>,
+        mode: LoweringMode,
+        rows: usize,
+        force: bool,
+        pins: &Pins,
+        memory: &MemoryLimits,
     ) -> Result<Self> {
         ensure!(
             !devices.is_empty(),
@@ -530,6 +550,7 @@ impl<'a> SplitModel<'a> {
 
             let options = CompileOptions {
                 pins: Pins::from_pairs(unit_pins[*device].clone()),
+                memory: memory.clone(),
                 ..CompileOptions::default()
             };
             let model = devices[*device]
