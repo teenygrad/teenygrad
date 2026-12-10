@@ -47,7 +47,15 @@ gguf = ["dep:half", "dep:memmap2"]
 # Qwen4-35B-A3B from llama.cpp's GGUF: config and the CPU reference forward pass.
 qwen4 = ["gguf", "dep:rayon"]
 # Qwen4 on CUDA GPUs, with teeny-cuda's native kernels.
-qwen4-cuda = ["qwen4", "dep:image", "dep:teeny-cuda", "dep:teeny-core"]
+qwen4-cuda = [
+  "qwen4",
+  "dep:image",
+  "dep:teeny-cuda",
+  "dep:teeny-core",
+  "dep:minijinja",
+  "dep:minijinja-contrib",
+  "hf-tokenizer",
+]
 # The kernels shared between models (`teeny_llm::kernels`). Enabled by every model
 # feature; on its own it builds the kernels without any model.
 kernels = ["dep:teeny-core", "dep:teeny-kvcache", "dep:teeny-macros", "dep:teeny-triton"]

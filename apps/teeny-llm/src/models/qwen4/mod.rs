@@ -26,3 +26,5 @@ pub mod config;
 #[cfg(feature = "qwen4-cuda")]
 pub mod gpu;
 pub mod reference;
+#[cfg(feature = "qwen4-cuda")]
+pub(crate) mod serve;

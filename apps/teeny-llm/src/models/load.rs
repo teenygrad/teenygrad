@@ -284,6 +284,12 @@ impl Model {
             Model::Inkling2Mini => Err(Error::Inference(
                 "inkling2 needs a backend: build with cuda, riscv, qemu, x86 or host".into(),
             )),
+            #[cfg(feature = "qwen4-cuda")]
+            Model::Qwen4 => super::qwen4::serve::load(self, options),
+            #[cfg(all(feature = "qwen4", not(feature = "qwen4-cuda")))]
+            Model::Qwen4 => Err(Error::Inference(
+                "qwen4 serves on CUDA only: build with qwen4-cuda".into(),
+            )),
         }
     }
 }

@@ -426,6 +426,7 @@ fn message_to_core(i: usize, m: ChatCompletionRequestMessage) -> Result<chat::Me
                 content,
                 refusal,
                 tool_calls,
+                reasoning: None,
                 audio: m.audio.map(|a| chat::AudioReply {
                     id: a.id,
                     ..chat::AudioReply::default()
@@ -752,6 +753,7 @@ impl CreateChatCompletionRequest {
                 logit_bias,
                 seed: self.seed.map(i64::cast_unsigned),
                 stop: self.stop.map(OneOrMany::into_vec).unwrap_or_default(),
+                top_k: None,
             },
             max_completion_tokens: self.max_completion_tokens.or(self.max_tokens),
             n: self.n.unwrap_or(1),
