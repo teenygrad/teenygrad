@@ -233,8 +233,12 @@ impl LlvmCompiler {
     /// The extension of the binary `teenyc` emits for this target, named for what the file is.
     /// `--emit=obj` gets the backend's final binary: on the CPU backends (RISC-V, x86_64) that
     /// is an ELF shared object linked by `teenyc` and loaded with `dlopen`, so it is `.so`, since
-    /// a `.o` name invites linking it again (#120). CUDA's PTX keeps `.o`.
+    /// a `.o` name invites linking it again (#120). On wasm32 it is a linked `.wasm` module.
+    /// CUDA's PTX keeps `.o`.
     fn binary_extension(&self) -> &'static str {
+        if self.target_triple.starts_with("wasm32") {
+            return "wasm";
+        }
         if self.target_triple.starts_with("nvptx") {
             "o"
         } else {
