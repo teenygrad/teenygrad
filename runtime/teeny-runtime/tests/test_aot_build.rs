@@ -70,7 +70,7 @@ fn test_build_leaves_out_what_no_plan_places() {
     std::fs::write(
         plans.join("plans/0123abcd-rows=16.json"),
         r#"{"format":1,"graph":"0123abcd","bucket":"rows=16","units":["v3","v4"],
-           "body":{"placed":{"nodes":[{"node":3,"unit":"v4","binary":"matmul_x86-64-v4.so"}],
+           "body":{"placed":{"nodes":[{"node":3,"unit":"v4","binary":"x86/x86-64-v4/matmul.so"}],
            "expected_ns":1200}}}"#,
     )
     .unwrap();
@@ -78,15 +78,17 @@ fn test_build_leaves_out_what_no_plan_places() {
         "capability=x86-64-v3,units=x86-64-v4,plans={}",
         plans.display()
     );
-    // Each pass "compiles" two kernels, a binary and its `.s` each.
+    // Each pass "compiles" two kernels, a binary and its `.s` each, into its target's folder
+    // as the compiler does.
     // SAFETY: `serial` keeps this binary's other test off the environment.
     let built = unsafe {
         teeny_runtime::aot::build("x86", Some(&options), Some(&cache), |capability| {
             let dir = PathBuf::from(std::env::var_os("TEENYC_CACHE_DIR").unwrap());
-            let capability = capability.unwrap();
+            let dir = dir.join("x86").join(capability.unwrap());
+            std::fs::create_dir_all(&dir).unwrap();
             for kernel in ["matmul", "rms"] {
                 for ext in ["so", "s"] {
-                    std::fs::write(dir.join(format!("{kernel}_{capability}.{ext}")), "").unwrap();
+                    std::fs::write(dir.join(format!("{kernel}.{ext}")), "").unwrap();
                 }
             }
             Ok(())
@@ -95,20 +97,24 @@ fn test_build_leaves_out_what_no_plan_places() {
     .unwrap();
     let left_out: Vec<usize> = built.passes.iter().map(|p| p.left_out).collect();
     assert_eq!(left_out, [0, 1], "v3 kept whole; v4's rms placed nowhere");
-    let mut files: Vec<String> = std::fs::read_dir(&built.cache_dir)
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+    let mut files: Vec<String> = ["x86-64-v3", "x86-64-v4"]
+        .iter()
+        .flat_map(|cpu| {
+            std::fs::read_dir(built.cache_dir.join("x86").join(cpu))
+                .unwrap()
+                .map(move |e| format!("{cpu}/{}", e.unwrap().file_name().to_string_lossy()))
+        })
         .collect();
     files.sort();
     assert_eq!(
         files,
         [
-            "matmul_x86-64-v3.s",
-            "matmul_x86-64-v3.so",
-            "matmul_x86-64-v4.s",
-            "matmul_x86-64-v4.so",
-            "rms_x86-64-v3.s",
-            "rms_x86-64-v3.so",
+            "x86-64-v3/matmul.s",
+            "x86-64-v3/matmul.so",
+            "x86-64-v3/rms.s",
+            "x86-64-v3/rms.so",
+            "x86-64-v4/matmul.s",
+            "x86-64-v4/matmul.so",
         ]
     );
     std::fs::remove_dir_all(&root).unwrap();
