@@ -2456,6 +2456,8 @@ impl<'a, B: Backend> BackendModel<'a, B> {
                     .filter_map(|p| position.get(p).copied())
                     .collect(),
                 constraint,
+                out_bytes: (self.nodes[idx].output_shape.iter().product::<usize>()
+                    * std::mem::size_of::<f32>()) as u64,
             });
         }
         Ok(PlacementInputs {
@@ -2463,6 +2465,9 @@ impl<'a, B: Backend> BackendModel<'a, B> {
                 units,
                 tasks,
                 cross_unit_ns,
+                // One device's units share its memory.
+                domains: Vec::new(),
+                link: crate::place::Link::default(),
             },
             costs,
             ids,
