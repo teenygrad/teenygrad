@@ -222,6 +222,11 @@ runs through host memory. FunctionGemma's `CompiledStep::new_split` runs a step 
 `new_split_if_faster` keeps the split only if it beats the GPU alone. The split is chosen by the
 pins; `TEENY_PLACEMENT=auto` doesn't choose one yet.
 
+`SplitDevices::open("cuda:0,cuda:1,x86")` opens the devices a list names, in order; the first is
+where an op no pin matches runs. Each CUDA device has its own context, and every call for a device
+makes its context current first, so a machine's GPUs can share one split. A value passed between
+two GPUs still goes through host memory (teenygrad#491).
+
 #### A memory limit per device
 
 `TEENY_MEMORY` caps what the runtime may hold in each memory domain, such as

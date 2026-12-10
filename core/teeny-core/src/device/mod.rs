@@ -108,4 +108,12 @@ pub trait Device<'a>: Sized {
         let _ = event;
         Ok(())
     }
+
+    /// Makes this device the one the calling thread's work goes to, for a backend that keeps
+    /// such state per thread: CUDA's current context, which allocations, kernel loads and
+    /// streams use. With several such devices open, each model's calls make its own device
+    /// current first. Default: nothing to do.
+    fn make_current(&self) -> Result<()> {
+        Ok(())
+    }
 }

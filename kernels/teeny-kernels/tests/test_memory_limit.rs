@@ -165,11 +165,13 @@ fn test_a_memory_limit_is_respected_at_load_across_models_and_in_the_pool() {
     let gpu_side = OnDevice::<Cuda>::new(
         &gpu,
         <Cuda as Backend>::default_target(&gpu).expect("the GPU's target"),
-    );
+    )
+    .expect("naming the GPU");
     let cpu_side = OnDevice::<X86>::new(
         &cpu,
         <X86 as Backend>::default_target(&cpu).expect("the CPU's target"),
-    );
+    )
+    .expect("naming the CPU");
     let devices: [&dyn SplitDevice<'_>; 2] = [&gpu_side, &cpu_side];
     let up_bytes = 4 * (HIDDEN * IN + HIDDEN) as u64;
     let limits = MemoryLimits::parse(&format!(

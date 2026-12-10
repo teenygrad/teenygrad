@@ -47,6 +47,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
+use teeny_core::device::Device as _;
 use teeny_core::device::backend::Backend;
 use teeny_core::device::topology::MemoryDomain;
 use teeny_core::graph::{Graph, Op};
@@ -163,6 +164,159 @@ impl<'a, B: Backend + 'a> SplitDevice<'a> for OnDevice<'a, B> {
     }
 }
 
+/// The devices a list names, opened, for a [`SplitModel`]: `cuda:0,cuda:1,x86`. A GPU is
+/// `cuda:<n>`, with `cuda` short for `cuda:0`, and the CPU is `x86`. Each is named as
+/// [`OnDevice::new`] names it, so pins use the same names.
+#[cfg(any(feature = "cuda", feature = "x86"))]
+pub struct SplitDevices<'a> {
+    #[cfg(feature = "cuda")]
+    gpus: Vec<<crate::backends::Cuda as Backend>::Device<'a>>,
+    #[cfg(feature = "x86")]
+    cpu: Option<<crate::backends::X86 as Backend>::Device<'a>>,
+    /// The devices in the order the list names them: a GPU by its index in `gpus`, or the CPU.
+    order: Vec<Opened>,
+}
+
+#[cfg(any(feature = "cuda", feature = "x86"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Opened {
+    #[cfg(feature = "cuda")]
+    Gpu(usize),
+    #[cfg(feature = "x86")]
+    Cpu,
+}
+
+#[cfg(any(feature = "cuda", feature = "x86"))]
+impl<'a> SplitDevices<'a> {
+    /// The backends a list may name in this build.
+    const NAMES: &'static [&'static str] = &[
+        #[cfg(feature = "cuda")]
+        "cuda:<n>",
+        #[cfg(feature = "x86")]
+        "x86",
+    ];
+
+    /// Opens the devices `list` names, comma-separated, in its order: the first is where an
+    /// op no pin matches runs.
+    ///
+    /// Fails for an empty list, a name this build has no backend for, a GPU number the
+    /// machine doesn't have, a device named twice, and a device that won't open.
+    pub fn open(list: &str) -> Result<Self> {
+        let names: Vec<&str> = list
+            .split(',')
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .collect();
+        ensure!(
+            !names.is_empty(),
+            "the device list `{list}` names no devices"
+        );
+        let mut opened = Self {
+            #[cfg(feature = "cuda")]
+            gpus: Vec::new(),
+            #[cfg(feature = "x86")]
+            cpu: None,
+            order: Vec::new(),
+        };
+        #[cfg(feature = "cuda")]
+        let mut ordinals: Vec<i32> = Vec::new();
+        for name in names {
+            let (backend, number) = match name.split_once(':') {
+                Some((backend, number)) => (backend, Some(number)),
+                None => (name, None),
+            };
+            match backend {
+                #[cfg(feature = "cuda")]
+                "cuda" => {
+                    use teeny_core::device::context::{Context as _, DeviceInfo as _};
+                    let ordinal: i32 = match number {
+                        None => 0,
+                        Some(n) => n.parse().map_err(|_| {
+                            anyhow!(
+                                "`{name}` in the device list: a GPU is `cuda:<n>`, `n` a number"
+                            )
+                        })?,
+                    };
+                    ensure!(
+                        !ordinals.contains(&ordinal),
+                        "the device list `{list}` names cuda:{ordinal} twice"
+                    );
+                    let context = <crate::backends::Cuda as Backend>::context()?;
+                    let found = context.list_devices()?;
+                    let info = found.iter().find(|d| d.id() == ordinal).ok_or_else(|| {
+                        anyhow!(
+                            "the device list names cuda:{ordinal}, but this machine has {} GPU{}{}",
+                            found.len(),
+                            if found.len() == 1 { "" } else { "s" },
+                            if found.is_empty() {
+                                String::new()
+                            } else {
+                                format!(", cuda:0 to cuda:{}", found.len() - 1)
+                            }
+                        )
+                    })?;
+                    let gpu = context
+                        .device(&info.id())
+                        .with_context(|| format!("opening cuda:{ordinal}"))?;
+                    ordinals.push(ordinal);
+                    opened.order.push(Opened::Gpu(opened.gpus.len()));
+                    opened.gpus.push(gpu);
+                }
+                #[cfg(feature = "x86")]
+                "x86" => {
+                    ensure!(
+                        number.is_none(),
+                        "`{name}` in the device list: the CPU is `x86`, without a number"
+                    );
+                    ensure!(
+                        opened.cpu.is_none(),
+                        "the device list `{list}` names x86 twice"
+                    );
+                    opened.cpu = Some(<crate::backends::X86 as Backend>::Device::new(
+                        Default::default(),
+                    ));
+                    opened.order.push(Opened::Cpu);
+                }
+                _ => bail!(
+                    "`{name}` in the device list `{list}` names no device this build can open \
+                     (it has {})",
+                    Self::NAMES.join(", ")
+                ),
+            }
+        }
+        Ok(opened)
+    }
+
+    /// The opened devices, in the list's order, for [`SplitModel::compile`], each compiling
+    /// for its default target.
+    pub fn sides(&self) -> Result<Vec<Box<dyn SplitDevice<'_> + '_>>> {
+        let mut sides: Vec<Box<dyn SplitDevice<'_> + '_>> = Vec::new();
+        for opened in &self.order {
+            match *opened {
+                #[cfg(feature = "cuda")]
+                Opened::Gpu(i) => {
+                    type Cuda = crate::backends::Cuda;
+                    let gpu = &self.gpus[i];
+                    sides.push(Box::new(OnDevice::<Cuda>::new(
+                        gpu,
+                        <Cuda as Backend>::default_target(gpu)?,
+                    )?));
+                }
+                #[cfg(feature = "x86")]
+                Opened::Cpu => {
+                    type X86 = crate::backends::X86;
+                    let cpu = self.cpu.as_ref().expect("the CPU is open");
+                    sides.push(Box::new(OnDevice::<X86>::new(
+                        cpu,
+                        <X86 as Backend>::default_target(cpu)?,
+                    )?));
+                }
+            }
+        }
+        Ok(sides)
+    }
+}
+
 /// One segment's model, its backend erased: the parts of [`BackendModel`] a
 /// [`SplitModel`] uses. Node indices are the segment's own DAG's.
 pub trait Segment<'a> {
@@ -230,10 +384,12 @@ impl<'a, B: Backend> Segment<'a> for Typed<'a, B> {
     }
 
     fn load_param_f32(&mut self, node: usize, param: usize, data: &[f32]) -> Result<()> {
+        self.device.make_current()?;
         self.model.load_param_f32(node, param, data)
     }
 
     fn load_operand_f32(&mut self, input: usize, data: &[f32]) -> Result<()> {
+        self.device.make_current()?;
         self.model.load_operand_f32(input, data)
     }
 
@@ -261,6 +417,8 @@ impl<'a, B: Backend> Segment<'a> for Typed<'a, B> {
     }
 
     fn release(&mut self) {
+        // The capture's graph and buffers are freed in their own device's context.
+        let _ = self.device.make_current();
         self.captured = None;
     }
 
@@ -269,6 +427,7 @@ impl<'a, B: Backend> Segment<'a> for Typed<'a, B> {
     }
 
     fn set_rows(&mut self, rows: usize) -> Result<()> {
+        self.device.make_current()?;
         self.model.set_rows(rows)
     }
 
@@ -278,6 +437,19 @@ impl<'a, B: Backend> Segment<'a> for Typed<'a, B> {
 
     fn set_trace(&mut self, trace: bool) {
         self.model.set_trace(trace);
+    }
+}
+
+impl<'a, B: Backend> Drop for Typed<'a, B> {
+    /// Makes the segment's device current, so its model and capture free their buffers,
+    /// kernels and graphs in the device's own context.
+    fn drop(&mut self) {
+        if let Err(e) = self.device.make_current() {
+            eprintln!(
+                "teeny-runtime: making a {} device current to free a split segment: {e:#}",
+                B::NAME
+            );
+        }
     }
 }
 
