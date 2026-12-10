@@ -434,7 +434,7 @@ use std::sync::Arc;
 use teeny_core::device::program::ArgVisitor;
 use teeny_core::dtype::FloatBytes;
 use teeny_core::graph::{CustomOp, Shape};
-use teeny_core::model::{RawPtr, RuntimeOp};
+use teeny_core::model::{InputDist, RawPtr, RuntimeOp};
 
 /// Quantises `[T, k]` to the `[T, k + k / 16]` that [`ExpertGemvNvfp4Op`] reads.
 pub struct QuantRowsQ8Op<D: FloatBytes + Send + Sync + 'static> {
@@ -600,15 +600,15 @@ pub struct ExpertGemvNvfp4RuntimeOp<D: FloatBytes + Send + Sync + 'static> {
 
 impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for ExpertGemvNvfp4RuntimeOp<D> {
     /// The router's packed rows (weights, then expert ids), the packed weights and their scales.
-    fn bench_input(&self, slot: usize) -> teeny_core::model::InputDist {
+    fn bench_input(&self, slot: usize) -> InputDist {
         match slot {
-            1 => teeny_core::model::InputDist::Routing {
+            1 => InputDist::Routing {
                 experts: self.experts,
                 top_k: self.top_k,
             },
-            2 => teeny_core::model::InputDist::Bytes,
-            3 => teeny_core::model::InputDist::ScalesE4M3,
-            _ => teeny_core::model::InputDist::Uniform,
+            2 => InputDist::Bytes,
+            3 => InputDist::ScalesE4M3,
+            _ => InputDist::Uniform,
         }
     }
 

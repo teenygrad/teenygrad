@@ -46,7 +46,7 @@
 use core::ops::BitAnd;
 use teeny_core::device::program::ArgVisitor;
 use teeny_core::dtype::Num;
-use teeny_core::model::{RawPtr, RuntimeOp};
+use teeny_core::model::{IndexWords, InputDist, RawPtr, RuntimeOp};
 use teeny_macros::kernel;
 use teeny_triton::triton::{
     types::{AddOffsets, Comparison, Tensor},
@@ -307,6 +307,17 @@ impl<D: Num + Send + Sync + 'static> RuntimeOp for ScatterElementsRuntimeOp<D> {
         3
     }
 
+    /// Slot 1 holds the `i64` indices along the scattered axis: drawn below its length.
+    fn bench_input(&self, slot: usize) -> InputDist {
+        match slot {
+            1 => InputDist::Bounded {
+                max: self.axis_len,
+                words: IndexWords::I64,
+            },
+            _ => InputDist::Uniform,
+        }
+    }
+
     fn param_shapes(&self, _: &[&[usize]], _: &[usize]) -> Vec<Vec<usize>> {
         Vec::new()
     }
@@ -439,6 +450,23 @@ impl<D: Num + Send + Sync + 'static> ScatterNdRuntimeOp<D> {
 impl<D: Num + Send + Sync + 'static> RuntimeOp for ScatterNdRuntimeOp<D> {
     fn n_activation_inputs(&self) -> usize {
         3
+    }
+
+    /// Slot 1 holds `i64` coordinates, `k` to a row: each drawn below the smallest of the
+    /// indexed axes' extents, so every coordinate is in range on whichever axis it indexes.
+    fn bench_input(&self, slot: usize) -> InputDist {
+        match slot {
+            1 => InputDist::Bounded {
+                max: self.meta[self.k..]
+                    .iter()
+                    .copied()
+                    .min()
+                    .unwrap_or(1)
+                    .max(1) as usize,
+                words: IndexWords::I64,
+            },
+            _ => InputDist::Uniform,
+        }
     }
 
     fn param_shapes(&self, _: &[&[usize]], _: &[usize]) -> Vec<Vec<usize>> {

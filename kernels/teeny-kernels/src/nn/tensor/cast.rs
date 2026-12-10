@@ -355,7 +355,7 @@ pub fn cast_words_to_words_forward<T, const BLOCK_SIZE: i32>(
 // ---------------------------------------------------------------------------
 
 use teeny_core::device::program::ArgVisitor;
-use teeny_core::model::{RawPtr, RuntimeOp};
+use teeny_core::model::{InputDist, RawPtr, RuntimeOp};
 
 /// Which conversion a [`CastRuntimeOp`] launches, with its word counts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -392,6 +392,20 @@ impl CastRuntimeOp {
 impl RuntimeOp for CastRuntimeOp {
     fn n_activation_inputs(&self) -> usize {
         1
+    }
+
+    /// An integer input is data, not indices: any words will do, so random bytes rather
+    /// than the floats the tuner would refuse for a kernel that reads `i32`s.
+    fn bench_input(&self, slot: usize) -> InputDist {
+        match (slot, self.kind) {
+            (
+                0,
+                CastKind::WordsToF32 { .. }
+                | CastKind::WordsToBool { .. }
+                | CastKind::WordsToWords { .. },
+            ) => InputDist::Bytes,
+            _ => InputDist::Uniform,
+        }
     }
 
     fn param_shapes(&self, _: &[&[usize]], _: &[usize]) -> Vec<Vec<usize>> {
