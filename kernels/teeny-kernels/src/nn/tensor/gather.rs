@@ -122,7 +122,7 @@ pub fn gather_forward<T, D: Num, const BLOCK_SIZE: i32>(
 
 use core::marker::PhantomData;
 use teeny_core::device::program::ArgVisitor;
-use teeny_core::model::{RawPtr, RuntimeOp};
+use teeny_core::model::{IndexWords, InputDist, RawPtr, RuntimeOp};
 
 /// Why a set of `Gather` arguments cannot be lowered.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -423,17 +423,17 @@ impl<D: Num + Send + Sync + 'static> GatherDynRuntimeOp<D> {
 
 impl<D: Num + Send + Sync + 'static> RuntimeOp for GatherDynRuntimeOp<D> {
     /// The indices, along the gathered axis, as `int32` or `int64` words.
-    fn bench_input(&self, slot: usize) -> teeny_core::model::InputDist {
+    fn bench_input(&self, slot: usize) -> InputDist {
         match slot {
-            1 => teeny_core::model::InputDist::Bounded {
+            1 => InputDist::Bounded {
                 max: self.dim as usize,
                 words: if self.idx_words == 2 {
-                    teeny_core::model::IndexWords::I64
+                    IndexWords::I64
                 } else {
-                    teeny_core::model::IndexWords::I32
+                    IndexWords::I32
                 },
             },
-            _ => teeny_core::model::InputDist::Uniform,
+            _ => InputDist::Uniform,
         }
     }
 

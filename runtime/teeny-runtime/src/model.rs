@@ -947,6 +947,9 @@ struct NodeOp<'a, B: Backend> {
     /// The unit `TEENY_PLACE` pinned the node to, or unit 0: what an `auto` plan can't move.
     pinned: UnitId,
     runtime_op: Arc<dyn RuntimeOp>,
+    /// The forward kernel's arguments, as its entry point declares them: which point to
+    /// integers, for the tuner's check ([`crate::tune::bench_slots`]).
+    entry_args: Arc<[crate::tune::KernelArg]>,
     params: Vec<Buffer<'a, B, f32>>,
     param_shapes: Vec<Vec<usize>>,
     padded: Option<Padded<'a, B>>,
@@ -1442,6 +1445,11 @@ impl<'a, B: Backend> BackendModel<'a, B> {
                     unit: placed_unit,
                     pinned: placed_unit,
                     runtime_op,
+                    entry_args: crate::tune::entry_args(
+                        op.forward_kernel_source(),
+                        op.forward_kernel_entry_point(),
+                    )
+                    .into(),
                     params,
                     param_shapes,
                     padded,
@@ -2354,16 +2362,19 @@ impl<'a, B: Backend> BackendModel<'a, B> {
         Some((schedule.units(), schedule.unit_timings()))
     }
 
-    /// Random inputs a tuner can time node `node`'s kernel on, a vector per input slot
-    /// (activation inputs, then parameters), each as many words as the slot holds, drawn
-    /// as its op asks ([`crate::tune::bench_slots`]). Fails naming the op when one that
-    /// reads indices didn't say how to draw them; `None` for a node without a kernel.
+    /// Inputs a tuner can time node `node`'s kernel on, a vector per input slot
+    /// (activation inputs, then parameters), each at least as many words as the slot
+    /// holds: a parameter's init data where its op has some, else drawn as its op asks
+    /// ([`crate::tune::bench_slots`]). Fails naming the op and the kernel argument when a
+    /// slot feeding a pointer to integers would get random floats ([`Self::index_args`]);
+    /// `None` for a node without a kernel.
     pub fn bench_inputs(
         &self,
         node: usize,
         rng: &mut crate::tune::Rng,
     ) -> Option<Result<Vec<Vec<f32>>>> {
         let op = self.nodes.get(node)?.op.as_ref()?;
+        let n_inputs = self.parents[node].len();
         let mut words: Vec<usize> = self.parents[node]
             .iter()
             .map(|&p| self.nodes[p].words.max(1))
@@ -2373,9 +2384,59 @@ impl<'a, B: Backend> BackendModel<'a, B> {
         Some(crate::tune::bench_slots(
             op.runtime_op.as_ref(),
             &name,
+            n_inputs,
             &words,
+            &self.index_args(node),
             rng,
         ))
+    }
+
+    /// The input slots of node `node` (activation inputs, then parameters) that feed a
+    /// kernel argument pointing to integers. Found by packing each launch's arguments with
+    /// a marker address per slot and lining them up with the arguments the kernel's entry
+    /// point declares. A launch whose packed arguments don't line up with the declared
+    /// ones (a count that differs) is skipped.
+    pub fn index_args(&self, node: usize) -> Vec<crate::tune::IndexArg> {
+        let Some(op) = self.nodes.get(node).and_then(|n| n.op.as_ref()) else {
+            return Vec::new();
+        };
+        if !op.entry_args.iter().any(|a| a.reads_integers()) {
+            return Vec::new();
+        }
+        // Slot `s`'s marker is `(s + 1) << 40`, so an address a little past it (an offset
+        // into the slot) still names it; the output's lies past every slot's.
+        const SHIFT: u32 = 40;
+        let n_inputs = self.parents[node].len();
+        let n_slots = n_inputs + op.param_shapes.len();
+        let marker = |slot: usize| ((slot + 1) << SHIFT) as RawPtr;
+        let inputs: Vec<RawPtr> = (0..n_inputs).map(marker).collect();
+        let params: Vec<RawPtr> = (n_inputs..n_slots).map(marker).collect();
+        let output = marker(n_slots + 1);
+        let mut found: Vec<crate::tune::IndexArg> = Vec::new();
+        for launch in self.node_launches_with(node, &inputs, &params, output) {
+            if launch.args.0.len() != op.entry_args.len() {
+                continue;
+            }
+            for (arg, packed) in op.entry_args.iter().zip(&launch.args.0) {
+                let (Arg::Ptr(ptr), Some(pointee)) = (packed, &arg.pointee) else {
+                    continue;
+                };
+                if !arg.reads_integers() {
+                    continue;
+                }
+                let Some(slot) = ((*ptr as usize) >> SHIFT).checked_sub(1) else {
+                    continue;
+                };
+                if slot < n_slots && !found.iter().any(|f| f.slot == slot) {
+                    found.push(crate::tune::IndexArg {
+                        slot,
+                        arg: arg.name.clone(),
+                        pointee: pointee.clone(),
+                    });
+                }
+            }
+        }
+        found
     }
 
     /// Times every variant of node `node`'s kernel on its unit, launch by launch, on random

@@ -211,7 +211,7 @@ use std::sync::Arc;
 use teeny_core::device::program::ArgVisitor;
 use teeny_core::dtype::FloatBytes;
 use teeny_core::graph::{CustomOp, Shape};
-use teeny_core::model::{RawPtr, RuntimeOp};
+use teeny_core::model::{InputDist, RawPtr, RuntimeOp};
 
 // 32 lanes: see the NVFP4 gather. A 256-lane tensor at `e32` with VLEN=256 is the
 // whole vector register file, so the dequant's live values spill -- 191 whole-register
@@ -290,15 +290,15 @@ pub struct ExpertGatherMxfp8RuntimeOp<D: FloatBytes + Send + Sync + 'static> {
 
 impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for ExpertGatherMxfp8RuntimeOp<D> {
     /// The router's packed rows (weights, then expert ids), the packed weights and their scales.
-    fn bench_input(&self, slot: usize) -> teeny_core::model::InputDist {
+    fn bench_input(&self, slot: usize) -> InputDist {
         match slot {
-            1 => teeny_core::model::InputDist::Routing {
+            1 => InputDist::Routing {
                 experts: self.experts,
                 top_k: self.top_k,
             },
-            2 => teeny_core::model::InputDist::Bytes,
-            3 => teeny_core::model::InputDist::ScalesE8M0,
-            _ => teeny_core::model::InputDist::Uniform,
+            2 => InputDist::Bytes,
+            3 => InputDist::ScalesE8M0,
+            _ => InputDist::Uniform,
         }
     }
 

@@ -161,19 +161,25 @@ pub trait RuntimeOp: Send + Sync {
     }
 
     /// How a tuner fills input `slot` (activation inputs first, then parameters) with
-    /// random values it can time the kernel on. Default: [`InputDist::Uniform`].
+    /// random values it can time the kernel on. Default: [`InputDist::Uniform`]. A parameter
+    /// slot with [`Self::param_init_data`] holds that data instead, as the model loads it.
     ///
     /// An op that reads indices, routing, packed weights or scales must override this for
-    /// those slots, and list the index slots in [`Self::index_slots`]: random floats there
-    /// would index out of bounds or decode to NaNs.
+    /// those slots: random floats there would index out of bounds or decode to NaNs. The
+    /// tuner refuses, naming the op and the argument, a slot without init data that feeds a
+    /// kernel argument the kernel declares a pointer to integers (`InPtr<T::Pointer<i32>>`)
+    /// and keeps a float distribution; indices stored as floats it can't see, so list those
+    /// in [`Self::index_slots`].
     fn bench_input(&self, slot: usize) -> InputDist {
         let _ = slot;
         InputDist::Uniform
     }
 
     /// The input slots (activation inputs first, then parameters) holding indices or
-    /// routing. A tune fails, naming the op, when one of these keeps a float distribution
-    /// from [`Self::bench_input`]. Default: none.
+    /// routing stored as floats, such as token ids fed as activations: a tune fails, naming
+    /// the op, when one of these keeps a float distribution from [`Self::bench_input`].
+    /// Slots feeding a pointer the kernel declares as integers are checked without being
+    /// listed here. Default: none.
     fn index_slots(&self) -> &'static [usize] {
         &[]
     }

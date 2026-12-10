@@ -91,7 +91,7 @@ use std::sync::Arc;
 use teeny_core::device::program::ArgVisitor;
 use teeny_core::dtype::FloatBytes;
 use teeny_core::graph::{CustomOp, Shape};
-use teeny_core::model::{RawPtr, RuntimeOp};
+use teeny_core::model::{IndexWords, InputDist, RawPtr, RuntimeOp};
 
 /// Graph-level scaled embedding: ids `[T]` to `[T, hidden]`. Weight slot `weight`
 /// `[vocab, hidden]`.
@@ -153,13 +153,13 @@ pub struct GemmaEmbedRuntimeOp<D: FloatBytes + Send + Sync + 'static> {
 
 impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for GemmaEmbedRuntimeOp<D> {
     /// Token ids, whole floats below the vocabulary size.
-    fn bench_input(&self, slot: usize) -> teeny_core::model::InputDist {
+    fn bench_input(&self, slot: usize) -> InputDist {
         match slot {
-            0 => teeny_core::model::InputDist::Bounded {
+            0 => InputDist::Bounded {
                 max: self.vocab,
-                words: teeny_core::model::IndexWords::F32,
+                words: IndexWords::F32,
             },
-            _ => teeny_core::model::InputDist::Uniform,
+            _ => InputDist::Uniform,
         }
     }
 
@@ -213,7 +213,7 @@ mod bench_input_tests {
             hidden: 8,
             _phantom: PhantomData,
         };
-        let slots = bench_slots(&op, "embed", &[256, 400], &mut Rng::new(7)).unwrap();
+        let slots = bench_slots(&op, "embed", 1, &[256, 400], &[], &mut Rng::new(7)).unwrap();
         assert!(
             slots[0]
                 .iter()

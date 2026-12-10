@@ -19,6 +19,7 @@
 
 #![allow(non_snake_case)]
 
+use teeny_core::model::InputDist;
 use teeny_macros::kernel;
 use teeny_triton::triton::{
     types::{AddOffsets, Comparison},
@@ -804,8 +805,8 @@ pub fn log_softmax_backward<T: Triton, const BLOCK_SIZE: i32>(
 
 impl teeny_core::model::RuntimeOp for LogSoftmaxForward {
     /// Logits, spread as a model's are, so the exponentials don't all round to 1.
-    fn bench_input(&self, _slot: usize) -> teeny_core::model::InputDist {
-        teeny_core::model::InputDist::Scaled { std: 4.0 }
+    fn bench_input(&self, _slot: usize) -> InputDist {
+        InputDist::Scaled { std: 4.0 }
     }
 
     fn n_activation_inputs(&self) -> usize {

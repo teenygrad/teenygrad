@@ -109,7 +109,7 @@ use std::sync::Arc;
 use teeny_core::device::program::ArgVisitor;
 use teeny_core::dtype::FloatBytes;
 use teeny_core::graph::{CustomOp, Shape};
-use teeny_core::model::{RawPtr, RuntimeOp};
+use teeny_core::model::{IndexWords, InputDist, RawPtr, RuntimeOp};
 
 /// Graph-level embedding: ids `[T]` to `[T, hidden]`. Weight slot `weight_bf16`,
 /// `[vocab, hidden / 2]` words of bf16 pairs.
@@ -175,13 +175,13 @@ pub struct EmbedRuntimeOp<D: FloatBytes + Send + Sync + 'static> {
 
 impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for EmbedRuntimeOp<D> {
     /// Token ids, whole floats below the vocabulary size.
-    fn bench_input(&self, slot: usize) -> teeny_core::model::InputDist {
+    fn bench_input(&self, slot: usize) -> InputDist {
         match slot {
-            0 => teeny_core::model::InputDist::Bounded {
+            0 => InputDist::Bounded {
                 max: self.vocab,
-                words: teeny_core::model::IndexWords::F32,
+                words: IndexWords::F32,
             },
-            _ => teeny_core::model::InputDist::Uniform,
+            _ => InputDist::Uniform,
         }
     }
 

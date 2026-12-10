@@ -187,7 +187,7 @@ use std::sync::Arc;
 use teeny_core::device::program::ArgVisitor;
 use teeny_core::dtype::FloatBytes;
 use teeny_core::graph::{CustomOp, Shape};
-use teeny_core::model::{RawPtr, RuntimeOp};
+use teeny_core::model::{InputDist, RawPtr, RuntimeOp};
 
 const BLOCK: i32 = 256;
 
@@ -408,8 +408,8 @@ pub struct UnpackByteRuntimeOp<D: FloatBytes + Send + Sync + 'static> {
 
 impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for UnpackByteRuntimeOp<D> {
     /// Packed bytes.
-    fn bench_input(&self, _slot: usize) -> teeny_core::model::InputDist {
-        teeny_core::model::InputDist::Bytes
+    fn bench_input(&self, _slot: usize) -> InputDist {
+        InputDist::Bytes
     }
 
     fn n_activation_inputs(&self) -> usize {

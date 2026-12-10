@@ -165,33 +165,159 @@ pub fn bench_values(dist: InputDist, words: usize, rng: &mut Rng) -> Vec<f32> {
     }
 }
 
-/// Random inputs for one op, a vector per slot of `slot_words` words, activation inputs
-/// first and then parameters, drawn from what [`RuntimeOp::bench_input`] asks for. Fails,
-/// naming the op (`name`), when an index slot ([`RuntimeOp::index_slots`]) keeps a float
-/// distribution: random floats would index out of bounds.
+/// One argument of a kernel's entry point: its name and, for a pointer, the type it points
+/// to (`f32`, `i32`, ...) and the type the kernel declares it with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KernelArg {
+    /// The argument's name.
+    pub name: String,
+    /// What a pointer argument points to in this instance; `None` for a scalar.
+    pub pointee: Option<String>,
+    /// What the kernel's signature says it points to, `i32` in `InPtr<T::Pointer<i32>>`
+    /// or `D` in `InPtr<T::Pointer<D>>`; `None` for a scalar, or one not found.
+    pub declared: Option<String>,
+}
+
+impl KernelArg {
+    /// Whether the kernel declares the argument a pointer to integers, whatever the op's
+    /// dtype: indices, offsets or shape metadata, which random floats would turn into
+    /// out-of-bounds reads. A pointer generic over the dtype (`Pointer<D>`) is data, even
+    /// where this instance makes it `i64`.
+    pub fn reads_integers(&self) -> bool {
+        matches!(
+            self.declared.as_deref(),
+            Some("i8" | "i16" | "i32" | "i64" | "u16" | "u32" | "u64" | "isize" | "usize")
+        )
+    }
+}
+
+/// The arguments of the C-ABI function `entry` that `source` declares, as the `#[kernel]`
+/// macro writes it (`pub extern "C" fn entry(x_ptr: *mut f32, n: i32)`), in order, each
+/// pointer with the type the kernel declares it with (`x_ptr: InPtr<T::Pointer<D>>`)
+/// earlier in `source`. Empty when `source` doesn't declare `entry`.
+pub fn entry_args(source: &str, entry: &str) -> Vec<KernelArg> {
+    let needle = format!("fn {entry}(");
+    let Some(at) = source.find(&needle) else {
+        return Vec::new();
+    };
+    let start = at + needle.len();
+    let Some(len) = source[start..].find(')') else {
+        return Vec::new();
+    };
+    let kernel = &source[..at];
+    source[start..start + len]
+        .split(',')
+        .filter_map(|param| {
+            let (name, ty) = param.split_once(':')?;
+            let (name, ty) = (name.trim(), ty.trim());
+            let pointee = ty
+                .strip_prefix("*mut ")
+                .or_else(|| ty.strip_prefix("*const "))
+                .map(|p| p.trim().to_string());
+            let declared = pointee
+                .as_ref()
+                .and_then(|_| declared_pointee(kernel, name));
+            Some(KernelArg {
+                name: name.to_string(),
+                pointee,
+                declared,
+            })
+        })
+        .collect()
+}
+
+/// What the kernel in `source` declares pointer parameter `name` to point to: `X` in
+/// `name: InPtr<T::Pointer<X>>`. Spacing is ignored: the macro writes the kernel from its
+/// tokens (`name : InPtr < T :: Pointer < X > >`).
+fn declared_pointee(source: &str, name: &str) -> Option<String> {
+    let compact: String = source.chars().filter(|c| !c.is_whitespace()).collect();
+    let needle = format!("{name}:");
+    compact.match_indices(&needle).find_map(|(at, _)| {
+        // A whole parameter name, not the tail of a longer one.
+        let before = compact[..at].chars().next_back();
+        if before.is_some_and(|c| c.is_alphanumeric() || c == '_') {
+            return None;
+        }
+        let ty = &compact[at + needle.len()..];
+        let ty = &ty[..ty.find([',', ')']).unwrap_or(ty.len())];
+        let inner = &ty[ty.find("Pointer<")? + "Pointer<".len()..];
+        let end = inner.find('>')?;
+        Some(inner[..end].to_string())
+    })
+}
+
+/// An input slot that feeds a kernel argument pointing to integers
+/// ([`KernelArg::reads_integers`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexArg {
+    /// The input slot: activation inputs first, then parameters.
+    pub slot: usize,
+    /// The kernel argument, by name.
+    pub arg: String,
+    /// What it points to.
+    pub pointee: String,
+}
+
+/// Inputs for one op to time its kernel on, a vector per slot of at least `slot_words`
+/// words, activation inputs (`n_inputs` of them) first and then parameters. A parameter
+/// slot with [`RuntimeOp::param_init_data`] (a Gather's indices, a pad's shape metadata)
+/// holds that data, as the model loads it; every other slot is drawn from what
+/// [`RuntimeOp::bench_input`] asks for.
+///
+/// Fails, naming the op (`name`), when a slot that must hold indices would get floats: one
+/// listed in [`RuntimeOp::index_slots`], or one feeding a kernel argument that points to
+/// integers (`index_args`), that has neither init data nor a non-float distribution.
 pub fn bench_slots(
     op: &dyn RuntimeOp,
     name: &str,
+    n_inputs: usize,
     slot_words: &[usize],
+    index_args: &[IndexArg],
     rng: &mut Rng,
 ) -> Result<Vec<Vec<f32>>> {
-    for &slot in op.index_slots() {
-        if matches!(
-            op.bench_input(slot),
-            InputDist::Uniform | InputDist::Scaled { .. }
-        ) {
-            bail!(
-                "{name} reads indices from input slot {slot} but gives it a float \
-                 distribution: override RuntimeOp::bench_input for that slot, so a tune \
-                 doesn't index out of bounds"
-            );
+    let mut slots = Vec::with_capacity(slot_words.len());
+    for (slot, &words) in slot_words.iter().enumerate() {
+        let init = slot
+            .checked_sub(n_inputs)
+            .and_then(|param| op.param_init_data(param));
+        if let Some(bytes) = init {
+            let mut values: Vec<f32> = bytes
+                .chunks(4)
+                .map(|c| {
+                    let mut w = [0u8; 4];
+                    w[..c.len()].copy_from_slice(c);
+                    f32::from_ne_bytes(w)
+                })
+                .collect();
+            if values.len() < words {
+                values.resize(words, 0.0);
+            }
+            slots.push(values);
+            continue;
         }
+        let dist = op.bench_input(slot);
+        if matches!(dist, InputDist::Uniform | InputDist::Scaled { .. }) {
+            if let Some(index) = index_args.iter().find(|a| a.slot == slot) {
+                bail!(
+                    "{name} reads indices from input slot {slot} (kernel argument `{}`, \
+                     *mut {}), which has no init data and gets a float distribution: \
+                     override RuntimeOp::bench_input for that slot, so a tune doesn't index \
+                     out of bounds",
+                    index.arg,
+                    index.pointee
+                );
+            }
+            if op.index_slots().contains(&slot) {
+                bail!(
+                    "{name} reads indices from input slot {slot} but gives it a float \
+                     distribution: override RuntimeOp::bench_input for that slot, so a tune \
+                     doesn't index out of bounds"
+                );
+            }
+        }
+        slots.push(bench_values(dist, words, rng));
     }
-    Ok(slot_words
-        .iter()
-        .enumerate()
-        .map(|(slot, &words)| bench_values(op.bench_input(slot), words, rng))
-        .collect())
+    Ok(slots)
 }
 
 #[cfg(test)]
@@ -286,11 +412,124 @@ mod tests {
 
     #[test]
     fn test_index_op_without_bench_input_fails_the_tune() {
-        let err = bench_slots(&ForgetfulGather, "node 3 (gather)", &[8], &mut Rng::new(5))
-            .unwrap_err()
-            .to_string();
+        let err = bench_slots(
+            &ForgetfulGather,
+            "node 3 (gather)",
+            1,
+            &[8],
+            &[],
+            &mut Rng::new(5),
+        )
+        .unwrap_err()
+        .to_string();
         assert!(
             err.contains("node 3 (gather)") && err.contains("slot 0"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_entry_args_reads_the_macros_entry_point() {
+        // A Gather of i64 data: `x_ptr` points to i64s here, but the kernel declares it
+        // generic, so it's data; `i_ptr` is declared i32, so it's indices.
+        let source = "pub fn gather_forward<T, D: Num>(\n    x_ptr: InPtr<T::Pointer<D>>,\n    \
+            i_ptr : T :: Pointer < i32 >,\n    y_ptr: OutPtr<T::Pointer<D>>,\n    \
+            n_elements: i32,\n) {}\n\n#[no_mangle]\n\
+            pub extern \"C\" fn gather_forward_entry(x_ptr: *mut i64, i_ptr: *mut i32, \
+            y_ptr: *mut i64, n_elements: i32) {\n    gather_forward(x_ptr);\n}";
+        let args = entry_args(source, "gather_forward_entry");
+        let got: Vec<(&str, Option<&str>, Option<&str>)> = args
+            .iter()
+            .map(|a| (a.name.as_str(), a.pointee.as_deref(), a.declared.as_deref()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("x_ptr", Some("i64"), Some("D")),
+                ("i_ptr", Some("i32"), Some("i32")),
+                ("y_ptr", Some("i64"), Some("D")),
+                ("n_elements", None, None),
+            ]
+        );
+        assert!(args[1].reads_integers() && !args[0].reads_integers());
+        assert!(entry_args(source, "missing").is_empty());
+    }
+
+    /// An op with one float input and an `i32` index parameter, as a Gather of constant
+    /// indices: `INDICES` when `init`, else nothing declared.
+    struct ConstantGather {
+        init: bool,
+    }
+
+    const INDICES: [i32; 4] = [3, 0, 2, 1];
+
+    impl RuntimeOp for ConstantGather {
+        fn n_activation_inputs(&self) -> usize {
+            1
+        }
+        fn param_shapes(&self, _: &[&[usize]], _: &[usize]) -> Vec<Vec<usize>> {
+            vec![vec![4]]
+        }
+        fn param_init_data(&self, param_idx: usize) -> Option<Vec<u8>> {
+            (self.init && param_idx == 0)
+                .then(|| INDICES.iter().flat_map(|i| i.to_le_bytes()).collect())
+        }
+        fn pack_args(
+            &self,
+            _: &[(teeny_core::model::RawPtr, &[usize])],
+            _: &[teeny_core::model::RawPtr],
+            _: teeny_core::model::RawPtr,
+            _: &[usize],
+            _: i32,
+            _: &mut dyn teeny_core::device::program::ArgVisitor,
+        ) {
+        }
+        fn grid(&self, _: &[usize]) -> [u32; 3] {
+            [1, 1, 1]
+        }
+    }
+
+    fn index_param() -> IndexArg {
+        IndexArg {
+            slot: 1,
+            arg: "i_ptr".into(),
+            pointee: "i32".into(),
+        }
+    }
+
+    #[test]
+    fn test_a_parameter_slot_holds_its_init_data() {
+        let slots = bench_slots(
+            &ConstantGather { init: true },
+            "node 1 (gather)",
+            1,
+            &[16, 4],
+            &[index_param()],
+            &mut Rng::new(6),
+        )
+        .expect("the indices come from the init data");
+        let indices: Vec<i32> = slots[1].iter().map(|w| w.to_bits() as i32).collect();
+        assert_eq!(indices, INDICES);
+        assert_eq!(slots[0].len(), 16);
+    }
+
+    #[test]
+    fn test_an_integer_pointer_without_init_data_or_a_distribution_fails_the_tune() {
+        let err = bench_slots(
+            &ConstantGather { init: false },
+            "node 1 (gather)",
+            1,
+            &[16, 4],
+            &[index_param()],
+            &mut Rng::new(7),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("node 1 (gather)")
+                && err.contains("slot 1")
+                && err.contains("`i_ptr`")
+                && err.contains("*mut i32"),
             "{err}"
         );
     }

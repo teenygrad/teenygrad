@@ -141,7 +141,7 @@ use std::sync::Arc;
 use teeny_core::device::program::ArgVisitor;
 use teeny_core::dtype::FloatBytes;
 use teeny_core::graph::{CustomOp, Shape};
-use teeny_core::model::{RawPtr, RuntimeOp};
+use teeny_core::model::{InputDist, RawPtr, RuntimeOp};
 
 const BLOCK: i32 = 256;
 
@@ -217,13 +217,13 @@ pub struct ExpertGatherRuntimeOp<D: FloatBytes + Send + Sync + 'static> {
 
 impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for ExpertGatherRuntimeOp<D> {
     /// The router's packed rows (weights, then expert ids).
-    fn bench_input(&self, slot: usize) -> teeny_core::model::InputDist {
+    fn bench_input(&self, slot: usize) -> InputDist {
         match slot {
-            1 => teeny_core::model::InputDist::Routing {
+            1 => InputDist::Routing {
                 experts: self.experts,
                 top_k: self.top_k,
             },
-            _ => teeny_core::model::InputDist::Uniform,
+            _ => InputDist::Uniform,
         }
     }
 
