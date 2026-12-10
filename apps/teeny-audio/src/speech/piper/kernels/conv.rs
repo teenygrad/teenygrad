@@ -114,7 +114,7 @@ pub fn conv1d_forward<
                     x = T::maximum(x, x * T::full(&[BLOCK], D::from_f64(SLOPE as f64)));
                 } else if PRE == 2 {
                     x = x * T::full(&[BLOCK], D::from_f64(0.5))
-                        * (T::full(&[BLOCK], D::from_f64(1.0)) + T::erf(x * T::full(&[BLOCK], D::from_f64(0.7071067811865476))));
+                        * (T::full(&[BLOCK], D::from_f64(1.0)) + T::erf(x * T::full(&[BLOCK], D::from_f64(core::f64::consts::FRAC_1_SQRT_2))));
                 } else if PRE == 3 {
                     x = x * T::sigmoid(x);
                 }
@@ -228,7 +228,7 @@ pub fn conv1d_tiled_forward<
                 xt = T::maximum(xt, xt * T::full(&[BT, BCI], D::from_f64(SLOPE as f64)));
             } else if PRE == 2 {
                 xt = xt * T::full(&[BT, BCI], D::from_f64(0.5))
-                    * (T::full(&[BT, BCI], D::from_f64(1.0)) + T::erf(xt * T::full(&[BT, BCI], D::from_f64(0.7071067811865476))));
+                    * (T::full(&[BT, BCI], D::from_f64(1.0)) + T::erf(xt * T::full(&[BT, BCI], D::from_f64(core::f64::consts::FRAC_1_SQRT_2))));
             } else if PRE == 3 {
                 xt = xt * T::sigmoid(xt);
             }
@@ -335,7 +335,7 @@ pub fn conv_transpose1d_forward<
                     x = T::maximum(x, x * T::full(&[BLOCK], D::from_f64(SLOPE as f64)));
                 } else if PRE == 2 {
                     x = x * T::full(&[BLOCK], D::from_f64(0.5))
-                        * (T::full(&[BLOCK], D::from_f64(1.0)) + T::erf(x * T::full(&[BLOCK], D::from_f64(0.7071067811865476))));
+                        * (T::full(&[BLOCK], D::from_f64(1.0)) + T::erf(x * T::full(&[BLOCK], D::from_f64(core::f64::consts::FRAC_1_SQRT_2))));
                 } else if PRE == 3 {
                     x = x * T::sigmoid(x);
                 }
@@ -416,7 +416,7 @@ pub fn conv_transpose1d_tiled_forward<
                 xt = T::maximum(xt, xt * T::full(&[BT, BCI], D::from_f64(SLOPE as f64)));
             } else if PRE == 2 {
                 xt = xt * T::full(&[BT, BCI], D::from_f64(0.5))
-                    * (T::full(&[BT, BCI], D::from_f64(1.0)) + T::erf(xt * T::full(&[BT, BCI], D::from_f64(0.7071067811865476))));
+                    * (T::full(&[BT, BCI], D::from_f64(1.0)) + T::erf(xt * T::full(&[BT, BCI], D::from_f64(core::f64::consts::FRAC_1_SQRT_2))));
             } else if PRE == 3 {
                 xt = xt * T::sigmoid(xt);
             }

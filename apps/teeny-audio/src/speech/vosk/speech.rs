@@ -64,7 +64,7 @@ impl VoskSpeech {
         let (jobs, rx) = mpsc::channel::<Job>();
         let (ready_tx, ready_rx) = mpsc::channel::<anyhow::Result<(usize, u32)>>();
         std::thread::Builder::new().name("vosk".into()).spawn(move || {
-            let device = match teeny_test::model::runtime::open() {
+            let device = match teeny_runtime::open() {
                 Ok(d) => d,
                 Err(e) => {
                     let _ = ready_tx.send(Err(e));

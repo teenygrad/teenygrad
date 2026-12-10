@@ -26,7 +26,7 @@
 //! cargo test -p teeny-audio --features piper,x86 --test test_piper -- --test-threads=1
 //! ```
 
-#![cfg(all(feature = "piper", any(feature = "cuda", feature = "x86", feature = "xpu")))]
+#![cfg(all(feature = "piper", any(feature = "cuda", feature = "x86")))]
 
 use std::path::PathBuf;
 
@@ -41,7 +41,7 @@ use teeny_audio::speech::piper::{Limits, Phonemizer, PiperSpeech, PiperVoice, Sy
 use teeny_core::graph::{CustomData, DtypeRepr, Graph, SymTensor};
 use teeny_core::model::LoweringMode;
 use teeny_kernels::graph::TritonLowering;
-use teeny_test::model::{RuntimeModel, runtime};
+use {teeny_runtime as runtime, teeny_runtime::model::RuntimeModel};
 
 /// Deterministic values in `[-1, 1)`.
 fn values(n: usize, seed: u64) -> Vec<f32> {
@@ -218,7 +218,7 @@ fn reference(file: &std::path::Path, name: &str) -> (Vec<f32>, usize, usize) {
     let tensors = safetensors::SafeTensors::deserialize(&bytes).expect("parsing the reference");
     let view = tensors.tensor(name).unwrap_or_else(|_| panic!("reference has no {name}"));
     let data: Vec<f32> =
-        view.data().chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+        view.data().as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
     let shape = view.shape();
     let (c, t) = if shape.len() == 4 { (1, shape[3]) } else { (shape[1], shape[2]) };
     let mut out = vec![0.0f32; data.len()];
@@ -290,7 +290,7 @@ fn reference_ids(file: &std::path::Path) -> Vec<f32> {
     let tensors = safetensors::SafeTensors::deserialize(&bytes).expect("parsing the reference");
     let view = tensors.tensor("phoneme_ids").expect("reference has no phoneme_ids");
     assert_eq!(view.dtype(), safetensors::Dtype::I64, "phoneme_ids dtype");
-    view.data().chunks_exact(8).map(|b| i64::from_le_bytes(b.try_into().unwrap()) as f32).collect()
+    view.data().as_chunks::<8>().0.iter().map(|b| i64::from_le_bytes(*b) as f32).collect()
 }
 
 /// Compiles the graph behind `outs`, loads every parameter (a builder's `prepared` first, then

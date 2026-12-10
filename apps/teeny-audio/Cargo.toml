@@ -13,7 +13,7 @@ categories = ["science", "multimedia::audio"]
 
 [features]
 # Piper (VITS) voices for text to speech, run by teenygrad's kernels. Needs a backend:
-# `--features piper,x86` (CPU) or `--features piper,xpu` (Intel GPU).
+# `--features piper,x86` (CPU).
 piper = [
   "dep:anyhow",
   "dep:memmap2",
@@ -23,7 +23,7 @@ piper = [
   "dep:teeny-core",
   "dep:teeny-kernels",
   "dep:teeny-macros",
-  "dep:teeny-test",
+  "dep:teeny-runtime",
   "dep:teeny-triton",
 ]
 # Vosk TTS (Russian: Matcha decoder, Vocos vocoder, ruBert prosody), being ported to teenygrad. So far
@@ -32,9 +32,8 @@ vosk = ["dep:anyhow", "dep:safetensors", "dep:serde", "dep:serde_json"]
 # Text to phonemes for Piper through libespeak-ng (`apt install libespeak-ng-dev`).
 espeak = ["piper", "dep:unicode-normalization"]
 # The backend Piper compiles and runs on. Pick one, with `piper`.
-cuda = ["teeny-test?/cuda", "teeny-kernels?/cuda"]
-x86 = ["teeny-test?/x86", "teeny-kernels?/x86"]
-xpu = ["teeny-test?/xpu", "teeny-kernels?/xpu"]
+cuda = ["teeny-runtime?/cuda", "teeny-kernels?/cuda"]
+x86 = ["teeny-runtime?/x86", "teeny-kernels?/x86"]
 
 [dependencies]
 futures = { workspace = true }
@@ -52,7 +51,7 @@ teeny-triton = { workspace = true, optional = true }
 # `training` only because teeny-kernels does not build warning-free without it (as in teeny-llm).
 teeny-kernels = { workspace = true, default-features = false, features = ["training"], optional = true }
 # Compiles and runs Piper's graphs (`RuntimeModel`), as teeny-llm's models do.
-teeny-test = { path = "../../testing/teeny-test", version = "0.3.2", optional = true }
+teeny-runtime = { path = "../../runtime/teeny-runtime", version = "0.3.2", optional = true, default-features = false }
 unicode-normalization = { version = "0.1.25", optional = true }
 
 [dev-dependencies]

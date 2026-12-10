@@ -44,7 +44,7 @@ use safetensors::{Dtype, SafeTensors};
 use teeny_core::graph::{CustomData, DtypeRepr, Graph, SymTensor};
 use teeny_core::model::LoweringMode;
 use teeny_kernels::graph::TritonLowering;
-use teeny_test::model::{RuntimeModel, runtime};
+use {teeny_runtime as runtime, teeny_runtime::model::RuntimeModel};
 
 use crate::speech::piper::kernels::{Conv1d, Conv1dOp, Pre, RelAttentionOp, RopeOp, RowNormOp};
 use crate::speech::piper::weights::pack_conv;
@@ -91,7 +91,7 @@ impl Checkpoint {
         if view.dtype() != Dtype::F32 {
             bail!("Vosk: {name} is {:?}, expected F32", view.dtype());
         }
-        Ok(view.data().chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect())
+        Ok(view.data().as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect())
     }
 
     /// A PyTorch conv weight `[C_out, C_in, K]` as the convolution kernel's `[K, C_in, C_out]`,

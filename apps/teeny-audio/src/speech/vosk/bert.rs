@@ -41,7 +41,7 @@ use safetensors::{Dtype, SafeTensors};
 use teeny_core::graph::{CustomData, DtypeRepr, Graph, SymTensor};
 use teeny_core::model::LoweringMode;
 use teeny_kernels::graph::TritonLowering;
-use teeny_test::model::{RuntimeModel, runtime};
+use {teeny_runtime as runtime, teeny_runtime::model::RuntimeModel};
 
 use crate::speech::piper::kernels::{Conv1d, Conv1dOp, Pre, RelAttentionOp, RowNormOp};
 
@@ -93,7 +93,7 @@ impl BertWeights {
         if view.dtype() != Dtype::F32 {
             bail!("ruBert: {name} is {:?}, expected F32", view.dtype());
         }
-        Ok(view.data().chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect())
+        Ok(view.data().as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect())
     }
 
     /// Row `row` of a `[N, hidden]` table, added into `out`.
@@ -103,8 +103,8 @@ impl BertWeights {
         let n = view.shape()[0];
         ensure!(row < n, "ruBert: row {row} of {name} (it has {n})");
         let bytes = &view.data()[row * self.hidden * 4..(row + 1) * self.hidden * 4];
-        for (o, b) in out.iter_mut().zip(bytes.chunks_exact(4)) {
-            *o += f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        for (o, b) in out.iter_mut().zip(bytes.as_chunks::<4>().0) {
+            *o += f32::from_le_bytes(*b);
         }
         Ok(())
     }
@@ -158,6 +158,7 @@ fn layer_norm(x: &SymTensor, h: usize, name: &str) -> SymTensor {
 
 /// Records ruBert on its summed embeddings (`[T, hidden]`), with the weights it fused. Returns
 /// the embeddings' LayerNorm output and each layer's.
+#[allow(clippy::type_complexity)]
 pub fn build_bert(w: &BertWeights, input: &SymTensor) -> Result<(Vec<SymTensor>, HashMap<String, Vec<f32>>)> {
     let h = w.hidden;
     let mut prepared = HashMap::new();

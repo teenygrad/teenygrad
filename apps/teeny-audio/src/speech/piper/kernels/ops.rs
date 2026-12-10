@@ -194,9 +194,6 @@ pub struct Conv1dRuntimeOp {
 }
 
 impl RuntimeOp for Conv1dRuntimeOp {
-    fn writes_whole_output(&self) -> bool {
-        true
-    }
 
     fn n_activation_inputs(&self) -> usize {
         if self.conv.residual == Residual::Other { 2 } else { 1 }
@@ -268,7 +265,7 @@ pub struct ConvTranspose1d {
 impl ConvTranspose1d {
     pub fn new(c_in: usize, c_out: usize, width: usize, stride: usize, pre: Pre) -> Self {
         assert!(
-            width % stride == 0 && (width - stride) % 2 == 0,
+            width.is_multiple_of(stride) && (width - stride).is_multiple_of(2),
             "conv_transpose1d: width {width} must be a multiple of stride {stride}, with even padding"
         );
         Self { c_in, c_out, width, stride, pre }
@@ -331,9 +328,6 @@ pub struct ConvTranspose1dRuntimeOp {
 }
 
 impl RuntimeOp for ConvTranspose1dRuntimeOp {
-    fn writes_whole_output(&self) -> bool {
-        true
-    }
 
     fn n_activation_inputs(&self) -> usize {
         1
@@ -417,9 +411,6 @@ impl<D: FloatBytes + Send + Sync + 'static> CustomOp for Mean3Op<D> {
 pub struct Mean3RuntimeOp;
 
 impl RuntimeOp for Mean3RuntimeOp {
-    fn writes_whole_output(&self) -> bool {
-        true
-    }
 
     fn n_activation_inputs(&self) -> usize {
         3

@@ -16,6 +16,9 @@
 
 //! Piper's kernels, time-major (`[T, C]`), and the graph ops that launch them.
 
+// Triton kernels take each tensor and stride as its own argument, as in teeny-kernels.
+#![allow(clippy::too_many_arguments)]
+
 pub mod conv;
 pub mod ops;
 pub mod sdp;
