@@ -522,10 +522,84 @@ pub enum Feed<'f> {
     /// Read in place by the kernels, where they can read host memory, and copied
     /// otherwise. For large inputs the kernels only read, such as a KV cache.
     Borrow(&'f [f32]),
+    /// A value another model of the same backend left in device memory, copied device to
+    /// device into the input's buffer: a peer copy where it is on another GPU. Made with
+    /// [`Feed::device`].
+    Device(DeviceFeed),
+}
+
+/// A value a run left in device memory, where [`BackendModel::run_feeds_values`] was asked
+/// to leave it. It stays valid until the model that produced it runs again or is dropped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeviceValue {
+    ptr: RawPtr,
+    words: usize,
+}
+
+impl DeviceValue {
+    /// Its length in 4-byte words, as a [`Feed::Copy`] of it would be.
+    pub fn words(&self) -> usize {
+        self.words
+    }
+}
+
+/// A [`DeviceValue`] fed to another model ([`Feed::device`]).
+#[derive(Clone, Copy, Debug)]
+pub struct DeviceFeed(DeviceValue);
+
+impl Feed<'_> {
+    /// Feeds `value`, left in device memory by another model of the same backend.
+    ///
+    /// # Safety
+    ///
+    /// The model that produced `value` must not have run again or been dropped since: its
+    /// memory would hold something else, or nothing.
+    pub unsafe fn device(value: DeviceValue) -> Self {
+        Feed::Device(DeviceFeed(value))
+    }
+
+    /// The feed's length in 4-byte words.
+    fn words(&self) -> usize {
+        match self {
+            Feed::Copy(data) | Feed::Borrow(data) => data.len(),
+            Feed::Device(DeviceFeed(value)) => value.words,
+        }
+    }
+}
+
+/// One output of [`BackendModel::run_feeds_values`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum Value {
+    /// Read back to the host.
+    Host(Vec<f32>),
+    /// Left in device memory.
+    Device(DeviceValue),
+}
+
+impl Value {
+    /// The value on the host, if it was read back.
+    pub fn into_host(self) -> Result<Vec<f32>> {
+        match self {
+            Value::Host(data) => Ok(data),
+            Value::Device(_) => bail!("the value was left in device memory, not read back"),
+        }
+    }
 }
 
 fn ptr<B: Backend>(buf: &Buffer<'_, B, f32>) -> RawPtr {
     buf.as_raw_ptr()
+}
+
+/// Copies `feed` into an input's `buffer`: from the host, or device to device.
+fn copy_feed<B: Backend>(buffer: &mut Buffer<'_, B, f32>, feed: Feed<'_>) -> Result<()> {
+    match feed {
+        Feed::Copy(data) | Feed::Borrow(data) => buffer.to_device(data),
+        // SAFETY: a `DeviceFeed` is made only by `Feed::device`, whose caller vouches that
+        // the value's model hasn't run again or been dropped, so its memory holds the value.
+        Feed::Device(DeviceFeed(value)) => unsafe {
+            buffer.copy_from_device(value.ptr, value.words)
+        },
+    }
 }
 
 /// A padded output buffer, for ops whose kernel writes rows with a stride wider than the
@@ -1932,6 +2006,16 @@ impl<'a, B: Backend> BackendModel<'a, B> {
         read_words::<B>(self.buffer(idx)?, data_words(n, node.dtype))
     }
 
+    /// Node `idx`'s most recent output, where it is in device memory.
+    fn device_value(&self, idx: usize) -> Result<DeviceValue> {
+        let node = &self.nodes[idx];
+        let n: usize = node.output_shape.iter().product();
+        Ok(DeviceValue {
+            ptr: ptr::<B>(self.buffer(idx)?),
+            words: data_words(n, node.dtype),
+        })
+    }
+
     /// Reads a node's output as raw bytes.
     ///
     /// This is how to read a tensor that is not four bytes wide. Buffers are allocated
@@ -2048,6 +2132,31 @@ impl<'a, B: Backend> BackendModel<'a, B> {
             return self.run_auto(device, inputs, outputs);
         }
         self.run_inner(device, inputs, outputs, false)
+    }
+
+    /// [`Self::run_feeds`], leaving output `i` in device memory where `on_device[i]`, for
+    /// another model of the backend to take as a [`Feed::device`] rather than reading it
+    /// back: [`Value::Device`]. The rest are read back, [`Value::Host`]. A backend whose
+    /// kernels read host memory ([`crate::HOST_MEMORY`]), and a run that places nodes on
+    /// units or lays it out as a schedule ([`Placement::Sequential`], [`Placement::Auto`]),
+    /// read every output back.
+    pub fn run_feeds_values(
+        &mut self,
+        device: &Device<'a, B>,
+        inputs: &[Feed<'_>],
+        outputs: &[usize],
+        on_device: &[bool],
+    ) -> Result<Vec<Value>> {
+        teeny_core::device::Device::make_current(device)?;
+        let scheduled = self.placement == Placement::Sequential && self.schedule_refusal.is_none();
+        if B::HOST_MEMORY || scheduled || self.placement == Placement::Auto {
+            return Ok(self
+                .run_feeds(device, inputs, outputs)?
+                .into_iter()
+                .map(Value::Host)
+                .collect());
+        }
+        self.run_inner_values(device, inputs, outputs, on_device, false)
     }
 
     /// [`Self::run_feeds`] for [`Placement::Auto`]: decides this row count's placement the
@@ -2588,6 +2697,7 @@ impl<'a, B: Backend> BackendModel<'a, B> {
                 // One device's units share its memory.
                 domains: Vec::new(),
                 link: crate::place::Link::default(),
+                links: Vec::new(),
                 // The weights are loaded already, and every unit shares them.
                 domain_limits: Vec::new(),
             },
@@ -2795,6 +2905,21 @@ impl<'a, B: Backend> BackendModel<'a, B> {
         outputs: &[usize],
         keep_all: bool,
     ) -> Result<Vec<Vec<f32>>> {
+        self.run_inner_values(device, inputs, outputs, &[], keep_all)?
+            .into_iter()
+            .map(Value::into_host)
+            .collect()
+    }
+
+    /// [`Self::run_inner`], leaving output `i` in device memory where `on_device[i]`.
+    fn run_inner_values(
+        &mut self,
+        device: &Device<'a, B>,
+        inputs: &[Feed<'_>],
+        outputs: &[usize],
+        on_device: &[bool],
+        keep_all: bool,
+    ) -> Result<Vec<Value>> {
         let run_started = Instant::now();
         self.check_runnable(inputs)?;
         self.borrowed.clear();
@@ -2803,12 +2928,12 @@ impl<'a, B: Backend> BackendModel<'a, B> {
                 Feed::Borrow(data) if B::HOST_MEMORY => {
                     self.borrowed.insert(idx, data.as_ptr() as RawPtr);
                 }
-                Feed::Copy(data) | Feed::Borrow(data) => {
-                    self.nodes[idx]
+                feed => {
+                    let buffer = self.nodes[idx]
                         .output
                         .as_mut()
-                        .ok_or_else(|| anyhow!("input node {idx} holds no buffer"))?
-                        .to_device(data)?;
+                        .ok_or_else(|| anyhow!("input node {idx} holds no buffer"))?;
+                    copy_feed::<B>(buffer, feed)?;
                 }
             }
         }
@@ -2909,7 +3034,14 @@ impl<'a, B: Backend> BackendModel<'a, B> {
         let read_started = Instant::now();
         let out = outputs
             .iter()
-            .map(|&idx| self.read_output_f32(idx))
+            .enumerate()
+            .map(|(i, &idx)| {
+                if on_device.get(i).copied().unwrap_or(false) {
+                    self.device_value(idx).map(Value::Device)
+                } else {
+                    self.read_output_f32(idx).map(Value::Host)
+                }
+            })
             .collect();
         if self.profile {
             Self::profile_add("(run) outputs", read_started.elapsed());
@@ -2952,17 +3084,17 @@ impl<'a, B: Backend> BackendModel<'a, B> {
         for (input_cursor, (&idx, feed)) in self.feeds.iter().zip(inputs).enumerate() {
             // A feed of the wrong size is refused rather than copied in part: a short
             // one would leave the rest of the buffer holding the last run's values.
-            let (Feed::Copy(data) | Feed::Borrow(data)) = *feed;
+            let given = feed.words();
             // In words, as the feed is: an i64 element is two, four u8s are one.
             let node = &self.nodes[idx];
             let elems: usize = node.output_shape.iter().product();
             let words = (elems * dtype_bytes(node.dtype)).div_ceil(4);
-            if data.len() != words {
+            if given != words {
                 return Err(anyhow!(
                     "feed {input_cursor} ({}): {} words, but its node holds {words} \
                      ({elems} {:?} elements, shape {:?}). Feeds go in this order: {:?}",
                     self.display_name(idx),
-                    data.len(),
+                    given,
                     node.dtype,
                     node.output_shape,
                     self.feed_names()
@@ -3962,6 +4094,21 @@ impl<'a, B: Backend> BackendModel<'a, B> {
         capture: &Capture<'a, B>,
         inputs: &[Feed<'_>],
     ) -> Result<Vec<Vec<f32>>> {
+        self.run_captured_feeds_values(device, capture, inputs, &[])?
+            .into_iter()
+            .map(Value::into_host)
+            .collect()
+    }
+
+    /// [`Self::run_captured_feeds`], leaving output `i` in device memory where
+    /// `on_device[i]`, as [`Self::run_feeds_values`] does.
+    pub fn run_captured_feeds_values(
+        &mut self,
+        device: &Device<'a, B>,
+        capture: &Capture<'a, B>,
+        inputs: &[Feed<'_>],
+        on_device: &[bool],
+    ) -> Result<Vec<Value>> {
         teeny_core::device::Device::make_current(device)?;
         ensure!(
             capture.model == self.id,
@@ -3977,19 +4124,24 @@ impl<'a, B: Backend> BackendModel<'a, B> {
         );
         self.check_runnable(inputs)?;
         for (&idx, feed) in self.feeds.iter().zip(inputs) {
-            let (Feed::Copy(data) | Feed::Borrow(data)) = *feed;
-            self.nodes[idx]
+            let buffer = self.nodes[idx]
                 .output
                 .as_mut()
-                .ok_or_else(|| anyhow!("input node {idx} holds no buffer"))?
-                .to_device(data)?;
+                .ok_or_else(|| anyhow!("input node {idx} holds no buffer"))?;
+            copy_feed::<B>(buffer, *feed)?;
         }
 
-        self.replay(device, capture)
+        self.replay(device, capture, on_device)
     }
 
-    /// Runs `capture`'s steps, waits for them, and reads back its outputs.
-    fn replay(&self, device: &Device<'a, B>, capture: &Capture<'a, B>) -> Result<Vec<Vec<f32>>> {
+    /// Runs `capture`'s steps, waits for them, and reads back its outputs, leaving output
+    /// `i` in device memory where `on_device[i]`.
+    fn replay(
+        &self,
+        device: &Device<'a, B>,
+        capture: &Capture<'a, B>,
+        on_device: &[bool],
+    ) -> Result<Vec<Value>> {
         match (&capture.lanes, &capture.recording) {
             (Some(lanes), _) => self.replay_lanes(device, lanes)?,
             (None, Some(recording)) => capture.stream.replay(recording)?,
@@ -4001,15 +4153,29 @@ impl<'a, B: Backend> BackendModel<'a, B> {
             .outputs
             .iter()
             .zip(&capture.output_buffers)
-            .map(|(&idx, buffer)| match buffer {
-                Some((b, offset)) => {
-                    let node = &self.nodes[idx];
-                    let n: usize = node.output_shape.iter().product();
-                    let mut out = vec![0.0f32; data_words(n, node.dtype)];
-                    capture.buffers[*b].to_host_at(*offset, &mut out)?;
-                    Ok(out)
+            .enumerate()
+            .map(|(i, (&idx, buffer))| {
+                let node = &self.nodes[idx];
+                let n: usize = node.output_shape.iter().product();
+                let words = data_words(n, node.dtype);
+                let keep = on_device.get(i).copied().unwrap_or(false) && !B::HOST_MEMORY;
+                match buffer {
+                    Some((b, offset)) if keep => Ok(Value::Device(DeviceValue {
+                        // An arena's part: `offset` words into the buffer.
+                        ptr: ptr::<B>(&capture.buffers[*b])
+                            .cast::<u8>()
+                            .wrapping_add(offset * 4)
+                            .cast(),
+                        words,
+                    })),
+                    Some((b, offset)) => {
+                        let mut out = vec![0.0f32; words];
+                        capture.buffers[*b].to_host_at(*offset, &mut out)?;
+                        Ok(Value::Host(out))
+                    }
+                    None if keep => self.device_value(idx).map(Value::Device),
+                    None => self.read_output_f32(idx).map(Value::Host),
                 }
-                None => self.read_output_f32(idx),
             })
             .collect()
     }
@@ -4366,7 +4532,10 @@ impl<'a, B: Backend> BackendModel<'a, B> {
         self.optim_step += 1;
         capture.capture.buffers[capture.hyper].to_device(&adamw_values(hyper, self.optim_step))?;
 
-        self.replay(device, &capture.capture)
+        self.replay(device, &capture.capture, &[])?
+            .into_iter()
+            .map(Value::into_host)
+            .collect()
     }
 }
 

@@ -310,9 +310,10 @@ fn test_functiongemma_split_across_gpu_and_cpu_matches_pytorch() -> anyhow::Resu
     )?;
     let split = decode.split().expect("a split step");
     println!(
-        "segments {:?}, {} values passed between them per step",
+        "segments {:?}, {} values passed between them per step, {} of them on the GPU",
         split.segments(),
-        split.crossings()
+        split.crossings(),
+        split.device_crossings()
     );
     assert!(
         split.segments().iter().any(|&(d, _)| d == "x86"),

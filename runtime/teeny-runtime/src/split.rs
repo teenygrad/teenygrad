@@ -54,7 +54,9 @@ use teeny_core::graph::{Graph, Op};
 use teeny_core::model::{Lowering, LoweringMode};
 
 use crate::memory::MemoryLimits;
-use crate::model::{BackendModel, Capture, CompileOptions, Feed, Pins, captures, glob_matches};
+use crate::model::{
+    BackendModel, Capture, CompileOptions, DeviceValue, Feed, Pins, Value, captures, glob_matches,
+};
 
 /// A device a [`SplitModel`] can place ops on: a device of some enabled backend, and the
 /// target its kernels are compiled for.
@@ -334,8 +336,17 @@ pub trait Segment<'a> {
     fn load_param_f32(&mut self, node: usize, param: usize, data: &[f32]) -> Result<()>;
     /// [`BackendModel::load_operand_f32`].
     fn load_operand_f32(&mut self, input: usize, data: &[f32]) -> Result<()>;
-    /// [`BackendModel::run_feeds`] on the segment's device.
-    fn run(&mut self, feeds: &[Feed<'_>], outputs: &[usize]) -> Result<Vec<Vec<f32>>>;
+    /// [`BackendModel::run_feeds_values`] on the segment's device: output `i` stays in
+    /// device memory where `on_device[i]`.
+    fn run(
+        &mut self,
+        feeds: &[Feed<'_>],
+        outputs: &[usize],
+        on_device: &[bool],
+    ) -> Result<Vec<Value>>;
+    /// Whether the segment's values live in device memory its kernels read, rather than the
+    /// host's: a GPU's.
+    fn device_memory(&self) -> bool;
     /// [`BackendModel::set_rows`].
     fn set_rows(&mut self, rows: usize) -> Result<()>;
     /// [`BackendModel::rows`].
@@ -393,16 +404,28 @@ impl<'a, B: Backend> Segment<'a> for Typed<'a, B> {
         self.model.load_operand_f32(input, data)
     }
 
-    fn run(&mut self, feeds: &[Feed<'_>], outputs: &[usize]) -> Result<Vec<Vec<f32>>> {
+    fn run(
+        &mut self,
+        feeds: &[Feed<'_>],
+        outputs: &[usize],
+        on_device: &[bool],
+    ) -> Result<Vec<Value>> {
         self.replayed = false;
         if let Some(capture) = &self.captured
             && capture.outputs() == outputs
             && capture.rows() == self.model.rows()
         {
             self.replayed = true;
-            return self.model.run_captured_feeds(self.device, capture, feeds);
+            return self
+                .model
+                .run_captured_feeds_values(self.device, capture, feeds, on_device);
         }
-        self.model.run_feeds(self.device, feeds, outputs)
+        self.model
+            .run_feeds_values(self.device, feeds, outputs, on_device)
+    }
+
+    fn device_memory(&self) -> bool {
+        !B::HOST_MEMORY
     }
 
     fn records(&self) -> bool {
@@ -471,6 +494,10 @@ struct Part<'a> {
     sources: Vec<Source>,
     /// The graph's nodes it computes that a later segment reads.
     exports: Vec<usize>,
+    /// For each export, whether it stays in device memory, copied device to device into
+    /// the segments that read it: where this segment and all of them are on devices of one
+    /// backend with memory of their own (GPUs), on one device or several.
+    on_device: Vec<bool>,
     /// The graph's operand inputs it reads, each with its DAG index in the segment.
     operands: Vec<(usize, usize)>,
     /// How many of the graph's ops it computes.
@@ -784,6 +811,7 @@ impl<'a> SplitModel<'a> {
                 model,
                 sources,
                 exports,
+                on_device: Vec::new(),
                 operands,
                 ops: ops.len(),
             });
@@ -825,6 +853,30 @@ impl<'a> SplitModel<'a> {
                     *source = Source::Feed(at);
                 }
             }
+        }
+
+        // Which exports pass device to device.
+        let on_device: Vec<Vec<bool>> = parts
+            .iter()
+            .map(|producer| {
+                producer
+                    .exports
+                    .iter()
+                    .map(|&j| {
+                        producer.model.device_memory()
+                            && parts
+                                .iter()
+                                .filter(|reader| reader.sources.contains(&Source::Value(j)))
+                                .all(|reader| {
+                                    reader.model.device_memory()
+                                        && reader.model.backend() == producer.model.backend()
+                                })
+                    })
+                    .collect()
+            })
+            .collect();
+        for (part, on_device) in parts.iter_mut().zip(on_device) {
+            part.on_device = on_device;
         }
 
         let feed_lens = feeds
@@ -875,6 +927,24 @@ impl<'a> SplitModel<'a> {
             .iter()
             .flat_map(|p| p.sources.iter())
             .filter(|s| matches!(s, Source::Value(_)))
+            .count()
+    }
+
+    /// How many of the [`Self::crossings`] stay in device memory, copied device to device
+    /// (a peer copy between GPUs) rather than through host memory: a value a GPU segment
+    /// computes that only GPU segments read. In a run that asks for such a value, it is
+    /// read back instead, and its readers copy it in from the host.
+    pub fn device_crossings(&self) -> usize {
+        let on_device: BTreeSet<usize> = self
+            .parts
+            .iter()
+            .flat_map(|p| p.exports.iter().zip(&p.on_device))
+            .filter_map(|(&j, &kept)| kept.then_some(j))
+            .collect();
+        self.parts
+            .iter()
+            .flat_map(|p| p.sources.iter())
+            .filter(|s| matches!(s, Source::Value(j) if on_device.contains(j)))
             .count()
     }
 
@@ -1030,8 +1100,9 @@ impl<'a> SplitModel<'a> {
         } = self;
         *replayed = 0;
         let mut values: HashMap<usize, Vec<f32>> = HashMap::new();
+        let mut on_device: HashMap<usize, DeviceValue> = HashMap::new();
         for (s, part) in parts.iter_mut().enumerate() {
-            let wanted = wanted(part, s, computed, outputs);
+            let (wanted, keep) = wanted(part, s, computed, outputs);
             if wanted.is_empty() {
                 continue;
             }
@@ -1042,16 +1113,28 @@ impl<'a> SplitModel<'a> {
                     .iter()
                     .map(|source| match *source {
                         Source::Feed(i) => inputs[i],
-                        Source::Value(j) => Feed::Borrow(&values[&j]),
+                        // SAFETY: the segment that left the value on its device ran once
+                        // in this run, earlier, and runs again only in the next.
+                        Source::Value(j) => match on_device.get(&j) {
+                            Some(&value) => unsafe { Feed::device(value) },
+                            None => Feed::Borrow(&values[&j]),
+                        },
                     })
                     .collect();
                 part.model
-                    .run(&feeds, &dags)
+                    .run(&feeds, &dags, &keep)
                     .with_context(|| format!("running segment {s} on {}", devices[part.device]))?
             };
             *replayed += usize::from(part.model.replayed());
             for (node, value) in wanted.into_iter().zip(out) {
-                values.insert(node, value);
+                match value {
+                    Value::Host(data) => {
+                        values.insert(node, data);
+                    }
+                    Value::Device(value) => {
+                        on_device.insert(node, value);
+                    }
+                }
             }
         }
         Ok(outputs.iter().map(|o| values[o].clone()).collect())
@@ -1087,7 +1170,7 @@ impl<'a> SplitModel<'a> {
             if !part.model.records() {
                 continue;
             }
-            let wanted = wanted(part, s, computed, outputs);
+            let (wanted, _) = wanted(part, s, computed, outputs);
             if wanted.is_empty() {
                 continue;
             }
@@ -1193,20 +1276,29 @@ pub struct Captured {
 }
 
 /// The graph nodes segment `s` returns in a run for `outputs`: what later segments read, and
-/// the outputs it computes.
+/// the outputs it computes; and for each, whether it stays in device memory. An output the
+/// caller asks for is read back, even where later segments would take it on the device.
 fn wanted(
     part: &Part<'_>,
     s: usize,
     computed: &HashMap<usize, (usize, usize)>,
     outputs: &[usize],
-) -> Vec<usize> {
+) -> (Vec<usize>, Vec<bool>) {
     let mut wanted = part.exports.clone();
+    let mut on_device = part.on_device.clone();
     for &o in outputs {
-        if computed[&o].0 == s && !wanted.contains(&o) {
-            wanted.push(o);
+        if computed[&o].0 != s {
+            continue;
+        }
+        match wanted.iter().position(|&w| w == o) {
+            Some(at) => on_device[at] = false,
+            None => {
+                wanted.push(o);
+                on_device.push(false);
+            }
         }
     }
-    wanted
+    (wanted, on_device)
 }
 
 #[cfg(test)]

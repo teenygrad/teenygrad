@@ -123,6 +123,26 @@ impl<'a, N: Num> Buffer<'a, N> for CudaBuffer<'a, N> {
         unsafe { mem::copy_h_to_d(self.ptr, src.as_ptr(), src.len()) }
     }
 
+    /// A device-to-device copy, a peer copy where `src` is in another context
+    /// ([`mem::copy_d_to_d`]).
+    unsafe fn copy_from_device(
+        &mut self,
+        src: teeny_core::model::RawPtr,
+        count: usize,
+    ) -> teeny_core::errors::Result<()> {
+        if count > self.count {
+            return Err(Error::BufferOverflow {
+                src: count,
+                buf: self.count,
+            }
+            .into());
+        }
+        let bytes = count * usize::from(N::BITS) / 8;
+        // SAFETY: this buffer holds `count` elements, checked above; the caller vouches
+        // for `src`.
+        unsafe { mem::copy_d_to_d(self.ptr, src as DevicePtr, bytes) }
+    }
+
     fn to_host(&self, dst: &mut [N]) -> teeny_core::errors::Result<()> {
         // SAFETY: dst slice is valid for dst.len() writes by construction.
         unsafe { mem::copy_d_to_h(dst.as_mut_ptr(), self.ptr, dst.len()) }

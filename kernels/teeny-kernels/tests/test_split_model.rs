@@ -222,6 +222,8 @@ fn test_ops_pinned_to_the_cpu_match_the_gpu_alone() {
     assert_eq!(model.node_device(n.up), Some("cuda:0"));
     // `up` goes to the CPU, and `down` and `skip` to the last GPU segment.
     assert_eq!(model.crossings(), 3, "values passed between segments");
+    // `skip` goes from the first GPU segment to the last on the GPU (teenygrad#491).
+    assert_eq!(model.device_crossings(), 1, "values kept on the GPU");
     assert_eq!(model.feed_nodes(), &[n.x]);
     let got = model
         .run(&[&input()], &[n.up, n.act, n.out])
@@ -456,6 +458,18 @@ fn test_a_split_across_two_cuda_contexts_matches_one_gpu() {
         vec![("cuda:0", 2), ("x86", 1), ("cuda:1", 1), ("cuda:0", 1)],
         "segments"
     );
+    // `up` to the CPU and `act` from it go through the host; `skip` stays on cuda:0, and
+    // `down` is a peer copy from cuda:1 to cuda:0.
+    assert_eq!(model.crossings(), 4);
+    assert_eq!(model.device_crossings(), 2);
+
+    // Asked for, `down` is read back, and its reader copies it in from the host.
+    let got = model
+        .run(&[&input()], &[n.down, n.out])
+        .expect("running for down");
+    let on_one = split(&devices[..1], "").0.run(&[&input()], &[n.down]);
+    assert_close("down", &got[0], &on_one.expect("down on one GPU")[0]);
+    assert_close("out, down asked for", &got[1], &want[2]);
     for run in 0..2 {
         let got = model
             .run(&[&input()], &[n.up, n.act, n.out])
