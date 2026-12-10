@@ -33,6 +33,8 @@ pub mod compiler;
 pub mod device;
 /// Error types.
 pub mod errors;
+/// Hand-written CUDA kernels from `native/*.cu`.
+pub mod native;
 
 mod cuda;
 
