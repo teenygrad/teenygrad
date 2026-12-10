@@ -175,3 +175,86 @@ pub fn copy_rows_d_to_d(
     }
     Ok(())
 }
+
+fn check(status: cuda::CUresult) -> Result<()> {
+    if status == cuda::cudaError_enum_CUDA_SUCCESS {
+        Ok(())
+    } else {
+        Err(Error::from_cuda_error(status).into())
+    }
+}
+
+/// The context device memory at `ptr` was allocated in.
+pub fn context_of(ptr: DevicePtr) -> Result<cuda::CUcontext> {
+    let mut context: cuda::CUcontext = std::ptr::null_mut();
+    // SAFETY: `context` is a valid place for the CU_POINTER_ATTRIBUTE_CONTEXT attribute.
+    check(unsafe {
+        cuda::cuPointerGetAttribute(
+            (&mut context as *mut cuda::CUcontext).cast(),
+            cuda::CUpointer_attribute_enum_CU_POINTER_ATTRIBUTE_CONTEXT,
+            ptr,
+        )
+    })?;
+    Ok(context)
+}
+
+/// The pairs of contexts (reader, peer) peer access was tried for, so it's tried once.
+static PEERS: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+
+/// Lets `reader`, the current context, reach `peer`'s memory directly, where the GPUs can
+/// (NVLink, or PCIe peer to peer): a peer copy then goes straight from one GPU to the other
+/// rather than through host memory. Tried once per pair; where it can't, the copy still
+/// works, staged by the driver.
+fn enable_peer_access(reader: cuda::CUcontext, peer: cuda::CUcontext) {
+    let pair = (reader as usize, peer as usize);
+    let mut tried = PEERS.lock().unwrap_or_else(|e| e.into_inner());
+    if tried.contains(&pair) {
+        return;
+    }
+    tried.push(pair);
+    // SAFETY: `peer` is a live context, the one a live allocation belongs to. A failure
+    // (unsupported, two contexts on one GPU, already enabled) leaves the copy staged.
+    let _ = unsafe { cuda::cuCtxEnablePeerAccess(peer, 0) };
+}
+
+/// Copies `bytes` from `src` to `dst`, device memory each, and waits for the copy. The two
+/// may be in different contexts, on one GPU or two: a peer copy, direct where the GPUs allow
+/// it. Issued in `dst`'s context, which is current again afterwards as it was before.
+///
+/// # Safety
+///
+/// `src` and `dst` must each address at least `bytes` bytes of live device memory.
+pub unsafe fn copy_d_to_d(dst: DevicePtr, src: DevicePtr, bytes: usize) -> Result<()> {
+    if bytes == 0 {
+        return Ok(());
+    }
+    let dst_context = context_of(dst)?;
+    let src_context = context_of(src)?;
+    // SAFETY: `dst_context` is a live context; it is popped below on every path.
+    check(unsafe { cuda::cuCtxPushCurrent_v2(dst_context) })?;
+    let copied = (|| {
+        if dst_context == src_context {
+            // SAFETY: the caller's contract; the null stream of the current context.
+            check(unsafe { cuda::cuMemcpyDtoDAsync_v2(dst, src, bytes, std::ptr::null_mut()) })?;
+        } else {
+            enable_peer_access(dst_context, src_context);
+            // SAFETY: the caller's contract, with each pointer's own context.
+            check(unsafe {
+                cuda::cuMemcpyPeerAsync(
+                    dst,
+                    dst_context,
+                    src,
+                    src_context,
+                    bytes,
+                    std::ptr::null_mut(),
+                )
+            })?;
+        }
+        // SAFETY: the null stream of the current context, which the copy was issued on.
+        check(unsafe { cuda::cuStreamSynchronize(std::ptr::null_mut()) })
+    })();
+    let mut popped: cuda::CUcontext = std::ptr::null_mut();
+    // SAFETY: pops the context pushed above.
+    let pop = check(unsafe { cuda::cuCtxPopCurrent_v2(&mut popped) });
+    copied.and(pop)
+}

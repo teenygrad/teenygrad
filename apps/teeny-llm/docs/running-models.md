@@ -224,8 +224,10 @@ pins; `TEENY_PLACEMENT=auto` doesn't choose one yet.
 
 `SplitDevices::open("cuda:0,cuda:1,x86")` opens the devices a list names, in order; the first is
 where an op no pin matches runs. Each CUDA device has its own context, and every call for a device
-makes its context current first, so a machine's GPUs can share one split. A value passed between
-two GPUs still goes through host memory (teenygrad#491).
+makes its context current first, so a machine's GPUs can share one split. A value one GPU segment
+computes and only GPU segments read stays in device memory: copied device to device on one GPU,
+and between GPUs as a peer copy, direct where the GPUs allow it (NVLink or PCIe peer to peer).
+`SplitModel::device_crossings` counts those. Values to and from the CPU go through host memory.
 
 #### A memory limit per device
 

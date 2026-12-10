@@ -52,4 +52,16 @@ pub trait Buffer<'a, N: Num>: Sized {
     fn host_slice(&mut self) -> Option<&mut [N]> {
         None
     }
+
+    /// Copies `count` elements from `src`, another buffer of the same backend, into the
+    /// start of this one, and waits for the copy. `src` may be on another device of the
+    /// backend (another GPU), or on this one. Fails where the backend can't (the default).
+    ///
+    /// # Safety
+    ///
+    /// `src` must address at least `count` elements of a live buffer of this backend.
+    unsafe fn copy_from_device(&mut self, src: RawPtr, count: usize) -> Result<()> {
+        let _ = (src, count);
+        anyhow::bail!("this backend's buffers can't copy from another buffer of its devices")
+    }
 }

@@ -103,8 +103,12 @@ pub struct Problem {
     pub cross_unit_ns: f64,
     /// Each unit's memory domain, as a number; empty when every unit shares one.
     pub domains: Vec<usize>,
-    /// What a copy between two domains costs.
+    /// What a copy between two domains costs, unless `links` names the pair.
     pub link: Link,
+    /// What a copy between particular domains costs, for pairs whose link differs from
+    /// `link`: two GPUs, say, with NVLink or PCIe peer to peer between them rather than a
+    /// copy each way through host memory (teenygrad#491). Either order names the pair.
+    pub links: Vec<(usize, usize, Link)>,
     /// The most weight bytes each domain may hold, by domain number; a domain past the end,
     /// or `None`, is unlimited (teenygrad#475).
     pub domain_limits: Vec<Option<u64>>,
@@ -134,6 +138,14 @@ impl Problem {
             .all(|(&d, &bytes)| self.limit(d).is_none_or(|limit| bytes <= limit))
     }
 
+    /// What a copy from domain `a` to domain `b` costs.
+    fn link(&self, a: usize, b: usize) -> Link {
+        self.links
+            .iter()
+            .find(|&&(x, y, _)| (x, y) == (a, b) || (x, y) == (b, a))
+            .map_or(self.link, |&(_, _, link)| link)
+    }
+
     /// Whether the units span more than one memory domain.
     fn spans_domains(&self) -> bool {
         self.domains.windows(2).any(|w| w[0] != w[1])
@@ -147,7 +159,8 @@ impl Problem {
         } else if self.domain(from) == self.domain(to) {
             self.cross_unit_ns
         } else {
-            self.link.copy_ns(self.tasks[t].out_bytes)
+            self.link(self.domain(from), self.domain(to))
+                .copy_ns(self.tasks[t].out_bytes)
         }
     }
 }
@@ -377,7 +390,9 @@ pub fn heft(problem: &Problem, cost: impl Fn(usize, usize) -> Option<f64>) -> Re
         .iter()
         .map(|a| a.iter().map(|(_, c)| c).sum::<f64>() / a.len() as f64)
         .collect();
-    // An edge's cost in the rank: a copy where the units span domains, else a wake-up.
+    // An edge's cost in the rank: a copy where the units span domains, else a wake-up. The
+    // rank is an estimate made before any unit is chosen, so it prices a copy over the
+    // default link; placing each task then charges the link between the domains it uses.
     let comm = |t: usize| {
         if units < 2 {
             0.0
@@ -808,6 +823,7 @@ mod tests {
             cross_unit_ns: 10.0,
             domains: Vec::new(),
             link: Link::default(),
+            links: Vec::new(),
             domain_limits: Vec::new(),
         }
     }
@@ -820,6 +836,7 @@ mod tests {
             cross_unit_ns: 10.0,
             domains: units.iter().map(|&(_, d)| d).collect(),
             link,
+            links: Vec::new(),
             domain_limits: Vec::new(),
         }
     }
@@ -886,6 +903,39 @@ mod tests {
         let placed = heft(&p, |t, u| Some(costs[t][u])).unwrap();
         assert_eq!(placed.unit, vec![0, 0, 0, 1, 0, 0]);
         assert_eq!(copies(&p, &placed.unit), 2);
+    }
+
+    #[test]
+    fn test_two_gpus_share_a_step_only_over_a_link_fast_enough() {
+        // Two independent 1 µs branches and a join, on two GPUs. Over the default link, a
+        // copy each way costs far more than running the branches side by side saves; over a
+        // fast peer link between the GPUs' domains, the second branch goes to the second GPU.
+        let tasks = vec![
+            owner("in", 4096),
+            sized("a", &[0], 4096),
+            sized("b", &[0], 4096),
+            sized("join", &[1, 2], 4096),
+        ];
+        let costs = [[0.0, 0.0], [1000.0, 1000.0], [1000.0, 1000.0], [10.0, 10.0]];
+        let cost = |t: usize, u: usize| Some(costs[t][u]);
+        let gpus = [("cuda:0", 1), ("cuda:1", 2)];
+        let mut p = split_problem(&gpus, tasks, Link::default());
+        let placed = heft(&p, cost).unwrap();
+        assert_eq!(placed.unit, vec![0, 0, 0, 0]);
+        assert_eq!(placed.makespan(), 2010.0);
+
+        p.links = vec![(
+            2,
+            1,
+            Link {
+                latency_ns: 100.0,
+                bytes_per_ns: 100.0,
+            },
+        )];
+        let placed = heft(&p, cost).unwrap();
+        assert_ne!(placed.unit[1], placed.unit[2], "{:?}", placed.unit);
+        assert_eq!(copies(&p, &placed.unit), 2);
+        assert!(placed.makespan() < 2010.0, "{}", placed.makespan());
     }
 
     #[test]
