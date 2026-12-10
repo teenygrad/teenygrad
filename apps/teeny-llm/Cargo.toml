@@ -44,6 +44,10 @@ inkling2 = [
 ]
 # GGUF files and GGML's block quantisations (`teeny_llm::gguf`), decoded on the CPU.
 gguf = ["dep:half", "dep:memmap2"]
+# Qwen4-35B-A3B from llama.cpp's GGUF: config and the CPU reference forward pass.
+qwen4 = ["gguf", "dep:rayon"]
+# Qwen4 on CUDA GPUs, with teeny-cuda's native kernels.
+qwen4-cuda = ["qwen4", "dep:image", "dep:teeny-cuda", "dep:teeny-core"]
 # The kernels shared between models (`teeny_llm::kernels`). Enabled by every model
 # feature; on its own it builds the kernels without any model.
 kernels = ["dep:teeny-core", "dep:teeny-kvcache", "dep:teeny-macros", "dep:teeny-triton"]
@@ -76,11 +80,15 @@ teeny-data = { path = "../../utilities/teeny-data", version = "0.3.2", default-f
 anyhow = { workspace = true, features = ["std"] }
 half = { workspace = true, optional = true }
 memmap2 = { workspace = true, optional = true }
+image = { workspace = true, optional = true }
 minijinja = { workspace = true, optional = true }
 minijinja-contrib = { workspace = true, optional = true }
+rayon = { workspace = true, optional = true }
 safetensors = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 teeny-core = { workspace = true, features = ["std"], optional = true }
+# Native CUDA kernels for qwen4-cuda; teeny-runtime brings it in for the other models.
+teeny-cuda = { workspace = true, optional = true }
 teeny-kvcache = { workspace = true, optional = true }
 teeny-macros = { workspace = true, optional = true }
 teeny-triton = { workspace = true, optional = true }
@@ -111,3 +119,11 @@ required-features = ["functiongemma3"]
 [[test]]
 name = "test_llm_kernels"
 required-features = ["functiongemma3"]
+
+[[example]]
+name = "qwen4_ref"
+required-features = ["qwen4"]
+
+[[example]]
+name = "qwen4_gpu"
+required-features = ["qwen4-cuda"]

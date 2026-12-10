@@ -32,6 +32,8 @@ pub mod functiongemma;
 #[cfg(feature = "inkling2")]
 pub mod inkling2;
 mod load;
+#[cfg(feature = "qwen4")]
+pub mod qwen4;
 // Only model graph builders use it.
 #[cfg(feature = "functiongemma3")]
 mod scope;
