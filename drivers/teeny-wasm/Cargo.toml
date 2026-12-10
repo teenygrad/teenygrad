@@ -1,0 +1,29 @@
+[package]
+name = "teeny-wasm"
+version.workspace = true
+edition.workspace = true
+description.workspace = true
+repository.workspace = true
+license.workspace = true
+homepage.workspace = true
+readme = "README.md"
+documentation = "https://docs.teenygrad.org/api/teenygrad/teeny_wasm/"
+keywords = ["wasm", "webassembly", "browser", "machine-learning", "kernels"]
+categories = ["wasm", "science"]
+
+[lib]
+
+[dependencies]
+teeny-core.workspace = true
+teeny-compiler.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+teeny-kernels = { path = "../../kernels/teeny-kernels", default-features = false, features = ["training"] }
+dotenv.workspace = true
+teeny-macros.workspace = true
+teeny-triton.workspace = true
