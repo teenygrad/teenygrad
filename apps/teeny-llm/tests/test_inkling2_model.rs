@@ -1950,3 +1950,133 @@ fn test_rolling_back_junk_tokens_matches_plain_decoding() {
         "rolling back changed what the model generates"
     );
 }
+
+/// Inkling-2 split across the GPU and the CPU (teenygrad#497) computes what the CPU alone
+/// does: each graph's outputs, on the inputs the CPU's engine gave it, and the same greedy
+/// tokens on its own. The splits are the experts of every layer, and of 12, on the CPU, and
+/// a placement from timings, which cuts inside the MoE blocks so values a custom op sizes
+/// when it runs cross between the devices.
+///
+/// The logits aren't compared: rounding alone moves them by up to 5% of the largest, as the
+/// int8 activations and the router amplify it through the 48 layer runs, and zeroing
+/// layer 3's experts moves them by 7%. On a layer's own outputs, from the same
+/// inputs, the two are 0.3% and at least 23%.
+///
+/// Point `INKLING2_MODEL_DIR` at the converted checkpoint `teeny-bench` and `teeny-api`
+/// leave under `~/.cache/teeny/models`, which is mapped. The original download is repacked
+/// in memory as it loads, and doesn't fit in 32 GB here.
+///
+///   INKLING2_MODEL_DIR=... cargo test --release -p teeny-llm --features inkling2,cuda,x86 \
+///       --test test_inkling2_model -- --ignored test_a_split_across_the_gpu_and_cpu
+#[cfg(all(feature = "cuda", feature = "x86"))]
+#[test]
+#[ignore = "needs the checkpoint; set INKLING2_MODEL_DIR"]
+fn test_a_split_across_the_gpu_and_cpu_computes_what_the_cpu_does() {
+    use teeny_llm::models::inkling2::chat::Chat;
+    use teeny_llm::models::inkling2::engine::{Engine, MAX_TOKENS, On, SplitPlan, plan_offload};
+    use teeny_llm::models::inkling2::weights::Checkpoint;
+    use teeny_runtime::offload::Side;
+    use teeny_runtime::split::{SplitDevice, SplitDevices};
+
+    const GENERATED: usize = 8;
+    /// The KV caches' length; every recorded run holds a copy of its layer's.
+    const CONTEXT: usize = 64;
+    /// A correct split's worst layer was measured at 0.28%, and the least a layer with its
+    /// experts or router zeroed was off by is 23%.
+    const TOLERANCE: f32 = 1e-2;
+    let dir = std::env::var("INKLING2_MODEL_DIR").expect("set INKLING2_MODEL_DIR");
+    let dir = std::path::Path::new(&dir);
+    let chat = Chat::load(dir).expect("the chat template and tokenizer");
+    let cfg = teeny_llm::models::inkling2::Inkling2Config::load(&dir.join("config.json"))
+        .expect("config")
+        .text_config;
+    let prompt = chat
+        .prompt(
+            &serde_json::json!([{"role": "user", "content": "What is the capital of France?"}]),
+            Some("none"),
+        )
+        .expect("the prompt");
+    let devices = SplitDevices::open("cuda:0,x86").expect("opening the GPU and the CPU");
+    let sides = devices.sides().expect("the devices");
+    let refs: Vec<&dyn SplitDevice<'_>> = sides.iter().map(|s| s.as_ref()).collect();
+    let load = |plan: &SplitPlan| {
+        let mut ck = Checkpoint::open(dir).expect("opening the checkpoint");
+        Engine::load_split(&refs, plan, cfg.clone(), 1.0, &mut ck, CONTEXT)
+            .unwrap_or_else(|e| panic!("loading across the devices ({plan:?}): {e:#}"))
+    };
+    let experts = |n| SplitPlan::cpu_experts(&cfg, n).expect("a plan");
+    let (auto, _) = plan_offload(
+        &refs,
+        &cfg,
+        CONTEXT,
+        1.0,
+        17 << 29,
+        &teeny_runtime::tune::TuneOptions::default(),
+        &|_| {},
+    )
+    .expect("placing from timings");
+
+    // What the CPU alone answers, and every graph's inputs and outputs on the way. It goes
+    // before the splits load: each engine holds its own copy of the CPU's weights.
+    let (mut cpu_tokens, mut runs) = (Vec::new(), Vec::new());
+    {
+        let mut cpu = load(&SplitPlan::AllOn(Side::Host));
+        let mut step = |tokens: &[u32]| {
+            let (logits, r) = cpu.step_recorded(On::Split, tokens).expect("a step");
+            runs.extend(r);
+            cpu.pick(&logits)
+        };
+        let mut next = 0;
+        for tokens in prompt.chunks(MAX_TOKENS) {
+            next = step(tokens);
+        }
+        for _ in 0..GENERATED {
+            cpu_tokens.push(next);
+            next = step(&[next]);
+        }
+    }
+    for (what, plan) in [
+        (
+            "every layer's experts on the CPU",
+            experts(cfg.num_hidden_layers),
+        ),
+        ("12 layers' experts on the CPU", experts(12)),
+        ("placed from timings", auto),
+    ] {
+        let mut split = load(&plan);
+        let mut worst: std::collections::BTreeMap<&str, f32> = Default::default();
+        for run in &runs {
+            let off = split.replay(On::Split, run).expect("repeating a run");
+            let w = worst.entry(&run.graph).or_default();
+            *w = w.max(off);
+        }
+        println!("{what}: worst relative error {worst:?}");
+        assert_eq!(
+            worst.len(),
+            cfg.num_hidden_layers + 3,
+            "{what}: every graph is compared"
+        );
+        for (graph, w) in &worst {
+            assert!(
+                *w <= TOLERANCE,
+                "{what}: {graph} is off by {w:.2e} on the CPU's inputs, over {TOLERANCE:.0e}"
+            );
+        }
+
+        // Then the split on its own.
+        let mut logits = Vec::new();
+        for tokens in prompt.chunks(MAX_TOKENS) {
+            logits = split.step_many(On::Split, tokens).expect("the prompt");
+        }
+        let mut split_tokens = Vec::new();
+        for _ in 0..GENERATED {
+            let next = split.pick(&logits);
+            split_tokens.push(next);
+            logits = split.step(On::Split, next).expect("a step");
+        }
+        assert_eq!(
+            split_tokens, cpu_tokens,
+            "{what}: the split generated other tokens"
+        );
+    }
+}

@@ -198,7 +198,8 @@ fn node_shape(own: &Shape, derived: Option<&Vec<usize>>, rows: usize) -> Vec<usi
 
 /// Every DAG node's concrete shape at `rows` rows, for the nodes the graph maps to.
 ///
-/// Inputs take `rows` for their unknown dimensions; every other node applies its own
+/// Inputs take `rows` for their unknown dimensions, or their shape in `inputs` (by graph
+/// index, [`CompileOptions::input_shapes`]) where it gives one; every other node applies its own
 /// shape rule ([`teeny_core::graph::infer_output_shape`]) to its inputs' concrete
 /// shapes. Filling unknowns with `rows` node by node instead would be wrong for any
 /// op downstream of one whose row count is not the input's -- a linear after a
@@ -207,10 +208,13 @@ fn concrete_dag_shapes(
     graph: &Graph,
     graph_to_dag: &[usize],
     rows: usize,
+    inputs: &BTreeMap<usize, Vec<usize>>,
 ) -> HashMap<usize, Vec<usize>> {
     let mut shapes: Vec<Shape> = Vec::with_capacity(graph.nodes.len());
-    for node in &graph.nodes {
-        let shape = if node.inputs.is_empty() {
+    for (gi, node) in graph.nodes.iter().enumerate() {
+        let shape = if let Some(given) = inputs.get(&gi).filter(|_| node.inputs.is_empty()) {
+            given.iter().copied().map(Some).collect()
+        } else if node.inputs.is_empty() {
             node.shape.clone()
         } else {
             let inputs: Vec<&Shape> = node.inputs.iter().map(|&i| &shapes[i]).collect();
@@ -669,6 +673,12 @@ pub struct CompileOptions {
     /// The most memory each memory domain may hold ([`crate::memory`]): checked before the
     /// model allocates anything, and as its buffers grow. Empty, the default: unlimited.
     pub memory: MemoryLimits,
+    /// Concrete shapes for `Input` nodes, by graph index, at the row count the model is
+    /// compiled for, in place of their graph shapes: for an input that another model
+    /// computes, where a custom op's graph shape need not be what it really writes
+    /// (a [`crate::split::SplitModel`]'s segments). Change them with the row count through
+    /// [`BackendModel::set_rows_with`]. Empty, the default: every input as its graph says.
+    pub input_shapes: BTreeMap<usize, Vec<usize>>,
 }
 
 impl CompileOptions {
@@ -694,6 +704,7 @@ impl CompileOptions {
                 Err(_) => None,
             },
             memory: MemoryLimits::from_env()?,
+            input_shapes: BTreeMap::new(),
         })
     }
 }
@@ -1288,7 +1299,14 @@ impl<'a, B: Backend> BackendModel<'a, B> {
             names.entry(dag_idx).or_insert(name);
         }
 
-        let dag_shapes = concrete_dag_shapes(graph, &graph_to_dag, batch_size);
+        let dag_shapes =
+            concrete_dag_shapes(graph, &graph_to_dag, batch_size, &options.input_shapes);
+        // `options.input_shapes`, by DAG index.
+        let input_shapes: HashMap<usize, Vec<usize>> = options
+            .input_shapes
+            .iter()
+            .filter_map(|(&g, shape)| Some((*graph_to_dag.get(g)?, shape.clone())))
+            .collect();
         let memory = Self::reserve_load(
             device,
             &op_dag,
@@ -1308,6 +1326,7 @@ impl<'a, B: Backend> BackendModel<'a, B> {
             let dtype = op.output_dtype();
 
             let Some(runtime_op) = op.runtime_op().filter(|_| !op.is_input()) else {
+                let raw_output_shape = input_shapes.get(&idx).cloned().unwrap_or(raw_output_shape);
                 let n_elems: usize = raw_output_shape.iter().product();
                 let words = buffer_words(n_elems, dtype);
                 // An input holds its buffer for the whole run: the feed is written
@@ -1685,6 +1704,17 @@ impl<'a, B: Backend> BackendModel<'a, B> {
     /// would change its parameters' shapes or writes a padded output, since neither
     /// can follow a new row count.
     pub fn set_rows(&mut self, rows: usize) -> Result<()> {
+        self.set_rows_with(rows, &BTreeMap::new())
+    }
+
+    /// [`Self::set_rows`], with `inputs` giving `Input` nodes' concrete shapes at `rows`, by
+    /// graph index, as [`CompileOptions::input_shapes`] gave them at the compiled row count.
+    /// An input it doesn't name takes its graph shape.
+    pub fn set_rows_with(
+        &mut self,
+        rows: usize,
+        inputs: &BTreeMap<usize, Vec<usize>>,
+    ) -> Result<()> {
         ensure!(
             (1..=self.max_rows).contains(&rows),
             "rows {rows} is outside 1..={} this model was compiled for",
@@ -1693,15 +1723,20 @@ impl<'a, B: Backend> BackendModel<'a, B> {
         if rows == self.rows {
             return Ok(());
         }
+        let given = inputs;
+        let inputs: HashMap<usize, &Vec<usize>> = inputs
+            .iter()
+            .filter_map(|(&g, shape)| Some((*self.graph_to_dag.get(g)?, shape)))
+            .collect();
         // Resolve every node first, and commit only if all of them can follow.
-        let dag_shapes = concrete_dag_shapes(&self.graph, &self.graph_to_dag, rows);
+        let dag_shapes = concrete_dag_shapes(&self.graph, &self.graph_to_dag, rows, given);
         let mut shapes: Vec<Vec<usize>> = vec![Vec::new(); self.nodes.len()];
         let mut words: Vec<usize> = vec![0; self.nodes.len()];
         for &idx in &self.topo {
             let node = &self.nodes[idx];
             let raw = node_shape(&node.graph_shape, dag_shapes.get(&idx), rows);
             let shape = match &node.op {
-                None => raw,
+                None => inputs.get(&idx).map_or(raw, |s| (*s).clone()),
                 Some(op) => {
                     let parent_shapes: Vec<&[usize]> = self.parents[idx]
                         .iter()
@@ -1868,6 +1903,28 @@ impl<'a, B: Backend> BackendModel<'a, B> {
 
     /// The shape the op declared for parameter slot `param_idx` of node `node_idx`,
     /// which is what [`Self::load_param_f32`] checks a slot's data against.
+    /// The bytes node `idx`'s weights take in its buffers: 0 for a node without any, or
+    /// an `Input`.
+    pub fn node_param_bytes(&self, idx: usize) -> u64 {
+        self.nodes
+            .get(idx)
+            .and_then(|n| n.op.as_ref())
+            .map_or(0, |op| {
+                op.param_shapes
+                    .iter()
+                    .map(|ps| buffer_words(ps.iter().product(), self.nodes[idx].dtype) as u64 * 4)
+                    .sum()
+            })
+    }
+
+    /// The bytes of node `idx`'s output at the compiled row count, as f32 words: what a copy
+    /// of it to another memory domain moves.
+    pub fn node_out_bytes(&self, idx: usize) -> u64 {
+        self.nodes.get(idx).map_or(0, |n| {
+            (n.output_shape.iter().product::<usize>() * std::mem::size_of::<f32>()) as u64
+        })
+    }
+
     pub fn param_shape(&self, node_idx: usize, param_idx: usize) -> Option<&[usize]> {
         self.nodes
             .get(node_idx)?

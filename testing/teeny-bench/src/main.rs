@@ -51,6 +51,33 @@ struct Args {
     #[arg(long, requires = "model")]
     context: Option<u32>,
 
+    /// Run `--model` across these devices rather than one: `cuda:0,x86`. Needs a build with
+    /// `cuda` and `x86`, and `--cpu-experts` or `--placement auto`; cap the GPU with
+    /// `TEENY_MEMORY=cuda:0:10GiB`. Only inkling2 splits.
+    #[arg(long, requires = "model")]
+    devices: Option<String>,
+
+    /// With `--devices`: run the expert FFNs of this many layers on the CPU and the rest on
+    /// the GPU, like llama.cpp's `--n-cpu-moe`.
+    #[arg(long, requires = "devices", conflicts_with = "placement")]
+    cpu_experts: Option<usize>,
+
+    /// With `--devices`: `auto` places every op from timings tuned on both devices, under
+    /// the GPU's `TEENY_MEMORY` limit less `--gpu-headroom`; `cpu` runs every op on the CPU
+    /// through the same split path, as a reference.
+    #[arg(long, requires = "devices", value_parser = ["auto", "cpu"])]
+    placement: Option<String>,
+
+    /// With `--placement auto`: write each op's tuned timings on the GPU and the CPU, and
+    /// the side it was placed on, to this file as tab-separated values.
+    #[arg(long, requires = "placement")]
+    placement_table: Option<std::path::PathBuf>,
+
+    /// With `--placement auto`: the GiB of the GPU's limit left for activations, inputs and
+    /// buffers rather than weights.
+    #[arg(long, default_value_t = 1.5)]
+    gpu_headroom: f64,
+
     /// Benchmark the echo chat model in this process (to try the tool; its numbers mean
     /// nothing).
     #[arg(long, conflicts_with = "api_url")]
@@ -197,6 +224,24 @@ async fn main() -> anyhow::Result<()> {
         if let Some(n) = args.context {
             options = options.with_context_length(n);
         }
+        if let Some(devices) = &args.devices {
+            use teeny_llm::models::{SplitOptions, SplitPlacement};
+            let placement = match (args.cpu_experts, args.placement.as_deref()) {
+                (Some(n), _) => SplitPlacement::CpuExperts(n),
+                (None, Some("cpu")) => SplitPlacement::AllOnCpu,
+                (None, Some(_)) => SplitPlacement::Auto {
+                    headroom: (args.gpu_headroom * (1u64 << 30) as f64) as u64,
+                    table: args.placement_table.clone(),
+                },
+                (None, None) => {
+                    anyhow::bail!("--devices needs --cpu-experts <n> or --placement auto")
+                }
+            };
+            options = options.with_split(SplitOptions {
+                devices: devices.clone(),
+                placement,
+            });
+        }
         let started = Instant::now();
         let loaded = tokio::task::spawn_blocking(move || model.load(&options))
             .await
@@ -206,10 +251,11 @@ async fn main() -> anyhow::Result<()> {
         let chat = loaded
             .chat
             .with_context(|| format!("{model} serves no chat API"))?;
-        Box::new(LocalTarget::new(
-            chat,
-            &format!("in-process, {}", backend()),
-        ))
+        let label = match &args.devices {
+            Some(devices) => format!("in-process, across {devices}"),
+            None => format!("in-process, {}", backend()),
+        };
+        Box::new(LocalTarget::new(chat, &label))
     } else if args.echo {
         Box::new(LocalTarget::new(Arc::new(EchoChatModel), "in-process"))
     } else {
