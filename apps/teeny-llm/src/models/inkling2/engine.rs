@@ -60,7 +60,7 @@ struct Compiled<'d> {
 
 /// A graph compiled on one device, or across several ([`Engine::load_split`]).
 enum Net<'d> {
-    One(RuntimeModel<'d>),
+    One(Box<RuntimeModel<'d>>),
     Split(SplitModel<'d>),
 }
 
@@ -274,7 +274,7 @@ impl<'d> Pending<'d> {
                 )?;
                 let graph_to_dag = model.graph_to_dag();
                 let outs = outputs.iter().map(|t| graph_to_dag[t.node_id]).collect();
-                (Net::One(model), outs)
+                (Net::One(Box::new(model)), outs)
             }
             Place::Split {
                 devices,
