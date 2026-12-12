@@ -460,9 +460,10 @@ fn needed_tensors(src: &Source) -> Vec<String> {
             format!("{p}_amax"),
             format!("{p}_outer_scale_denominator"),
         ],
-        Source::PackedBf16(inner) | Source::LanesBf16(inner) | Source::LanesI8(inner) => {
-            needed_tensors(inner)
-        }
+        Source::PackedBf16(inner)
+        | Source::LanesBf16(inner)
+        | Source::LanesI8(inner)
+        | Source::W8a8(inner) => needed_tensors(inner),
     }
 }
 
@@ -665,7 +666,7 @@ fn convertible(dir: &Path) -> anyhow::Result<()> {
     let f32s = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
     let (experts, rows) = (2, 32);
     let embed = bf16(4 * 8, 0.1);
-    let q = bf16(32 * 8, 0.7);
+    let q = bf16(32 * 16, 0.7);
     // NVFP4: 16 weights a row, so 8 bytes, and one E4M3 scale per 16-weight block.
     let w13 = bytes(experts * rows * 8, 13);
     let scale: Vec<u8> = (0..experts * rows).map(|i| 0x30 + (i % 16) as u8).collect();
@@ -687,7 +688,7 @@ fn convertible(dir: &Path) -> anyhow::Result<()> {
         ),
         (
             format!("{l0}attn.q_proj.weight"),
-            t(Dtype::BF16, vec![32, 8], &q)?,
+            t(Dtype::BF16, vec![32, 16], &q)?,
         ),
         (
             "model.visual.patch.weight".to_string(),
@@ -773,8 +774,9 @@ fn test_the_converted_checkpoint_reads_as_the_original() {
         (
             0,
             &[
-                ("attn.q_proj.weight", vec![32, 8]),
-                ("attn.q_proj.weight_i8", vec![32, 3]),
+                ("attn.q_proj.weight", vec![32, 16]),
+                ("attn.q_proj.weight_i8", vec![32, 5]),
+                ("attn.q_proj.weight_w8a8", vec![32, 5]),
                 ("mlp.experts.weight_rows", vec![2, 32, 2]),
                 ("mlp.experts.folded_scale_rows", vec![2, 32, 1]),
                 ("mlp.experts.byte_scale_rows", vec![2, 32, 1]),

@@ -35,7 +35,9 @@ use super::kernels::expert_gemv_nvfp4::{
 };
 use super::runner::checkpoint_name;
 use super::weights::{Checkpoint, Encoding, pack_rows};
-use crate::kernels::linear::{int8_name, interleave_lanes, pack_bf16_halves, quantize_lanes_i8};
+use crate::kernels::linear::{
+    int8_name, interleave_lanes, pack_bf16_halves, quantize_lanes_i8, quantize_w8a8,
+};
 
 /// What a slot needs from the checkpoint.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -77,6 +79,10 @@ pub enum Source {
     /// Read what the inner source reads, then quantise it to int8 per output row
     /// for [`crate::kernels::linear::LinearLanesI8Op`]. The `.weight_i8` slots.
     LanesI8(Box<Source>),
+    /// [`Source::LanesI8`]'s int8 values in the tiles of a
+    /// [`LinearW8a8Op`](teeny_kernels::nn::mlp::linear_w8a8::LinearW8a8Op), quantised at
+    /// every load. The `.weight_w8a8` slots.
+    W8a8(Box<Source>),
 }
 
 /// Where each slot of a layer comes from.
@@ -98,6 +104,9 @@ fn resolve_slot(slot: &str, layer: usize) -> Source {
     }
     if let Some(stem) = slot.strip_suffix(".weight_i8") {
         return Source::LanesI8(Box::new(resolve_slot(&format!("{stem}.weight"), layer)));
+    }
+    if let Some(stem) = slot.strip_suffix(".weight_w8a8") {
+        return Source::W8a8(Box::new(resolve_slot(&format!("{stem}.weight"), layer)));
     }
     if let Some(stem) = slot.strip_suffix(".weight_lanes") {
         return Source::LanesBf16(Box::new(resolve_slot(&format!("{stem}.weight"), layer)));
@@ -173,9 +182,10 @@ fn missing_tensor(ck: &Checkpoint, src: &Source) -> Option<String> {
                 None
             }
         }
-        Source::PackedBf16(inner) | Source::LanesBf16(inner) | Source::LanesI8(inner) => {
-            missing_tensor(ck, inner)
-        }
+        Source::PackedBf16(inner)
+        | Source::LanesBf16(inner)
+        | Source::LanesI8(inner)
+        | Source::W8a8(inner) => missing_tensor(ck, inner),
     }
 }
 
@@ -337,6 +347,15 @@ fn read_source(
             }
             let values = read_source(ck, slot, inner, &[n, k])?;
             quantize_lanes_i8(&values, n, k).map_err(|e| anyhow::anyhow!("slot {slot}: {e}"))?
+        }
+        Source::W8a8(inner) => {
+            anyhow::ensure!(
+                declared.len() == 2 && declared[1] >= 1,
+                "slot {slot} is declared {declared:?}, expected [rows, words + 1]"
+            );
+            let (n, k) = (declared[0], (declared[1] - 1) * 4);
+            let values = read_source(ck, slot, inner, &[n, k])?;
+            quantize_w8a8(&values, n, k).map_err(|e| anyhow::anyhow!("slot {slot}: {e}"))?
         }
         Source::LanesBf16(inner) => {
             anyhow::ensure!(

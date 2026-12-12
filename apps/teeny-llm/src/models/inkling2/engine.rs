@@ -1019,6 +1019,33 @@ pub fn plan_offload(
 /// its weights, so this sizes only the activation buffers.
 pub const MAX_TOKENS: usize = 16;
 
+/// Compiles every graph's kernels into the kernel cache without loading any weights: what an
+/// ahead-of-time build runs (`cargo teeny package`), so a device without `teenyc` finds every
+/// kernel cached. The target and cache folder are the runtime's (`TEENYC_CAPABILITY`,
+/// `TEENYC_CACHE_DIR`); `force` recompiles kernels that are already cached.
+pub fn precompile(
+    device: &runtime::Device<'_>,
+    cfg: &Inkling2TextConfig,
+    capacity: usize,
+    force: bool,
+) -> anyhow::Result<()> {
+    let target = runtime::default_target(device)?;
+    for spec in graph_specs(cfg, capacity, &PastLen::default(), 1.0)? {
+        let graph: &Graph = &spec.graph.borrow();
+        RuntimeModel::compile(
+            device,
+            graph,
+            &TritonLowering::new(),
+            LoweringMode::Inference,
+            &target,
+            MAX_TOKENS,
+            force,
+        )
+        .with_context(|| format!("compiling {}", spec.key))?;
+    }
+    Ok(())
+}
+
 /// A loaded model, ready to generate.
 pub struct Engine<'d> {
     cfg: Inkling2TextConfig,

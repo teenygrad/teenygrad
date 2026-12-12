@@ -446,13 +446,10 @@ The experts are quantised, NVFP4 in layers 0-19 and MXFP8 in 20-23, and the kern
 inside the matmul. Only the text path runs. The module docs of `teeny_llm::models::inkling2`
 describe the model and how the engine walks it.
 
-It targets RISC-V only, and differs from FunctionGemma in three ways:
+It targets RISC-V first, and differs from FunctionGemma in two ways:
 
 - **Build flags.** `functiongemma3` and `cuda` are default features, so every build and test takes
   `--no-default-features --features inkling2,riscv` (or `inkling2,qemu`).
-- **No ahead-of-time build yet.** The `chat` example runs it, but its `--device` flag, which
-  `cargo teeny package` uses to compile a board's kernels on the host, supports FunctionGemma
-  only. On a board with teenyc, `--compile-only` compiles Inkling-2's kernels by loading it.
 - **A teenyc with `tt.gather`.** Its NVFP4 expert kernels need the lowering from
   [teenygrad/teeny#62](https://github.com/teenygrad/teeny/pull/62), in the teenyc published on
   2026-12-01 (`1.100.0 (d92804779 2026-12-01)`) and later. `cargo teeny install-toolchain` installs
@@ -1098,6 +1095,28 @@ linearly to about 22 GB/s at 8 threads.
   prototype reached 9.7 GB/s, against 13.5 GB/s for the X100 kernel. Only
   re-quantising the experts to the engine's int4 with block scales could change that,
   and that changes the model's numbers.
+- **The compiler's matrix kernels, 2026-12-12 (teenygrad#385).** teenyc now generates
+  the matrix instructions itself, so `INKLING2_W8A8_LINEARS=1` runs the int8 linears and
+  the unembedding on int8 activations (`LinearW8a8Op`) with no hand-written C. Set it when
+  building the board's kernels as well as when running. It stays off by default, because
+  prompts gain less than decode loses:
+
+  | 8 threads, 3 runs | pp128 | tg32 | a token |
+  |---|---|---|---|
+  | default | 5.3 tokens/s | **3.1** tokens/s | 328 ms |
+  | W8A8 on the X100s (`TEENYC_CAPABILITY=spacemit-k3-x100`) | **5.7** | 2.8 | 356 ms |
+  | W8A8 on the A100s, the rest on the X100s | 5.7 | 2.3 | 439 ms |
+
+  - The last row pins the linears with
+    `TEENY_PLACE='*attn.w*=a100,*gate_attn=a100,*mlp.gate=a100,*unembed*=a100'`.
+  - Timed alone (3072x2304), the linear takes 540 us for 16 tokens on the A100s, against
+    2,460 us for the default one on the X100s. The experts take most of a prompt's time,
+    so little of that shows.
+  - For one token, quantising the activations (39 us on the X100s, 87 us on the A100s) and
+    launching on another core group cost more than the linear saves.
+  - Running every op on the A100s is far slower: 1.2 tokens/s for both.
+  - Of three 64-token greedy answers, two are the same as the default's word for word and
+    the third differs in its last sentence. The X100s and the A100s gave identical text.
 - **Overlapping the two clusters has a 9% ceiling.** `INKLING2_DUMP_DAG` and
   `scripts/inkling2-overlap-sim.py` (both removed since; f39c3e78b has them) list-schedule the real layer DAGs with measured
   per-node times. Of 312 ms of layer kernels a token, the X100 side alone is 240 ms,
