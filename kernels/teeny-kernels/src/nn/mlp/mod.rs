@@ -16,3 +16,4 @@
 
 pub mod flatten;
 pub mod linear;
+pub mod quant_token;
