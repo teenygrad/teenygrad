@@ -423,6 +423,12 @@ impl Compiler for LlvmCompiler {
                         .map(|f| format!("+{f}"))
                         .collect();
                     cmd.arg(format!("-Ctarget-feature={}", features.join(",")));
+                    // `cfg(target_feature)` has only the features rustc knows, which leaves out
+                    // vendor extensions such as SpacemiT's IME. A kernel picks its code for
+                    // one with `cfg(kernel_feature = "...")`.
+                    for feature in &self.target_features {
+                        cmd.arg(format!("--cfg=kernel_feature=\"{feature}\""));
+                    }
                 }
                 if let Some(ptx_version) = self.ptx_version {
                     cmd.env("TEENYC_PTX_VERSION", ptx_version.to_string());
