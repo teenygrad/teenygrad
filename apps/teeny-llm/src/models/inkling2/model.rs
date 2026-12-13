@@ -47,6 +47,8 @@
 use super::naming::{RecordNamed, name_scope};
 use teeny_core::dtype::FloatBytes;
 use teeny_core::graph::{CustomData, Op, Shape, SymTensor};
+use teeny_kernels::nn::mlp::linear_w8a8::{Bias, LinearW8a8Op};
+use teeny_kernels::nn::mlp::quant_token::QuantTokenI8Op;
 
 use super::config::Inkling2TextConfig;
 use super::kernels::{
@@ -72,7 +74,9 @@ use super::kernels::{
     swiglu::SwigluOp,
 };
 use super::runner::Quant;
-use crate::kernels::linear::{I8_LANES, LANES, Linear4Bf16Op, LinearLanesBf16Op, LinearLanesI8Op};
+use crate::kernels::linear::{
+    I8_LANES, LANES, Linear4Bf16Op, LinearLanesBf16Op, LinearLanesI8Op, takes_w8a8,
+};
 
 fn wrap(like: &SymTensor, node_id: usize, shape: Shape) -> SymTensor {
     SymTensor {
@@ -93,7 +97,23 @@ fn add(a: &SymTensor, b: &SymTensor) -> SymTensor {
     wrap(a, node_id, shape)
 }
 
-/// Records a bias-free linear in the current scope, on int8 weights (`weight_i8`).
+/// `x` (`[T, k]`) quantised to int8 a token at a time: the node that does it already, if a
+/// linear on `x` came before, so the projections of one activation quantise it once.
+fn quantised<D: FloatBytes + Send + Sync + 'static>(x: &SymTensor, k: usize) -> SymTensor {
+    let found = x.graph.borrow().nodes.iter().position(|node| {
+        node.inputs == [x.node_id]
+            && matches!(&node.op, Op::Custom { data } if data.downcast_ref::<QuantTokenI8Op<D>>().is_some())
+    });
+    match found {
+        Some(id) => {
+            let shape = x.graph.borrow().nodes[id].shape.clone();
+            wrap(x, id, shape)
+        }
+        None => x.record_custom(CustomData::new(QuantTokenI8Op::<D>::new(k)), &[], None),
+    }
+}
+
+/// Records a bias-free linear in the current scope, on int8 weights.
 ///
 /// Every linear weight in the checkpoint is bf16, so it is kept as bf16, two to a
 /// word, and widened exactly in the kernel: half the bytes of f32 for the same
@@ -103,11 +123,22 @@ fn add(a: &SymTensor, b: &SymTensor) -> SymTensor {
 /// per output row at load: half the bytes again. A projection too narrow
 /// for whole blocks of lanes (24 outputs) keeps the lanes-along-`K` kernel and its
 /// `weight_bf16` slot.
+///
+/// `INKLING2_W8A8_LINEARS=1` makes the activations int8 too ([`LinearW8a8Op`], slot
+/// `weight_w8a8`), which is what a SpacemiT K3's matrix extensions multiply. It reads a
+/// prompt faster with the linears on the AI cores, but decodes slower, so it is off by
+/// default; `running-models.md` has the numbers.
 fn linear<D: FloatBytes + Send + Sync + 'static>(x: &SymTensor, k: usize, n: usize) -> SymTensor {
     // INKLING2_BF16_LINEARS keeps the exact bf16 weights, to compare against.
     let int8 = std::env::var_os("INKLING2_BF16_LINEARS").is_none();
+    let w8a8 = std::env::var("INKLING2_W8A8_LINEARS").is_ok_and(|v| v == "1");
     if int8 && n.is_multiple_of(I8_LANES) && k.is_multiple_of(4) {
-        x.record_named(CustomData::new(LinearLanesI8Op::<D>::new(k, n)), &[], None)
+        if w8a8 && takes_w8a8(n, k) {
+            let op = LinearW8a8Op::<D>::new(k, n, Bias::Without);
+            quantised::<D>(x, k).record_named(CustomData::new(op), &[], None)
+        } else {
+            x.record_named(CustomData::new(LinearLanesI8Op::<D>::new(k, n)), &[], None)
+        }
     } else if n.is_multiple_of(LANES) {
         x.record_named(
             CustomData::new(LinearLanesBf16Op::<D>::new(k, n)),
