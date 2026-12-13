@@ -110,7 +110,7 @@ impl<'a> Device<'a> for RiscvDevice<'a> {
             Some(capability) => whole_device_unit(
                 capability,
                 crate::host::vlen_bits(),
-                &teeny_elf::launcher::units::<RiscvArch>()?,
+                teeny_elf::launcher::units::<RiscvArch>,
             )?,
             None => UnitId::WHOLE_DEVICE,
         };
@@ -267,18 +267,22 @@ fn program_capability(
 /// than that core's, which would give wrong results there (#348). Then the unit whose core
 /// group runs `capability`, such as the K3's `a100` for `spacemit-k3-a100`; and an error,
 /// naming both widths, when no group does.
+///
+/// `units` lists the device's units, and is called only for a kernel too wide for unit 0:
+/// listing them reads the process's CPU limits from the system, about 70 us on a K3, and a
+/// model makes thousands of launches a token.
 #[cfg_attr(not(target_arch = "riscv64"), allow(dead_code))]
 fn whole_device_unit(
     capability: crate::compiler::target::Capability,
     vlen: usize,
-    units: &[UnitInfo],
+    units: impl FnOnce() -> Result<Vec<UnitInfo>>,
 ) -> Result<UnitId> {
     let min = capability.min_vlen_bits();
     if min <= vlen {
         return Ok(UnitId::WHOLE_DEVICE);
     }
     let name = capability.to_string();
-    match units
+    match units()?
         .iter()
         .find(|u| u.id != UnitId::WHOLE_DEVICE && u.capability.as_deref() == Some(name.as_str()))
     {
@@ -314,17 +318,19 @@ mod tests {
 
     #[test]
     fn test_a100_kernels_launched_from_x100_cores_run_on_the_a100_group() {
-        let unit = super::whole_device_unit(Capability::SpacemitK3A100, 256, &k3_units());
+        let unit = super::whole_device_unit(Capability::SpacemitK3A100, 256, || Ok(k3_units()));
         assert_eq!(unit.unwrap(), UnitId(2));
         // From an A100 core (a process moved with /proc/set_ai_thread) they run where they are.
-        let unit = super::whole_device_unit(Capability::SpacemitK3A100, 1024, &k3_units());
+        let unit = super::whole_device_unit(Capability::SpacemitK3A100, 1024, || Ok(k3_units()));
         assert_eq!(unit.unwrap(), UnitId::WHOLE_DEVICE);
     }
 
+    /// Without listing the units, which a launch can't afford (teenygrad#506).
     #[test]
     fn test_kernels_any_core_runs_stay_on_the_whole_device() {
         for capability in [Capability::SpacemitK3, Capability::SpacemitK3X100] {
-            let unit = super::whole_device_unit(capability, 256, &k3_units()).unwrap();
+            let unit = super::whole_device_unit(capability, 256, || panic!("listed the units"));
+            let unit = unit.unwrap();
             assert_eq!(unit, UnitId::WHOLE_DEVICE);
         }
     }
@@ -332,7 +338,7 @@ mod tests {
     #[test]
     fn test_wide_kernels_without_a_group_name_both_widths() {
         let units = vec![UnitInfo::whole_device(8, Domain::Host)];
-        let err = super::whole_device_unit(Capability::SpacemitK3A100, 256, &units)
+        let err = super::whole_device_unit(Capability::SpacemitK3A100, 256, || Ok(units))
             .unwrap_err()
             .to_string();
         assert!(err.contains("1024-bit") && err.contains("256-bit"), "{err}");
