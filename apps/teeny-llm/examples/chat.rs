@@ -271,6 +271,25 @@ fn precompile(args: &Args, model: Model, device: &str) -> anyhow::Result<u32> {
             }
             Ok(context)
         }
+        #[cfg(feature = "inkling2")]
+        Model::Inkling2Mini => {
+            use teeny_llm::models::inkling2::serve::DEFAULT_CONTEXT;
+            use teeny_llm::models::inkling2::{Inkling2Config, engine};
+            use teeny_runtime as runtime;
+
+            anyhow::ensure!(
+                device == runtime::BACKEND_NAME,
+                "--device {device}: this build compiles for {}; rebuild with the `{device}` \
+                 feature",
+                runtime::BACKEND_NAME
+            );
+            let context = args.context.unwrap_or(DEFAULT_CONTEXT);
+            let model_dir = model.prepare(&load_options(args))?;
+            let cfg = Inkling2Config::load(&model_dir.join("config.json"))?.text_config;
+            let device = runtime::open()?;
+            engine::precompile(&device, &cfg, context as usize, args.aot.force)?;
+            Ok(context)
+        }
         #[allow(unreachable_patterns)]
         _ => {
             let _ = (args, device);

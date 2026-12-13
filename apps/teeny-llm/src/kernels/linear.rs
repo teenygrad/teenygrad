@@ -25,6 +25,7 @@
 //! Grid: `M * N / 4` (`N` must be a multiple of 4).
 
 use teeny_core::dtype::{AddOffsets, Comparison, Float, Tensor};
+use teeny_kernels::nn::mlp::linear_w8a8::{TILE_COLS, TILE_ROWS, pack_w8a8_weights};
 use teeny_macros::kernel;
 use teeny_triton::triton::*;
 
@@ -744,6 +745,44 @@ mod bf16_tests {
     }
 }
 
+#[cfg(test)]
+mod int8_tests {
+    use super::{quantize_lanes_i8, quantize_w8a8};
+
+    /// The two int8 layouts hold the same values and scales, each in its own order.
+    #[test]
+    fn test_w8a8_tiles_hold_the_same_int8_values_as_the_lanes() {
+        let (n, k) = (64, 48);
+        let mut w: Vec<f32> = (0..n * k).map(|i| (i as f32 * 0.37).sin()).collect();
+        w[5 * k..6 * k].fill(0.0);
+        let bytes = |words: &[f32]| -> Vec<u8> {
+            let words = words[..n * k / 4].iter();
+            words.flat_map(|v| v.to_bits().to_le_bytes()).collect()
+        };
+        let lanes = quantize_lanes_i8(&w, n, k).unwrap();
+        let tiles = quantize_w8a8(&w, n, k).unwrap();
+        assert_eq!(lanes[n * k / 4..], tiles[n * k / 4..], "the scales");
+        let (lanes, tiles) = (bytes(&lanes), bytes(&tiles));
+        for row in 0..n {
+            for col in 0..k {
+                let lane = lanes[(row / 32 * k + col) * 32 + row % 32];
+                let tile = tiles[row / 8 * 8 * k + col / 16 * 128 + row % 8 * 16 + col % 16];
+                assert_eq!(
+                    i32::from(lane) - 128,
+                    i32::from(tile as i8),
+                    "[{row}, {col}]"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_w8a8_refuses_a_weight_that_does_not_fill_its_tiles() {
+        let err = quantize_w8a8(&[0.0; 12 * 16], 12, 16).unwrap_err();
+        assert!(err.contains("a multiple of 8"), "{err}");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Output features as lanes
 // ---------------------------------------------------------------------------
@@ -1139,6 +1178,48 @@ pub fn int8_name(weight: &str) -> String {
     format!("{weight}.i8x{I8_LANES}")
 }
 
+/// Whether an `[n, k]` weight fills the tiles of a
+/// [`LinearW8a8Op`](teeny_kernels::nn::mlp::linear_w8a8::LinearW8a8Op).
+pub fn takes_w8a8(n: usize, k: usize) -> bool {
+    n.is_multiple_of(TILE_ROWS) && k.is_multiple_of(TILE_COLS)
+}
+
+/// Quantises a row-major `[n, k]` matrix to a
+/// [`LinearW8a8Op`](teeny_kernels::nn::mlp::linear_w8a8::LinearW8a8Op)'s parameter: the int8
+/// values and scales [`quantize_lanes_i8`] computes, in [`pack_w8a8_weights`]' layout.
+pub fn quantize_w8a8(values: &[f32], n: usize, k: usize) -> Result<Vec<f32>, String> {
+    if !takes_w8a8(n, k) || values.len() != n * k {
+        return Err(format!(
+            "W8A8: {} values are not {n} rows (a multiple of {TILE_ROWS}) of {k} (a multiple of \
+             {TILE_COLS})",
+            values.len()
+        ));
+    }
+    let mut weights = Vec::with_capacity(n * k);
+    let mut scales = Vec::with_capacity(n);
+    for row in values.chunks_exact(k) {
+        let scale = row_scale(row);
+        weights.extend(row.iter().map(|&v| quantize_i8(v, scale)));
+        scales.push(scale);
+    }
+    Ok(pack_w8a8_weights(&weights, &scales, None, n, k)
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&b| f32::from_bits(u32::from_le_bytes(b)))
+        .collect())
+}
+
+/// The scale that makes a row's largest magnitude 127.
+fn row_scale(row: &[f32]) -> f32 {
+    let max = row.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    if max > 0.0 { max / 127.0 } else { 1.0 }
+}
+
+fn quantize_i8(v: f32, scale: f32) -> i8 {
+    (v / scale).round().clamp(-127.0, 127.0) as i8
+}
+
 /// [`linear_lanes_bf16_forward`] on int8 weights with one f32 scale per output.
 ///
 /// Decode reads every linear weight once per token and runs at memory bandwidth,
@@ -1354,11 +1435,10 @@ pub fn quantize_lanes_i8(values: &[f32], n: usize, k: usize) -> Result<Vec<f32>,
     let mut bytes = vec![0u8; n * k];
     let mut scales = Vec::with_capacity(n);
     for (r, row) in values.chunks_exact(k).enumerate() {
-        let max = row.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-        let scale = if max > 0.0 { max / 127.0 } else { 1.0 };
+        let scale = row_scale(row);
         let (block, lane) = (r / I8_LANES, r % I8_LANES);
         for (c, &v) in row.iter().enumerate() {
-            let q = (v / scale).round().clamp(-127.0, 127.0) as i32;
+            let q = i32::from(quantize_i8(v, scale));
             bytes[(block * k + c) * I8_LANES + lane] = (q + 128) as u8;
         }
         scales.push(scale);
