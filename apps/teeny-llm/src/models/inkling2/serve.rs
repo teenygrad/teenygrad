@@ -34,7 +34,7 @@ use teeny_runtime as runtime;
 
 use super::Inkling2Config;
 use super::chat::Chat;
-use super::engine::{Engine, MAX_TOKENS};
+use super::engine::{Engine, MAX_TOKENS, On};
 use super::weights::Checkpoint;
 use crate::chat::{
     Capabilities, ChatEvent, ChatFinishReason, ChatModel, ChatRequest, ChatStream, ChatUsage,
@@ -72,6 +72,10 @@ pub(crate) fn load(model: Model, options: &LoadOptions) -> Result<LoadedModel> {
         .name(format!("{model}"))
         .stack_size(WORKER_STACK)
         .spawn(move || {
+            if let Some(split) = progress.split.clone() {
+                serve_split(&split, &dir, context as usize, &progress, ready_tx, inbox);
+                return;
+            }
             let device = match runtime::open() {
                 Ok(d) => d,
                 Err(e) => {
@@ -92,7 +96,7 @@ pub(crate) fn load(model: Model, options: &LoadOptions) -> Result<LoadedModel> {
             let _ = ready_tx.send(Ok(()));
             // Runs until every handle is dropped, which closes the channel.
             for job in inbox {
-                worker.run(&device, job);
+                worker.run((&device).into(), job);
             }
         })
         .map_err(|e| Error::Inference(format!("starting the {model} worker thread: {e}")))?;
@@ -254,6 +258,66 @@ fn template_messages(request: &ChatRequest) -> Result<Value> {
     Ok(Value::Array(messages))
 }
 
+/// [`load`]'s worker across devices: opens them, loads the engine split across them as
+/// `split` says, then serves `inbox`.
+#[cfg(any(feature = "cuda", feature = "x86"))]
+fn serve_split(
+    split: &crate::models::SplitOptions,
+    dir: &std::path::Path,
+    capacity: usize,
+    options: &LoadOptions,
+    ready: mpsc::SyncSender<Result<()>>,
+    inbox: mpsc::Receiver<Job>,
+) {
+    let fail = |what: &str, e: anyhow::Error| Error::Inference(format!("{what}: {e:#}"));
+    let devices = match runtime::split::SplitDevices::open(&split.devices) {
+        Ok(d) => d,
+        Err(e) => {
+            let _ = ready.send(Err(fail(&format!("opening {}", split.devices), e)));
+            return;
+        }
+    };
+    let sides = match devices.sides() {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = ready.send(Err(fail("preparing the devices", e)));
+            return;
+        }
+    };
+    let refs: Vec<&dyn runtime::split::SplitDevice<'_>> =
+        sides.iter().map(|s| s.as_ref()).collect();
+    let mut worker = match Worker::start_split(&refs, split, dir, capacity, options) {
+        Ok(w) => w,
+        Err(e) => {
+            let _ = ready.send(Err(e));
+            return;
+        }
+    };
+    let _ = ready.send(Ok(()));
+    for job in inbox {
+        worker.run(On::Split, job);
+    }
+}
+
+/// [`load`]'s worker across devices, in a build that can't open them.
+#[cfg(not(any(feature = "cuda", feature = "x86")))]
+fn serve_split(
+    split: &crate::models::SplitOptions,
+    _dir: &std::path::Path,
+    _capacity: usize,
+    _options: &LoadOptions,
+    ready: mpsc::SyncSender<Result<()>>,
+    _inbox: mpsc::Receiver<Job>,
+) {
+    let _ = ready.send(Err(Error::InvalidParameter {
+        parameter: "split".into(),
+        detail: format!(
+            "this build can't open {}: splitting needs a build with cuda and x86",
+            split.devices
+        ),
+    }));
+}
+
 /// The parts of a loaded model that live on its worker thread.
 struct Worker<'d> {
     chat: Chat,
@@ -289,8 +353,113 @@ impl<'d> Worker<'d> {
         })
     }
 
+    /// [`Self::start`] across `devices`, a GPU and the CPU, the ops on the CPU as `split`
+    /// says. Reports what went where and the GPU memory the weights hold.
+    #[cfg(any(feature = "cuda", feature = "x86"))]
+    fn start_split(
+        devices: &[&dyn runtime::split::SplitDevice<'d>],
+        split: &crate::models::SplitOptions,
+        dir: &std::path::Path,
+        capacity: usize,
+        options: &LoadOptions,
+    ) -> Result<Self> {
+        use super::engine::{SplitPlan, plan_offload};
+        use crate::models::SplitPlacement;
+        let weights = |what: &str, e: anyhow::Error| Error::Weights(format!("{what}: {e:#}"));
+        let failed = |what: &str, e: anyhow::Error| Error::Inference(format!("{what}: {e:#}"));
+        let chat = Chat::load(dir).map_err(|e| weights("reading the chat template", e))?;
+        let cfg = Inkling2Config::load(&dir.join("config.json"))
+            .map_err(|e| weights("reading config.json", e))?
+            .text_config;
+        let gpu = devices
+            .iter()
+            .map(|d| d.name().to_string())
+            .find(|n| n.contains(':'))
+            .ok_or_else(|| Error::InvalidParameter {
+                parameter: "split".into(),
+                detail: format!("{} names no GPU", split.devices),
+            })?;
+        let plan = match &split.placement {
+            SplitPlacement::CpuExperts(n) => {
+                let plan = SplitPlan::cpu_experts(&cfg, *n).map_err(|e| failed("placing", e))?;
+                if let SplitPlan::CpuExperts(layers) = &plan {
+                    options.report(&format!("the experts of layers {layers:?} on the CPU"));
+                }
+                plan
+            }
+            SplitPlacement::AllOnCpu => SplitPlan::AllOn(teeny_runtime::offload::Side::Host),
+            SplitPlacement::Auto { headroom, table } => {
+                let limits = runtime::memory::MemoryLimits::from_env()
+                    .map_err(|e| failed("reading TEENY_MEMORY", e))?;
+                let limit = limits.limit(&gpu).ok_or_else(|| Error::InvalidParameter {
+                    parameter: "split".into(),
+                    detail: format!(
+                        "placing automatically needs a limit on {gpu}: set TEENY_MEMORY={gpu}:10GiB"
+                    ),
+                })?;
+                let budget = limit.saturating_sub(*headroom);
+                options.report(&format!(
+                    "placing under {} of weights on {gpu} ({} less {} of headroom)",
+                    runtime::memory::gib(budget),
+                    runtime::memory::gib(limit),
+                    runtime::memory::gib(*headroom)
+                ));
+                let (plan, report) = plan_offload(
+                    devices,
+                    &cfg,
+                    capacity,
+                    1.0,
+                    budget,
+                    &runtime::tune::TuneOptions::default(),
+                    &|what| options.report(what),
+                )
+                .map_err(|e| failed("placing across the devices", e))?;
+                options.report(&format!(
+                    "placed {} of {} ops on the CPU, {} of weights; {} stay on {gpu}; \
+                     an estimated {:.1} ms a token",
+                    report.host_ops,
+                    report.ops,
+                    runtime::memory::gib(report.host_bytes),
+                    runtime::memory::gib(report.placement.gpu_bytes),
+                    report.placement.total_ns / 1e6
+                ));
+                if let Some(path) = table {
+                    std::fs::write(path, report.table_tsv()).map_err(|e| {
+                        Error::Inference(format!(
+                            "writing the placement's timings to {}: {e}",
+                            path.display()
+                        ))
+                    })?;
+                    options.report(&format!(
+                        "wrote each op's timings and side to {}",
+                        path.display()
+                    ));
+                }
+                plan
+            }
+        };
+        let mut ck = Checkpoint::open(dir).map_err(|e| weights("opening the checkpoint", e))?;
+        options.report(&format!(
+            "compiling and loading {} layers across {}",
+            cfg.num_hidden_layers, split.devices
+        ));
+        let engine = Engine::load_split(devices, &plan, cfg, 1.0, &mut ck, capacity)
+            .map_err(|e| weights("loading the engine", e))?;
+        let (segments, crossings) = engine.token_segments();
+        options.report(&format!(
+            "{gpu} holds {}; a token runs {segments} segments, passing {crossings} values \
+             between them through host memory",
+            runtime::memory::gib(runtime::memory::held(&gpu))
+        ));
+        Ok(Self {
+            chat,
+            engine,
+            capacity,
+        })
+    }
+
     /// Answers `job`, streaming its events. A client that goes away stops the generation.
-    fn run(&mut self, device: &runtime::Device<'d>, job: Job) {
+    fn run(&mut self, device: On<'_, 'd>, job: Job) {
         let Job {
             accepted,
             messages,

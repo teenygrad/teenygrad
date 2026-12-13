@@ -38,7 +38,7 @@ mod scope;
 #[cfg(any(feature = "functiongemma3", feature = "inkling2"))]
 pub mod tune;
 
-pub use load::{Download, LoadOptions, LoadedModel, Progress};
+pub use load::{Download, LoadOptions, LoadedModel, Progress, SplitOptions, SplitPlacement};
 
 /// A model this build of teeny-llm can run: one variant per model family (and
 /// version) whose feature is enabled, so a binary only offers what it was built with.

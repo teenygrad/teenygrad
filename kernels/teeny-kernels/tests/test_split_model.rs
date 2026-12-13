@@ -610,3 +610,108 @@ fn test_a_split_across_two_gpus_and_the_cpu_matches_one_gpu() {
     let got = model.run(&[&input()], &[n.out]).expect("replaying");
     assert_close("out, replayed", &got[0], &want[2]);
 }
+
+/// A placement's node-by-node devices win over pins, an input nothing reads still takes a
+/// feed as it does on one device, and each side measures the graph's ops and its link to
+/// the host (teenygrad#497).
+#[test]
+fn test_assigned_devices_take_the_same_feeds_and_each_side_measures_the_graph() {
+    dotenv::dotenv().ok();
+    let gpu = teeny_runtime::open().expect("opening the GPU");
+    let cpu = <X86 as Backend>::Device::new(Default::default());
+    let want = on_gpu(&gpu);
+    let gpu_side = OnDevice::<Cuda>::new(
+        &gpu,
+        <Cuda as Backend>::default_target(&gpu).expect("the GPU's target"),
+    )
+    .expect("naming the GPU");
+    let cpu_side = OnDevice::<X86>::new(
+        &cpu,
+        <X86 as Backend>::default_target(&cpu).expect("the CPU's target"),
+    )
+    .expect("naming the CPU");
+    let devices: [&dyn SplitDevice<'_>; 2] = [&gpu_side, &cpu_side];
+
+    let (mut g, n, skip) = graph();
+    // An input after `x` that no op reads.
+    let unread = g.add_node(Op::Input, vec![], DtypeRepr::F32, vec![Some(ROWS), Some(3)]);
+    // `act` and `down` on the CPU by assignment, though a pin says everything is on the GPU.
+    let assigned = [(n.act, 1), (n.down, 1)].into_iter().collect();
+    let mut model = SplitModel::compile_assigned(
+        &devices,
+        &g,
+        &TritonLowering::new(),
+        LoweringMode::Inference,
+        ROWS,
+        false,
+        &Pins::parse("*=cuda").expect("pins"),
+        &assigned,
+        &teeny_runtime::memory::MemoryLimits::default(),
+    )
+    .unwrap_or_else(|e| panic!("compiling with assigned devices: {e:#}"));
+    assert_eq!(model.node_device(n.act), Some("x86"));
+    assert_eq!(model.node_device(n.down), Some("x86"));
+    assert_eq!(model.node_device(skip), Some("cuda:0"));
+    assert_eq!(model.feed_nodes(), &[n.x, unread]);
+    for (key, slot) in model.param_info_named() {
+        model.load_param_f32(slot, &param(&key)).expect("loading");
+    }
+    let got = model
+        .run(&[&input(), &[0.0; ROWS * 3]], &[n.out])
+        .unwrap_or_else(|e| panic!("running: {e:#}"));
+    assert_close("out", &got[0], &want[2]);
+
+    // A device that isn't among them is refused.
+    let wrong = [(n.act, 2)].into_iter().collect();
+    let err = SplitModel::compile_assigned(
+        &devices,
+        &g,
+        &TritonLowering::new(),
+        LoweringMode::Inference,
+        ROWS,
+        false,
+        &Pins::default(),
+        &wrong,
+        &teeny_runtime::memory::MemoryLimits::default(),
+    )
+    .err()
+    .expect("device 2 of 2")
+    .to_string();
+    assert!(err.contains("there are 2"), "{err}");
+
+    // Every op is timed on both sides, at both row counts; the Linears hold weights.
+    let (g, n, _) = graph();
+    let tune = teeny_runtime::tune::TuneOptions::default();
+    for side in devices {
+        let found = side
+            .measure(
+                &g,
+                &TritonLowering::new(),
+                LoweringMode::Inference,
+                &[1, ROWS],
+                &tune,
+                &mut teeny_runtime::tune::Rng::new(5),
+            )
+            .unwrap_or_else(|e| panic!("measuring on {}: {e:#}", side.name()));
+        for op in [n.up, n.act, n.down, n.out] {
+            let ns = &found.ns[&op];
+            assert!(
+                ns.iter().all(|t| t.is_some_and(|t| t > 0.0)),
+                "{} on {}: {ns:?}",
+                op,
+                side.name()
+            );
+        }
+        assert_eq!(
+            found.param_bytes[&n.up],
+            ((HIDDEN * IN + HIDDEN) * 4) as u64
+        );
+        assert_eq!(found.param_bytes.get(&n.act).copied().unwrap_or(0), 0);
+    }
+    let link = gpu_side
+        .measure_link()
+        .expect("measuring the link")
+        .expect("a GPU has a link to the host");
+    assert!(link.latency_ns > 0.0 && link.bytes_per_ns > 0.1, "{link:?}");
+    assert!(cpu_side.measure_link().expect("the CPU's link").is_none());
+}

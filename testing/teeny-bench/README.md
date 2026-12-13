@@ -32,6 +32,11 @@ cargo run --release -p teeny-bench -- --echo                              # try 
 | `-o, --output` | `md` | `md` (a table) or `json` (everything, each run included) |
 | `--model-dir`, `--context` | | as for teeny-api |
 | `--api-model` | first listed | the model to ask teeny-api for |
+| `--devices` | | run `--model` across these devices, e.g. `cuda:0,x86`; see [below](#across-a-gpu-and-the-cpu) |
+| `--cpu-experts` | | with `--devices`: the number of layers whose experts run on the CPU |
+| `--placement` | | with `--devices`: `auto` places each op from timings; `cpu` runs everything on the CPU |
+| `--gpu-headroom` | `1.5` | with `--placement auto`: GiB of the GPU's limit to keep free of weights |
+| `--placement-table` | | with `--placement auto`: write each op's timings and its side to this TSV file |
 
 For example, FunctionGemma on an NVIDIA GeForce RTX 5070 (CUDA, release build):
 
@@ -44,6 +49,27 @@ For example, FunctionGemma on an NVIDIA GeForce RTX 5070 (CUDA, release build):
 | pp512 | 512 | 9 | 1 | 849.9 ± 14.1 | 603.2 ms |  |  |  |
 | tg64 | 18 | 9 | 64 | 80.5 ± 0.6 | 44.2 ms | 12.3 ms | 12.8 ms | 14.0 ms |
 | tg128 | 18 | 9 | 128 | 78.4 ± 0.6 | 42.5 ms | 12.7 ms | 13.4 ms | 14.8 ms |
+
+## Across a GPU and the CPU
+
+Inkling-2 can run across a GPU and the CPU when its weights don't fit on the GPU. Build with
+both backends, cap the GPU with `TEENY_MEMORY`, and say what goes on the CPU:
+
+```bash
+# The experts of 12 layers on the CPU, like llama.cpp's --n-cpu-moe 12.
+TEENY_MEMORY=cuda:0:10GiB cargo run --release -p teeny-bench --features inkling2,cuda,x86 -- \
+    --model inkling2 --devices cuda:0,x86 --cpu-experts 12
+
+# Each op placed from its timings on both devices.
+TEENY_MEMORY=cuda:0:10GiB cargo run --release -p teeny-bench --features inkling2,cuda,x86 -- \
+    --model inkling2 --devices cuda:0,x86 --placement auto
+```
+
+- **`--cpu-experts N`** moves the layers that run once per token first, since Inkling-2's core
+  layers run three times.
+- **`--placement auto`** tunes every op on both devices, then picks the cheapest placement that
+  keeps the weights under the GPU's limit less `--gpu-headroom`. It needs a `TEENY_MEMORY` limit.
+- Loading fails if a placement goes over the GPU's limit. With `--cpu-experts`, raise `N`.
 
 ## How it measures
 

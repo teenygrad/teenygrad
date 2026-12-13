@@ -50,6 +50,37 @@ pub struct LoadOptions {
     /// Whether loading may download weights that are not cached. Only builds with the
     /// `download` feature can.
     pub download: Download,
+    /// Runs the model across a GPU and the CPU rather than on one device; `None` for one
+    /// device. Only Inkling-2 can, in a build with `cuda` and `x86`.
+    pub split: Option<SplitOptions>,
+}
+
+/// How to run a model across devices: [`LoadOptions::split`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SplitOptions {
+    /// The devices, as `teeny_runtime::split::SplitDevices::open` takes them: `cuda:0,x86`.
+    pub devices: String,
+    /// Which ops run on the CPU.
+    pub placement: SplitPlacement,
+}
+
+/// Which of a split model's ops run on the CPU.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SplitPlacement {
+    /// The expert FFNs of this many layers, everything else on the GPU: llama.cpp's
+    /// `--n-cpu-moe`.
+    CpuExperts(usize),
+    /// Every op on the CPU, through the split path: a reference for the others.
+    AllOnCpu,
+    /// Placed from timings tuned on both devices, under the GPU's `TEENY_MEMORY` limit less
+    /// `headroom` bytes, which is left for activations, inputs and buffers.
+    Auto {
+        /// The bytes of the GPU's limit not given to weights.
+        headroom: u64,
+        /// Where to write every op's tuned timings on both sides and the side it went
+        /// to, as tab-separated values; `None` to not write them.
+        table: Option<PathBuf>,
+    },
 }
 
 /// Whether [`Model::load`] may fetch weights from the Hugging Face hub.
@@ -69,6 +100,7 @@ impl fmt::Debug for LoadOptions {
             .field("context_length", &self.context_length)
             .field("progress", &self.progress.as_ref().map(|_| "..."))
             .field("download", &self.download)
+            .field("split", &self.split)
             .finish()
     }
 }
@@ -89,6 +121,12 @@ impl LoadOptions {
     /// Sets whether loading may download weights that are not cached.
     pub fn with_download(mut self, download: Download) -> Self {
         self.download = download;
+        self
+    }
+
+    /// Runs the model across devices, as `split` says.
+    pub fn with_split(mut self, split: SplitOptions) -> Self {
+        self.split = Some(split);
         self
     }
 
@@ -276,6 +314,11 @@ impl Model {
         // With no model feature enabled there is nothing to load, and `options` is unused.
         let _ = options;
         match self {
+            #[cfg(feature = "functiongemma3")]
+            Model::FunctionGemma3 if options.split.is_some() => Err(Error::InvalidParameter {
+                parameter: "split".into(),
+                detail: format!("{self} runs on one device; only inkling2 splits across devices"),
+            }),
             #[cfg(feature = "functiongemma3")]
             Model::FunctionGemma3 => super::functiongemma::load(self, options),
             #[cfg(all(feature = "inkling2", feature = "backend"))]
