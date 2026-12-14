@@ -87,6 +87,11 @@ fn check(status: cuda::CUresult, what: &str) -> Result<()> {
 pub struct CudaStream {
     stream: cuda::CUstream,
     capturing: bool,
+    /// The graph node of each kernel launched through the [`Stream`] trait in the capture
+    /// under way.
+    ///
+    /// [`Stream`]: teeny_core::device::stream::Stream
+    launched: std::cell::RefCell<Vec<cuda::CUgraphNode>>,
     /// The `dst += src` kernel behind `add_f32`, loaded on first use.
     #[cfg(feature = "training")]
     accumulate: std::cell::OnceCell<CudaProgram<'static, crate::device::program::ErasedKernel>>,
@@ -104,6 +109,7 @@ impl CudaStream {
         Ok(Self {
             stream,
             capturing: false,
+            launched: std::cell::RefCell::default(),
             #[cfg(feature = "training")]
             accumulate: std::cell::OnceCell::new(),
         })
@@ -153,7 +159,46 @@ impl CudaStream {
             "cuStreamBeginCapture",
         )?;
         self.capturing = true;
+        self.launched.get_mut().clear();
         Ok(())
+    }
+
+    /// The graph node the last call on this stream recorded.
+    fn last_recorded(&self) -> Result<cuda::CUgraphNode> {
+        let mut status = 0;
+        let mut nodes: *const cuda::CUgraphNode = std::ptr::null();
+        let mut count = 0usize;
+        // SAFETY: every out-pointer is live or null, as the call allows. The nodes belong to
+        // the stream and are read before anything else is issued on it.
+        let last = unsafe {
+            #[cfg(cuda_capture_info_v3)]
+            let found = cuda::cuStreamGetCaptureInfo_v3(
+                self.stream,
+                &mut status,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut nodes,
+                std::ptr::null_mut(),
+                &mut count,
+            );
+            #[cfg(not(cuda_capture_info_v3))]
+            let found = cuda::cuStreamGetCaptureInfo_v2(
+                self.stream,
+                &mut status,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut nodes,
+                &mut count,
+            );
+            check(found, "cuStreamGetCaptureInfo")?;
+            (count == 1 && !nodes.is_null()).then(|| *nodes)
+        };
+        last.ok_or_else(|| {
+            anyhow::anyhow!(
+                "a launch recorded on a stream left {count} graph nodes for the next to follow, \
+                 not its own"
+            )
+        })
     }
 
     /// Stops recording and instantiates what was recorded, ready to [`CudaGraphExec::launch`].
@@ -169,9 +214,15 @@ impl CudaStream {
         }
         let mut exec: cuda::CUgraphExec = std::ptr::null_mut();
         let instantiated = unsafe { cuda::cuGraphInstantiateWithFlags(&mut exec, graph, 0) };
-        unsafe { cuda::cuGraphDestroy(graph) };
-        check(instantiated, "cuGraphInstantiateWithFlags")?;
-        Ok(CudaGraphExec { exec })
+        if instantiated != cuda::cudaError_enum_CUDA_SUCCESS {
+            unsafe { cuda::cuGraphDestroy(graph) };
+            check(instantiated, "cuGraphInstantiateWithFlags")?;
+        }
+        Ok(CudaGraphExec {
+            exec,
+            graph,
+            launches: self.launched.take(),
+        })
     }
 
     /// Ends a capture that failed part-way, discarding what it recorded. A no-op when
@@ -234,7 +285,55 @@ impl<'a> teeny_core::device::stream::Stream<'a> for CudaStream {
         // Triton's trailing parameters: the global scratch pad, then the profile one.
         packer.visit_ptr(scratch);
         packer.visit_ptr(std::ptr::null_mut());
-        CudaDevice::launch_on_stream_raw(program, cfg, &mut packer, self.stream)
+        CudaDevice::launch_on_stream_raw(program, cfg, &mut packer, self.stream)?;
+        if self.capturing {
+            let node = self.last_recorded()?;
+            self.launched.borrow_mut().push(node);
+        }
+        Ok(())
+    }
+
+    fn set_launch_args<K: Kernel>(
+        &self,
+        recording: &CudaGraphExec,
+        launch: usize,
+        program: &CudaProgram<'a, K>,
+        cfg: &CudaLaunchConfig,
+        args: K::Args<'a>,
+        scratch: teeny_core::model::RawPtr,
+    ) -> Result<()> {
+        let &node = recording.launches.get(launch).ok_or_else(|| {
+            anyhow::anyhow!(
+                "the graph recorded {} launches, so it has no launch {launch}",
+                recording.launches.len()
+            )
+        })?;
+        let mut packer = CudaArgPacker::new();
+        args.visit_args(&mut packer);
+        packer.visit_ptr(scratch);
+        packer.visit_ptr(std::ptr::null_mut());
+        packer.check_pointer_alignment()?;
+        let mut ptrs = packer.as_ptrs();
+        let params = cuda::CUDA_KERNEL_NODE_PARAMS {
+            func: program.function,
+            gridDimX: cfg.grid[0],
+            gridDimY: cfg.grid[1],
+            gridDimZ: cfg.grid[2],
+            blockDimX: cfg.block[0],
+            blockDimY: cfg.block[1],
+            blockDimZ: cfg.block[2],
+            sharedMemBytes: program.metadata.shared,
+            kernelParams: ptrs.as_mut_ptr(),
+            extra: std::ptr::null_mut(),
+            kern: std::ptr::null_mut(),
+            ctx: std::ptr::null_mut(),
+        };
+        // SAFETY: the node is one of the graph `exec` was instantiated from, which the
+        // recording keeps, and CUDA copies the arguments before it returns.
+        check(
+            unsafe { cuda::cuGraphExecKernelNodeSetParams_v2(recording.exec, node, &params) },
+            "cuGraphExecKernelNodeSetParams",
+        )
     }
 
     fn zero(&self, dst: teeny_core::model::RawPtr, bytes: usize) -> Result<()> {
@@ -326,6 +425,12 @@ impl<'a> teeny_core::device::stream::Stream<'a> for CudaStream {
 /// A captured CUDA graph, instantiated: destroyed on drop.
 pub struct CudaGraphExec {
     exec: cuda::CUgraphExec,
+    /// The graph `exec` was instantiated from, whose nodes name the launches to change.
+    graph: cuda::CUgraph,
+    /// The node of each kernel launched through the [`Stream`] trait, in order.
+    ///
+    /// [`Stream`]: teeny_core::device::stream::Stream
+    launches: Vec<cuda::CUgraphNode>,
 }
 
 impl CudaGraphExec {
@@ -340,6 +445,9 @@ impl CudaGraphExec {
 
 impl Drop for CudaGraphExec {
     fn drop(&mut self) {
-        unsafe { cuda::cuGraphExecDestroy(self.exec) };
+        unsafe {
+            cuda::cuGraphExecDestroy(self.exec);
+            cuda::cuGraphDestroy(self.graph);
+        }
     }
 }

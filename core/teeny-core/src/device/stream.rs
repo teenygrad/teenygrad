@@ -88,6 +88,28 @@ pub trait Stream<'a>: Sized {
     /// issues the work again.
     fn replay(&self, recording: &Self::Recording) -> Result<()>;
 
+    /// Changes the arguments of one kernel launch of `recording`, for its replays from now
+    /// on: the `launch`-th issued with [`Self::launch`] while it was recorded, counting from
+    /// 0. The program, `cfg` and `scratch` are the ones it was recorded with.
+    ///
+    /// A recording fixes every argument, so this is how a step whose arguments change, such
+    /// as an attention op's past length, is replayed. A stream that doesn't record refuses,
+    /// as by default every stream does: the caller issues its work again.
+    fn set_launch_args<K: Kernel>(
+        &self,
+        recording: &Self::Recording,
+        launch: usize,
+        program: &<Self::Device as Device<'a>>::Program<K>,
+        cfg: &<Self::Device as Device<'a>>::LaunchConfig,
+        args: K::Args<'a>,
+        scratch: RawPtr,
+    ) -> Result<()> {
+        let _ = (recording, program, cfg, args, scratch);
+        Err(anyhow::anyhow!(
+            "this backend's stream records nothing, so launch {launch} has no arguments to change"
+        ))
+    }
+
     /// Waits for everything issued so far.
     fn synchronize(&self) -> Result<()>;
 }

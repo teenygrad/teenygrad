@@ -545,9 +545,8 @@ pub trait Segment<'a> {
     /// Whether the segment's backend records a pass for replay, as CUDA does.
     fn records(&self) -> bool;
     /// Records the pass that returns `outputs` ([`BackendModel::capture`]), which later
-    /// runs for the same outputs at the same rows replay. Returns whether it was recorded
-    /// (not when a launch takes per-step arguments) and its launches.
-    fn capture(&mut self, outputs: &[usize]) -> Result<(bool, usize)>;
+    /// runs for the same outputs at the same rows replay. Returns its launches.
+    fn capture(&mut self, outputs: &[usize]) -> Result<usize>;
     /// Drops the capture, so runs issue each launch again.
     fn release(&mut self);
     /// Whether the last run replayed the capture.
@@ -646,11 +645,11 @@ impl<'a, B: Backend> Segment<'a> for Typed<'a, B> {
         captures::<B>()
     }
 
-    fn capture(&mut self, outputs: &[usize]) -> Result<(bool, usize)> {
+    fn capture(&mut self, outputs: &[usize]) -> Result<usize> {
         let capture = self.model.capture(self.device, outputs)?;
-        let found = (capture.recorded(), capture.launches());
+        let launches = capture.launches();
         self.captured = Some(capture);
-        Ok(found)
+        Ok(launches)
     }
 
     fn release(&mut self) {
@@ -1683,9 +1682,12 @@ impl<'a> SplitModel<'a> {
     /// backend that records, as CUDA does (teenygrad#473): each stretch of GPU ops becomes
     /// a CUDA graph, replayed by later runs for the same outputs, with the CPU segments run
     /// between replays. A stretch of fewer than `min_launches` launches is left to launch
-    /// directly, where a graph's own launch would cost more than it saves; a stretch with a
-    /// launch that takes per-step arguments (an attention op's past length) can't be
-    /// recorded, and is issued again at each run.
+    /// directly, where a graph's own launch would cost more than it saves. Arguments that
+    /// change from step to step, such as an attention op's past length and the address of
+    /// the state it reads, are changed in the graph before each replay.
+    ///
+    /// A model with state ([`SplitOptions::states`]) is recorded for [`Self::run_updating`]
+    /// steps that update all of it.
     ///
     /// Replaces any earlier capture. A run for other outputs, or after [`Self::set_rows`]
     /// changes the row count, launches directly.
@@ -1697,6 +1699,13 @@ impl<'a> SplitModel<'a> {
                 self.display(o)
             );
         }
+        // What a step with its state on the device keeps there ([`Self::run_updating`]).
+        let stay: BTreeSet<usize> = self
+            .states
+            .iter()
+            .flat_map(|slots| slots.rows)
+            .filter(|row| self.parts[self.computed[row].0].model.device_memory())
+            .collect();
         let mut found = Captured::default();
         let Self {
             parts,
@@ -1709,19 +1718,16 @@ impl<'a> SplitModel<'a> {
             if !part.model.records() {
                 continue;
             }
-            let (wanted, _) = wanted(part, s, computed, outputs, &BTreeSet::new());
+            let (wanted, _) = wanted(part, s, computed, outputs, &stay);
             if wanted.is_empty() {
                 continue;
             }
             let dags: Vec<usize> = wanted.iter().map(|o| computed[o].1).collect();
-            let (recorded, launches) = part
+            let launches = part
                 .model
                 .capture(&dags)
                 .with_context(|| format!("capturing segment {s} on {}", devices[part.device]))?;
-            if !recorded {
-                part.model.release();
-                found.unrecordable += 1;
-            } else if launches < min_launches {
+            if launches < min_launches {
                 part.model.release();
                 found.direct += 1;
             } else {
@@ -1810,8 +1816,6 @@ pub struct Captured {
     pub graphs: usize,
     /// Segments too short to be worth a graph, launched directly.
     pub direct: usize,
-    /// Segments with a launch that takes per-step arguments, issued again each run.
-    pub unrecordable: usize,
 }
 
 /// The values of `outputs`, read back by the run that produced `values`.

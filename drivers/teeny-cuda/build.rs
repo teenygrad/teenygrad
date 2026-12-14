@@ -71,6 +71,13 @@ fn main() {
         println!("cargo:rustc-cfg=cuda_props_v2");
     }
 
+    // CUDA 13 headers replace cuStreamGetCaptureInfo_v2 with _v3, which returns the edges'
+    // data too.
+    println!("cargo::rustc-check-cfg=cfg(cuda_capture_info_v3)");
+    if bindings_content.contains("fn cuStreamGetCaptureInfo_v3(") {
+        println!("cargo:rustc-cfg=cuda_capture_info_v3");
+    }
+
     let bindings_dir = out_path.display();
     println!("Bindings written to {bindings_dir}")
 }

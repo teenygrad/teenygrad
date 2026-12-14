@@ -375,7 +375,6 @@ fn test_gpu_stretches_replay_as_cuda_graphs_around_the_cpu_ops() {
         Captured {
             graphs: 2,
             direct: 0,
-            unrecordable: 0
         }
     );
     // Replays with new inputs match the direct runs, several times over.
@@ -410,7 +409,6 @@ fn test_gpu_stretches_replay_as_cuda_graphs_around_the_cpu_ops() {
         Captured {
             graphs: 0,
             direct: 2,
-            unrecordable: 0
         }
     );
     let got = model.run(&[&input_n(1)], &outputs).expect("a direct run");
@@ -768,9 +766,19 @@ fn states() -> States {
     }
 }
 
-/// Runs `pins` over the two layers for three steps, checking what each reads and leaves,
-/// and returns where each layer's state is.
+/// Runs `pins` over the two layers for three steps, as it comes and then recorded, checking
+/// what each step reads and leaves, and returns where each layer's state is.
 fn check_states(devices: &[&dyn SplitDevice<'_>], pins: &str) -> Vec<String> {
+    let direct = check_states_recorded(devices, pins, false);
+    assert_eq!(check_states_recorded(devices, pins, true), direct);
+    direct
+}
+
+fn check_states_recorded(
+    devices: &[&dyn SplitDevice<'_>],
+    pins: &str,
+    record: bool,
+) -> Vec<String> {
     let States { graph, slots, seen } = states();
     let mut model = SplitModel::compile_options(
         devices,
@@ -790,6 +798,11 @@ fn check_states(devices: &[&dyn SplitDevice<'_>], pins: &str) -> Vec<String> {
         let on = model.node_device(s.rows[0]);
         assert_eq!(on, model.node_device(s.rows[1]), "{pins}");
     }
+    let graphs = if record {
+        model.capture(&seen, 1).expect("capturing").graphs
+    } else {
+        0
+    };
     let buffers: Vec<_> = slots
         .iter()
         .map(|s| model.alloc_state(s).expect("allocating state"))
@@ -819,6 +832,11 @@ fn check_states(devices: &[&dyn SplitDevice<'_>], pins: &str) -> Vec<String> {
         let got = model
             .run_updating(&feeds, &seen, &updates, row)
             .unwrap_or_else(|e| panic!("running ({pins}): {e:#}"));
+        assert_eq!(
+            model.replayed(),
+            graphs,
+            "{pins}, step {step}: segments replayed"
+        );
         for (got, [k, v]) in got.iter().zip(&want) {
             let sum: Vec<f32> = k.iter().zip(v).map(|(a, b)| a + b).collect();
             assert_eq!(*got, sum, "{pins}, step {step}: what the step read");
