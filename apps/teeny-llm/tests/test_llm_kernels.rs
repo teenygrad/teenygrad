@@ -28,6 +28,8 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use teeny_core::device::Device as _;
+use teeny_core::device::buffer::Buffer as _;
 use teeny_core::graph::{CustomData, CustomOp, DtypeRepr, Graph, Op, SymTensor};
 use teeny_core::model::LoweringMode;
 use teeny_kernels::graph::TritonLowering;
@@ -41,7 +43,7 @@ use teeny_llm::models::functiongemma::kernels::{
     embed::GemmaEmbedOp, gelu_mul::GemmaGeluMulOp, rmsnorm::GemmaRmsNormOp,
 };
 use teeny_runtime as runtime;
-use teeny_runtime::model::{Placement, RuntimeModel};
+use teeny_runtime::model::{DeviceValue, Feed, Placement, RuntimeModel};
 
 /// Deterministic values in `[-1, 1)`.
 fn values(n: usize, seed: u64) -> Vec<f32> {
@@ -405,6 +407,83 @@ fn test_two_replays_attend_at_two_past_lengths() {
     }
     assert_ne!(seen[0], seen[1], "two past lengths gave the same attention");
     assert_eq!(seen[0], seen[2]);
+}
+
+/// A KV cache in device memory, read where it is: attention gives the same values as with
+/// the cache copied in, planned each run or replayed, at each past length, and follows the
+/// cache when it moves to another buffer.
+#[test]
+fn test_attention_reads_a_device_cache_in_place() {
+    let (t, heads, kv_heads, hd, cache_rows) = (2usize, 4usize, 2usize, 16usize, 24usize);
+    let row = kv_heads * hd;
+    let spec = AttentionSpec {
+        heads,
+        kv_heads,
+        head_dim: hd,
+        window: None,
+        scale: 0.25,
+    };
+    let q = values(t * heads * hd, 51);
+    let k_new = values(t * row, 52);
+    let v_new = values(t * row, 53);
+    let device = runtime::open().expect("opening the device");
+    let past = PastLen::default();
+    let build = || {
+        let g = OneOp::new(&[t, heads * hd]);
+        let (kn, vn) = (g.input(&[t, row]), g.input(&[t, row]));
+        let (kc, vc) = (g.input(&[cache_rows, row]), g.input(&[cache_rows, row]));
+        g.compile(
+            &device,
+            GqaAttentionOp::<f32>::new(spec, past.clone()),
+            &[&kn, &vn, &kc, &vc],
+        )
+    };
+    let (mut copied, out) = build();
+    let (mut direct, _) = build();
+    let (mut replayed, _) = build();
+    replayed.set_placement(Placement::Sequential);
+    assert_eq!(replayed.schedule_refusal(), None);
+
+    let words = cache_rows * row;
+    let mut seen = Vec::new();
+    for (at, salt) in [(3, 60), (11, 60), (11, 70)] {
+        past.set(at);
+        let k_cache = values(words, salt);
+        let v_cache = values(words, salt + 1);
+        let mut k_dev = device.buffer::<f32>(words).unwrap();
+        let mut v_dev = device.buffer::<f32>(words).unwrap();
+        k_dev.to_device(&k_cache).unwrap();
+        v_dev.to_device(&v_cache).unwrap();
+        let want = copied
+            .run(&device, &[&q, &k_new, &v_new, &k_cache, &v_cache], &[out])
+            .unwrap();
+        assert_eq!(
+            copied.copied_input_words(),
+            q.len() + 2 * t * row + 2 * words
+        );
+        for (how, model) in [("direct", &mut direct), ("replayed", &mut replayed)] {
+            // SAFETY: both buffers are this device's, hold `words` words, and outlive the run.
+            let caches = unsafe {
+                [
+                    Feed::in_place(DeviceValue::of(&k_dev, words)),
+                    Feed::in_place(DeviceValue::of(&v_dev, words)),
+                ]
+            };
+            let feeds = [
+                Feed::Copy(&q),
+                Feed::Copy(&k_new),
+                Feed::Copy(&v_new),
+                caches[0],
+                caches[1],
+            ];
+            let got = model.run_feeds(&device, &feeds, &[out]).unwrap();
+            assert_eq!(got, want, "{how}, past {at}, cache {salt}");
+            assert_eq!(model.copied_input_words(), q.len() + 2 * t * row, "{how}");
+        }
+        seen.push(want);
+    }
+    assert_ne!(seen[0], seen[1], "two past lengths gave the same attention");
+    assert_ne!(seen[1], seen[2], "two caches gave the same attention");
 }
 
 /// A kernel key leaves out what changes from step to step (teenygrad#374): one attention

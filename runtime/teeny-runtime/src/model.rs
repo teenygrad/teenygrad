@@ -530,10 +530,14 @@ pub enum Feed<'f> {
     /// device into the input's buffer: a peer copy where it is on another GPU. Made with
     /// [`Feed::device`].
     Device(DeviceFeed),
+    /// A value in this device's memory, read in place by the kernels, as [`Feed::Borrow`]
+    /// reads the host's: a KV cache held on the device. Made with [`Feed::in_place`].
+    InPlace(DeviceFeed),
 }
 
-/// A value a run left in device memory, where [`BackendModel::run_feeds_values`] was asked
-/// to leave it. It stays valid until the model that produced it runs again or is dropped.
+/// A value in device memory: one a run left there, where [`BackendModel::run_feeds_values`]
+/// was asked to, which stays valid until the model that produced it runs again or is
+/// dropped; or a buffer's contents ([`DeviceValue::of`]), valid while the buffer lives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeviceValue {
     ptr: RawPtr,
@@ -541,6 +545,15 @@ pub struct DeviceValue {
 }
 
 impl DeviceValue {
+    /// The first `words` 4-byte words of `buffer`, to feed with [`Feed::in_place`] or
+    /// [`Feed::device`].
+    pub fn of<'b>(buffer: &impl teeny_core::device::buffer::Buffer<'b, f32>, words: usize) -> Self {
+        Self {
+            ptr: buffer.as_raw_ptr(),
+            words,
+        }
+    }
+
     /// Its length in 4-byte words, as a [`Feed::Copy`] of it would be.
     pub fn words(&self) -> usize {
         self.words
@@ -562,11 +575,24 @@ impl Feed<'_> {
         Feed::Device(DeviceFeed(value))
     }
 
+    /// Feeds `value` without copying it: the kernels read it where it is, for this run only.
+    /// For large inputs that stay on the device and that kernels only read, such as a KV
+    /// cache. A replay of a recorded pass ([`BackendModel::run_captured_feeds`] on CUDA),
+    /// whose kernels' pointers are fixed, copies it device to device instead.
+    ///
+    /// # Safety
+    ///
+    /// `value` must lie in memory the running model's own device can read, hold the words it
+    /// claims, and stay allocated and unwritten until the run returns.
+    pub unsafe fn in_place(value: DeviceValue) -> Self {
+        Feed::InPlace(DeviceFeed(value))
+    }
+
     /// The feed's length in 4-byte words.
     fn words(&self) -> usize {
         match self {
             Feed::Copy(data) | Feed::Borrow(data) => data.len(),
-            Feed::Device(DeviceFeed(value)) => value.words,
+            Feed::Device(DeviceFeed(value)) | Feed::InPlace(DeviceFeed(value)) => value.words,
         }
     }
 }
@@ -598,10 +624,15 @@ fn ptr<B: Backend>(buf: &Buffer<'_, B, f32>) -> RawPtr {
 fn copy_feed<B: Backend>(buffer: &mut Buffer<'_, B, f32>, feed: Feed<'_>) -> Result<()> {
     match feed {
         Feed::Copy(data) | Feed::Borrow(data) => buffer.to_device(data),
-        // SAFETY: a `DeviceFeed` is made only by `Feed::device`, whose caller vouches that
-        // the value's model hasn't run again or been dropped, so its memory holds the value.
-        Feed::Device(DeviceFeed(value)) => unsafe {
-            buffer.copy_from_device(value.ptr, value.words)
+        // SAFETY: a `DeviceFeed` is made only by `Feed::device` and `Feed::in_place`, whose
+        // caller vouches that its memory still holds the value. On a backend whose device
+        // memory is the host's, that makes it a host slice.
+        Feed::Device(DeviceFeed(value)) | Feed::InPlace(DeviceFeed(value)) => unsafe {
+            if B::HOST_MEMORY {
+                buffer.to_device(std::slice::from_raw_parts(value.ptr.cast(), value.words))
+            } else {
+                buffer.copy_from_device(value.ptr, value.words)
+            }
         },
     }
 }
@@ -1008,9 +1039,11 @@ pub struct BackendModel<'a, B: Backend> {
     profile: bool,
     /// What the last run cost in activation buffers.
     buffers: BufferStats,
-    /// Inputs this run passes in place ([`Feed::Borrow`]): input node to the
-    /// caller's memory, which the kernels read instead of the node's buffer.
+    /// Inputs this run passes in place ([`Feed::Borrow`], [`Feed::InPlace`]): input node to
+    /// the caller's memory, which the kernels read instead of the node's buffer.
     borrowed: HashMap<usize, RawPtr>,
+    /// See [`Self::copied_input_words`].
+    copied_input_words: usize,
     /// Activation buffers, kept from one run to the next: a model step is dozens of
     /// runs, and a pool per run allocated and freed every node's buffer every time.
     pool: BufferPool<'a, B>,
@@ -1581,6 +1614,7 @@ impl<'a, B: Backend> BackendModel<'a, B> {
             profile: std::env::var_os("TEENY_RUNTIME_PROFILE").is_some(),
             buffers: BufferStats::default(),
             borrowed: HashMap::new(),
+            copied_input_words: 0,
             pool: BufferPool {
                 memory,
                 ..BufferPool::default()
@@ -1791,6 +1825,12 @@ impl<'a, B: Backend> BackendModel<'a, B> {
     /// returned to the pool as soon as nothing reads it again.
     pub fn buffer_stats(&self) -> BufferStats {
         self.buffers
+    }
+
+    /// The 4-byte words of input the last run copied into the model's buffers: none for an
+    /// input its kernels read in place ([`Feed::Borrow`], [`Feed::InPlace`]).
+    pub fn copied_input_words(&self) -> usize {
+        self.copied_input_words
     }
 
     /// What a run would cost in activation buffers, without running or allocating.
@@ -2179,10 +2219,12 @@ impl<'a, B: Backend> BackendModel<'a, B> {
     ///
     /// A [`Feed::Borrow`] input is read by the kernels where it is, for this run only,
     /// when the backend's kernels can read host memory ([`crate::HOST_MEMORY`]);
-    /// elsewhere it is copied like a [`Feed::Copy`].
+    /// elsewhere it is copied like a [`Feed::Copy`]. A [`Feed::InPlace`] input is read where
+    /// it is on every backend. An input that is also in `outputs` is copied either way.
     ///
     /// With [`Placement::Sequential`] the run replays a schedule laid out once for these
-    /// `outputs` at this row count, and copies a [`Feed::Borrow`].
+    /// `outputs` at this row count. Where that schedule is recorded as a CUDA graph, which
+    /// fixes its kernels' pointers, every input is copied.
     pub fn run_feeds(
         &mut self,
         device: &Device<'a, B>,
@@ -3029,6 +3071,35 @@ impl<'a, B: Backend> BackendModel<'a, B> {
             .collect()
     }
 
+    /// Takes a run's `inputs`: notes where each one the kernels can read in place is, if
+    /// `in_place`, and copies the rest into the model's input buffers. An input in `outputs`
+    /// is copied, since it is read back from its buffer.
+    fn take_feeds(&mut self, inputs: &[Feed<'_>], outputs: &[usize], in_place: bool) -> Result<()> {
+        self.borrowed.clear();
+        self.copied_input_words = 0;
+        for (&idx, feed) in self.feeds.iter().zip(inputs) {
+            let at = match *feed {
+                Feed::Borrow(data) if B::HOST_MEMORY => Some(data.as_ptr() as RawPtr),
+                Feed::InPlace(DeviceFeed(value)) => Some(value.ptr),
+                _ => None,
+            };
+            match at {
+                Some(at) if in_place && !outputs.contains(&idx) => {
+                    self.borrowed.insert(idx, at);
+                }
+                _ => {
+                    let buffer = self.nodes[idx]
+                        .output
+                        .as_mut()
+                        .ok_or_else(|| anyhow!("input node {idx} holds no buffer"))?;
+                    copy_feed::<B>(buffer, *feed)?;
+                    self.copied_input_words += feed.words();
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// [`Self::run_inner`], leaving output `i` in device memory where `on_device[i]`.
     fn run_inner_values(
         &mut self,
@@ -3038,23 +3109,25 @@ impl<'a, B: Backend> BackendModel<'a, B> {
         on_device: &[bool],
         keep_all: bool,
     ) -> Result<Vec<Value>> {
+        let out = self.run_nodes(device, inputs, outputs, on_device, keep_all);
+        // The caller's memory is its own again.
+        self.borrowed.clear();
+        out
+    }
+
+    /// [`Self::run_inner_values`], leaving [`Self::borrowed`] filled.
+    fn run_nodes(
+        &mut self,
+        device: &Device<'a, B>,
+        inputs: &[Feed<'_>],
+        outputs: &[usize],
+        on_device: &[bool],
+        keep_all: bool,
+    ) -> Result<Vec<Value>> {
         let run_started = Instant::now();
         self.check_runnable(inputs)?;
-        self.borrowed.clear();
-        for (&idx, feed) in self.feeds.iter().zip(inputs) {
-            match *feed {
-                Feed::Borrow(data) if B::HOST_MEMORY => {
-                    self.borrowed.insert(idx, data.as_ptr() as RawPtr);
-                }
-                feed => {
-                    let buffer = self.nodes[idx]
-                        .output
-                        .as_mut()
-                        .ok_or_else(|| anyhow!("input node {idx} holds no buffer"))?;
-                    copy_feed::<B>(buffer, feed)?;
-                }
-            }
-        }
+        // A backward pass reads the inputs again later, from the model's own buffers.
+        self.take_feeds(inputs, outputs, !keep_all)?;
 
         if self.trace {
             eprintln!("inputs uploaded: {:.2?}", run_started.elapsed());
@@ -3373,25 +3446,62 @@ impl<'a, B: Backend> BackendModel<'a, B> {
         launches
     }
 
-    /// What [`Step::Launch`] keeps to pack node `idx`'s per-step arguments again: `None` for
-    /// an op that declares none.
+    /// What [`Step::Launch`] keeps to pack node `idx`'s arguments again: `None` for an op
+    /// that declares no per-step arguments and reads none of the model's inputs.
     fn repack(&self, idx: usize, inputs: &[RawPtr], output: RawPtr) -> Option<Box<Repack>> {
         let op = self.nodes[idx].op.as_ref()?;
-        if op.runtime_op.per_step_slots().is_empty() {
-            return None;
-        }
-        Some(Box::new(Repack {
-            inputs: inputs.to_vec(),
-            output,
-        }))
+        let per_step = !op.runtime_op.per_step_slots().is_empty();
+        let reads_input = self.parents[idx]
+            .iter()
+            .any(|&p| self.nodes[p].op.is_none());
+        (per_step || reads_input).then(|| {
+            Box::new(Repack {
+                inputs: inputs.to_vec(),
+                output,
+                per_step,
+            })
+        })
     }
 
-    /// `launch`'s arguments, with the slots node `idx`'s op declares per step packed again
-    /// now: an attention op's past length, read at this issue. Everything else stays as
-    /// packed when the schedule was laid out.
-    fn repacked_args(&self, idx: usize, launch: &Launch, repack: &Repack) -> Result<PackedArgs> {
+    /// `launch`'s arguments for this issue, where they differ from those packed when the
+    /// schedule was laid out: an input read in place moves its pointer, and an op's per-step
+    /// slots change. `None` where neither applies.
+    fn issue_args(
+        &self,
+        idx: usize,
+        launch: &Launch,
+        repack: Option<&Repack>,
+    ) -> Result<Option<PackedArgs>> {
+        let Some(repack) = repack else {
+            return Ok(None);
+        };
+        let parents = &self.parents[idx];
+        if parents.iter().any(|p| self.borrowed.contains_key(p)) {
+            let inputs: Vec<RawPtr> = parents
+                .iter()
+                .zip(&repack.inputs)
+                .map(|(p, &planned)| self.borrowed.get(p).copied().unwrap_or(planned))
+                .collect();
+            let fresh = self.launch_again(idx, launch, &inputs, repack.output)?;
+            return Ok(Some(fresh.args));
+        }
+        if repack.per_step {
+            return self.repacked_args(idx, launch, repack).map(Some);
+        }
+        Ok(None)
+    }
+
+    /// `launch` of node `idx`, packed again with its inputs at `inputs`. Fails if its grid
+    /// moved, which the schedule fixed.
+    fn launch_again(
+        &self,
+        idx: usize,
+        launch: &Launch,
+        inputs: &[RawPtr],
+        output: RawPtr,
+    ) -> Result<Launch> {
         let fresh = self
-            .node_launches(idx, &repack.inputs, repack.output)
+            .node_launches(idx, inputs, output)
             .into_iter()
             .find(|l| l.index == launch.index)
             .ok_or_else(|| {
@@ -3411,6 +3521,14 @@ impl<'a, B: Backend> BackendModel<'a, B> {
                 fresh.grid
             );
         }
+        Ok(fresh)
+    }
+
+    /// `launch`'s arguments, with the slots node `idx`'s op declares per step packed again
+    /// now: an attention op's past length, read at this issue. Everything else stays as
+    /// packed when the schedule was laid out.
+    fn repacked_args(&self, idx: usize, launch: &Launch, repack: &Repack) -> Result<PackedArgs> {
+        let fresh = self.launch_again(idx, launch, &repack.inputs, repack.output)?;
         let mut args = launch.args.clone();
         let op = self.nodes[idx]
             .op
@@ -3458,10 +3576,13 @@ enum Activations {
     Keep,
 }
 
-/// The pointers a launch was packed with, kept to pack its per-step arguments again.
+/// The pointers a launch was packed with, kept to pack its arguments again.
 struct Repack {
     inputs: Vec<RawPtr>,
     output: RawPtr,
+    /// Whether the op declares per-step arguments, rather than only reading an input that a
+    /// run may feed in place.
+    per_step: bool,
 }
 
 /// One kernel launch of a node: which of the node's launches it is, its grid, and its
@@ -3492,9 +3613,10 @@ enum Step<'a, B: Backend> {
         program: SharedProgram<'a, B>,
         launch: Launch,
         scratch: RawPtr,
-        /// For an op whose arguments change from step to step
-        /// ([`teeny_core::model::RuntimeOp::per_step_slots`]), what to pack them again
-        /// with at each issue.
+        /// For an op whose arguments can change from one issue to the next, what to pack them
+        /// again with: one with per-step arguments
+        /// ([`teeny_core::model::RuntimeOp::per_step_slots`]), or that reads an input of the
+        /// model, which a run may feed in place.
         repack: Option<Box<Repack>>,
     },
     /// Copy rows between buffers whose rows are `src_pitch` and `dst_pitch` bytes apart:
@@ -3702,10 +3824,7 @@ impl<'a, B: Backend> BackendModel<'a, B> {
         if steps.iter().any(|s| {
             matches!(
                 s,
-                Step::Launch {
-                    repack: Some(_),
-                    ..
-                }
+                Step::Launch { repack: Some(r), .. } if r.per_step
             )
         }) {
             return Ok(None);
@@ -4202,9 +4321,10 @@ impl<'a, B: Backend> BackendModel<'a, B> {
     /// Replays `capture`: copies `inputs` into the model's input buffers, runs the
     /// recorded pass, and returns the outputs it was captured for, in that order.
     ///
-    /// The checks are [`Self::run_feeds`]'s, and fail before anything runs. A
-    /// [`Feed::Borrow`] is copied, since the recorded kernels read the model's input
-    /// buffers. Fails, too, if the capture was made by another model or at another row
+    /// The checks are [`Self::run_feeds`]'s, and fail before anything runs. Inputs are read
+    /// in place as [`Self::run_feeds`] reads them, unless the pass was recorded
+    /// ([`Capture::recorded`]): its kernels read the model's input buffers, so every input is
+    /// copied there. Fails, too, if the capture was made by another model or at another row
     /// count: its shapes would be wrong, so capture again.
     pub fn run_captured_feeds(
         &mut self,
@@ -4241,15 +4361,12 @@ impl<'a, B: Backend> BackendModel<'a, B> {
             capture.rows
         );
         self.check_runnable(inputs)?;
-        for (&idx, feed) in self.feeds.iter().zip(inputs) {
-            let buffer = self.nodes[idx]
-                .output
-                .as_mut()
-                .ok_or_else(|| anyhow!("input node {idx} holds no buffer"))?;
-            copy_feed::<B>(buffer, *feed)?;
-        }
-
-        self.replay(device, capture, on_device)
+        let out = self
+            .take_feeds(inputs, &capture.outputs, capture.recording.is_none())
+            .and_then(|()| self.replay(device, capture, on_device));
+        // The caller's memory is its own again.
+        self.borrowed.clear();
+        out
     }
 
     /// Runs `capture`'s steps, waits for them, and reads back its outputs, leaving output
@@ -4317,8 +4434,8 @@ impl<'a, B: Backend> BackendModel<'a, B> {
                     names
                         .entry(*node)
                         .or_insert_with(|| self.node_name(*node).unwrap_or("unnamed").to_string());
-                    if let Some(repack) = repack {
-                        repacked.insert((l, i), self.repacked_args(*node, launch, repack)?);
+                    if let Some(args) = self.issue_args(*node, launch, repack.as_deref())? {
+                        repacked.insert((l, i), args);
                     }
                 }
             }
@@ -4353,8 +4470,8 @@ impl<'a, B: Backend> BackendModel<'a, B> {
                     repack,
                 } => {
                     let cfg = program.launch_config(launch.grid);
-                    let args = match repack {
-                        Some(repack) => self.repacked_args(*node, launch, repack)?,
+                    let args = match self.issue_args(*node, launch, repack.as_deref())? {
+                        Some(args) => args,
                         None => launch.args.clone(),
                     };
                     stream

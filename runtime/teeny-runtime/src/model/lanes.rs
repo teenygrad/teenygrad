@@ -181,8 +181,7 @@ impl<'a, B: Backend> Lanes<'a, B> {
     }
 
     /// Runs every lane at once, and waits for them all. `repacked` holds, by lane and step,
-    /// the arguments of the launches whose per-step arguments were packed again for this
-    /// replay. `names` names a node for an error.
+    /// the arguments of the launches whose arguments were packed again for this replay. `names` names a node for an error.
     pub(super) fn run(
         &self,
         device: &Device<'a, B>,
