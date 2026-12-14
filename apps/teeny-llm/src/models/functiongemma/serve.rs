@@ -238,10 +238,10 @@ impl FunctionGemmaChat {
 }
 
 /// The parts of a loaded model that live on its worker thread.
-struct Worker {
+struct Worker<'d> {
     cfg: GemmaConfig,
     chat: Chat,
-    session: Session,
+    session: Session<'d>,
     weights: Option<Weights>,
     stop: Vec<u32>,
 }
@@ -254,9 +254,9 @@ fn inference_error(e: anyhow::Error) -> Error {
     Error::Inference(format!("{e:#}"))
 }
 
-impl Worker {
+impl<'d> Worker<'d> {
     /// Reads the config, template and weights and opens the device.
-    fn start<'d>(
+    fn start(
         dir: &std::path::Path,
         context: usize,
         options: &LoadOptions,
@@ -290,8 +290,8 @@ impl Worker {
     }
 
     /// Compiles the chunked and one-token step graphs and loads the weights into them.
-    fn compile<'d>(
-        &self,
+    fn compile(
+        &mut self,
         device: &runtime::Device<'d>,
         options: &LoadOptions,
     ) -> Result<(CompiledStep<'d>, CompiledStep<'d>)> {
@@ -314,11 +314,14 @@ impl Worker {
         };
         let chunk = compile(CHUNK)?;
         let one = compile(1)?;
+        self.session
+            .allocate(device, &one)
+            .map_err(|e| Error::Inference(format!("allocating the KV cache: {e:#}")))?;
         Ok((chunk, one))
     }
 
     /// Answers `job`, streaming its events. A client that goes away stops the generation.
-    fn run<'d>(
+    fn run(
         &mut self,
         device: &runtime::Device<'d>,
         chunk: &mut CompiledStep<'d>,

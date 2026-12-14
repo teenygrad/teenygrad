@@ -42,6 +42,11 @@ mod types;
 
 #[cfg(feature = "kernels")]
 pub mod kernels;
+#[cfg(all(
+    feature = "backend",
+    any(feature = "functiongemma3", feature = "inkling2")
+))]
+pub mod kv;
 pub mod models;
 pub mod moderation;
 pub mod testing;

@@ -16,17 +16,16 @@
 
 //! [`HostKvCache`]: a cache in contiguous host memory.
 
-use crate::{KvCache, KvCacheError, KvLayout, PastLen, Result, appended_rows};
+use crate::{KvCache, KvLayout, KvPositions, PastLen, Positions, Result, appended_rows};
 
 /// A cache in host memory: per layer, `capacity` rows of `row` floats for keys and as
 /// many for values, allocated up front, so a step's graph can take a layer's cache as one
 /// `[capacity, row]` input.
 #[derive(Debug, Clone)]
 pub struct HostKvCache {
-    layout: KvLayout,
+    positions: Positions,
     keys: Vec<Vec<f32>>,
     values: Vec<Vec<f32>>,
-    len: PastLen,
 }
 
 impl HostKvCache {
@@ -34,57 +33,47 @@ impl HostKvCache {
     pub fn new(layout: KvLayout) -> Self {
         let layer = vec![0.0; layout.capacity * layout.row];
         Self {
-            layout,
+            positions: Positions::new(layout),
             keys: vec![layer.clone(); layout.layers],
             values: vec![layer; layout.layers],
-            len: PastLen::default(),
         }
     }
 }
 
-impl KvCache for HostKvCache {
+impl KvPositions for HostKvCache {
     fn layout(&self) -> KvLayout {
-        self.layout
+        self.positions.layout()
     }
 
     fn len(&self) -> usize {
-        self.len.get()
+        self.positions.len()
     }
 
     fn past_len(&self) -> PastLen {
-        self.len.clone()
+        self.positions.past_len()
     }
 
     fn truncate(&mut self, len: usize) -> Result<()> {
-        let current = self.len();
-        if len > current {
-            return Err(KvCacheError::Truncate {
-                len: current,
-                to: len,
-            });
-        }
-        self.len.set(len);
-        Ok(())
+        self.positions.truncate(len)
     }
 
+    fn commit(&mut self, rows: usize) -> Result<()> {
+        self.positions.commit(rows)
+    }
+}
+
+impl KvCache for HostKvCache {
     fn append(&mut self, keys: &[&[f32]], values: &[&[f32]]) -> Result<()> {
-        let rows = appended_rows(self.layout, keys, values)?;
-        let len = self.len();
-        if len + rows > self.layout.capacity {
-            return Err(KvCacheError::Full {
-                len,
-                adding: rows,
-                capacity: self.layout.capacity,
-            });
-        }
-        let at = len * self.layout.row;
-        let end = at + rows * self.layout.row;
-        for l in 0..self.layout.layers {
+        let layout = self.layout();
+        let rows = appended_rows(layout, keys, values)?;
+        self.positions.check_room(rows)?;
+        let at = self.len() * layout.row;
+        let end = at + rows * layout.row;
+        for l in 0..layout.layers {
             self.keys[l][at..end].copy_from_slice(keys[l]);
             self.values[l][at..end].copy_from_slice(values[l]);
         }
-        self.len.set(len + rows);
-        Ok(())
+        self.positions.commit(rows)
     }
 
     fn keys(&self, layer: usize) -> &[f32] {
@@ -99,6 +88,7 @@ impl KvCache for HostKvCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::KvCacheError;
 
     fn cache() -> HostKvCache {
         HostKvCache::new(KvLayout {

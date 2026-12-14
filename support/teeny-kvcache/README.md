@@ -3,12 +3,14 @@
 Pluggable key/value caches for [teenygrad](https://teenygrad.org)'s autoregressive models.
 
 A transformer decoding token by token keeps each layer's keys and values for the positions it
-has seen, so a step only computes the new ones. This crate holds that state behind the
-`KvCache` trait, so a model's session works with any cache:
+has seen, so a step only computes the new ones. This crate holds that state behind two
+traits, so a model's session works with any cache:
 
-- `KvCache`: the layout (layers, row width, capacity), the positions held, `append`,
-  `truncate`, each layer's keys and values, and the `PastLen` handle a compiled step's
-  attention ops read the length from (the cache keeps it up to date);
+- `KvPositions`: the layout (layers, row width, capacity), the positions held, `truncate`,
+  `commit`, and the `PastLen` handle a compiled step's attention ops read the length from (the
+  cache keeps it up to date);
+- `KvCache`: a cache in host memory, adding `append` and each layer's keys and values;
+- `Positions`: the count alone, for a cache in a device's memory;
 - `HostKvCache`: contiguous host memory, allocated up front, each layer one `[capacity, row]`
   buffer;
 - `PrefixCache`: any cache plus the tokens it holds. `reuse` keeps the longest prefix a new
@@ -23,8 +25,9 @@ let keep = cache.reuse(&[2, 105, 2364], 1); // positions kept from the last turn
 assert_eq!(keep, 0);
 ```
 
-teeny-llm's FunctionGemma runs on it. Other caches (device-resident, paged, quantized, ring
-buffers for sliding-window layers) implement the same trait.
+teeny-llm's FunctionGemma runs on it, with its keys and values in the memory of the device that
+runs its attention. Other caches (paged, quantized, ring buffers for sliding-window layers)
+implement the same traits.
 
 ## License
 

@@ -141,12 +141,15 @@ pub fn step_inputs(cfg: &GemmaConfig, t: usize, cache: usize) -> StepInputs {
     StepInputs { shapes }
 }
 
-/// A recorded step graph.
+/// A recorded step graph. The inputs named in `caches` are state the step updates: `k_l`
+/// and `v_l` of `outputs` are the rows to write into layer `l`'s at the past length.
 pub struct StepGraph {
     /// The graph.
     pub graph: std::rc::Rc<std::cell::RefCell<Graph>>,
     /// Outputs: `logits`, then `k_l`, `v_l` per layer.
     pub outputs: Vec<(String, SymTensor)>,
+    /// Per layer, the graph indices of the inputs holding its cached keys and values.
+    pub caches: Vec<[usize; 2]>,
 }
 
 /// Records one step of `t` tokens against a `cache`-row KV cache. Every attention op
@@ -255,5 +258,13 @@ pub fn build_step<D: FloatBytes + Send + Sync + 'static>(
 
     outputs.push(("logits".to_string(), logits));
     outputs.extend(kv_out);
-    StepGraph { graph, outputs }
+    let caches = rest[CACHES_AT - 1..]
+        .chunks(2)
+        .map(|kv| [kv[0].node_id, kv[1].node_id])
+        .collect();
+    StepGraph {
+        graph,
+        outputs,
+        caches,
+    }
 }

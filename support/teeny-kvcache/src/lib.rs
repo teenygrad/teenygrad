@@ -18,8 +18,12 @@
 //!
 //! A transformer decoding token by token keeps each layer's keys and values for the
 //! positions it has seen, so a step only computes the new ones. This crate holds that
-//! state behind the [`KvCache`] trait, so a model's session works with any cache:
+//! state behind two traits, so a model's session works with any cache:
 //!
+//! - [`KvPositions`]: how many positions a cache holds, wherever its keys and values are;
+//! - [`KvCache`]: a cache whose keys and values are in host memory, to read and append to;
+//! - [`Positions`]: the count alone, for a cache in a device's memory, whose rows the
+//!   model's runtime writes (teeny-llm's `DeviceKvCache`);
 //! - [`HostKvCache`]: contiguous host memory, per layer `capacity` rows of `row` floats;
 //! - [`PrefixCache`]: any cache plus the tokens it holds, keeping the longest prefix a new
 //!   prompt shares with them, so re-rendering a conversation each turn only runs what
@@ -28,17 +32,18 @@
 //! A cache owns its [`PastLen`]: the number of positions it holds, shared with the
 //! attention ops of a compiled step graph, which read it while the step runs.
 //!
-//! Other caches (device-resident, paged, quantized, ring buffers for sliding-window layers)
-//! implement the same trait. Today's step graphs take each layer's cache as a host
-//! `[capacity, row]` input, which is what [`KvCache::keys`] and [`KvCache::values`] give.
+//! Other caches (paged, quantized, ring buffers for sliding-window layers) implement the
+//! same traits.
 
 mod host;
+mod positions;
 mod prefix;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub use host::HostKvCache;
+pub use positions::Positions;
 pub use prefix::PrefixCache;
 
 /// The shape of a cache: `layers` layers, each with room for `capacity` positions of
@@ -134,12 +139,12 @@ impl PastLen {
     }
 }
 
-/// A key/value cache for an autoregressive model.
+/// The positions a key/value cache holds, wherever the keys and values are.
 ///
-/// Positions `0 .. len()` hold keys and values; a step appends its new ones with
-/// [`append`](Self::append), and [`truncate`](Self::truncate) drops positions from the
-/// end (to reuse a shared prefix). [`past_len`](Self::past_len) always reads `len()`.
-pub trait KvCache: Send {
+/// Positions `0 .. len()` hold keys and values. A step's new ones are added at the end, and
+/// [`truncate`](Self::truncate) drops positions from the end (to reuse a shared prefix).
+/// [`past_len`](Self::past_len) always reads `len()`.
+pub trait KvPositions {
     /// The cache's shape.
     fn layout(&self) -> KvLayout;
 
@@ -162,6 +167,13 @@ pub trait KvCache: Send {
     /// Keeps the first `len` positions.
     fn truncate(&mut self, len: usize) -> Result<()>;
 
+    /// Counts `rows` more positions, whose keys and values have been written into the
+    /// cache's memory after those it holds. Fails if they exceed its capacity.
+    fn commit(&mut self, rows: usize) -> Result<()>;
+}
+
+/// A key/value cache in host memory.
+pub trait KvCache: KvPositions + Send {
     /// Appends new positions: per layer, keys and values of `n * row` floats each, the
     /// same `n` for every layer.
     fn append(&mut self, keys: &[&[f32]], values: &[&[f32]]) -> Result<()>;

@@ -57,6 +57,7 @@ use crate::memory::MemoryLimits;
 use crate::model::{
     BackendModel, Capture, CompileOptions, DeviceValue, Feed, Pins, Value, captures, glob_matches,
 };
+use crate::state::StateUpdate;
 
 /// A device a [`SplitModel`] can place ops on: a device of some enabled backend, and the
 /// target its kernels are compiled for.
@@ -1442,6 +1443,34 @@ impl<'a> SplitModel<'a> {
             }
         }
         Ok(outputs.iter().map(|o| values[o].clone()).collect())
+    }
+
+    /// [`Self::run_feeds`], then writes the run's new rows into the state each of `updates`
+    /// names, from row `row` on, as [`BackendModel::run_updating`] does. `updates` name graph
+    /// indices, and the state must be in host memory ([`crate::state::StateBuffer::on_host`]).
+    pub fn run_updating(
+        &mut self,
+        inputs: &[Feed<'_>],
+        outputs: &[usize],
+        updates: &[StateUpdate<'_>],
+        row: usize,
+    ) -> Result<Vec<Vec<f32>>> {
+        let mut all = outputs.to_vec();
+        all.extend(updates.iter().flat_map(|u| u.rows));
+        let mut values = self.run_feeds(inputs, &all)?;
+        let rows = values.split_off(outputs.len());
+        let nodes = updates.iter().flat_map(|u| u.rows.into_iter().zip(u.into));
+        for ((node, into), data) in nodes.zip(&rows) {
+            let &(part, idx) = self
+                .computed
+                .get(&node)
+                .with_context(|| format!("state update: {node} isn't an op of the graph"))?;
+            let shape = self.parts[part].model.output_shape(idx);
+            let at = row * shape.iter().skip(1).product::<usize>();
+            into.write(at, data)
+                .with_context(|| format!("state update: node {node}'s rows at row {row}"))?;
+        }
+        Ok(values)
     }
 
     /// Records the pass that returns `outputs` (graph indices) in every segment on a

@@ -15,7 +15,7 @@
  */
 
 //! Runs Gemma step graphs: loads a Hugging Face checkpoint, compiles a step graph per
-//! token count, and drives prompt processing and greedy decoding over a [`KvCache`].
+//! token count, and drives prompt processing and greedy decoding over a KV cache.
 
 use std::borrow::Cow;
 use std::path::Path;
@@ -23,14 +23,17 @@ use std::path::Path;
 use teeny_core::graph::Graph;
 use teeny_core::model::LoweringMode;
 use teeny_kernels::graph::TritonLowering;
-use teeny_kvcache::{HostKvCache, KvCache, KvLayout, PrefixCache};
+use teeny_kvcache::{KvLayout, KvPositions as _, PrefixCache};
 use teeny_runtime as runtime;
-use teeny_runtime::model::{Feed, Pins, RuntimeModel};
+use teeny_runtime::memory::MemoryLimits;
+use teeny_runtime::model::{CompileOptions, Feed, Pins, RuntimeModel};
 use teeny_runtime::split::{Kept, SplitDevice, SplitModel, keep_split};
+use teeny_runtime::state::{StateBuffer, StateUpdate};
 
 use super::model::{CACHES_AT, StepGraph, build_step};
 use super::{GemmaConfig, PastLen};
 use crate::kernels::rope::rope_tables;
+use crate::kv::DeviceKvCache;
 
 /// A checkpoint, memory-mapped: tensors are read from the file as they are loaded into a
 /// step graph, so the host never holds the whole model as f32.
@@ -205,7 +208,7 @@ impl<'d> CompiledStep<'d> {
         past: &PastLen,
         pins: &Pins,
     ) -> anyhow::Result<(SplitModel<'d>, Vec<usize>)> {
-        let StepGraph { graph, outputs } = build_step::<f32>(cfg, tokens, cache, past);
+        let StepGraph { graph, outputs, .. } = build_step::<f32>(cfg, tokens, cache, past);
         let graph: &Graph = &graph.borrow();
         let mut model = SplitModel::compile(
             devices,
@@ -284,12 +287,16 @@ impl<'d> CompiledStep<'d> {
         past: &PastLen,
         force: bool,
     ) -> anyhow::Result<(RuntimeModel<'d>, Vec<usize>)> {
-        let StepGraph { graph, outputs } = build_step::<f32>(cfg, tokens, cache, past);
+        let StepGraph {
+            graph,
+            outputs,
+            caches,
+        } = build_step::<f32>(cfg, tokens, cache, past);
         let graph: &Graph = &graph.borrow();
         let lowering = TritonLowering::new();
         let (_, graph_to_dag) = lowering.lower_with_mapping(graph, LoweringMode::Inference)?;
         let target = runtime::default_target(device)?;
-        let model = RuntimeModel::compile(
+        let model = RuntimeModel::compile_with(
             device,
             graph,
             &lowering,
@@ -297,6 +304,10 @@ impl<'d> CompiledStep<'d> {
             &target,
             tokens,
             force,
+            &CompileOptions {
+                states: caches.into_iter().flatten().collect(),
+                ..CompileOptions::from_env()?
+            },
         )?;
         let out_idx = outputs
             .iter()
@@ -305,29 +316,63 @@ impl<'d> CompiledStep<'d> {
         Ok((model, out_idx))
     }
 
-    /// Runs the step on `inputs` (in [`super::model::step_inputs`] order), returning
-    /// `logits`, then `k_l`, `v_l` per layer. The KV caches, which follow the first
-    /// [`CACHES_AT`] inputs, are read in place where the device can: the step only reads
-    /// them, and copying them would cost more the longer the context.
+    /// `words` zeroed words for a layer's keys or values, where this step reads them in
+    /// place: in its device's memory, or the host's for a step split across devices.
+    pub fn alloc_state(
+        &self,
+        device: &runtime::Device<'d>,
+        words: usize,
+    ) -> anyhow::Result<StateBuffer<'d>> {
+        match &self.model {
+            StepModel::One(model) => model.alloc_state(device, words),
+            StepModel::Split(_) => StateBuffer::on_host(words, &MemoryLimits::from_env()?),
+        }
+    }
+
+    /// Runs the step on `inputs` (the first [`CACHES_AT`] of
+    /// [`super::model::step_inputs`]) and the keys and values `cache` holds, writes the
+    /// step's own into `cache` after them, and returns the logits. The caller counts them
+    /// ([`teeny_kvcache::KvPositions::commit`]).
     pub fn run(
         &mut self,
         device: &runtime::Device<'d>,
         inputs: &[&[f32]],
-    ) -> anyhow::Result<Vec<Vec<f32>>> {
+        cache: &DeviceKvCache<'d>,
+    ) -> anyhow::Result<Vec<f32>> {
+        anyhow::ensure!(
+            inputs.len() == CACHES_AT,
+            "a step takes {CACHES_AT} inputs besides the KV cache, got {}",
+            inputs.len()
+        );
+        let layers = cache.layers();
+        anyhow::ensure!(
+            1 + 2 * layers.len() == self.out_idx.len(),
+            "the step has {} layers, and the KV cache holds {} (allocate it first)",
+            self.out_idx.len() / 2,
+            layers.len()
+        );
+        cache.check_room(self.tokens)?;
         let started = std::time::Instant::now();
         let feeds: Vec<Feed<'_>> = inputs
             .iter()
-            .enumerate()
-            .map(|(i, data)| match i {
-                0..CACHES_AT => Feed::Copy(data),
-                _ => Feed::Borrow(data),
+            .map(|data| Feed::Copy(data))
+            .chain(layers.iter().flatten().map(Feed::State))
+            .collect();
+        let updates: Vec<StateUpdate<'_>> = self.out_idx[1..]
+            .chunks(2)
+            .zip(layers)
+            .map(|(rows, [k, v])| StateUpdate {
+                rows: [rows[0], rows[1]],
+                into: [k, v],
             })
             .collect();
+        let (at, logits) = (cache.len(), &self.out_idx[..1]);
         let out = match &mut self.model {
-            StepModel::One(model) => model.run_feeds(device, &feeds, &self.out_idx),
+            StepModel::One(model) => model.run_updating(device, &feeds, logits, &updates, at),
             // A split model runs on the devices it was compiled for.
-            StepModel::Split(model) => model.run_feeds(&feeds, &self.out_idx),
+            StepModel::Split(model) => model.run_updating(&feeds, logits, &updates, at),
         };
+        let out = out.map(|mut out| out.swap_remove(0));
         if !trace() {
             return out;
         }
@@ -341,26 +386,34 @@ impl<'d> CompiledStep<'d> {
 }
 
 /// Gemma generation state: the config and the KV cache, with the tokens it holds.
-pub struct Session {
+pub struct Session<'d> {
     /// The model config.
     pub cfg: GemmaConfig,
     /// The KV cache and the tokens whose keys and values it holds.
-    pub cache: PrefixCache,
+    pub cache: PrefixCache<DeviceKvCache<'d>>,
 }
 
-impl Session {
-    /// A session over a [`HostKvCache`] with room for `capacity` tokens.
+impl<'d> Session<'d> {
+    /// A session over a cache with room for `capacity` tokens, which
+    /// [`Self::allocate`] or the first step allocates on the step's device.
     pub fn new(cfg: GemmaConfig, capacity: usize) -> Self {
-        let cache = HostKvCache::new(Self::layout(&cfg, capacity));
-        Self::with_cache(cfg, Box::new(cache))
-    }
-
-    /// A session over `cache`, which must have [`Session::layout`]'s shape.
-    pub fn with_cache(cfg: GemmaConfig, cache: Box<dyn KvCache>) -> Self {
+        let cache = DeviceKvCache::new(Self::layout(&cfg, capacity));
         Self {
             cfg,
-            cache: PrefixCache::new(cache),
+            cache: PrefixCache::new(Box::new(cache)),
         }
+    }
+
+    /// Allocates the KV cache where `step` reads it, unless it is allocated already, so a
+    /// device without room for it fails here rather than at the first step.
+    pub fn allocate(
+        &mut self,
+        device: &runtime::Device<'d>,
+        step: &CompiledStep<'d>,
+    ) -> anyhow::Result<()> {
+        self.cache
+            .cache_mut()
+            .allocate(|_, words| step.alloc_state(device, words))
     }
 
     /// The cache shape a `cfg` model with room for `capacity` tokens needs.
@@ -382,7 +435,7 @@ impl Session {
     /// tokens run through `chunk` (a step compiled for several tokens) while a whole
     /// chunk remains, then through `one` (a one-token step). Re-rendering a whole
     /// conversation each turn therefore only processes what changed.
-    pub fn feed<'d>(
+    pub fn feed(
         &mut self,
         device: &runtime::Device<'d>,
         chunk: &mut CompiledStep<'d>,
@@ -412,9 +465,9 @@ impl Session {
         Ok(logits)
     }
 
-    /// Runs `step` on `ids` (its token count) at the cache's current length, appends
-    /// the step's keys and values, and returns the last token's logits.
-    pub fn step<'d>(
+    /// Runs `step` on `ids` (its token count) at the cache's current length, adds
+    /// the step's keys and values to it, and returns the last token's logits.
+    pub fn step(
         &mut self,
         device: &runtime::Device<'d>,
         step: &mut CompiledStep<'d>,
@@ -433,22 +486,10 @@ impl Session {
         let (cg, sg) = rope_tables(self.cfg.rope_theta, hd, &positions);
         let idf: Vec<f32> = ids.iter().map(|&i| i as f32).collect();
 
-        let mut feed: Vec<&[f32]> = vec![&idf, &cl, &sl, &cg, &sg];
-        let cache = self.cache.cache();
-        for l in 0..self.cfg.num_hidden_layers {
-            feed.push(cache.keys(l));
-            feed.push(cache.values(l));
-        }
+        self.allocate(device, step)?;
         // The attention ops read `p0` from the cache's past length while the step runs.
-        let mut out = step.run(device, &feed)?;
-        let logits = std::mem::take(&mut out[0]);
-        let k: Vec<&[f32]> = (0..self.cfg.num_hidden_layers)
-            .map(|l| out[1 + 2 * l].as_slice())
-            .collect();
-        let v: Vec<&[f32]> = (0..self.cfg.num_hidden_layers)
-            .map(|l| out[2 + 2 * l].as_slice())
-            .collect();
-        self.cache.append(ids, &k, &v)?;
+        let logits = step.run(device, &[&idf, &cl, &sl, &cg, &sg], self.cache.cache())?;
+        self.cache.commit(ids)?;
         Ok(logits)
     }
 }
