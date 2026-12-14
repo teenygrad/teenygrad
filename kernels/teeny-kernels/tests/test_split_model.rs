@@ -27,10 +27,11 @@ use teeny_core::graph::{DtypeRepr, Graph, Op};
 use teeny_core::model::LoweringMode;
 use teeny_kernels::graph::TritonLowering;
 use teeny_runtime::backends::{Cuda, X86};
-use teeny_runtime::model::{BackendModel, CompileOptions, Pins};
+use teeny_runtime::model::{BackendModel, CompileOptions, Feed, Pins};
 use teeny_runtime::split::{
-    Captured, Kept, OnDevice, SplitDevice, SplitDevices, SplitModel, keep_split,
+    Captured, Kept, OnDevice, SplitDevice, SplitDevices, SplitModel, SplitOptions, keep_split,
 };
+use teeny_runtime::state::{StateSlots, StateUpdate};
 
 const ROWS: usize = 4;
 const IN: usize = 32;
@@ -637,16 +638,18 @@ fn test_assigned_devices_take_the_same_feeds_and_each_side_measures_the_graph() 
     let unread = g.add_node(Op::Input, vec![], DtypeRepr::F32, vec![Some(ROWS), Some(3)]);
     // `act` and `down` on the CPU by assignment, though a pin says everything is on the GPU.
     let assigned = [(n.act, 1), (n.down, 1)].into_iter().collect();
-    let mut model = SplitModel::compile_assigned(
+    let mut model = SplitModel::compile_options(
         &devices,
         &g,
         &TritonLowering::new(),
         LoweringMode::Inference,
         ROWS,
         false,
-        &Pins::parse("*=cuda").expect("pins"),
-        &assigned,
-        &teeny_runtime::memory::MemoryLimits::default(),
+        &SplitOptions {
+            pins: Pins::parse("*=cuda").expect("pins"),
+            assigned,
+            ..SplitOptions::default()
+        },
     )
     .unwrap_or_else(|e| panic!("compiling with assigned devices: {e:#}"));
     assert_eq!(model.node_device(n.act), Some("x86"));
@@ -663,16 +666,17 @@ fn test_assigned_devices_take_the_same_feeds_and_each_side_measures_the_graph() 
 
     // A device that isn't among them is refused.
     let wrong = [(n.act, 2)].into_iter().collect();
-    let err = SplitModel::compile_assigned(
+    let err = SplitModel::compile_options(
         &devices,
         &g,
         &TritonLowering::new(),
         LoweringMode::Inference,
         ROWS,
         false,
-        &Pins::default(),
-        &wrong,
-        &teeny_runtime::memory::MemoryLimits::default(),
+        &SplitOptions {
+            assigned: wrong,
+            ..SplitOptions::default()
+        },
     )
     .err()
     .expect("device 2 of 2")
@@ -714,4 +718,173 @@ fn test_assigned_devices_take_the_same_feeds_and_each_side_measures_the_graph() 
         .expect("a GPU has a link to the host");
     assert!(link.latency_ns > 0.0 && link.bytes_per_ns > 0.1, "{link:?}");
     assert!(cpu_side.measure_link().expect("the CPU's link").is_none());
+}
+
+/// Two layers with a state each, a KV cache in miniature: `k_l = relu(h)`, `v_l = h + h`,
+/// `seen_l = k_cache_l + v_cache_l`, where layer 1's `h` is `x2 = k_0 + v_0` (so a value
+/// passes from layer 0 to layer 1).
+struct States {
+    graph: Graph,
+    slots: Vec<StateSlots>,
+    seen: [usize; 2],
+}
+
+const CAPACITY: usize = 10;
+
+fn states() -> States {
+    let mut g = Graph::new();
+    let rows = vec![Some(ROWS), Some(IN)];
+    let cache = vec![Some(CAPACITY), Some(IN)];
+    let x = g.add_node(Op::Input, vec![], DtypeRepr::F32, rows.clone());
+    g.names.insert(x, "x".into());
+    let (mut h, mut slots, mut seen) = (x, Vec::new(), Vec::new());
+    for l in 0..2 {
+        let kc = g.add_node(Op::Input, vec![], DtypeRepr::F32, cache.clone());
+        let vc = g.add_node(Op::Input, vec![], DtypeRepr::F32, cache.clone());
+        let k = g.add_node(Op::Relu, vec![h], DtypeRepr::F32, rows.clone());
+        let v = g.add_node(Op::Add, vec![h, h], DtypeRepr::F32, rows.clone());
+        let s = g.add_node(Op::Add, vec![kc, vc], DtypeRepr::F32, cache.clone());
+        h = g.add_node(Op::Add, vec![k, v], DtypeRepr::F32, rows.clone());
+        for (node, name) in [
+            (kc, "kc"),
+            (vc, "vc"),
+            (k, "k"),
+            (v, "v"),
+            (s, "seen"),
+            (h, "h"),
+        ] {
+            g.names.insert(node, format!("l{l}.{name}"));
+        }
+        slots.push(StateSlots {
+            caches: [kc, vc],
+            rows: [k, v],
+        });
+        seen.push(s);
+    }
+    States {
+        graph: g,
+        slots,
+        seen: [seen[0], seen[1]],
+    }
+}
+
+/// Runs `pins` over the two layers for three steps, checking what each reads and leaves,
+/// and returns where each layer's state is.
+fn check_states(devices: &[&dyn SplitDevice<'_>], pins: &str) -> Vec<String> {
+    let States { graph, slots, seen } = states();
+    let mut model = SplitModel::compile_options(
+        devices,
+        &graph,
+        &TritonLowering::new(),
+        LoweringMode::Inference,
+        ROWS,
+        false,
+        &SplitOptions {
+            pins: Pins::parse(pins).expect("pins"),
+            states: slots.clone(),
+            ..SplitOptions::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("compiling ({pins}): {e:#}"));
+    for s in &slots {
+        let on = model.node_device(s.rows[0]);
+        assert_eq!(on, model.node_device(s.rows[1]), "{pins}");
+    }
+    let buffers: Vec<_> = slots
+        .iter()
+        .map(|s| model.alloc_state(s).expect("allocating state"))
+        .collect();
+    let mut want = vec![[vec![0.0f32; CAPACITY * IN], vec![0.0f32; CAPACITY * IN]]; 2];
+    for (step, row) in [0, ROWS, 2].into_iter().enumerate() {
+        let x: Vec<f32> = (0..ROWS * IN).map(|i| value(i, step)).collect();
+        let feeds: Vec<Feed<'_>> = model
+            .feed_nodes()
+            .iter()
+            .map(|node| {
+                let state = slots.iter().zip(&buffers).find_map(|(s, b)| {
+                    let i = s.caches.iter().position(|c| c == node)?;
+                    Some(&b[i])
+                });
+                state.map_or(Feed::Copy(&x), Feed::State)
+            })
+            .collect();
+        let updates: Vec<StateUpdate<'_>> = slots
+            .iter()
+            .zip(&buffers)
+            .map(|(s, [k, v])| StateUpdate {
+                rows: s.rows,
+                into: [k, v],
+            })
+            .collect();
+        let got = model
+            .run_updating(&feeds, &seen, &updates, row)
+            .unwrap_or_else(|e| panic!("running ({pins}): {e:#}"));
+        for (got, [k, v]) in got.iter().zip(&want) {
+            let sum: Vec<f32> = k.iter().zip(v).map(|(a, b)| a + b).collect();
+            assert_eq!(*got, sum, "{pins}, step {step}: what the step read");
+        }
+        let mut h = x;
+        for (want, buffers) in want.iter_mut().zip(&buffers) {
+            let k: Vec<f32> = h.iter().map(|h| h.max(0.0)).collect();
+            let v: Vec<f32> = h.iter().map(|h| h + h).collect();
+            h = k.iter().zip(&v).map(|(a, b)| a + b).collect();
+            for ((want, rows), buffer) in want.iter_mut().zip([k, v]).zip(buffers) {
+                want[row * IN..(row + ROWS) * IN].copy_from_slice(&rows);
+                let mut left = vec![0.0; CAPACITY * IN];
+                buffer.read(0, &mut left).expect("reading state");
+                assert_eq!(left, *want, "{pins}, step {step}: what the step left");
+            }
+        }
+    }
+    buffers.iter().map(|b| b[0].domain().to_string()).collect()
+}
+
+/// Each layer's state is on the device its ops are pinned to, every op that uses it moves
+/// there with the one that is pinned, and conflicting pins are refused (teenygrad#514).
+#[test]
+fn test_ops_that_share_a_state_run_where_it_is() {
+    dotenv::dotenv().ok();
+    let gpu = teeny_runtime::open().expect("opening the GPU");
+    let cpu = <X86 as Backend>::Device::new(Default::default());
+    let gpu_side = OnDevice::<Cuda>::new(
+        &gpu,
+        <Cuda as Backend>::default_target(&gpu).expect("the GPU's target"),
+    )
+    .expect("naming the GPU");
+    let cpu_side = OnDevice::<X86>::new(
+        &cpu,
+        <X86 as Backend>::default_target(&cpu).expect("the CPU's target"),
+    )
+    .expect("naming the CPU");
+    let devices: [&dyn SplitDevice<'_>; 2] = [&gpu_side, &cpu_side];
+
+    assert_eq!(check_states(&devices, ""), ["cuda:0", "cuda:0"]);
+    assert_eq!(check_states(&devices, "*=x86"), ["host", "host"]);
+    // One pinned op of a layer takes the rest of its group.
+    assert_eq!(check_states(&devices, "l1.seen=x86"), ["cuda:0", "host"]);
+    assert_eq!(check_states(&devices, "l0.k=x86"), ["host", "cuda:0"]);
+    // An op that only reads the new rows can be anywhere: here it needs them on the CPU,
+    // and the state on the GPU still gets them.
+    assert_eq!(check_states(&devices, "l*.h=x86"), ["cuda:0", "cuda:0"]);
+
+    let States { graph, slots, .. } = states();
+    let err = SplitModel::compile_options(
+        &devices,
+        &graph,
+        &TritonLowering::new(),
+        LoweringMode::Inference,
+        ROWS,
+        false,
+        &SplitOptions {
+            pins: Pins::parse("l0.seen=x86, l0.v=cuda").expect("pins"),
+            states: slots,
+            ..SplitOptions::default()
+        },
+    )
+    .err()
+    .expect("one state on two devices")
+    .to_string();
+    for part in ["l0.seen", "l0.v", "x86", "cuda:0", "share a state"] {
+        assert!(err.contains(part), "{err}");
+    }
 }

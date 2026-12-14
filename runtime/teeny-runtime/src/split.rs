@@ -38,6 +38,13 @@
 //! it has no name, in which case it runs where its first computed input did, so the
 //! unnamed glue between named ops stays with them.
 //!
+//! State kept from run to run, such as a KV cache, stays in one device's memory
+//! ([`SplitOptions::states`], teenygrad#514): every op that reads a state or computes its
+//! new rows runs on one device, wherever any of them is pinned, and the state is allocated
+//! there ([`SplitModel::alloc_state`]). Different layers' states may be on different
+//! devices. A pin to a unit, such as a CPU's core group, only names its device here, so ops
+//! on units that share memory can share state.
+//!
 //! The values crossing devices must survive lowering as nodes of their own, which they do
 //! with a lowering that doesn't fuse ops (`TritonLowering` without an optimizer).
 //!
@@ -55,9 +62,9 @@ use teeny_core::model::{Lowering, LoweringMode};
 
 use crate::memory::MemoryLimits;
 use crate::model::{
-    BackendModel, Capture, CompileOptions, DeviceValue, Feed, Pins, Value, captures, glob_matches,
+    BackendModel, Capture, CompileOptions, Feed, Pins, Value, captures, glob_matches,
 };
-use crate::state::StateUpdate;
+use crate::state::{StateBuffer, StateSlots, StateUpdate, state_groups};
 
 /// A device a [`SplitModel`] can place ops on: a device of some enabled backend, and the
 /// target its kernels are compiled for.
@@ -522,6 +529,13 @@ pub trait Segment<'a> {
     /// Whether the segment's values live in device memory its kernels read, rather than the
     /// host's: a GPU's.
     fn device_memory(&self) -> bool;
+    /// [`BackendModel::alloc_state`] on the segment's device.
+    fn alloc_state(&self, words: usize) -> Result<StateBuffer<'a>>;
+    /// [`BackendModel::memory_domain`].
+    fn memory_domain(&self) -> &str;
+    /// Writes `rows`, left by a segment on the same device or read back, into `into` from
+    /// word `at` on.
+    fn write_state(&self, into: [&StateBuffer<'_>; 2], rows: [&Value; 2], at: usize) -> Result<()>;
     /// [`BackendModel::set_rows_with`].
     fn set_rows(&mut self, rows: usize, inputs: &BTreeMap<usize, Vec<usize>>) -> Result<()>;
     /// [`BackendModel::rows`].
@@ -615,6 +629,19 @@ impl<'a, B: Backend> Segment<'a> for Typed<'a, B> {
         !B::HOST_MEMORY
     }
 
+    fn alloc_state(&self, words: usize) -> Result<StateBuffer<'a>> {
+        self.model.alloc_state(self.device, words)
+    }
+
+    fn memory_domain(&self) -> &str {
+        self.model.memory_domain()
+    }
+
+    fn write_state(&self, into: [&StateBuffer<'_>; 2], rows: [&Value; 2], at: usize) -> Result<()> {
+        self.device.make_current()?;
+        self.model.write_state(self.device, into, rows, at)
+    }
+
     fn records(&self) -> bool {
         captures::<B>()
     }
@@ -703,6 +730,21 @@ pub struct ParamSlot {
     param: usize,
 }
 
+/// Where a [`SplitModel`]'s ops run, and what it keeps between runs.
+#[derive(Debug, Clone, Default)]
+pub struct SplitOptions {
+    /// The ops pinned to a device or a unit.
+    pub pins: Pins,
+    /// The device (an index into the devices given) of some of the graph's ops, by graph
+    /// index, ahead of `pins`: what a placement computes, node by node, where several ops
+    /// share a name a pin would match.
+    pub assigned: HashMap<usize, usize>,
+    /// The most memory each memory domain may hold. Empty, the default: unlimited.
+    pub memory: MemoryLimits,
+    /// The graph's state: each is kept on one device, with the ops that use it.
+    pub states: Vec<StateSlots>,
+}
+
 /// A graph's ops placed on several devices, each run of ops on one device compiled as a
 /// model on its backend; see the module docs.
 pub struct SplitModel<'a> {
@@ -718,6 +760,8 @@ pub struct SplitModel<'a> {
     names: BTreeMap<usize, String>,
     /// Each op of the graph: its segment, and its DAG index there.
     computed: HashMap<usize, (usize, usize)>,
+    /// The graph's state ([`SplitOptions::states`]).
+    states: Vec<StateSlots>,
     /// How many segments replayed a capture in the last run.
     replayed: usize,
 }
@@ -759,35 +803,32 @@ impl<'a> SplitModel<'a> {
         pins: &Pins,
         memory: &MemoryLimits,
     ) -> Result<Self> {
-        Self::compile_assigned(
-            devices,
-            graph,
-            lowering,
-            mode,
-            rows,
-            force,
-            pins,
-            &HashMap::new(),
-            memory,
-        )
+        let options = SplitOptions {
+            pins: pins.clone(),
+            memory: memory.clone(),
+            ..SplitOptions::default()
+        };
+        Self::compile_options(devices, graph, lowering, mode, rows, force, &options)
     }
 
-    /// [`Self::compile_with`] with `assigned` naming the device (an index into `devices`)
-    /// of some of the graph's ops, by graph index, ahead of `pins`: what a placement
-    /// computes, node by node, where several ops share a name a pin would match. An op
-    /// neither names takes the pins' device as before.
+    /// [`Self::compile`] with `options`. Fails, too, if the pins or the placement put ops
+    /// that share a state on different devices.
     #[allow(clippy::too_many_arguments)]
-    pub fn compile_assigned<'l>(
+    pub fn compile_options<'l>(
         devices: &[&dyn SplitDevice<'a>],
         graph: &Graph,
         lowering: &dyn Lowering<'l>,
         mode: LoweringMode,
         rows: usize,
         force: bool,
-        pins: &Pins,
-        assigned: &HashMap<usize, usize>,
-        memory: &MemoryLimits,
+        options: &SplitOptions,
     ) -> Result<Self> {
+        let SplitOptions {
+            pins,
+            assigned,
+            memory,
+            states,
+        } = options;
         ensure!(
             !devices.is_empty(),
             "a split model needs at least one device"
@@ -852,21 +893,43 @@ impl<'a> SplitModel<'a> {
                 names.join(", ")
             );
         }
+        // Where the placement or a pin puts an op.
+        let asked = |i: usize| {
+            let pinned = || {
+                let name = display(i);
+                let pin = targets
+                    .iter()
+                    .find(|(pattern, _)| glob_matches(pattern, &name));
+                pin.map(|&(_, device)| device)
+            };
+            assigned.get(&i).copied().or_else(pinned)
+        };
+        // Ops that share a state go together, wherever any of them is asked for.
+        let mut with_state: HashMap<usize, usize> = HashMap::new();
+        for group in state_groups(graph, states)? {
+            let mut on: Option<(usize, usize)> = None;
+            for &i in &group {
+                let Some(device) = asked(i) else { continue };
+                let &mut (first, other) = on.get_or_insert((i, device));
+                ensure!(
+                    device == other,
+                    "{} is placed on {} and {} on {}, and they share a state, such as a \
+                     layer's KV cache, which is in one device's memory; place them together",
+                    display(first),
+                    names[other],
+                    display(i),
+                    names[device]
+                );
+            }
+            let device = on.map_or(0, |(_, device)| device);
+            with_state.extend(group.into_iter().map(|i| (i, device)));
+        }
         let mut device_of: Vec<Option<usize>> = vec![None; n];
         for &i in &order {
             if is_leaf(i) {
                 continue;
             }
-            if let Some(&device) = assigned.get(&i) {
-                device_of[i] = Some(device);
-                continue;
-            }
-            let name = display(i);
-            let pinned = targets
-                .iter()
-                .find(|(pattern, _)| glob_matches(pattern, &name))
-                .map(|&(_, device)| device);
-            device_of[i] = Some(match pinned {
+            device_of[i] = Some(match with_state.get(&i).copied().or_else(|| asked(i)) {
                 Some(device) => device,
                 None if !graph.names.contains_key(&i) => graph.nodes[i]
                     .inputs
@@ -992,6 +1055,11 @@ impl<'a> SplitModel<'a> {
                 pins: Pins::from_pairs(unit_pins[*device].clone()),
                 memory: memory.clone(),
                 input_shapes: crossing_shapes(&parts, &crossing),
+                states: states
+                    .iter()
+                    .flat_map(|slots| slots.caches)
+                    .filter_map(|cache| local.get(&cache).copied())
+                    .collect(),
                 ..CompileOptions::default()
             };
             let model = devices[*device]
@@ -1147,6 +1215,7 @@ impl<'a> SplitModel<'a> {
             feed_lens,
             names: graph.names.clone(),
             computed,
+            states: states.clone(),
             replayed: 0,
         })
     }
@@ -1215,15 +1284,50 @@ impl<'a> SplitModel<'a> {
         &self.feed_lens
     }
 
-    /// The median time of `runs` runs on zeroed feeds, after one run to warm up.
+    /// The median time of `runs` runs on zeroed feeds, after one run to warm up. A model
+    /// with state runs on zeroed state of its own, on its devices, and writes each run's new
+    /// rows into its first ones, as its steps do.
     pub fn time(&mut self, outputs: &[usize], runs: usize) -> Result<Duration> {
-        let zeros: Vec<Vec<f32>> = self.feed_lens.iter().map(|&n| vec![0.0; n]).collect();
-        let inputs: Vec<&[f32]> = zeros.iter().map(Vec::as_slice).collect();
-        self.run(&inputs, outputs).context("the warm-up run")?;
+        let states = self.states.clone();
+        let buffers: Vec<[StateBuffer<'a>; 2]> = states
+            .iter()
+            .map(|slots| self.alloc_state(slots))
+            .collect::<Result<_>>()?;
+        let updates: Vec<StateUpdate<'_>> = states
+            .iter()
+            .zip(&buffers)
+            .map(|(slots, [k, v])| StateUpdate {
+                rows: slots.rows,
+                into: [k, v],
+            })
+            .collect();
+        let state_at = |feed: usize| {
+            states.iter().zip(&buffers).find_map(|(slots, buffers)| {
+                let i = slots.caches.iter().position(|&c| c == feed)?;
+                Some(&buffers[i])
+            })
+        };
+        let zeros: Vec<Vec<f32>> = self
+            .feeds
+            .iter()
+            .zip(&self.feed_lens)
+            .map(|(&f, &n)| match state_at(f) {
+                Some(_) => Vec::new(),
+                None => vec![0.0; n],
+            })
+            .collect();
+        let inputs: Vec<Feed<'_>> = self
+            .feeds
+            .iter()
+            .zip(&zeros)
+            .map(|(&f, zeros)| state_at(f).map_or(Feed::Copy(zeros), Feed::State))
+            .collect();
+        self.run_updating(&inputs, outputs, &updates, 0)
+            .context("the warm-up run")?;
         let mut times = Vec::with_capacity(runs.max(1));
         for _ in 0..runs.max(1) {
             let started = Instant::now();
-            self.run(&inputs, outputs)?;
+            self.run_updating(&inputs, outputs, &updates, 0)?;
             times.push(started.elapsed());
         }
         times.sort_unstable();
@@ -1357,7 +1461,23 @@ impl<'a> SplitModel<'a> {
     /// Runs one forward pass: each segment in turn, on its device. `inputs` are matched to
     /// [`Self::feed_nodes`], in that order; returns the values of the graph nodes in
     /// `outputs` (graph indices, each an op), in that order.
+    ///
+    /// A state input ([`SplitOptions::states`]) is read in place when fed
+    /// [`Feed::State`] with a buffer on its ops' device ([`Self::alloc_state`]).
     pub fn run_feeds(&mut self, inputs: &[Feed<'_>], outputs: &[usize]) -> Result<Vec<Vec<f32>>> {
+        let mut values = self.run_values(inputs, outputs, &BTreeSet::new())?;
+        take_outputs(&mut values, outputs)
+    }
+
+    /// [`Self::run_feeds`], returning every value that crossed between segments or was asked
+    /// for, by graph index. Nodes in `stay` are asked for too, and are left in their
+    /// device's memory unless something needs them in the host's.
+    fn run_values(
+        &mut self,
+        inputs: &[Feed<'_>],
+        outputs: &[usize],
+        stay: &BTreeSet<usize>,
+    ) -> Result<HashMap<usize, Value>> {
         ensure!(
             inputs.len() == self.feeds.len(),
             "the model takes {} feeds ({}), and was given {}",
@@ -1365,7 +1485,7 @@ impl<'a> SplitModel<'a> {
             self.feed_names().join(", "),
             inputs.len()
         );
-        for &o in outputs {
+        for &o in outputs.iter().chain(stay) {
             ensure!(
                 self.computed.contains_key(&o),
                 "node {o} ({}) is not an op of the model, so it has no output to return",
@@ -1381,13 +1501,12 @@ impl<'a> SplitModel<'a> {
             ..
         } = self;
         *replayed = 0;
-        let mut values: HashMap<usize, Vec<f32>> = HashMap::new();
-        let mut on_device: HashMap<usize, DeviceValue> = HashMap::new();
+        let mut values: HashMap<usize, Value> = HashMap::new();
         for s in 0..parts.len() {
             let (done, rest) = parts.split_at_mut(s);
             let part = &mut rest[0];
             let crossing_now = crossing_shapes(done, &part.crossing);
-            let (wanted, keep) = wanted(part, s, computed, outputs);
+            let (wanted, keep) = wanted(part, s, computed, outputs, stay);
             if wanted.is_empty() {
                 continue;
             }
@@ -1400,9 +1519,9 @@ impl<'a> SplitModel<'a> {
                         Source::Feed(i) => inputs[i],
                         // SAFETY: the segment that left the value on its device ran once
                         // in this run, earlier, and runs again only in the next.
-                        Source::Value(j) => match on_device.get(&j) {
-                            Some(&value) => unsafe { Feed::device(value) },
-                            None => Feed::Borrow(&values[&j]),
+                        Source::Value(j) => match &values[&j] {
+                            Value::Device(value) => unsafe { Feed::device(*value) },
+                            Value::Host(data) => Feed::Borrow(data),
                         },
                     })
                     .collect();
@@ -1431,23 +1550,49 @@ impl<'a> SplitModel<'a> {
                 })?
             };
             *replayed += usize::from(part.model.replayed());
-            for (node, value) in wanted.into_iter().zip(out) {
-                match value {
-                    Value::Host(data) => {
-                        values.insert(node, data);
-                    }
-                    Value::Device(value) => {
-                        on_device.insert(node, value);
-                    }
-                }
-            }
+            values.extend(wanted.into_iter().zip(out));
         }
-        Ok(outputs.iter().map(|o| values[o].clone()).collect())
+        Ok(values)
+    }
+
+    /// The graph's state, as it was declared ([`SplitOptions::states`]).
+    pub fn states(&self) -> &[StateSlots] {
+        &self.states
+    }
+
+    /// The segment that reads the state `slots` declares, which allocates and writes it.
+    fn state_part(&self, slots: &StateSlots) -> Result<usize> {
+        let reads = |part: &Part<'_>| {
+            part.sources.iter().any(|source| match *source {
+                Source::Feed(i) => slots.caches.contains(&self.feeds[i]),
+                Source::Value(_) => false,
+            })
+        };
+        self.parts
+            .iter()
+            .position(reads)
+            .with_context(|| format!("no op reads the state in nodes {:?}", slots.caches))
+    }
+
+    /// Zeroed state for `slots`, one of [`Self::states`], in the memory of the device its
+    /// ops run on.
+    pub fn alloc_state(&self, slots: &StateSlots) -> Result<[StateBuffer<'a>; 2]> {
+        let model = &self.parts[self.state_part(slots)?].model;
+        let words = |cache: usize| {
+            let feed = self.feeds.iter().position(|&f| f == cache);
+            feed.map(|i| self.feed_lens[i])
+                .with_context(|| format!("node {cache} isn't a feed of the model"))
+        };
+        Ok([
+            model.alloc_state(words(slots.caches[0])?)?,
+            model.alloc_state(words(slots.caches[1])?)?,
+        ])
     }
 
     /// [`Self::run_feeds`], then writes the run's new rows into the state each of `updates`
     /// names, from row `row` on, as [`BackendModel::run_updating`] does. `updates` name graph
-    /// indices, and the state must be in host memory ([`crate::state::StateBuffer::on_host`]).
+    /// indices. The rows are written once every segment has run, without leaving their
+    /// device where the state is there too. Fails before running if the rows don't fit.
     pub fn run_updating(
         &mut self,
         inputs: &[Feed<'_>],
@@ -1455,22 +1600,83 @@ impl<'a> SplitModel<'a> {
         updates: &[StateUpdate<'_>],
         row: usize,
     ) -> Result<Vec<Vec<f32>>> {
-        let mut all = outputs.to_vec();
-        all.extend(updates.iter().flat_map(|u| u.rows));
-        let mut values = self.run_feeds(inputs, &all)?;
-        let rows = values.split_off(outputs.len());
-        let nodes = updates.iter().flat_map(|u| u.rows.into_iter().zip(u.into));
-        for ((node, into), data) in nodes.zip(&rows) {
-            let &(part, idx) = self
-                .computed
-                .get(&node)
-                .with_context(|| format!("state update: {node} isn't an op of the graph"))?;
-            let shape = self.parts[part].model.output_shape(idx);
-            let at = row * shape.iter().skip(1).product::<usize>();
-            into.write(at, data)
-                .with_context(|| format!("state update: node {node}'s rows at row {row}"))?;
+        // Each update's segment, if the state is on its device, and the word it starts at.
+        let mut writes = Vec::with_capacity(updates.len());
+        let mut stay = BTreeSet::new();
+        let mut asked = outputs.to_vec();
+        for update in updates {
+            let shape = |node: usize| {
+                let &(part, dag) = self
+                    .computed
+                    .get(&node)
+                    .with_context(|| format!("state update: {node} isn't an op of the graph"))?;
+                anyhow::Ok(self.parts[part].model.output_shape(dag))
+            };
+            let [k, v] = [shape(update.rows[0])?, shape(update.rows[1])?];
+            let name = || self.display(update.rows[0]);
+            ensure!(
+                k == v,
+                "state update: the keys and values of {} have different shapes, {k:?} and {v:?}",
+                name()
+            );
+            let at = row * k.iter().skip(1).product::<usize>();
+            for into in update.into {
+                into.check_range(at, k.iter().product())
+                    .with_context(|| format!("state update: {}'s rows at row {row}", name()))?;
+            }
+            let hosts = update.into.map(StateBuffer::is_host);
+            ensure!(
+                hosts[0] == hosts[1],
+                "state update: one buffer of {}'s is in host memory and the other isn't",
+                name()
+            );
+            if hosts[0] {
+                asked.extend(update.rows);
+                writes.push((None, at));
+                continue;
+            }
+            let slots = self
+                .states
+                .iter()
+                .find(|slots| slots.rows == update.rows)
+                .with_context(|| {
+                    format!(
+                        "state update: {}'s state is on {}, and isn't declared \
+                         (SplitOptions::states)",
+                        name(),
+                        update.into[0].domain()
+                    )
+                })?;
+            let part = self.state_part(slots)?;
+            let domain = self.parts[part].model.memory_domain();
+            for into in update.into {
+                ensure!(
+                    into.domain() == domain,
+                    "state update: {}'s state is on {}, and its ops run on {domain}",
+                    name(),
+                    into.domain()
+                );
+            }
+            stay.extend(update.rows);
+            writes.push((Some(part), at));
         }
-        Ok(values)
+        let mut values = self.run_values(inputs, &asked, &stay)?;
+        for (update, (part, at)) in updates.iter().zip(writes) {
+            let rows = [&values[&update.rows[0]], &values[&update.rows[1]]];
+            let written = match part {
+                Some(part) => self.parts[part].model.write_state(update.into, rows, at),
+                None => update.into.iter().zip(rows).try_for_each(|(into, rows)| {
+                    let Value::Host(data) = rows else {
+                        bail!("the rows of state in host memory weren't read back");
+                    };
+                    into.write(at, data)
+                }),
+            };
+            written.with_context(|| {
+                format!("writing the rows {} computes", self.display(update.rows[0]))
+            })?;
+        }
+        take_outputs(&mut values, outputs)
     }
 
     /// Records the pass that returns `outputs` (graph indices) in every segment on a
@@ -1503,7 +1709,7 @@ impl<'a> SplitModel<'a> {
             if !part.model.records() {
                 continue;
             }
-            let (wanted, _) = wanted(part, s, computed, outputs);
+            let (wanted, _) = wanted(part, s, computed, outputs, &BTreeSet::new());
             if wanted.is_empty() {
                 continue;
             }
@@ -1608,17 +1814,43 @@ pub struct Captured {
     pub unrecordable: usize,
 }
 
-/// The graph nodes segment `s` returns in a run for `outputs`: what later segments read, and
-/// the outputs it computes; and for each, whether it stays in device memory. An output the
-/// caller asks for is read back, even where later segments would take it on the device.
+/// The values of `outputs`, read back by the run that produced `values`.
+fn take_outputs(values: &mut HashMap<usize, Value>, outputs: &[usize]) -> Result<Vec<Vec<f32>>> {
+    let repeated = |i: usize| outputs[i + 1..].contains(&outputs[i]);
+    (0..outputs.len())
+        .map(|i| {
+            let o = outputs[i];
+            let value = if repeated(i) {
+                values.get(&o).cloned()
+            } else {
+                values.remove(&o)
+            };
+            value
+                .with_context(|| format!("node {o} returned no value"))?
+                .into_host()
+        })
+        .collect()
+}
+
+/// The graph nodes segment `s` returns in a run for `outputs` and `stay`: what later segments
+/// read, and those it computes; and for each, whether it stays in device memory. One of
+/// `outputs` is read back, even where later segments would take it on the device; one of
+/// `stay` only where a later segment reads it from the host.
 fn wanted(
     part: &Part<'_>,
     s: usize,
     computed: &HashMap<usize, (usize, usize)>,
     outputs: &[usize],
+    stay: &BTreeSet<usize>,
 ) -> (Vec<usize>, Vec<bool>) {
     let mut wanted = part.exports.clone();
     let mut on_device = part.on_device.clone();
+    for &o in stay {
+        if computed[&o].0 == s && !wanted.contains(&o) {
+            wanted.push(o);
+            on_device.push(part.model.device_memory());
+        }
+    }
     for &o in outputs {
         if computed[&o].0 != s {
             continue;

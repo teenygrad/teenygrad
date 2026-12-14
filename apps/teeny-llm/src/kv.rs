@@ -41,11 +41,11 @@ impl<'d> DeviceKvCache<'d> {
         }
     }
 
-    /// Allocates each layer's keys and values with `buffer`, given the layer and the words a
-    /// buffer needs, unless they already are.
+    /// Allocates each layer's keys and values with `buffers`, given the layer and the words
+    /// each of the two needs, unless they already are.
     pub fn allocate(
         &mut self,
-        mut buffer: impl FnMut(usize, usize) -> anyhow::Result<StateBuffer<'d>>,
+        mut buffers: impl FnMut(usize, usize) -> anyhow::Result<[StateBuffer<'d>; 2]>,
     ) -> anyhow::Result<()> {
         if !self.layers.is_empty() {
             return Ok(());
@@ -53,7 +53,7 @@ impl<'d> DeviceKvCache<'d> {
         let layout = self.layout();
         let words = layout.capacity * layout.row;
         self.layers = (0..layout.layers)
-            .map(|l| Ok([buffer(l, words)?, buffer(l, words)?]))
+            .map(|l| buffers(l, words))
             .collect::<anyhow::Result<_>>()?;
         Ok(())
     }

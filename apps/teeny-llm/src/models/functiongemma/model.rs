@@ -32,10 +32,11 @@
 //!
 //! Outputs: `logits` `[1, vocab]` (the last token's), then `k_l`, `v_l` per layer
 //! `[T, kv_heads * head_dim]`, the step's keys (normalised and rotated) and values
-//! for the host to append to the cache.
+//! for the runtime to write into the cache, on the device that runs the layer's attention.
 
 use teeny_core::dtype::FloatBytes;
 use teeny_core::graph::{CustomData, DtypeRepr, Graph, Op, Shape, SymTensor};
+use teeny_runtime::state::StateSlots;
 
 use super::config::GemmaConfig;
 use super::kernels::{embed::GemmaEmbedOp, gelu_mul::GemmaGeluMulOp, rmsnorm::GemmaRmsNormOp};
@@ -141,15 +142,16 @@ pub fn step_inputs(cfg: &GemmaConfig, t: usize, cache: usize) -> StepInputs {
     StepInputs { shapes }
 }
 
-/// A recorded step graph. The inputs named in `caches` are state the step updates: `k_l`
-/// and `v_l` of `outputs` are the rows to write into layer `l`'s at the past length.
+/// A recorded step graph. Its KV caches are state the step updates: `k_l` and `v_l` of
+/// `outputs` are the rows to write into layer `l`'s at the past length.
 pub struct StepGraph {
     /// The graph.
     pub graph: std::rc::Rc<std::cell::RefCell<Graph>>,
     /// Outputs: `logits`, then `k_l`, `v_l` per layer.
     pub outputs: Vec<(String, SymTensor)>,
-    /// Per layer, the graph indices of the inputs holding its cached keys and values.
-    pub caches: Vec<[usize; 2]>,
+    /// Per layer, the inputs holding its cached keys and values, and the ops computing the
+    /// step's own.
+    pub states: Vec<StateSlots>,
 }
 
 /// Records one step of `t` tokens against a `cache`-row KV cache. Every attention op
@@ -258,13 +260,17 @@ pub fn build_step<D: FloatBytes + Send + Sync + 'static>(
 
     outputs.push(("logits".to_string(), logits));
     outputs.extend(kv_out);
-    let caches = rest[CACHES_AT - 1..]
+    let states = rest[CACHES_AT - 1..]
         .chunks(2)
-        .map(|kv| [kv[0].node_id, kv[1].node_id])
+        .zip(outputs[1..].chunks(2))
+        .map(|(cache, rows)| StateSlots {
+            caches: [cache[0].node_id, cache[1].node_id],
+            rows: [rows[0].1.node_id, rows[1].1.node_id],
+        })
         .collect();
     StepGraph {
         graph,
         outputs,
-        caches,
+        states,
     }
 }

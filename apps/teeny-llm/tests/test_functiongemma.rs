@@ -356,6 +356,16 @@ fn test_functiongemma_split_across_gpu_and_cpu_matches_pytorch() -> anyhow::Resu
     );
     assert!(split.crossings() >= 2, "values cross to the CPU and back");
 
+    session.allocate(&gpu, &decode)?;
+    for (l, [k, v]) in session.cache.cache().layers().iter().enumerate() {
+        let want = if l == 1 { "host" } else { "cuda:0" };
+        assert_eq!(
+            (k.domain(), v.domain()),
+            (want, want),
+            "layer {l}'s KV cache"
+        );
+    }
+
     let mut worst = 0.0f32;
     let mut logits = session.step(&gpu, &mut prefill, &prompt)?;
     for (i, &want_id) in want_ids.iter().enumerate().take(steps) {

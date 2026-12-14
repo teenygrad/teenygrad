@@ -24,11 +24,14 @@
 //! ([`crate::model::BackendModel::run_updating`]): with the [`kv_write`] kernel on a device
 //! with memory of its own, and with a memory copy on a CPU.
 
+use std::collections::BTreeSet;
+
 use anyhow::{Result, ensure};
 use teeny_core::device::backend::Backend;
 use teeny_core::device::buffer::Buffer as _;
 use teeny_core::device::program::ArgVisitor;
 use teeny_core::dtype::{AddOffsets, Comparison, Tensor};
+use teeny_core::graph::{Graph, Op};
 use teeny_core::model::RawPtr;
 use teeny_macros::kernel;
 use teeny_triton::triton::*;
@@ -271,6 +274,55 @@ impl Drop for StateBuffer<'_> {
     }
 }
 
+/// State a graph declares, by graph index: two `Input` nodes holding it, a layer's cached
+/// keys and values, and the ops whose outputs are the new rows a run adds to them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StateSlots {
+    /// The `Input` nodes fed the state.
+    pub caches: [usize; 2],
+    /// The ops computing the rows written into each.
+    pub rows: [usize; 2],
+}
+
+/// The ops of `graph` that must run where the state of `slots` is: for each state, those
+/// that read it and those that compute its new rows. States with an op in common are one
+/// group, since they can't be apart. Fails for a slot that isn't an input or an op.
+pub fn state_groups(graph: &Graph, slots: &[StateSlots]) -> Result<Vec<BTreeSet<usize>>> {
+    let mut groups: Vec<BTreeSet<usize>> = Vec::new();
+    for slot in slots {
+        for cache in slot.caches {
+            ensure!(
+                matches!(graph.nodes.get(cache).map(|n| &n.op), Some(Op::Input)),
+                "node {cache} is declared as state, and isn't an input of the graph"
+            );
+        }
+        for rows in slot.rows {
+            ensure!(
+                graph
+                    .nodes
+                    .get(rows)
+                    .is_some_and(|n| !matches!(n.op, Op::Input | Op::Constant { .. })),
+                "node {rows} is declared as the new rows of a state, and isn't an op of the graph"
+            );
+        }
+        let readers = graph.nodes.iter().enumerate().filter_map(|(i, node)| {
+            let reads = node.inputs.iter().any(|j| slot.caches.contains(j));
+            reads.then_some(i)
+        });
+        let mut group: BTreeSet<usize> = readers.chain(slot.rows).collect();
+        // Every earlier group that shares an op joins this one.
+        groups.retain(|other| {
+            let apart = other.is_disjoint(&group);
+            if !apart {
+                group.extend(other);
+            }
+            apart
+        });
+        groups.push(group);
+    }
+    Ok(groups)
+}
+
 /// Two state buffers a run updates at once, a layer's keys and values: the model's outputs
 /// holding their new rows, and where the rows go.
 #[derive(Debug, Clone, Copy)]
@@ -284,6 +336,51 @@ pub struct StateUpdate<'s> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use teeny_core::graph::DtypeRepr;
+
+    #[test]
+    fn test_state_groups_hold_readers_and_writers_and_join_on_a_shared_op() {
+        let mut g = Graph::new();
+        let shape = || vec![Some(2), Some(2)];
+        let input = |g: &mut Graph| g.add_node(Op::Input, vec![], DtypeRepr::F32, shape());
+        let [x, ka, va, kb, vb] = [(); 5].map(|()| input(&mut g));
+        let op = |g: &mut Graph, inputs: Vec<usize>| {
+            g.add_node(Op::Add, inputs, DtypeRepr::F32, shape())
+        };
+        let (k, v) = (op(&mut g, vec![x, x]), op(&mut g, vec![x, x]));
+        let read_a = op(&mut g, vec![ka, va]);
+        let other = op(&mut g, vec![read_a, x]);
+        let read_b = op(&mut g, vec![kb, vb]);
+        let (kb_new, vb_new) = (op(&mut g, vec![other, x]), op(&mut g, vec![other, x]));
+        let a = StateSlots {
+            caches: [ka, va],
+            rows: [k, v],
+        };
+        let b = StateSlots {
+            caches: [kb, vb],
+            rows: [kb_new, vb_new],
+        };
+        let groups = state_groups(&g, &[a, b]).unwrap();
+        assert_eq!(
+            groups,
+            [
+                BTreeSet::from([k, v, read_a]),
+                BTreeSet::from([read_b, kb_new, vb_new])
+            ]
+        );
+        // One op writing both layers' keys joins the two.
+        let joined = StateSlots {
+            caches: [kb, vb],
+            rows: [k, vb_new],
+        };
+        let groups = state_groups(&g, &[a, joined]).unwrap();
+        assert_eq!(groups, [BTreeSet::from([k, v, read_a, read_b, vb_new])]);
+        let wrong = StateSlots {
+            caches: [read_a, va],
+            rows: [k, v],
+        };
+        assert!(state_groups(&g, &[wrong]).is_err());
+    }
 
     #[test]
     fn test_host_state_keeps_what_is_written() {

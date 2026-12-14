@@ -20,6 +20,7 @@
 use std::borrow::Cow;
 use std::path::Path;
 
+use anyhow::Context as _;
 use teeny_core::graph::Graph;
 use teeny_core::model::LoweringMode;
 use teeny_kernels::graph::TritonLowering;
@@ -27,7 +28,7 @@ use teeny_kvcache::{KvLayout, KvPositions as _, PrefixCache};
 use teeny_runtime as runtime;
 use teeny_runtime::memory::MemoryLimits;
 use teeny_runtime::model::{CompileOptions, Feed, Pins, RuntimeModel};
-use teeny_runtime::split::{Kept, SplitDevice, SplitModel, keep_split};
+use teeny_runtime::split::{Kept, SplitDevice, SplitModel, SplitOptions, keep_split};
 use teeny_runtime::state::{StateBuffer, StateUpdate};
 
 use super::model::{CACHES_AT, StepGraph, build_step};
@@ -181,7 +182,8 @@ impl<'d> CompiledStep<'d> {
             Self::load_split(devices, cfg, weights, tokens, cache, past, pins)?;
         let (mut alone, _) =
             Self::load_split(devices, cfg, weights, tokens, cache, past, &Pins::default())?;
-        let kept = keep_split(&mut split, &mut alone, &out_idx, runs)?;
+        // The new keys and values go into the cache, as a step's do.
+        let kept = keep_split(&mut split, &mut alone, &out_idx[..1], runs)?;
         let model = match kept {
             Kept::Split { .. } => split,
             Kept::Alone { .. } => alone,
@@ -208,16 +210,25 @@ impl<'d> CompiledStep<'d> {
         past: &PastLen,
         pins: &Pins,
     ) -> anyhow::Result<(SplitModel<'d>, Vec<usize>)> {
-        let StepGraph { graph, outputs, .. } = build_step::<f32>(cfg, tokens, cache, past);
+        let StepGraph {
+            graph,
+            outputs,
+            states,
+        } = build_step::<f32>(cfg, tokens, cache, past);
         let graph: &Graph = &graph.borrow();
-        let mut model = SplitModel::compile(
+        let mut model = SplitModel::compile_options(
             devices,
             graph,
             &TritonLowering::new(),
             LoweringMode::Inference,
             tokens,
             false,
-            pins,
+            &SplitOptions {
+                pins: pins.clone(),
+                memory: MemoryLimits::from_env()?,
+                states,
+                ..SplitOptions::default()
+            },
         )?;
         model.set_trace(trace());
         let slots = model.param_info_named();
@@ -290,7 +301,7 @@ impl<'d> CompiledStep<'d> {
         let StepGraph {
             graph,
             outputs,
-            caches,
+            states,
         } = build_step::<f32>(cfg, tokens, cache, past);
         let graph: &Graph = &graph.borrow();
         let lowering = TritonLowering::new();
@@ -305,7 +316,7 @@ impl<'d> CompiledStep<'d> {
             tokens,
             force,
             &CompileOptions {
-                states: caches.into_iter().flatten().collect(),
+                states: states.iter().flat_map(|s| s.caches).collect(),
                 ..CompileOptions::from_env()?
             },
         )?;
@@ -316,16 +327,26 @@ impl<'d> CompiledStep<'d> {
         Ok((model, out_idx))
     }
 
-    /// `words` zeroed words for a layer's keys or values, where this step reads them in
-    /// place: in its device's memory, or the host's for a step split across devices.
+    /// Zeroed memory for the keys and values of layer `layer`, where this step reads them in
+    /// place: on the device that runs the layer's attention.
     pub fn alloc_state(
         &self,
         device: &runtime::Device<'d>,
+        layer: usize,
         words: usize,
-    ) -> anyhow::Result<StateBuffer<'d>> {
+    ) -> anyhow::Result<[StateBuffer<'d>; 2]> {
         match &self.model {
-            StepModel::One(model) => model.alloc_state(device, words),
-            StepModel::Split(_) => StateBuffer::on_host(words, &MemoryLimits::from_env()?),
+            StepModel::One(model) => Ok([
+                model.alloc_state(device, words)?,
+                model.alloc_state(device, words)?,
+            ]),
+            StepModel::Split(model) => {
+                let slots = model
+                    .states()
+                    .get(layer)
+                    .with_context(|| format!("the step has no layer {layer}"))?;
+                model.alloc_state(slots)
+            }
         }
     }
 
@@ -413,7 +434,7 @@ impl<'d> Session<'d> {
     ) -> anyhow::Result<()> {
         self.cache
             .cache_mut()
-            .allocate(|_, words| step.alloc_state(device, words))
+            .allocate(|layer, words| step.alloc_state(device, layer, words))
     }
 
     /// The cache shape a `cfg` model with room for `capacity` tokens needs.
