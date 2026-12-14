@@ -41,8 +41,9 @@ use teeny_core::model::LoweringMode;
 use teeny_kernels::graph::TritonLowering;
 use teeny_runtime as runtime;
 use teeny_runtime::model::{Feed, RuntimeModel};
-use teeny_runtime::offload::Side;
+use teeny_runtime::offload::{Group, Side};
 use teeny_runtime::split::{ParamSlot, SplitDevice, SplitModel, SplitOptions};
+use teeny_runtime::state::{StateSlots, state_groups};
 
 use super::config::Inkling2TextConfig;
 use super::kernels::attention::PastLen;
@@ -451,6 +452,8 @@ impl Builder {
 pub(crate) struct LayerGraph {
     builder: Builder,
     out: super::model::Layer,
+    /// Its KV cache: the inputs holding it, and the ops computing a step's rows.
+    state: StateSlots,
 }
 
 impl LayerGraph {
@@ -505,7 +508,15 @@ impl LayerGraph {
             bias_width: Some(capacity),
         };
         let out = build_layer::<f32>(cfg, layer, &inputs, past.clone());
-        Self { builder: b, out }
+        let state = StateSlots {
+            caches: [k_cache.node_id, v_cache.node_id],
+            rows: [out.k.node_id, out.v.node_id],
+        };
+        Self {
+            builder: b,
+            out,
+            state,
+        }
     }
 
     /// The outputs, in the order the engine reads them.
@@ -590,6 +601,32 @@ pub(crate) struct GraphSpec {
     outs: Vec<SymTensor>,
     /// Its runs per token: a core layer's three passes, the messages between them.
     pub(crate) runs: f64,
+    /// A layer's KV cache, of which the engine keeps one for each of `runs`.
+    state: Option<StateSlots>,
+}
+
+impl GraphSpec {
+    /// The ops that share the graph's KV cache, by graph index, and the bytes of the caches
+    /// the engine keeps for them.
+    fn state_group(&self) -> anyhow::Result<Option<Group>> {
+        let Some(slots) = self.state else {
+            return Ok(None);
+        };
+        let graph = self.graph.borrow();
+        let groups = state_groups(&graph, &[slots])?;
+        let words: usize = slots
+            .caches
+            .iter()
+            .map(|&c| {
+                let shape = &graph.nodes[c].shape;
+                shape.iter().map(|d| d.unwrap_or(1)).product::<usize>()
+            })
+            .sum();
+        Ok(Some(Group {
+            nodes: groups.into_iter().flatten().collect(),
+            state_bytes: words as u64 * 4 * self.runs as u64,
+        }))
+    }
 }
 
 /// Every graph the engine compiles, in its order: the embedding, the layers, the messages,
@@ -620,6 +657,7 @@ pub(crate) fn graph_specs(
             graph: b.graph,
             outs,
             runs: runs as f64,
+            state: None,
         };
 
     let b = Builder::new_dyn(&[t]);
@@ -629,13 +667,16 @@ pub(crate) fn graph_specs(
     for (layer, &n_states) in blocks.iter().enumerate().take(cfg.num_hidden_layers) {
         let built = LayerGraph::build(cfg, layer, n_states, capacity, past);
         let outs = built.outputs().into_iter().cloned().collect();
-        specs.push(spec(
-            format!("layer{layer}"),
-            layer,
-            built.builder,
-            outs,
-            layer_runs[layer],
-        ));
+        specs.push(GraphSpec {
+            state: Some(built.state),
+            ..spec(
+                format!("layer{layer}"),
+                layer,
+                built.builder,
+                outs,
+                layer_runs[layer],
+            )
+        });
     }
 
     let n = message_states(cfg).max(1);
@@ -747,7 +788,7 @@ impl SplitPlan {
 /// What [`plan_offload`] decided, for reporting.
 #[derive(Debug, Clone)]
 pub struct OffloadReport {
-    /// The placement, with its estimated time per token and the GPU's weights.
+    /// The placement, with its estimated time per token and the GPU's weights and KV caches.
     pub placement: runtime::offload::Placement,
     /// The GPU-host link it charged copies over, measured.
     pub link: runtime::place::Link,
@@ -855,7 +896,8 @@ fn op_kind(op: &Op) -> String {
 }
 
 /// Places every graph's ops on the GPU and the CPU among `devices`, so the GPU holds at
-/// most `budget` bytes of weights (see [`runtime::offload`]).
+/// most `budget` bytes of weights and KV caches (see [`runtime::offload`]). The ops that use
+/// a layer's caches go on one side, where the caches are kept, so reading them costs no copy.
 ///
 /// Each graph is timed on both sides ([`SplitDevice::measure`]), on random weights and
 /// tuning what the devices' Tune DBs are missing, at one token and at [`MAX_TOKENS`]; an
@@ -895,6 +937,7 @@ pub fn plan_offload(
     };
     let rng = runtime::tune::Rng::new(0x0ff1_0ad5);
     let mut nodes: Vec<Node> = Vec::new();
+    let mut groups: Vec<Group> = Vec::new();
     let mut timings: Vec<(usize, OpTiming)> = Vec::new();
     // Each graph's first node, in `nodes`.
     let mut starts = Vec::with_capacity(specs.len());
@@ -916,6 +959,11 @@ pub fn plan_offload(
         let (on_gpu, on_host) = (measure(gpu)?, measure(host)?);
         let start = nodes.len();
         starts.push(start);
+        if let Some(mut group) = spec.state_group()? {
+            group.nodes.iter_mut().for_each(|n| *n += start);
+            groups.push(group);
+        }
+        let caches = spec.state.map_or([usize::MAX; 2], |state| state.caches);
         let outs: BTreeSet<usize> = spec.outs.iter().map(|t| t.node_id).collect();
         for (i, node) in g.nodes.iter().enumerate() {
             let name = format!(
@@ -956,7 +1004,13 @@ pub fn plan_offload(
                     ));
                     Node {
                         name,
-                        preds: node.inputs.iter().map(|&j| start + j).collect(),
+                        // Not the caches, which are where the op runs.
+                        preds: node
+                            .inputs
+                            .iter()
+                            .filter(|j| !caches.contains(j))
+                            .map(|&j| start + j)
+                            .collect(),
                         ns: [per_token(on_gpu.ns.get(&i)), per_token(on_host.ns.get(&i))],
                         runs: spec.runs,
                         param_bytes: on_gpu
@@ -977,7 +1031,7 @@ pub fn plan_offload(
             });
         }
     }
-    let placement = runtime::offload::place(&nodes, budget, link)?;
+    let placement = runtime::offload::place_with_state(&nodes, &groups, budget, link)?;
     let timings: Vec<OpTiming> = timings
         .into_iter()
         .map(|(at, t)| OpTiming {
@@ -2032,6 +2086,36 @@ mod tests {
         assert_eq!(runs(&format!("layer{}", cfg.loop_config.core_start)), 3.0);
         assert_eq!(runs("head"), 1.0);
         assert!(runs("messages") >= 1.0);
+    }
+
+    #[test]
+    fn test_a_layers_state_group_holds_a_cache_for_each_of_its_runs() {
+        let cfg = mini();
+        let capacity = 128;
+        let specs = graph_specs(&cfg, capacity, &PastLen::default(), 1.0).unwrap();
+        let cache = (2 * capacity * cfg.num_key_value_heads * cfg.head_dim * 4) as u64;
+        for spec in &specs {
+            let group = spec.state_group().unwrap();
+            assert_eq!(
+                group.is_some(),
+                spec.key.starts_with("layer"),
+                "{}",
+                spec.key
+            );
+            let Some(group) = group else { continue };
+            assert_eq!(group.state_bytes, cache * spec.runs as u64, "{}", spec.key);
+            let slots = spec.state.unwrap();
+            let graph = spec.graph.borrow();
+            // The attention reads both, and the ops computing the new rows are with it.
+            assert!(slots.rows.iter().all(|r| group.nodes.contains(r)));
+            let reads = |n: &&usize| {
+                slots
+                    .caches
+                    .iter()
+                    .all(|c| graph.nodes[**n].inputs.contains(c))
+            };
+            assert_eq!(group.nodes.iter().filter(reads).count(), 1, "{}", spec.key);
+        }
     }
 
     #[test]
