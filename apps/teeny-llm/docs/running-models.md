@@ -150,12 +150,19 @@ ssh -t board "cd teeny-llm-chat && bash -c 'echo \$\$ > /proc/set_ai_thread; TEE
 
 The answers are the same, but slower. `spacemit-k3` kernels are compiled for the X100's 256-bit
 vectors and f32, which use a quarter of the A100's 1024-bit registers and none of its IME matrix
-unit; that is where the A100 would have to gain. So the X100 cores stay the default.
+unit. So the X100 cores stay the default.
 
 The `spacemit-k3-a100` capability compiles for the A100 alone: 1024-bit vectors, with its IME2
 matrix extension available to the compiler. Its kernels give wrong results on an X100, so use it
-only for a process moved to the A100 cores as above, with a cache packaged for it. Its speed has
-not been measured yet; using IME2 in the kernels is teenygrad#239.
+only for a process moved to the A100 cores as above, with a cache packaged for it, or through the
+`a100` core group below.
+
+int8 kernels use the matrix unit: one int8 linear (3072x2304, 8 threads) takes 540 us for 16
+tokens on the A100s, against 1,440 us with the X100s' own matrix instructions and 2,460 us for the
+default linear on the X100s. Little of that reaches a whole model. Inkling-2 reads prompts 7%
+faster with these linears on the A100s, but decodes 26% slower, and running all of it on the
+A100s is slower still. So they are off by default; the numbers are under
+[Round 2](#round-2-step-by-step).
 
 #### Core groups
 
@@ -279,9 +286,10 @@ run used, on its `placement:` line.
 **Baseline.** Every test binary passes natively on the K3 for both capabilities, 817 tests each:
 `spacemit-k3` on CPUs 0–7 and `spacemit-k3-a100` on CPUs 8–15. This is teenygrad#350.
 
-**Not measured yet.** The comparison that matters is `pp` faster than an X100-only run by more
-than the noise, with `tg` no slower. It waits for the A100's IME kernels (teenygrad#385). With f32
-kernels alone, the stored plan is expected to be `sequential`, or within noise of it.
+**Measured with the IME kernels (teenygrad#385).** The goal was `pp` faster than an X100-only run
+by more than the noise, with `tg` no slower. Inkling-2 with its int8 linears pinned to the A100s
+meets the first half only: 5.7 against 5.3 tokens/s for prompts, 2.3 against 3.1 for decode.
+`TEENY_PLACEMENT=auto` hasn't been measured with these kernels.
 
 ## Supported models
 
