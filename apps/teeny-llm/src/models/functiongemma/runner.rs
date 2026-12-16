@@ -25,10 +25,10 @@ use teeny_core::model::LoweringMode;
 use teeny_kernels::graph::TritonLowering;
 use teeny_kvcache::{HostKvCache, KvCache, KvLayout, PrefixCache};
 use teeny_runtime as runtime;
-use teeny_runtime::model::{Pins, RuntimeModel};
+use teeny_runtime::model::{Feed, Pins, RuntimeModel};
 use teeny_runtime::split::{Kept, SplitDevice, SplitModel, keep_split};
 
-use super::model::{StepGraph, build_step};
+use super::model::{CACHES_AT, StepGraph, build_step};
 use super::{GemmaConfig, PastLen};
 use crate::kernels::rope::rope_tables;
 
@@ -306,17 +306,27 @@ impl<'d> CompiledStep<'d> {
     }
 
     /// Runs the step on `inputs` (in [`super::model::step_inputs`] order), returning
-    /// `logits`, then `k_l`, `v_l` per layer.
+    /// `logits`, then `k_l`, `v_l` per layer. The KV caches, which follow the first
+    /// [`CACHES_AT`] inputs, are read in place where the device can: the step only reads
+    /// them, and copying them would cost more the longer the context.
     pub fn run(
         &mut self,
         device: &runtime::Device<'d>,
         inputs: &[&[f32]],
     ) -> anyhow::Result<Vec<Vec<f32>>> {
         let started = std::time::Instant::now();
+        let feeds: Vec<Feed<'_>> = inputs
+            .iter()
+            .enumerate()
+            .map(|(i, data)| match i {
+                0..CACHES_AT => Feed::Copy(data),
+                _ => Feed::Borrow(data),
+            })
+            .collect();
         let out = match &mut self.model {
-            StepModel::One(model) => model.run(device, inputs, &self.out_idx),
+            StepModel::One(model) => model.run_feeds(device, &feeds, &self.out_idx),
             // A split model runs on the devices it was compiled for.
-            StepModel::Split(model) => model.run(inputs, &self.out_idx),
+            StepModel::Split(model) => model.run_feeds(&feeds, &self.out_idx),
         };
         if !trace() {
             return out;

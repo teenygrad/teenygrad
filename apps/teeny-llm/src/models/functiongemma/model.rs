@@ -118,6 +118,10 @@ pub struct StepInputs {
     pub shapes: Vec<(String, Vec<usize>)>,
 }
 
+/// Where the KV caches start among a step's inputs, after the token ids and the four RoPE
+/// tables.
+pub const CACHES_AT: usize = 5;
+
 /// The step graph's inputs for `t` new tokens and a cache of `cache` rows.
 pub fn step_inputs(cfg: &GemmaConfig, t: usize, cache: usize) -> StepInputs {
     let hd = cfg.head_dim;
@@ -129,6 +133,7 @@ pub fn step_inputs(cfg: &GemmaConfig, t: usize, cache: usize) -> StepInputs {
         ("cos_global".to_string(), vec![t, hd]),
         ("sin_global".to_string(), vec![t, hd]),
     ];
+    debug_assert_eq!(shapes.len(), CACHES_AT);
     for l in 0..cfg.num_hidden_layers {
         shapes.push((format!("k_cache_{l}"), vec![cache, kv]));
         shapes.push((format!("v_cache_{l}"), vec![cache, kv]));

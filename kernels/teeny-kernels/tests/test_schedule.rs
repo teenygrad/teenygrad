@@ -14,9 +14,11 @@
 mod testing;
 
 use crate::testing::{compile, device_and_target};
+use teeny_core::device::Device as _;
+use teeny_core::device::buffer::Buffer as _;
 use teeny_core::graph::{DtypeRepr, Graph, Op};
 use teeny_core::model::LoweringMode;
-use teeny_runtime::model::{Placement, RuntimeModel};
+use teeny_runtime::model::{DeviceValue, Feed, Placement, RuntimeModel};
 
 const ROWS: usize = 5;
 const IN: usize = 8;
@@ -98,6 +100,66 @@ fn test_sequential_schedule_matches_run_inner() {
         seq.run(&device, &[&x], last).unwrap(),
         off.run(&device, &[&x], last).unwrap()
     );
+}
+
+/// An input read in place gives what a copied one does, on a run planned as it comes, a
+/// replayed schedule and a capture, and the run after it doesn't read the old address.
+#[test]
+fn test_inputs_read_in_place_match_copied_ones() {
+    dotenv::dotenv().ok();
+    let (graph, nodes) = graph();
+    let (device, target) = device_and_target();
+    let build = || {
+        let mut m = compile(&device, &target, &graph, ROWS, LoweringMode::Inference);
+        load_params(&mut m);
+        m
+    };
+    let (mut off, mut direct, mut seq, mut captured) = (build(), build(), build(), build());
+    seq.set_placement(Placement::Sequential);
+    let outputs: Vec<usize> = nodes.iter().map(|&g| off.graph_to_dag()[g]).collect();
+    let capture = captured.capture(&device, &outputs).unwrap();
+    let words = ROWS * IN;
+
+    for salt in 0..3 {
+        let x = vals(words, salt);
+        let want = off.run(&device, &[&x], &outputs).unwrap();
+        let mut held = device.buffer::<f32>(words).unwrap();
+        held.to_device(&x).unwrap();
+        // SAFETY: `held` is this device's, holds `words` words, and outlives the runs.
+        let in_place = unsafe { Feed::in_place(DeviceValue::of(&held, words)) };
+        for feed in [in_place, Feed::Borrow(&x)] {
+            let copied = match feed {
+                Feed::Borrow(_) if !teeny_runtime::HOST_MEMORY => words,
+                _ => 0,
+            };
+            assert_eq!(direct.run_feeds(&device, &[feed], &outputs).unwrap(), want);
+            assert_eq!(direct.copied_input_words(), copied, "direct {feed:?}");
+            assert_eq!(seq.run_feeds(&device, &[feed], &outputs).unwrap(), want);
+            let got = captured
+                .run_captured_feeds(&device, &capture, &[feed])
+                .unwrap();
+            assert_eq!(got, want);
+            // A recorded pass reads the model's own buffers, and a schedule of these ops is
+            // recorded where a capture is.
+            let copied = if capture.recorded() { words } else { copied };
+            assert_eq!(seq.copied_input_words(), copied, "scheduled {feed:?}");
+            assert_eq!(captured.copied_input_words(), copied, "captured {feed:?}");
+        }
+    }
+    // Copied again: the launches go back to the model's own input buffer.
+    let x = vals(words, 8);
+    let want = off.run(&device, &[&x], &outputs).unwrap();
+    assert_eq!(direct.run(&device, &[&x], &outputs).unwrap(), want);
+    assert_eq!(seq.run(&device, &[&x], &outputs).unwrap(), want);
+
+    // An input asked for as an output is read back from the model's buffer, so it's copied.
+    let input = off.graph_to_dag()[0];
+    let y = vals(words, 9);
+    let got = direct
+        .run_feeds(&device, &[Feed::Borrow(&y)], &[input, outputs[0]])
+        .unwrap();
+    assert_eq!(got[0], y);
+    assert_eq!(direct.copied_input_words(), words);
 }
 
 #[test]
