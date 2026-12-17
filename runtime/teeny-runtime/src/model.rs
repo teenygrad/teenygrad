@@ -62,7 +62,7 @@ pub(crate) fn captures<B: Backend>() -> bool {
 }
 
 /// One recorded kernel argument -- see [`PackedArgs`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum Arg {
     Ptr(RawPtr),
     Bool(bool),
@@ -81,7 +81,7 @@ enum Arg {
 /// A kernel argument list recorded from [`RuntimeOp::pack_args`] (which emits arguments through
 /// a `dyn ArgVisitor`) and replayed into a backend's [`teeny_core::device::Device::launch`]
 /// (which takes them as [`KernelArgs`]).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct PackedArgs(Vec<Arg>);
 
 impl ArgVisitor for PackedArgs {
@@ -582,8 +582,7 @@ impl Feed<'_> {
 
     /// Feeds `value` without copying it: the kernels read it where it is, for this run only.
     /// For large inputs that stay on the device and that kernels only read, such as a KV
-    /// cache. A replay of a recorded pass ([`BackendModel::run_captured_feeds`] on CUDA),
-    /// whose kernels' pointers are fixed, copies it device to device instead.
+    /// cache.
     ///
     /// # Safety
     ///
@@ -2278,8 +2277,7 @@ impl<'a, B: Backend> BackendModel<'a, B> {
     /// it is on every backend. An input that is also in `outputs` is copied either way.
     ///
     /// With [`Placement::Sequential`] the run replays a schedule laid out once for these
-    /// `outputs` at this row count. Where that schedule is recorded as a CUDA graph, which
-    /// fixes its kernels' pointers, every input is copied.
+    /// `outputs` at this row count, recorded as a CUDA graph on CUDA.
     pub fn run_feeds(
         &mut self,
         device: &Device<'a, B>,
@@ -3898,8 +3896,11 @@ struct ForwardPlan<'a, B: Backend> {
 /// A forward pass of a [`RuntimeModel`], recorded once by [`RuntimeModel::capture`] and
 /// replayed by [`RuntimeModel::run_captured`].
 ///
-/// Every pointer a replay uses is fixed when the capture is made: the model's inputs
-/// and weights, and activation buffers that the capture owns and no other run touches.
+/// The pointers a replay uses are fixed when the capture is made: the model's weights, and
+/// activation buffers that the capture owns and no other run touches. What can change from
+/// one replay to the next is an input read in place and an op's per-step arguments, such as
+/// an attention op's past length; a recording's launches that take them are given the new
+/// ones first.
 /// On CUDA the pass is recorded as a CUDA graph, so a replay is one graph launch; on
 /// the CPU backends nothing is recorded and a replay issues the same launches again,
 /// without the per-run planning an ordinary run does.
@@ -3924,6 +3925,9 @@ pub struct Capture<'a, B: Backend = crate::Backend> {
     stream: Stream<'a, B>,
     /// What the stream recorded: `None` where the backend records nothing.
     recording: Option<Recording<'a, B>>,
+    /// What each launch of `recording`, by its place among them, was last given, for those
+    /// whose arguments can change ([`Step::Launch`]'s `repack`).
+    set_args: std::cell::RefCell<HashMap<usize, PackedArgs>>,
     /// The activation buffers the capture holds.
     stats: BufferStats,
     /// The memory its buffers hold, against the domain's limit; released with them.
@@ -3937,8 +3941,8 @@ impl<B: Backend> Capture<'_, B> {
     }
 
     /// Whether the pass was recorded for replay, as a CUDA graph is: `false` where the
-    /// backend records nothing, or a launch takes per-step arguments, so a replay issues
-    /// the launches again.
+    /// backend records nothing, so a replay issues the launches again. Arguments that change
+    /// from step to step are changed in the recording before each replay.
     pub fn recorded(&self) -> bool {
         self.recording.is_some()
     }
@@ -4033,6 +4037,7 @@ impl<'a, B: Backend> BackendModel<'a, B> {
             lanes: plan.lanes,
             stream,
             recording,
+            set_args: Default::default(),
             stats: plan.stats,
             memory: plan.memory,
         })
@@ -4047,18 +4052,6 @@ impl<'a, B: Backend> BackendModel<'a, B> {
         steps: &[Step<'a, B>],
     ) -> Result<Option<Recording<'a, B>>> {
         if !captures::<B>() {
-            return Ok(None);
-        }
-        // A recording fixes every argument, so a pass with arguments to patch each step is
-        // issued again at each replay instead. So is one that reads state, whose address
-        // only a run knows.
-        let reads_state = |node: usize| self.parents[node].iter().any(|p| self.states.contains(p));
-        if steps.iter().any(|s| {
-            matches!(
-                s,
-                Step::Launch { node, repack: Some(r), .. } if r.per_step || reads_state(*node)
-            )
-        }) {
             return Ok(None);
         }
         stream.begin()?;
@@ -4550,13 +4543,10 @@ impl<'a, B: Backend> BackendModel<'a, B> {
         self.run_captured_feeds(device, capture, &feeds)
     }
 
-    /// Replays `capture`: copies `inputs` into the model's input buffers, runs the
-    /// recorded pass, and returns the outputs it was captured for, in that order.
+    /// Replays `capture`: takes `inputs` as [`Self::run_feeds`] does, in place where it can,
+    /// runs the recorded pass, and returns the outputs it was captured for, in that order.
     ///
-    /// The checks are [`Self::run_feeds`]'s, and fail before anything runs. Inputs are read
-    /// in place as [`Self::run_feeds`] reads them, unless the pass was recorded
-    /// ([`Capture::recorded`]): its kernels read the model's input buffers, so every input is
-    /// copied there. Fails, too, if the capture was made by another model or at another row
+    /// The checks are [`Self::run_feeds`]'s, and fail before anything runs. Fails, too, if the capture was made by another model or at another row
     /// count: its shapes would be wrong, so capture again.
     pub fn run_captured_feeds(
         &mut self,
@@ -4594,12 +4584,7 @@ impl<'a, B: Backend> BackendModel<'a, B> {
         );
         self.check_runnable(inputs)?;
         let out = self
-            .take_feeds(
-                device,
-                inputs,
-                &capture.outputs,
-                capture.recording.is_none(),
-            )
+            .take_feeds(device, inputs, &capture.outputs, true)
             .and_then(|()| self.replay(device, capture, on_device));
         // The caller's memory is its own again.
         self.borrowed.clear();
@@ -4616,7 +4601,10 @@ impl<'a, B: Backend> BackendModel<'a, B> {
     ) -> Result<Vec<Value>> {
         match (&capture.lanes, &capture.recording) {
             (Some(lanes), _) => self.replay_lanes(device, lanes)?,
-            (None, Some(recording)) => capture.stream.replay(recording)?,
+            (None, Some(recording)) => {
+                self.update_recording(capture, recording)?;
+                capture.stream.replay(recording)?
+            }
             (None, None) => self.issue(device, &capture.stream, &capture.steps)?,
         }
         capture.stream.synchronize()?;
@@ -4650,6 +4638,51 @@ impl<'a, B: Backend> BackendModel<'a, B> {
                 }
             })
             .collect()
+    }
+
+    /// Changes the launches of `recording` whose arguments differ in this replay from the
+    /// last: an op's per-step arguments, and the inputs read in place.
+    fn update_recording(
+        &self,
+        capture: &Capture<'a, B>,
+        recording: &Recording<'a, B>,
+    ) -> Result<()> {
+        let mut set = capture.set_args.borrow_mut();
+        let launches = capture.steps.iter().filter_map(|step| match step {
+            Step::Launch {
+                node,
+                program,
+                launch,
+                scratch,
+                repack,
+                ..
+            } => Some((*node, program, launch, *scratch, repack.as_deref())),
+            _ => None,
+        });
+        for (i, (node, program, launch, scratch, repack)) in launches.enumerate() {
+            if repack.is_none() {
+                continue;
+            }
+            let args = match self.issue_args(node, launch, repack)? {
+                Some(args) => args,
+                None => launch.args.clone(),
+            };
+            if set.get(&i) == Some(&args) {
+                continue;
+            }
+            let cfg = program.launch_config(launch.grid);
+            capture
+                .stream
+                .set_launch_args::<PackedKernel>(recording, i, program, &cfg, args.clone(), scratch)
+                .with_context(|| {
+                    format!(
+                        "changing the arguments of node {node} ({}) in its recording",
+                        self.node_name(node).unwrap_or("unnamed")
+                    )
+                })?;
+            set.insert(i, args);
+        }
+        Ok(())
     }
 
     /// Runs `lanes` at once ([`lanes`]): packs the per-step arguments of their launches
@@ -4928,6 +4961,7 @@ impl<'a, B: Backend> BackendModel<'a, B> {
                 lanes: None,
                 stream,
                 recording,
+                set_args: Default::default(),
                 stats: plan.stats,
                 memory: plan.memory,
             },

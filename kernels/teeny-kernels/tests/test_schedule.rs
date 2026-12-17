@@ -139,9 +139,6 @@ fn test_inputs_read_in_place_match_copied_ones() {
                 .run_captured_feeds(&device, &capture, &[feed])
                 .unwrap();
             assert_eq!(got, want);
-            // A recorded pass reads the model's own buffers, and a schedule of these ops is
-            // recorded where a capture is.
-            let copied = if capture.recorded() { words } else { copied };
             assert_eq!(seq.copied_input_words(), copied, "scheduled {feed:?}");
             assert_eq!(captured.copied_input_words(), copied, "captured {feed:?}");
         }

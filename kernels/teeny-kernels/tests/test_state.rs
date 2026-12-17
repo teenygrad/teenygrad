@@ -211,3 +211,37 @@ fn test_state_counts_against_the_devices_memory_limit() {
     let msg = format!("{err:#}");
     assert!(msg.contains("state") && msg.contains("4.00 GiB"), "{msg}");
 }
+
+/// One schedule serves several states in turn, as a layer run several times a token with a
+/// cache each does: every replay reads the state it is fed, not the one before.
+#[test]
+fn test_one_schedule_reads_whichever_state_it_is_fed() {
+    dotenv::dotenv().ok();
+    let (device, target) = device_and_target();
+    let limits = MemoryLimits::default();
+    let mut s = step(&device, &target, Placement::Sequential, limits).unwrap();
+    let words = CAPACITY * WIDTH;
+    let mut states = Vec::new();
+    for _ in 0..3 {
+        let alloc = || s.model.alloc_state(&device, words).unwrap();
+        states.push(([alloc(), alloc()], vec![0.0f32; words]));
+    }
+    for row in [0, ROWS] {
+        for (i, ([kc, vc], want)) in states.iter_mut().enumerate() {
+            let x = vals(ROWS * WIDTH, 10 * row + i);
+            let update = StateUpdate {
+                rows: [s.k, s.v],
+                into: [&*kc, &*vc],
+            };
+            let feeds = [Feed::Copy(&x), Feed::State(kc), Feed::State(vc)];
+            let got = s
+                .model
+                .run_updating(&device, &feeds, &[s.seen], &[update], row)
+                .unwrap();
+            assert!(got[0] == *want, "state {i}, row {row}");
+            for (j, x) in x.iter().enumerate() {
+                want[row * WIDTH + j] = x.max(0.0) + (x + x);
+            }
+        }
+    }
+}
