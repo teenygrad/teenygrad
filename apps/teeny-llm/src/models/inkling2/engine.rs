@@ -40,9 +40,9 @@ use teeny_core::graph::{DtypeRepr, Graph, Op, SymTensor};
 use teeny_core::model::LoweringMode;
 use teeny_kernels::graph::TritonLowering;
 use teeny_runtime as runtime;
-use teeny_runtime::model::{Feed, Pins, RuntimeModel};
+use teeny_runtime::model::{Feed, RuntimeModel};
 use teeny_runtime::offload::Side;
-use teeny_runtime::split::{ParamSlot, SplitDevice, SplitModel};
+use teeny_runtime::split::{ParamSlot, SplitDevice, SplitModel, SplitOptions};
 
 use super::config::Inkling2TextConfig;
 use super::kernels::attention::PastLen;
@@ -283,16 +283,18 @@ impl<'d> Pending<'d> {
                 host,
             } => {
                 let assigned = plan.assigned(key, graph, *gpu, *host);
-                let model = SplitModel::compile_assigned(
+                let model = SplitModel::compile_options(
                     devices,
                     graph,
                     &lowering,
                     LoweringMode::Inference,
                     rows,
                     false,
-                    &Pins::default(),
-                    &assigned,
-                    &runtime::memory::MemoryLimits::from_env()?,
+                    &SplitOptions {
+                        assigned,
+                        memory: runtime::memory::MemoryLimits::from_env()?,
+                        ..SplitOptions::default()
+                    },
                 )
                 .with_context(|| format!("compiling {key} across devices"))?;
                 (

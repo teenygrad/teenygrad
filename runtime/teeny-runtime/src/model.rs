@@ -2349,7 +2349,7 @@ impl<'a, B: Backend> BackendModel<'a, B> {
         let mut values = self.run_feeds_values(device, inputs, &all, &on_device)?;
         let rows = values.split_off(outputs.len());
         for ((update, rows), at) in updates.iter().zip(rows.chunks(2)).zip(at) {
-            self.write_state(device, update, rows, at)?;
+            self.write_state(device, update.into, [&rows[0], &rows[1]], at)?;
         }
         values.into_iter().map(Value::into_host).collect()
     }
@@ -2400,43 +2400,65 @@ impl<'a, B: Backend> BackendModel<'a, B> {
         Ok(at)
     }
 
-    /// Writes `rows`, the two values `update` names, from word `at` of its buffers on.
-    fn write_state(
+    /// Writes the two values `rows` into the state buffers `into`, from word `at` on. Rows
+    /// in host memory for state on the device are uploaded first.
+    pub(crate) fn write_state(
         &self,
         device: &Device<'a, B>,
-        update: &StateUpdate<'_>,
-        rows: &[Value],
+        into: [&StateBuffer<'_>; 2],
+        rows: [&Value; 2],
         at: usize,
     ) -> Result<()> {
-        match rows {
-            [Value::Host(k), Value::Host(v)] => {
-                update.into[0].write(at, k)?;
-                update.into[1].write(at, v)
-            }
-            [Value::Device(k), Value::Device(v)] => {
-                let program = self
-                    .state_writer
-                    .as_ref()
-                    .context("the model has no kernel to write state with")?;
-                let into = update.into.map(StateBuffer::raw);
-                let mut args = PackedArgs::default();
-                pack_kv_write([k.ptr, v.ptr], into, at, k.words, &mut args)?;
-                let blocks = k.words.div_ceil(KV_WRITE_BLOCK as usize) as u32;
-                if blocks == 0 {
-                    return Ok(());
+        if into[0].is_host() {
+            for (into, rows) in into.into_iter().zip(rows) {
+                match rows {
+                    Value::Host(data) => into.write(at, data)?,
+                    Value::Device(_) => bail!("the rows of state in host memory weren't read back"),
                 }
-                let started = Instant::now();
-                let cfg = program.launch_config([blocks, 1, 1]);
-                device
-                    .launch(program, &cfg, args)
-                    .context("writing a step's rows into its state")?;
-                if self.profile {
-                    Self::profile_add("(run) state writes", started.elapsed());
-                }
-                Ok(())
             }
-            _ => bail!("a state update's rows were left in two different memories"),
+            return Ok(());
         }
+        let program = self
+            .state_writer
+            .as_ref()
+            .context("the model has no kernel to write state with")?;
+        let started = Instant::now();
+        // Holds an uploaded value until the kernel has read it.
+        let mut uploads: Vec<Buffer<'a, B, f32>> = Vec::new();
+        let mut on_device = |value: &Value| -> Result<DeviceValue> {
+            match value {
+                Value::Device(value) => Ok(*value),
+                Value::Host(data) => {
+                    let mut buffer = device.buffer::<f32>(data.len().max(1))?;
+                    buffer.to_device(data)?;
+                    let value = DeviceValue::of(&buffer, data.len());
+                    uploads.push(buffer);
+                    Ok(value)
+                }
+            }
+        };
+        let [k, v] = [on_device(rows[0])?, on_device(rows[1])?];
+        ensure!(
+            k.words == v.words,
+            "a state update's rows are {} and {} words",
+            k.words,
+            v.words
+        );
+        let blocks = u32::try_from(k.words.div_ceil(KV_WRITE_BLOCK as usize))?;
+        if blocks == 0 {
+            return Ok(());
+        }
+        let into = into.map(StateBuffer::raw);
+        let mut args = PackedArgs::default();
+        pack_kv_write([k.ptr, v.ptr], into, at, k.words, &mut args)?;
+        let cfg = program.launch_config([blocks, 1, 1]);
+        device
+            .launch(program, &cfg, args)
+            .context("writing a step's rows into its state")?;
+        if self.profile {
+            Self::profile_add("(run) state writes", started.elapsed());
+        }
+        Ok(())
     }
 
     /// [`Self::run_feeds`] for [`Placement::Auto`]: decides this row count's placement the
