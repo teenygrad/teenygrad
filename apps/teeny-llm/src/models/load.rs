@@ -75,7 +75,7 @@ pub enum SplitPlacement {
     /// Placed from timings tuned on both devices, under the GPU's `TEENY_MEMORY` limit less
     /// `headroom` bytes, which is left for activations, inputs and buffers.
     Auto {
-        /// The bytes of the GPU's limit not given to weights.
+        /// The bytes of the GPU's limit not given to weights and KV caches.
         headroom: u64,
         /// Where to write every op's tuned timings on both sides and the side it went
         /// to, as tab-separated values; `None` to not write them.

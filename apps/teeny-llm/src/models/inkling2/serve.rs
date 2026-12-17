@@ -399,7 +399,7 @@ impl<'d> Worker<'d> {
                 })?;
                 let budget = limit.saturating_sub(*headroom);
                 options.report(&format!(
-                    "placing under {} of weights on {gpu} ({} less {} of headroom)",
+                    "placing under {} of weights and KV caches on {gpu} ({} less {} of headroom)",
                     runtime::memory::gib(budget),
                     runtime::memory::gib(limit),
                     runtime::memory::gib(*headroom)

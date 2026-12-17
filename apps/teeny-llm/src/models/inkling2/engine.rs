@@ -40,14 +40,15 @@ use teeny_core::graph::{DtypeRepr, Graph, Op, SymTensor};
 use teeny_core::model::LoweringMode;
 use teeny_kernels::graph::TritonLowering;
 use teeny_runtime as runtime;
-use teeny_runtime::model::{Feed, RuntimeModel};
-use teeny_runtime::offload::Side;
+use teeny_runtime::model::{CompileOptions, Feed, RuntimeModel};
+use teeny_runtime::offload::{Group, Side};
 use teeny_runtime::split::{ParamSlot, SplitDevice, SplitModel, SplitOptions};
+use teeny_runtime::state::{StateBuffer, StateSlots, StateUpdate, state_groups};
 
 use super::config::Inkling2TextConfig;
 use super::kernels::attention::PastLen;
 use super::model::{LayerInputs, build_embed, build_head, build_layer, build_message_block};
-use super::runner::{State, argmax, checkpoint_name, plan};
+use super::runner::{State, argmax, cache_slots, checkpoint_name, plan};
 use super::session::{Action, actions, message_states};
 use super::weights::Checkpoint;
 
@@ -148,6 +149,27 @@ impl<'d> Net<'d> {
             }
         }
     }
+
+    /// [`Self::run_feeds`], then writes the rows `update` names into its state, from row
+    /// `row` on.
+    fn run_updating(
+        &mut self,
+        on: On<'_, 'd>,
+        feeds: &[Feed<'_>],
+        outs: &[usize],
+        update: StateUpdate<'_>,
+        row: usize,
+    ) -> anyhow::Result<Vec<Vec<f32>>> {
+        match (self, on) {
+            (Net::One(m), On::Device(device)) => {
+                m.run_updating(device, feeds, outs, &[update], row)
+            }
+            (Net::Split(m), _) => m.run_updating(feeds, outs, &[update], row),
+            (Net::One(_), On::Split) => {
+                anyhow::bail!("an engine loaded on one device steps on that device")
+            }
+        }
+    }
 }
 
 /// What a worker needs to read one graph's parameters: plain data, so it can
@@ -228,6 +250,14 @@ struct Pending<'d> {
     layer: usize,
 }
 
+/// How a graph with `state` compiles for one device.
+fn compile_options(state: Option<&StateSlots>) -> anyhow::Result<CompileOptions> {
+    Ok(CompileOptions {
+        states: state.into_iter().flat_map(|s| s.caches).collect(),
+        ..CompileOptions::from_env()?
+    })
+}
+
 /// Where [`Engine`] compiles its graphs.
 enum Place<'s, 'd> {
     One(&'s runtime::Device<'d>),
@@ -254,6 +284,7 @@ impl<'d> Pending<'d> {
         key: &str,
         graph: &Graph,
         outputs: &[SymTensor],
+        state: Option<&StateSlots>,
         rows: usize,
         ck: &Checkpoint,
         layer: usize,
@@ -263,7 +294,7 @@ impl<'d> Pending<'d> {
         let (mut model, outs) = match place {
             Place::One(device) => {
                 let target = runtime::default_target(device)?;
-                let model = RuntimeModel::compile(
+                let model = RuntimeModel::compile_with(
                     device,
                     graph,
                     &lowering,
@@ -271,6 +302,7 @@ impl<'d> Pending<'d> {
                     &target,
                     rows,
                     false,
+                    &compile_options(state)?,
                 )?;
                 let graph_to_dag = model.graph_to_dag();
                 let outs = outputs.iter().map(|t| graph_to_dag[t.node_id]).collect();
@@ -293,6 +325,7 @@ impl<'d> Pending<'d> {
                     &SplitOptions {
                         assigned,
                         memory: runtime::memory::MemoryLimits::from_env()?,
+                        states: state.copied().into_iter().collect(),
                         ..SplitOptions::default()
                     },
                 )
@@ -407,6 +440,49 @@ impl<'d> Compiled<'d> {
         self.model.set_rows(rows)
     }
 
+    /// Zeroed keys and values for one of the layer's runs, `words` each, where the layer
+    /// reads them in place: on the device that runs its attention.
+    fn alloc_cache(
+        &self,
+        place: &Place<'_, 'd>,
+        words: usize,
+    ) -> anyhow::Result<[StateBuffer<'d>; 2]> {
+        match (&self.model, place) {
+            (Net::One(m), Place::One(device)) => {
+                Ok([m.alloc_state(device, words)?, m.alloc_state(device, words)?])
+            }
+            (Net::Split(m), _) => {
+                let slots = m.states().first().context("a layer has a KV cache")?;
+                m.alloc_state(slots)
+            }
+            (Net::One(_), Place::Split { .. }) => {
+                anyhow::bail!("a graph loaded on one device, in an engine across devices")
+            }
+        }
+    }
+
+    /// Runs a layer on `feeds`, its caches among them ([`layer_feeds`]), and writes the new
+    /// keys and values into `cache` from row `row` on. They are returned, as the layer's
+    /// second and third outputs, only with `rows`.
+    fn run_layer(
+        &mut self,
+        on: On<'_, 'd>,
+        feeds: &[Feed<'_>],
+        cache: &[StateBuffer<'d>; 2],
+        row: usize,
+        rows: bool,
+    ) -> anyhow::Result<Vec<Vec<f32>>> {
+        let outs: Vec<usize> = (0..self.outs.len())
+            .filter(|i| rows || !(1..3).contains(i))
+            .map(|i| self.outs[i])
+            .collect();
+        let update = StateUpdate {
+            rows: [self.outs[1], self.outs[2]],
+            into: [&cache[0], &cache[1]],
+        };
+        self.model.run_updating(on, feeds, &outs, update, row)
+    }
+
     /// [`Self::run`] with each input either copied or read in place.
     fn run_feeds(&mut self, on: On<'_, 'd>, feeds: &[Feed<'_>]) -> anyhow::Result<Vec<Vec<f32>>> {
         self.model.run_feeds(on, feeds, &self.outs)
@@ -451,6 +527,8 @@ impl Builder {
 pub(crate) struct LayerGraph {
     builder: Builder,
     out: super::model::Layer,
+    /// Its KV cache: the inputs holding it, and the ops computing a step's rows.
+    state: StateSlots,
 }
 
 impl LayerGraph {
@@ -505,7 +583,15 @@ impl LayerGraph {
             bias_width: Some(capacity),
         };
         let out = build_layer::<f32>(cfg, layer, &inputs, past.clone());
-        Self { builder: b, out }
+        let state = StateSlots {
+            caches: [k_cache.node_id, v_cache.node_id],
+            rows: [out.k.node_id, out.v.node_id],
+        };
+        Self {
+            builder: b,
+            out,
+            state,
+        }
     }
 
     /// The outputs, in the order the engine reads them.
@@ -590,6 +676,32 @@ pub(crate) struct GraphSpec {
     outs: Vec<SymTensor>,
     /// Its runs per token: a core layer's three passes, the messages between them.
     pub(crate) runs: f64,
+    /// A layer's KV cache, of which the engine keeps one for each of `runs`.
+    state: Option<StateSlots>,
+}
+
+impl GraphSpec {
+    /// The ops that share the graph's KV cache, by graph index, and the bytes of the caches
+    /// the engine keeps for them.
+    fn state_group(&self) -> anyhow::Result<Option<Group>> {
+        let Some(slots) = self.state else {
+            return Ok(None);
+        };
+        let graph = self.graph.borrow();
+        let groups = state_groups(&graph, &[slots])?;
+        let words: usize = slots
+            .caches
+            .iter()
+            .map(|&c| {
+                let shape = &graph.nodes[c].shape;
+                shape.iter().map(|d| d.unwrap_or(1)).product::<usize>()
+            })
+            .sum();
+        Ok(Some(Group {
+            nodes: groups.into_iter().flatten().collect(),
+            state_bytes: words as u64 * 4 * self.runs as u64,
+        }))
+    }
 }
 
 /// Every graph the engine compiles, in its order: the embedding, the layers, the messages,
@@ -620,6 +732,7 @@ pub(crate) fn graph_specs(
             graph: b.graph,
             outs,
             runs: runs as f64,
+            state: None,
         };
 
     let b = Builder::new_dyn(&[t]);
@@ -629,13 +742,16 @@ pub(crate) fn graph_specs(
     for (layer, &n_states) in blocks.iter().enumerate().take(cfg.num_hidden_layers) {
         let built = LayerGraph::build(cfg, layer, n_states, capacity, past);
         let outs = built.outputs().into_iter().cloned().collect();
-        specs.push(spec(
-            format!("layer{layer}"),
-            layer,
-            built.builder,
-            outs,
-            layer_runs[layer],
-        ));
+        specs.push(GraphSpec {
+            state: Some(built.state),
+            ..spec(
+                format!("layer{layer}"),
+                layer,
+                built.builder,
+                outs,
+                layer_runs[layer],
+            )
+        });
     }
 
     let n = message_states(cfg).max(1);
@@ -747,7 +863,7 @@ impl SplitPlan {
 /// What [`plan_offload`] decided, for reporting.
 #[derive(Debug, Clone)]
 pub struct OffloadReport {
-    /// The placement, with its estimated time per token and the GPU's weights.
+    /// The placement, with its estimated time per token and the GPU's weights and KV caches.
     pub placement: runtime::offload::Placement,
     /// The GPU-host link it charged copies over, measured.
     pub link: runtime::place::Link,
@@ -855,7 +971,8 @@ fn op_kind(op: &Op) -> String {
 }
 
 /// Places every graph's ops on the GPU and the CPU among `devices`, so the GPU holds at
-/// most `budget` bytes of weights (see [`runtime::offload`]).
+/// most `budget` bytes of weights and KV caches (see [`runtime::offload`]). The ops that use
+/// a layer's caches go on one side, where the caches are kept, so reading them costs no copy.
 ///
 /// Each graph is timed on both sides ([`SplitDevice::measure`]), on random weights and
 /// tuning what the devices' Tune DBs are missing, at one token and at [`MAX_TOKENS`]; an
@@ -895,6 +1012,7 @@ pub fn plan_offload(
     };
     let rng = runtime::tune::Rng::new(0x0ff1_0ad5);
     let mut nodes: Vec<Node> = Vec::new();
+    let mut groups: Vec<Group> = Vec::new();
     let mut timings: Vec<(usize, OpTiming)> = Vec::new();
     // Each graph's first node, in `nodes`.
     let mut starts = Vec::with_capacity(specs.len());
@@ -916,6 +1034,11 @@ pub fn plan_offload(
         let (on_gpu, on_host) = (measure(gpu)?, measure(host)?);
         let start = nodes.len();
         starts.push(start);
+        if let Some(mut group) = spec.state_group()? {
+            group.nodes.iter_mut().for_each(|n| *n += start);
+            groups.push(group);
+        }
+        let caches = spec.state.map_or([usize::MAX; 2], |state| state.caches);
         let outs: BTreeSet<usize> = spec.outs.iter().map(|t| t.node_id).collect();
         for (i, node) in g.nodes.iter().enumerate() {
             let name = format!(
@@ -956,7 +1079,13 @@ pub fn plan_offload(
                     ));
                     Node {
                         name,
-                        preds: node.inputs.iter().map(|&j| start + j).collect(),
+                        // Not the caches, which are where the op runs.
+                        preds: node
+                            .inputs
+                            .iter()
+                            .filter(|j| !caches.contains(j))
+                            .map(|&j| start + j)
+                            .collect(),
                         ns: [per_token(on_gpu.ns.get(&i)), per_token(on_host.ns.get(&i))],
                         runs: spec.runs,
                         param_bytes: on_gpu
@@ -977,7 +1106,7 @@ pub fn plan_offload(
             });
         }
     }
-    let placement = runtime::offload::place(&nodes, budget, link)?;
+    let placement = runtime::offload::place_with_state(&nodes, &groups, budget, link)?;
     let timings: Vec<OpTiming> = timings
         .into_iter()
         .map(|(at, t)| OpTiming {
@@ -1034,7 +1163,7 @@ pub fn precompile(
     let target = runtime::default_target(device)?;
     for spec in graph_specs(cfg, capacity, &PastLen::default(), 1.0)? {
         let graph: &Graph = &spec.graph.borrow();
-        RuntimeModel::compile(
+        RuntimeModel::compile_with(
             device,
             graph,
             &TritonLowering::new(),
@@ -1042,6 +1171,7 @@ pub fn precompile(
             &target,
             MAX_TOKENS,
             force,
+            &compile_options(spec.state.as_ref())?,
         )
         .with_context(|| format!("compiling {}", spec.key))?;
     }
@@ -1056,7 +1186,13 @@ pub struct Engine<'d> {
     embed: Compiled<'d>,
     head: Compiled<'d>,
     past: PastLen,
+    /// What the host carries between layers and tokens. Its `k` and `v` are empty: they are
+    /// [`Self::caches`].
     state: State,
+    /// The keys and values of each cache slot, one for each layer run of a token, in the
+    /// memory of the device that runs the layer's attention.
+    caches: Vec<[StateBuffer<'d>; 2]>,
+    capacity: usize,
     /// Tokens whose keys and values are in the cache.
     pub tokens: Vec<u32>,
     /// Whether [`Self::step_many`] keeps what [`Self::truncate`] needs to undo it.
@@ -1107,21 +1243,17 @@ impl GraphRun {
     }
 }
 
-/// A layer graph's inputs as it takes them. The KV caches, the eighth and ninth, are the
-/// large ones, 2 MB each at 512 tokens, and the layer only reads them: passed in place they
-/// cost nothing, where copying them was 200 MB a token.
-fn layer_feeds(feeds: Vec<&[f32]>) -> Vec<Feed<'_>> {
-    feeds
-        .into_iter()
-        .enumerate()
-        .map(|(i, f)| {
-            if i == 7 || i == 8 {
-                Feed::Borrow(f)
-            } else {
-                Feed::Copy(f)
-            }
-        })
-        .collect()
+/// Where a layer graph's inputs hold its KV cache: the keys, then the values.
+const CACHES_AT: usize = 7;
+
+/// A layer graph's inputs as it takes them: `feeds` copied, with `cache` among them, read in
+/// place.
+fn layer_feeds<'f>(feeds: &[&'f [f32]], cache: [Feed<'f>; 2]) -> Vec<Feed<'f>> {
+    let copied = |feeds: &[&'f [f32]]| feeds.iter().map(|f| Feed::Copy(f)).collect::<Vec<_>>();
+    let mut all = copied(&feeds[..CACHES_AT]);
+    all.extend(cache);
+    all.extend(copied(&feeds[CACHES_AT..]));
+    all
 }
 
 /// The largest relative error of `b`'s rows from `a`'s, each row compared as a vector.
@@ -1320,7 +1452,15 @@ impl<'d> Engine<'d> {
                 let t = std::time::Instant::now();
                 let g: &Graph = &spec.graph.borrow();
                 let (p, job) = Pending::compile(
-                    place, &spec.key, g, &spec.outs, MAX_TOKENS, ck, spec.layer, index,
+                    place,
+                    &spec.key,
+                    g,
+                    &spec.outs,
+                    spec.state.as_ref(),
+                    MAX_TOKENS,
+                    ck,
+                    spec.layer,
+                    index,
                 )?;
                 t_compile.set(t_compile.get() + t.elapsed().as_secs_f64());
                 pending.push(Some(p));
@@ -1401,7 +1541,21 @@ impl<'d> Engine<'d> {
             }
             std::fs::write(path, text)?;
         }
-        let state = State::new(&cfg, capacity);
+        // The rows of keys and values are on the devices, so the host holds none.
+        let state = State::new(&cfg, 0);
+        let words = capacity * cfg.num_key_value_heads * cfg.head_dim;
+        let mut caches: Vec<Option<[StateBuffer<'d>; 2]>> = Vec::new();
+        caches.resize_with(cache_slots(&cfg), || None);
+        for step in plan(&cfg) {
+            let cache = layers[step.layer]
+                .alloc_cache(place, words)
+                .with_context(|| format!("allocating a KV cache of layer {}", step.layer))?;
+            caches[step.cache] = Some(cache);
+        }
+        let caches = caches
+            .into_iter()
+            .collect::<Option<Vec<_>>>()
+            .context("every cache slot belongs to a layer run")?;
         Ok(Self {
             cfg,
             layers,
@@ -1410,6 +1564,8 @@ impl<'d> Engine<'d> {
             head,
             past,
             state,
+            caches,
+            capacity,
             tokens: Vec::new(),
             keep_undo: false,
             undo: None,
@@ -1525,7 +1681,11 @@ impl<'d> Engine<'d> {
         compiled.set_rows(run.rows)?;
         let feeds: Vec<&[f32]> = run.feeds.iter().map(Vec::as_slice).collect();
         let feeds = match run.which {
-            Which::Layer(_) => layer_feeds(feeds),
+            Which::Layer(_) => {
+                let (keys, values) = (feeds[CACHES_AT], feeds[CACHES_AT + 1]);
+                let others = [&feeds[..CACHES_AT], &feeds[CACHES_AT + 2..]].concat();
+                layer_feeds(&others, [Feed::Borrow(keys), Feed::Borrow(values)])
+            }
             _ => feeds.into_iter().map(Feed::Copy).collect(),
         };
         let outs = compiled.run_feeds(device.into(), &feeds)?;
@@ -1556,6 +1716,12 @@ impl<'d> Engine<'d> {
         anyhow::ensure!(
             (1..=MAX_TOKENS).contains(&t),
             "a step takes 1 to {MAX_TOKENS} tokens, not {t}"
+        );
+        anyhow::ensure!(
+            self.state.len + t <= self.capacity,
+            "the KV cache holds {} tokens, and can't take {t} more after {}",
+            self.capacity,
+            self.state.len
         );
         for graph in self
             .layers
@@ -1669,9 +1835,8 @@ impl<'d> Engine<'d> {
                         block_in.clone()
                     };
                     let conv = &self.state.conv[slot];
-                    let (kc, vc) = (&self.state.k[slot], &self.state.v[slot]);
                     let mut feeds: Vec<&[f32]> = vec![
-                        &x, &block_in, &mlp_in, &conv[0], &conv[1], &conv[2], &conv[3], kc, vc,
+                        &x, &block_in, &mlp_in, &conv[0], &conv[1], &conv[2], &conv[3],
                     ];
                     let idx = step.layer - core_start;
                     let on_pass = step.pass.is_some_and(|p| p > 0);
@@ -1692,17 +1857,37 @@ impl<'d> Engine<'d> {
                         step.layer,
                         block_in.len()
                     );
-                    let mut out =
-                        self.layers[step.layer].run_feeds(device, &layer_feeds(feeds.clone()))?;
-                    if let Some(runs) = record.as_deref_mut() {
+                    let cache = &self.caches[slot];
+                    // A recorded run holds the caches as the layer read them.
+                    let before = record
+                        .is_some()
+                        .then(|| {
+                            let read = |buffer: &StateBuffer<'_>| {
+                                let mut rows = vec![0.0f32; buffer.words()];
+                                buffer.read(0, &mut rows).map(|()| rows)
+                            };
+                            anyhow::Ok([read(&cache[0])?, read(&cache[1])?])
+                        })
+                        .transpose()?;
+                    let mut out = self.layers[step.layer].run_layer(
+                        device,
+                        &layer_feeds(&feeds, [Feed::State(&cache[0]), Feed::State(&cache[1])]),
+                        cache,
+                        past,
+                        before.is_some(),
+                    )?;
+                    if let (Some(runs), Some(before)) = (record.as_deref_mut(), &before) {
                         let which = Which::Layer(step.layer);
+                        let caches = before.iter().map(Vec::as_slice);
+                        feeds.splice(CACHES_AT..CACHES_AT, caches);
                         runs.push(GraphRun::new(which, t, past, &feeds, &out));
+                        out.drain(1..3);
                     }
-                    let (conv3, conv2) = (out.remove(6), out.remove(5));
-                    let (conv1, conv0) = (out.remove(4), out.remove(3));
-                    let (v_new, k_new) = (out.remove(2), out.remove(1));
-                    x = out.remove(0);
-                    self.state.append_kv(slot, &k_new, &v_new)?;
+                    let [x_new, conv0, conv1, conv2, conv3]: [Vec<f32>; 5] =
+                        out.try_into().map_err(|out: Vec<_>| {
+                            anyhow::anyhow!("layer {} returned {} values", step.layer, out.len())
+                        })?;
+                    x = x_new;
                     for (which, data) in [conv0, conv1, conv2, conv3].iter().enumerate() {
                         let width = if which < 2 { kv } else { hid };
                         self.state.roll_conv(slot, which, data, width);
@@ -2032,6 +2217,36 @@ mod tests {
         assert_eq!(runs(&format!("layer{}", cfg.loop_config.core_start)), 3.0);
         assert_eq!(runs("head"), 1.0);
         assert!(runs("messages") >= 1.0);
+    }
+
+    #[test]
+    fn test_a_layers_state_group_holds_a_cache_for_each_of_its_runs() {
+        let cfg = mini();
+        let capacity = 128;
+        let specs = graph_specs(&cfg, capacity, &PastLen::default(), 1.0).unwrap();
+        let cache = (2 * capacity * cfg.num_key_value_heads * cfg.head_dim * 4) as u64;
+        for spec in &specs {
+            let group = spec.state_group().unwrap();
+            assert_eq!(
+                group.is_some(),
+                spec.key.starts_with("layer"),
+                "{}",
+                spec.key
+            );
+            let Some(group) = group else { continue };
+            assert_eq!(group.state_bytes, cache * spec.runs as u64, "{}", spec.key);
+            let slots = spec.state.unwrap();
+            let graph = spec.graph.borrow();
+            // The attention reads both, and the ops computing the new rows are with it.
+            assert!(slots.rows.iter().all(|r| group.nodes.contains(r)));
+            let reads = |n: &&usize| {
+                slots
+                    .caches
+                    .iter()
+                    .all(|c| graph.nodes[**n].inputs.contains(c))
+            };
+            assert_eq!(group.nodes.iter().filter(reads).count(), 1, "{}", spec.key);
+        }
     }
 
     #[test]

@@ -74,7 +74,7 @@ struct Args {
     placement_table: Option<std::path::PathBuf>,
 
     /// With `--placement auto`: the GiB of the GPU's limit left for activations, inputs and
-    /// buffers rather than weights.
+    /// buffers rather than weights and KV caches.
     #[arg(long, default_value_t = 1.5)]
     gpu_headroom: f64,
 
