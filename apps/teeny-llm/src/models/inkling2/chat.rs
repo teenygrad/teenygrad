@@ -27,19 +27,21 @@
 //!   `Thinking effort level: <x>` from `reasoning_effort`, defaulting to 0.9. The
 //!   default is the template's, not ours, so leaving it unset matches Hugging Face.
 //!
-//! The template also calls Jinja's `raise_exception`, which minijinja does not provide
-//! as a builtin, so it is registered below.
+//! The template also calls Jinja's `raise_exception` and marks spans with
+//! `{% generation %}`; the shared template loader handles both.
 
 use std::path::Path;
 
-use minijinja::{Environment, Error, ErrorKind, context};
+use minijinja::context;
 use serde_json::Value;
 use tokenizers::Tokenizer;
+
+use crate::models::template::ChatTemplate;
 
 /// The tokenizer and chat template of the Inkling-2 checkpoint folder.
 pub struct Chat {
     tokenizer: Tokenizer,
-    env: Environment<'static>,
+    template: ChatTemplate,
     /// The id generation stops on (`<|content_model_end_sampling|>`).
     pub eos: u32,
     /// `<|message_model|>`, which opens the model's turn.
@@ -52,52 +54,18 @@ impl Chat {
     pub fn load(dir: &Path) -> anyhow::Result<Self> {
         let tokenizer = Tokenizer::from_file(dir.join("tokenizer.json"))
             .map_err(|e| anyhow::anyhow!("loading {}/tokenizer.json: {e}", dir.display()))?;
-        let template = std::fs::read_to_string(dir.join("chat_template.jinja"))
-            .map_err(|e| anyhow::anyhow!("reading {}/chat_template.jinja: {e}", dir.display()))?;
-        // `{% generation %}`/`{% endgeneration %}` is a Hugging Face extension that marks
-        // which span of the render is assistant-generated, so a trainer can build a loss
-        // mask for it. It emits nothing, and minijinja has no such statement, so the
-        // markers come out rather than the renderer failing on them.
-        let template = template
-            .replace("{%- generation -%}", "")
-            .replace("{% generation %}", "")
-            .replace("{%- generation %}", "")
-            .replace("{% generation -%}", "")
-            .replace("{%- endgeneration -%}", "")
-            .replace("{% endgeneration %}", "")
-            .replace("{%- endgeneration %}", "")
-            .replace("{% endgeneration -%}", "");
-        let special: Value = serde_json::from_str(
-            &std::fs::read_to_string(dir.join("special_tokens_map.json")).map_err(|e| {
-                anyhow::anyhow!("reading {}/special_tokens_map.json: {e}", dir.display())
-            })?,
-        )?;
-        let eos_token = match &special["eos_token"] {
-            Value::String(s) => s.clone(),
-            v => v["content"]
-                .as_str()
-                .ok_or_else(|| anyhow::anyhow!("special_tokens_map.json has no eos_token"))?
-                .to_string(),
-        };
+        let template = ChatTemplate::load(dir)?;
+        let eos_token = template.special_token("eos_token")?;
         let eos = tokenizer
             .token_to_id(&eos_token)
             .ok_or_else(|| anyhow::anyhow!("the tokenizer has no id for {eos_token}"))?;
 
-        let mut env = Environment::new();
-        minijinja_contrib::add_to_environment(&mut env);
-        env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
-        // Hugging Face renders chat templates with this in scope; the Inkling-2
-        // template calls it when `reasoning_effort` is not one it knows.
-        env.add_function("raise_exception", |msg: String| -> Result<(), Error> {
-            Err(Error::new(ErrorKind::InvalidOperation, msg))
-        });
-        env.add_template_owned("chat", template)?;
         let turn_start = tokenizer
             .token_to_id("<|message_model|>")
             .ok_or_else(|| anyhow::anyhow!("the tokenizer has no <|message_model|>"))?;
         Ok(Self {
             tokenizer,
-            env,
+            template,
             eos,
             turn_start,
         })
@@ -113,10 +81,10 @@ impl Chat {
         messages: &Value,
         reasoning_effort: Option<&str>,
     ) -> anyhow::Result<String> {
-        Ok(self.env.get_template("chat")?.render(context! {
+        self.template.render(context! {
             messages => messages,
             reasoning_effort => reasoning_effort,
-        })?)
+        })
     }
 
     /// The token ids of `messages`.

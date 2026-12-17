@@ -159,6 +159,4 @@ pub mod weights;
 pub use config::{Inkling2Config, Inkling2TextConfig, LoopConfig};
 
 #[cfg(feature = "backend")]
-pub use serve::Inkling2Chat;
-#[cfg(feature = "backend")]
 pub(crate) use serve::load;

@@ -35,6 +35,13 @@ mod load;
 // Only model graph builders use it.
 #[cfg(feature = "functiongemma3")]
 mod scope;
+#[cfg(all(
+    feature = "backend",
+    any(feature = "functiongemma3", feature = "inkling2")
+))]
+pub(crate) mod serving;
+#[cfg(any(feature = "functiongemma3", feature = "inkling2"))]
+pub(crate) mod template;
 #[cfg(any(feature = "functiongemma3", feature = "inkling2"))]
 pub mod tune;
 

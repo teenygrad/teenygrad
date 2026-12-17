@@ -45,6 +45,4 @@ pub mod tools;
 pub use crate::kernels::attention::PastLen;
 pub use config::GemmaConfig;
 #[cfg(feature = "backend")]
-pub use serve::FunctionGemmaChat;
-#[cfg(feature = "backend")]
 pub(crate) use serve::load;
