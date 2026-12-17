@@ -35,7 +35,7 @@
 //! for the runtime to write into the cache, on the device that runs the layer's attention.
 
 use teeny_core::dtype::FloatBytes;
-use teeny_core::graph::{CustomData, DtypeRepr, Graph, Op, Shape, SymTensor};
+use teeny_core::graph::{CustomData, Graph, SymTensor};
 use teeny_runtime::state::StateSlots;
 
 use super::config::GemmaConfig;
@@ -43,74 +43,20 @@ use super::kernels::{embed::GemmaEmbedOp, gelu_mul::GemmaGeluMulOp, rmsnorm::Gem
 use crate::kernels::{
     attention::{AttentionSpec, GqaAttentionOp, PastLen},
     last_row::LastRowOp,
-    linear::Linear4Op,
     rope::RopeOp,
 };
-use crate::models::scope::Scope;
+use crate::models::graph::{StepBuilder, add, linear};
+use crate::models::naming::{RecordNamed, name_scope, scoped, within};
 
-/// Lanes along `K` in the linear kernel.
-///
-/// On RISC-V the loop's six live tensors (`x`, a weight row, four accumulators) must fit
-/// in the 32 vector registers, which kernels are compiled to assume are 128 bits wide: 16
-/// lanes is 4 registers per tensor. At 128 lanes every iteration spills; 16 made decode
-/// on a SpacemiT K3 13% faster and prompt processing 35% faster. A GPU, whose kernels can't
-/// read host memory ([`teeny_runtime::HOST_MEMORY`]), keeps 128 lanes (16 is unmeasured
-/// there); the CPU backends take 16.
-const LINEAR_BLOCK: i32 = if teeny_runtime::HOST_MEMORY { 16 } else { 128 };
-
-fn wrap(like: &SymTensor, node_id: usize, shape: Shape) -> SymTensor {
-    SymTensor {
-        node_id,
-        graph: like.graph.clone(),
-        dtype: like.dtype,
-        shape,
-    }
-}
-
-/// Adds another `Input` placeholder to `like`'s graph.
-fn input_like(like: &SymTensor, shape: &[usize]) -> SymTensor {
-    let shape: Shape = shape.iter().map(|&d| Some(d)).collect();
-    let node_id =
-        like.graph
-            .borrow_mut()
-            .add_node(Op::Input, vec![], DtypeRepr::F32, shape.clone());
-    wrap(like, node_id, shape)
-}
-
-fn add(a: &SymTensor, b: &SymTensor) -> SymTensor {
-    assert_eq!(a.shape, b.shape, "add: operand shapes differ");
-    let shape = a.shape.clone();
-    let node_id =
-        a.graph
-            .borrow_mut()
-            .add_node(Op::Add, vec![a.node_id, b.node_id], a.dtype, shape.clone());
-    wrap(a, node_id, shape)
-}
-
-fn linear<D: FloatBytes + Send + Sync + 'static>(
-    name: String,
-    x: &SymTensor,
-    k: usize,
-    n: usize,
-) -> SymTensor {
-    let op = Linear4Op::<D>::new(k, n, LINEAR_BLOCK);
-    // On a CPU, number programs down the rows so a prompt chunk's rows reuse each weight
-    // from cache (1.5-1.9x faster at 16-64 rows on a K3); a GPU wants the default.
-    let op = if teeny_runtime::HOST_MEMORY {
-        op.with_weight_reuse()
-    } else {
-        op
-    };
-    x.record_custom(CustomData::new(op), &[], None).named(name)
-}
-
+/// Gemma's RMSNorm over rows of `row`, named `leaf` in the current scope.
 fn rmsnorm<D: FloatBytes + Send + Sync + 'static>(
-    name: String,
+    leaf: &str,
     x: &SymTensor,
     row: usize,
 ) -> SymTensor {
-    x.record_custom(CustomData::new(GemmaRmsNormOp::<D>::new(row)), &[], None)
-        .named(name)
+    within(leaf, || {
+        x.record_named(CustomData::new(GemmaRmsNormOp::<D>::new(row)), &[], None)
+    })
 }
 
 /// The inputs of one step graph, in feed order.
@@ -162,58 +108,58 @@ pub fn build_step<D: FloatBytes + Send + Sync + 'static>(
     cache: usize,
     past: &PastLen,
 ) -> StepGraph {
-    let ins = step_inputs(cfg, t, cache);
-    let (ids, graph) = SymTensor::input(DtypeRepr::F32, vec![Some(t)]);
-    let rest: Vec<SymTensor> = ins.shapes[1..]
-        .iter()
-        .map(|(_, s)| input_like(&ids, s))
-        .collect();
-    let (cos_l, sin_l, cos_g, sin_g) = (&rest[0], &rest[1], &rest[2], &rest[3]);
-
     let (hid, hd) = (cfg.hidden_size, cfg.head_dim);
     let (nh, nkv) = (cfg.num_attention_heads, cfg.num_key_value_heads);
+    // The inputs, in `step_inputs`' order.
+    let mut b = StepBuilder::new(&[Some(t)]);
+    let ids = b.first().clone();
+    let (cos_l, sin_l) = (b.input(&[t, hd]), b.input(&[t, hd]));
+    let (cos_g, sin_g) = (b.input(&[t, hd]), b.input(&[t, hd]));
+    let caches: Vec<_> = (0..cfg.num_hidden_layers)
+        .map(|_| b.kv_cache(cache, nkv * hd))
+        .collect();
     let mut outputs = Vec::new();
 
     // Nodes are named after the checkpoint's tensors (Hugging Face's layout), so the
     // runner can load each weight into its parameter slot by name.
-    let model = Scope::root("model");
-    let mut x = ids
-        .record_custom(
+    let model = name_scope("model");
+    let mut x = within("embed_tokens", || {
+        ids.record_named(
             CustomData::new(GemmaEmbedOp::<D>::new(cfg.vocab_size, hid)),
             &[],
             None,
         )
-        .named(model.name("embed_tokens"));
+    });
 
     let mut kv_out = Vec::new();
-    for l in 0..cfg.num_hidden_layers {
-        let layer = model.child(format!("layers.{l}"));
+    for (l, layer_cache) in caches.iter().enumerate() {
+        let _layer = name_scope(format!("layers.{l}"));
         let sliding = cfg.is_sliding(l);
         let (cos, sin) = if sliding {
-            (cos_l, sin_l)
+            (&cos_l, &sin_l)
         } else {
-            (cos_g, sin_g)
+            (&cos_g, &sin_g)
         };
 
         // Attention block.
-        let h = rmsnorm::<D>(layer.name("input_layernorm"), &x, hid);
+        let h = rmsnorm::<D>("input_layernorm", &x, hid);
         let attn = {
-            let s = layer.child("self_attn");
-            let q = linear::<D>(s.name("q_proj"), &h, hid, nh * hd);
-            let k = linear::<D>(s.name("k_proj"), &h, hid, nkv * hd);
-            let v = linear::<D>(s.name("v_proj"), &h, hid, nkv * hd);
-            let q = rmsnorm::<D>(s.name("q_norm"), &q, hd);
-            let k = rmsnorm::<D>(s.name("k_norm"), &k, hd);
-            let q = q
-                .record_custom(CustomData::new(RopeOp::<D>::new(nh, hd)), &[cos, sin], None)
-                .named(s.name("q_rope"));
-            let k = k
-                .record_custom(
+            let _attn = name_scope("self_attn");
+            let q = within("q_proj", || linear::<D>(&h, hid, nh * hd));
+            let k = within("k_proj", || linear::<D>(&h, hid, nkv * hd));
+            let v = within("v_proj", || linear::<D>(&h, hid, nkv * hd));
+            let q = rmsnorm::<D>("q_norm", &q, hd);
+            let k = rmsnorm::<D>("k_norm", &k, hd);
+            let q = within("q_rope", || {
+                q.record_named(CustomData::new(RopeOp::<D>::new(nh, hd)), &[cos, sin], None)
+            });
+            let k = within("k_rope", || {
+                k.record_named(
                     CustomData::new(RopeOp::<D>::new(nkv, hd)),
                     &[cos, sin],
                     None,
                 )
-                .named(s.name("k_rope"));
+            });
             let spec = AttentionSpec {
                 heads: nh,
                 kv_heads: nkv,
@@ -221,53 +167,51 @@ pub fn build_step<D: FloatBytes + Send + Sync + 'static>(
                 window: sliding.then_some(cfg.sliding_window),
                 scale: cfg.query_pre_attn_scalar.powf(-0.5) as f32,
             };
-            let o = q
-                .record_custom(
+            let o = within("attention", || {
+                q.record_named(
                     CustomData::new(GqaAttentionOp::<D>::new(spec, past.clone())),
-                    &[&k, &v, &rest[4 + 2 * l], &rest[5 + 2 * l]],
+                    &[&k, &v, &layer_cache.k, &layer_cache.v],
                     None,
                 )
-                .named(s.name("attention"));
+            });
+            b.kv_rows(layer_cache, &k, &v);
             kv_out.push((format!("k_{l}"), k));
             kv_out.push((format!("v_{l}"), v));
-            linear::<D>(s.name("o_proj"), &o, nh * hd, hid)
+            within("o_proj", || linear::<D>(&o, nh * hd, hid))
         };
-        let attn = rmsnorm::<D>(layer.name("post_attention_layernorm"), &attn, hid);
-        x = add(&x, &attn).named(layer.name("attention_residual"));
+        let attn = rmsnorm::<D>("post_attention_layernorm", &attn, hid);
+        x = add(&x, &attn).named(scoped("attention_residual"));
 
         // MLP block.
-        let h = rmsnorm::<D>(layer.name("pre_feedforward_layernorm"), &x, hid);
+        let h = rmsnorm::<D>("pre_feedforward_layernorm", &x, hid);
         let mlp = {
-            let s = layer.child("mlp");
-            let gate = linear::<D>(s.name("gate_proj"), &h, hid, cfg.intermediate_size);
-            let up = linear::<D>(s.name("up_proj"), &h, hid, cfg.intermediate_size);
-            let act = gate
-                .record_custom(
+            let _mlp = name_scope("mlp");
+            let gate = within("gate_proj", || linear::<D>(&h, hid, cfg.intermediate_size));
+            let up = within("up_proj", || linear::<D>(&h, hid, cfg.intermediate_size));
+            let act = within("act", || {
+                gate.record_named(
                     CustomData::new(GemmaGeluMulOp::<D>::default()),
                     &[&up],
                     None,
                 )
-                .named(s.name("act"));
-            linear::<D>(s.name("down_proj"), &act, cfg.intermediate_size, hid)
+            });
+            within("down_proj", || {
+                linear::<D>(&act, cfg.intermediate_size, hid)
+            })
         };
-        let mlp = rmsnorm::<D>(layer.name("post_feedforward_layernorm"), &mlp, hid);
-        x = add(&x, &mlp).named(layer.name("mlp_residual"));
+        let mlp = rmsnorm::<D>("post_feedforward_layernorm", &mlp, hid);
+        x = add(&x, &mlp).named(scoped("mlp_residual"));
     }
 
-    let x = rmsnorm::<D>(model.name("norm"), &x, hid);
+    let x = rmsnorm::<D>("norm", &x, hid);
+    drop(model);
     let last = x.record_custom(CustomData::new(LastRowOp::<D>::default()), &[], None);
-    let logits = linear::<D>("lm_head".to_owned(), &last, hid, cfg.vocab_size);
+    // Tied to the embedding: its slot loads `model.embed_tokens`' tensor.
+    let logits = within("lm_head", || linear::<D>(&last, hid, cfg.vocab_size));
 
     outputs.push(("logits".to_string(), logits));
     outputs.extend(kv_out);
-    let states = rest[CACHES_AT - 1..]
-        .chunks(2)
-        .zip(outputs[1..].chunks(2))
-        .map(|(cache, rows)| StateSlots {
-            caches: [cache[0].node_id, cache[1].node_id],
-            rows: [rows[0].1.node_id, rows[1].1.node_id],
-        })
-        .collect();
+    let (graph, states) = b.finish();
     StepGraph {
         graph,
         outputs,

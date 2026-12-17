@@ -149,7 +149,6 @@ pub mod engine;
 pub mod kernels;
 pub mod load;
 pub mod model;
-pub mod naming;
 pub mod runner;
 #[cfg(feature = "backend")]
 pub mod serve;

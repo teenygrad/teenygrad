@@ -1705,7 +1705,7 @@ fn test_layer_zero_query_and_bias_against_the_reference() {
         // build_attention wraps both of these in its own scope, and the slot names
         // the loader resolves come from the scope.
         let q = {
-            let _a = teeny_llm::models::inkling2::naming::name_scope("attn");
+            let _a = teeny_llm::models::naming::name_scope("attn");
             build_q_proj::<f32>(&cfg, &g.first)
         };
         let got = g.run_many_from_checkpoint(&[&q], &[&normed], &mut ck, 0);
@@ -1716,7 +1716,7 @@ fn test_layer_zero_query_and_bias_against_the_reference() {
         let past = PastLen::default();
         past.set(0);
         let b = {
-            let _a = teeny_llm::models::inkling2::naming::name_scope("attn");
+            let _a = teeny_llm::models::naming::name_scope("attn");
             build_rel_bias::<f32>(&cfg, &g.first, past, None)
         };
         let got = g.run_many_from_checkpoint(&[&b], &[&normed], &mut ck, 0);
