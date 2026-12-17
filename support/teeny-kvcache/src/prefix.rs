@@ -16,20 +16,20 @@
 
 //! [`PrefixCache`]: a cache plus the tokens it holds, reused across requests.
 
-use crate::{KvCache, KvCacheError, PastLen, Result};
+use crate::{KvCache, KvCacheError, KvPositions, PastLen, Result};
 
-/// Any [`KvCache`] plus the tokens whose keys and values it holds, in order.
+/// Any cache plus the tokens whose keys and values it holds, in order.
 ///
 /// A chat model re-renders the whole conversation each turn; [`reuse`](Self::reuse) keeps
 /// the longest prefix of the new prompt the cache already holds, so only the rest runs.
-pub struct PrefixCache {
-    cache: Box<dyn KvCache>,
+pub struct PrefixCache<C: KvPositions + ?Sized = dyn KvCache> {
+    cache: Box<C>,
     tokens: Vec<u32>,
 }
 
-impl PrefixCache {
+impl<C: KvPositions + ?Sized> PrefixCache<C> {
     /// Tracks `cache`, emptying it first, since the tokens it holds are unknown.
-    pub fn new(mut cache: Box<dyn KvCache>) -> Self {
+    pub fn new(mut cache: Box<C>) -> Self {
         // Truncating to empty cannot fail.
         let _ = cache.truncate(0);
         Self {
@@ -39,8 +39,14 @@ impl PrefixCache {
     }
 
     /// The cache.
-    pub fn cache(&self) -> &dyn KvCache {
+    pub fn cache(&self) -> &C {
         self.cache.as_ref()
+    }
+
+    /// The cache, to allocate or fill: change how many positions it holds only through
+    /// this type, which keeps their tokens.
+    pub fn cache_mut(&mut self) -> &mut C {
+        self.cache.as_mut()
     }
 
     /// The tokens it holds, in order.
@@ -90,6 +96,22 @@ impl PrefixCache {
         keep
     }
 
+    /// Counts `tokens`, whose keys and values have been written into the cache's memory
+    /// ([`KvPositions::commit`]).
+    pub fn commit(&mut self, tokens: &[u32]) -> Result<()> {
+        self.cache.commit(tokens.len())?;
+        self.tokens.extend_from_slice(tokens);
+        Ok(())
+    }
+
+    /// Forgets everything.
+    pub fn clear(&mut self) {
+        let _ = self.cache.truncate(0);
+        self.tokens.clear();
+    }
+}
+
+impl<C: KvCache + ?Sized> PrefixCache<C> {
     /// Appends `tokens` with their keys and values (per layer, `tokens.len()` rows each).
     pub fn append(&mut self, tokens: &[u32], keys: &[&[f32]], values: &[&[f32]]) -> Result<()> {
         let rows = crate::appended_rows(self.cache.layout(), keys, values)?;
@@ -102,12 +124,6 @@ impl PrefixCache {
         self.cache.append(keys, values)?;
         self.tokens.extend_from_slice(tokens);
         Ok(())
-    }
-
-    /// Forgets everything.
-    pub fn clear(&mut self) {
-        let _ = self.cache.truncate(0);
-        self.tokens.clear();
     }
 }
 
@@ -146,6 +162,21 @@ mod tests {
         assert_eq!(p.reuse(&[1, 2, 3, 7, 8], 1), 4);
         p.clear();
         assert!(p.is_empty() && p.tokens().is_empty());
+    }
+
+    #[test]
+    fn test_commit_keeps_the_tokens_written_elsewhere() {
+        let layout = KvLayout {
+            layers: 1,
+            row: 1,
+            capacity: 3,
+        };
+        let mut p = PrefixCache::new(Box::new(crate::Positions::new(layout)));
+        p.commit(&[1, 2]).unwrap();
+        assert!(p.commit(&[3, 4]).is_err());
+        assert_eq!((p.tokens(), p.len()), (&[1, 2][..], 2));
+        assert_eq!(p.reuse(&[1, 5], 1), 1);
+        assert_eq!(p.past_len().get(), 1);
     }
 
     #[test]

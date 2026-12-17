@@ -29,6 +29,7 @@ use std::time::{Duration, Instant};
 
 use crate::ExecKernel;
 use crate::memory::{MemoryLimits, Reservation};
+use crate::state::{KV_WRITE_BLOCK, KvWrite, StateBuffer, StateUpdate, pack_kv_write};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use teeny_core::device::Device as _;
 use teeny_core::device::backend::Backend;
@@ -533,6 +534,10 @@ pub enum Feed<'f> {
     /// A value in this device's memory, read in place by the kernels, as [`Feed::Borrow`]
     /// reads the host's: a KV cache held on the device. Made with [`Feed::in_place`].
     InPlace(DeviceFeed),
+    /// State kept from run to run ([`crate::state`]), such as a KV cache: read in place
+    /// where the running device's kernels can, and else copied in from host memory. Fails
+    /// where it is in another device's memory.
+    State(&'f StateBuffer<'f>),
 }
 
 /// A value in device memory: one a run left there, where [`BackendModel::run_feeds_values`]
@@ -593,6 +598,7 @@ impl Feed<'_> {
         match self {
             Feed::Copy(data) | Feed::Borrow(data) => data.len(),
             Feed::Device(DeviceFeed(value)) | Feed::InPlace(DeviceFeed(value)) => value.words,
+            Feed::State(state) => state.words(),
         }
     }
 }
@@ -620,7 +626,16 @@ fn ptr<B: Backend>(buf: &Buffer<'_, B, f32>) -> RawPtr {
     buf.as_raw_ptr()
 }
 
-/// Copies `feed` into an input's `buffer`: from the host, or device to device.
+/// `words` zeroed words on `device`, at least one.
+pub(crate) fn zeroed_words<'a, B: Backend>(
+    device: &Device<'a, B>,
+    words: usize,
+) -> Result<Buffer<'a, B, f32>> {
+    zeroed_buffer::<B>(device, words, DtypeRepr::F32)
+}
+
+/// Copies `feed` into an input's `buffer`: from the host, or device to device. State must
+/// be in host memory or this device's.
 fn copy_feed<B: Backend>(buffer: &mut Buffer<'_, B, f32>, feed: Feed<'_>) -> Result<()> {
     match feed {
         Feed::Copy(data) | Feed::Borrow(data) => buffer.to_device(data),
@@ -632,6 +647,14 @@ fn copy_feed<B: Backend>(buffer: &mut Buffer<'_, B, f32>, feed: Feed<'_>) -> Res
                 buffer.to_device(std::slice::from_raw_parts(value.ptr.cast(), value.words))
             } else {
                 buffer.copy_from_device(value.ptr, value.words)
+            }
+        },
+        // SAFETY: the model reads its feeds before it writes any state, so nothing writes
+        // the host words while they are copied; and the buffer is alive and holds `words()`.
+        Feed::State(state) => unsafe {
+            match state.host_words() {
+                Some(words) => buffer.to_device(words),
+                None => buffer.copy_from_device(state.raw(), state.words()),
             }
         },
     }
@@ -710,6 +733,11 @@ pub struct CompileOptions {
     /// (a [`crate::split::SplitModel`]'s segments). Change them with the row count through
     /// [`BackendModel::set_rows_with`]. Empty, the default: every input as its graph says.
     pub input_shapes: BTreeMap<usize, Vec<usize>>,
+    /// The `Input` nodes, by graph index, that are state kept from run to run
+    /// ([`crate::state`]), such as KV caches. Each is meant to be fed in place, so the model
+    /// allocates no buffer for it until a run feeds it some other way. Where any is set, and
+    /// the device has memory of its own, the kernel that writes state is compiled too.
+    pub states: BTreeSet<usize>,
 }
 
 impl CompileOptions {
@@ -736,6 +764,7 @@ impl CompileOptions {
             },
             memory: MemoryLimits::from_env()?,
             input_shapes: BTreeMap::new(),
+            states: BTreeSet::new(),
         })
     }
 }
@@ -1044,6 +1073,10 @@ pub struct BackendModel<'a, B: Backend> {
     borrowed: HashMap<usize, RawPtr>,
     /// See [`Self::copied_input_words`].
     copied_input_words: usize,
+    /// The `Input` nodes declared as state ([`CompileOptions::states`]).
+    states: BTreeSet<usize>,
+    /// [`crate::state::kv_write`], where the model has state in a device's own memory.
+    state_writer: Option<SharedProgram<'a, B>>,
     /// Activation buffers, kept from one run to the next: a model step is dozens of
     /// runs, and a pool per run allocated and freed every node's buffer every time.
     pool: BufferPool<'a, B>,
@@ -1179,6 +1212,7 @@ impl<'a, B: Backend> BackendModel<'a, B> {
         topo: &[usize],
         parents: &[Vec<usize>],
         dag_shapes: &HashMap<usize, Vec<usize>>,
+        states: &BTreeSet<usize>,
         batch_size: usize,
         mode: LoweringMode,
         limits: &MemoryLimits,
@@ -1198,7 +1232,9 @@ impl<'a, B: Backend> BackendModel<'a, B> {
             let raw = node_shape(op.output_shape(), dag_shapes.get(&idx), batch_size);
             let dtype = op.output_dtype();
             let Some(runtime_op) = op.runtime_op().filter(|_| !op.is_input()) else {
-                inputs += bytes(raw.iter().product(), dtype);
+                if !states.contains(&idx) {
+                    inputs += bytes(raw.iter().product(), dtype);
+                }
                 shapes[idx] = raw;
                 continue;
             };
@@ -1340,16 +1376,29 @@ impl<'a, B: Backend> BackendModel<'a, B> {
             .iter()
             .filter_map(|(&g, shape)| Some((*graph_to_dag.get(g)?, shape.clone())))
             .collect();
+        let states: BTreeSet<usize> = options
+            .states
+            .iter()
+            .filter_map(|&g| graph_to_dag.get(g).copied())
+            .collect();
         let memory = Self::reserve_load(
             device,
             &op_dag,
             &topo,
             &parents,
             &dag_shapes,
+            &states,
             batch_size,
             mode,
             &options.memory,
         )?;
+        let state_writer = if states.is_empty() || memory.domain() == "host" {
+            None
+        } else {
+            let path = B::compile_kernel(&KvWrite::new(KV_WRITE_BLOCK), target, force, false)
+                .context("compiling the kernel that writes state")?;
+            Some(loaded_program::<B>(&path, target)?)
+        };
         let mut shapes: Vec<Vec<usize>> = vec![Vec::new(); n];
         let mut nodes: Vec<Option<Node<'a, B>>> = (0..n).map(|_| None).collect();
 
@@ -1364,14 +1413,18 @@ impl<'a, B: Backend> BackendModel<'a, B> {
                 let words = buffer_words(n_elems, dtype);
                 // An input holds its buffer for the whole run: the feed is written
                 // before the first launch and read whenever its consumers come up.
-                let output = zeroed_buffer::<B>(device, n_elems, dtype)?;
+                let output = if states.contains(&idx) {
+                    None
+                } else {
+                    Some(zeroed_buffer::<B>(device, n_elems, dtype)?)
+                };
                 shapes[idx] = raw_output_shape.clone();
                 nodes[idx] = Some(Node {
                     op: None,
                     output_shape: raw_output_shape,
                     graph_shape: op.output_shape().clone(),
                     max_words: words,
-                    output: Some(output),
+                    output,
                     words,
                     // An input's buffer is its own, never from the pool.
                     capacity: words,
@@ -1615,6 +1668,8 @@ impl<'a, B: Backend> BackendModel<'a, B> {
             buffers: BufferStats::default(),
             borrowed: HashMap::new(),
             copied_input_words: 0,
+            states,
+            state_writer,
             pool: BufferPool {
                 memory,
                 ..BufferPool::default()
@@ -2231,22 +2286,16 @@ impl<'a, B: Backend> BackendModel<'a, B> {
         inputs: &[Feed<'_>],
         outputs: &[usize],
     ) -> Result<Vec<Vec<f32>>> {
-        teeny_core::device::Device::make_current(device)?;
-        if self.placement == Placement::Sequential && self.schedule_refusal.is_none() {
-            return self.run_scheduled(device, inputs, outputs);
-        }
-        if self.placement == Placement::Auto {
-            return self.run_auto(device, inputs, outputs);
-        }
-        self.run_inner(device, inputs, outputs, false)
+        self.run_feeds_values(device, inputs, outputs, &[])?
+            .into_iter()
+            .map(Value::into_host)
+            .collect()
     }
 
     /// [`Self::run_feeds`], leaving output `i` in device memory where `on_device[i]`, for
     /// another model of the backend to take as a [`Feed::device`] rather than reading it
     /// back: [`Value::Device`]. The rest are read back, [`Value::Host`]. A backend whose
-    /// kernels read host memory ([`crate::HOST_MEMORY`]), and a run that places nodes on
-    /// units or lays it out as a schedule ([`Placement::Sequential`], [`Placement::Auto`]),
-    /// read every output back.
+    /// kernels read host memory ([`crate::HOST_MEMORY`]) reads every output back.
     pub fn run_feeds_values(
         &mut self,
         device: &Device<'a, B>,
@@ -2255,15 +2304,139 @@ impl<'a, B: Backend> BackendModel<'a, B> {
         on_device: &[bool],
     ) -> Result<Vec<Value>> {
         teeny_core::device::Device::make_current(device)?;
-        let scheduled = self.placement == Placement::Sequential && self.schedule_refusal.is_none();
-        if B::HOST_MEMORY || scheduled || self.placement == Placement::Auto {
-            return Ok(self
-                .run_feeds(device, inputs, outputs)?
-                .into_iter()
-                .map(Value::Host)
-                .collect());
+        let on_device = if B::HOST_MEMORY { &[] } else { on_device };
+        if self.placement == Placement::Sequential && self.schedule_refusal.is_none() {
+            return self.run_scheduled(device, inputs, outputs, on_device);
+        }
+        if self.placement == Placement::Auto {
+            return self.run_auto(device, inputs, outputs, on_device);
         }
         self.run_inner_values(device, inputs, outputs, on_device, false)
+    }
+
+    /// `words` zeroed words of state in `device`'s memory, the device this model runs on,
+    /// under the model's memory limit. Any model on the device can use it, and it outlives
+    /// this one.
+    pub fn alloc_state(&self, device: &Device<'a, B>, words: usize) -> Result<StateBuffer<'a>> {
+        teeny_core::device::Device::make_current(device)?;
+        StateBuffer::on_device::<B>(device, words, self.pool.memory.child())
+    }
+
+    /// [`Self::run_feeds`], then writes the run's new rows into the state each of `updates`
+    /// names, from row `row` on. The rows stay on the device where the state is there, and
+    /// are read back where it is in host memory.
+    ///
+    /// The state may be fed to the same run ([`Feed::State`]): every kernel has finished
+    /// when the rows are written. Fails before running if the rows don't fit.
+    pub fn run_updating(
+        &mut self,
+        device: &Device<'a, B>,
+        inputs: &[Feed<'_>],
+        outputs: &[usize],
+        updates: &[StateUpdate<'_>],
+        row: usize,
+    ) -> Result<Vec<Vec<f32>>> {
+        let mut at = Vec::with_capacity(updates.len());
+        let mut all = outputs.to_vec();
+        let mut on_device = vec![false; outputs.len()];
+        for update in updates {
+            at.push(self.check_update(update, row)?);
+            for (node, into) in update.rows.into_iter().zip(update.into) {
+                all.push(node);
+                on_device.push(!into.is_host());
+            }
+        }
+        let mut values = self.run_feeds_values(device, inputs, &all, &on_device)?;
+        let rows = values.split_off(outputs.len());
+        for ((update, rows), at) in updates.iter().zip(rows.chunks(2)).zip(at) {
+            self.write_state(device, update, rows, at)?;
+        }
+        values.into_iter().map(Value::into_host).collect()
+    }
+
+    /// The word `update` starts writing at for row `row`, or why it can't be written.
+    fn check_update(&self, update: &StateUpdate<'_>, row: usize) -> Result<usize> {
+        let [k, v] = update.rows;
+        for node in [k, v] {
+            let n = self
+                .nodes
+                .get(node)
+                .with_context(|| format!("state update: {node} isn't a node of this model"))?;
+            ensure!(
+                dtype_bytes(n.dtype) == 4,
+                "state update: node {node} ({}) is {:?}, and state holds 4-byte elements",
+                self.display_name(node),
+                n.dtype
+            );
+        }
+        let shape = &self.nodes[k].output_shape;
+        ensure!(
+            *shape == self.nodes[v].output_shape,
+            "state update: nodes {k} and {v} have different shapes, {shape:?} and {:?}",
+            self.nodes[v].output_shape
+        );
+        let at = row * shape.iter().skip(1).product::<usize>();
+        for into in update.into {
+            into.check_range(at, shape.iter().product())
+                .with_context(|| format!("state update: node {k}'s rows at row {row}"))?;
+            ensure!(
+                into.is_host()
+                    || (into.domain() == self.memory_domain() && self.state_writer.is_some()),
+                "state update: the state is on {} and the model on {}, with {} state declared \
+                 (CompileOptions::states)",
+                into.domain(),
+                self.memory_domain(),
+                if self.state_writer.is_some() {
+                    "its"
+                } else {
+                    "no"
+                }
+            );
+        }
+        ensure!(
+            update.into[0].is_host() == update.into[1].is_host(),
+            "state update: one buffer is in host memory and the other isn't"
+        );
+        Ok(at)
+    }
+
+    /// Writes `rows`, the two values `update` names, from word `at` of its buffers on.
+    fn write_state(
+        &self,
+        device: &Device<'a, B>,
+        update: &StateUpdate<'_>,
+        rows: &[Value],
+        at: usize,
+    ) -> Result<()> {
+        match rows {
+            [Value::Host(k), Value::Host(v)] => {
+                update.into[0].write(at, k)?;
+                update.into[1].write(at, v)
+            }
+            [Value::Device(k), Value::Device(v)] => {
+                let program = self
+                    .state_writer
+                    .as_ref()
+                    .context("the model has no kernel to write state with")?;
+                let into = update.into.map(StateBuffer::raw);
+                let mut args = PackedArgs::default();
+                pack_kv_write([k.ptr, v.ptr], into, at, k.words, &mut args)?;
+                let blocks = k.words.div_ceil(KV_WRITE_BLOCK as usize) as u32;
+                if blocks == 0 {
+                    return Ok(());
+                }
+                let started = Instant::now();
+                let cfg = program.launch_config([blocks, 1, 1]);
+                device
+                    .launch(program, &cfg, args)
+                    .context("writing a step's rows into its state")?;
+                if self.profile {
+                    Self::profile_add("(run) state writes", started.elapsed());
+                }
+                Ok(())
+            }
+            _ => bail!("a state update's rows were left in two different memories"),
+        }
     }
 
     /// [`Self::run_feeds`] for [`Placement::Auto`]: decides this row count's placement the
@@ -2273,7 +2446,8 @@ impl<'a, B: Backend> BackendModel<'a, B> {
         device: &Device<'a, B>,
         inputs: &[Feed<'_>],
         outputs: &[usize],
-    ) -> Result<Vec<Vec<f32>>> {
+        on_device: &[bool],
+    ) -> Result<Vec<Value>> {
         if !self.auto.contains_key(&self.rows) {
             let state = self.resolve_auto(device);
             if let AutoState::Off(why) = &state {
@@ -2298,7 +2472,7 @@ impl<'a, B: Backend> BackendModel<'a, B> {
             AutoState::Off(_) => None,
         };
         let Some(units) = units else {
-            return self.run_inner(device, inputs, outputs, false);
+            return self.run_inner_values(device, inputs, outputs, on_device, false);
         };
         let mut changed = false;
         for &idx in &self.topo {
@@ -2320,9 +2494,9 @@ impl<'a, B: Backend> BackendModel<'a, B> {
             self.schedule = None;
         }
         if self.schedule_refusal.is_some() {
-            return self.run_inner(device, inputs, outputs, false);
+            return self.run_inner_values(device, inputs, outputs, on_device, false);
         }
-        self.run_scheduled(device, inputs, outputs)
+        self.run_scheduled(device, inputs, outputs, on_device)
     }
 
     /// The placement [`Placement::Auto`] runs this row count with: the plan for this graph
@@ -2420,7 +2594,8 @@ impl<'a, B: Backend> BackendModel<'a, B> {
         device: &Device<'a, B>,
         inputs: &[Feed<'_>],
         outputs: &[usize],
-    ) -> Result<Vec<Vec<f32>>> {
+        on_device: &[bool],
+    ) -> Result<Vec<Value>> {
         let fits = |s: &Capture<'a, B>| s.outputs == outputs && s.rows == self.rows;
         let schedule = match self.schedule.take() {
             Some(schedule) if fits(&schedule) => schedule,
@@ -2430,7 +2605,7 @@ impl<'a, B: Backend> BackendModel<'a, B> {
                     .context("laying out the sequential schedule")?
             }
         };
-        let result = self.run_captured_feeds(device, &schedule, inputs);
+        let result = self.run_captured_feeds_values(device, &schedule, inputs, on_device);
         self.buffers = schedule.buffer_stats();
         self.schedule = Some(schedule);
         result
@@ -3058,6 +3233,7 @@ impl<'a, B: Backend> BackendModel<'a, B> {
 
     /// [`Self::run_feeds`], holding every op's output afterwards when `keep_all`, as
     /// [`Self::backward`] needs.
+    #[cfg(feature = "training")]
     fn run_inner(
         &mut self,
         device: &Device<'a, B>,
@@ -3074,13 +3250,35 @@ impl<'a, B: Backend> BackendModel<'a, B> {
     /// Takes a run's `inputs`: notes where each one the kernels can read in place is, if
     /// `in_place`, and copies the rest into the model's input buffers. An input in `outputs`
     /// is copied, since it is read back from its buffer.
-    fn take_feeds(&mut self, inputs: &[Feed<'_>], outputs: &[usize], in_place: bool) -> Result<()> {
+    ///
+    /// State ([`CompileOptions::states`]) fed some other way than in place gets a buffer the
+    /// first time, and is read from there: a schedule laid out before had none to name.
+    fn take_feeds(
+        &mut self,
+        device: &Device<'a, B>,
+        inputs: &[Feed<'_>],
+        outputs: &[usize],
+        in_place: bool,
+    ) -> Result<()> {
         self.borrowed.clear();
         self.copied_input_words = 0;
         for (&idx, feed) in self.feeds.iter().zip(inputs) {
             let at = match *feed {
                 Feed::Borrow(data) if B::HOST_MEMORY => Some(data.as_ptr() as RawPtr),
                 Feed::InPlace(DeviceFeed(value)) => Some(value.ptr),
+                Feed::State(state) if state.readable_by::<B>(self.memory_domain()) => {
+                    Some(state.raw())
+                }
+                Feed::State(state) => {
+                    ensure!(
+                        state.is_host(),
+                        "input {idx} ({}) is fed state on {}, and the model runs on {}",
+                        self.display_name(idx),
+                        state.domain(),
+                        self.memory_domain()
+                    );
+                    None
+                }
                 _ => None,
             };
             match at {
@@ -3088,12 +3286,22 @@ impl<'a, B: Backend> BackendModel<'a, B> {
                     self.borrowed.insert(idx, at);
                 }
                 _ => {
+                    let is_state = self.states.contains(&idx);
+                    let words = self.nodes[idx].max_words;
+                    if is_state && self.nodes[idx].output.is_none() {
+                        self.pool.memory.reserve(&[("inputs", words as u64 * 4)])?;
+                        self.nodes[idx].output = Some(zeroed_words::<B>(device, words)?);
+                    }
                     let buffer = self.nodes[idx]
                         .output
                         .as_mut()
                         .ok_or_else(|| anyhow!("input node {idx} holds no buffer"))?;
                     copy_feed::<B>(buffer, *feed)?;
                     self.copied_input_words += feed.words();
+                    if is_state {
+                        let at = ptr::<B>(buffer);
+                        self.borrowed.insert(idx, at);
+                    }
                 }
             }
         }
@@ -3127,7 +3335,7 @@ impl<'a, B: Backend> BackendModel<'a, B> {
         let run_started = Instant::now();
         self.check_runnable(inputs)?;
         // A backward pass reads the inputs again later, from the model's own buffers.
-        self.take_feeds(inputs, outputs, !keep_all)?;
+        self.take_feeds(device, inputs, outputs, !keep_all)?;
 
         if self.trace {
             eprintln!("inputs uploaded: {:.2?}", run_started.elapsed());
@@ -3820,11 +4028,13 @@ impl<'a, B: Backend> BackendModel<'a, B> {
             return Ok(None);
         }
         // A recording fixes every argument, so a pass with arguments to patch each step is
-        // issued again at each replay instead.
+        // issued again at each replay instead. So is one that reads state, whose address
+        // only a run knows.
+        let reads_state = |node: usize| self.parents[node].iter().any(|p| self.states.contains(p));
         if steps.iter().any(|s| {
             matches!(
                 s,
-                Step::Launch { repack: Some(r), .. } if r.per_step
+                Step::Launch { node, repack: Some(r), .. } if r.per_step || reads_state(*node)
             )
         }) {
             return Ok(None);
@@ -4362,7 +4572,12 @@ impl<'a, B: Backend> BackendModel<'a, B> {
         );
         self.check_runnable(inputs)?;
         let out = self
-            .take_feeds(inputs, &capture.outputs, capture.recording.is_none())
+            .take_feeds(
+                device,
+                inputs,
+                &capture.outputs,
+                capture.recording.is_none(),
+            )
             .and_then(|()| self.replay(device, capture, on_device));
         // The caller's memory is its own again.
         self.borrowed.clear();

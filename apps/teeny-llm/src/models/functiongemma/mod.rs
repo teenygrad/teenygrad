@@ -18,8 +18,8 @@
 //! FunctionGemma (`google/functiongemma-270m-it`).
 //!
 //! [`model::build_step`] records one decoding step as a teeny graph; the host runs it
-//! for the prompt and then once per generated token, appending each step's keys and
-//! values to a [`KvCache`](teeny_kvcache::KvCache) and feeding RoPE tables from
+//! for the prompt and then once per generated token, writing each step's keys and values
+//! into a KV cache on the device that runs it and feeding RoPE tables from
 //! [`rope_tables`](crate::kernels::rope::rope_tables).
 //!
 //! The step graph uses the shared kernels in [`crate::kernels`] (attention, linear,

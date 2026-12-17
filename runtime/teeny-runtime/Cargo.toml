@@ -35,6 +35,9 @@ host = ["dep:teeny-x86", "dep:teeny-riscv"]
 
 [dependencies]
 teeny-core.workspace = true
+# The kernel that writes a KV cache in device memory (`state::kv_write`).
+teeny-macros.workspace = true
+teeny-triton.workspace = true
 teeny-cuda = { workspace = true, optional = true }
 teeny-riscv = { workspace = true, optional = true }
 teeny-x86 = { workspace = true, optional = true }

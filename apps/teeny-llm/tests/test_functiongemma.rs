@@ -144,6 +144,40 @@ fn test_functiongemma_matches_pytorch() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A cache cut back to the prefix a new prompt shares gives the same logits as a fresh one:
+/// the rows past the prefix are rewritten, and none of the old ones is read.
+#[test]
+#[ignore = "needs GEMMA_MODEL_DIR and GEMMA_FIXTURES (gated model, fixtures not committed)"]
+fn test_functiongemma_reuses_a_truncated_prefix() -> anyhow::Result<()> {
+    let model_dir = PathBuf::from(std::env::var("GEMMA_MODEL_DIR").expect("set GEMMA_MODEL_DIR"));
+    let fix = PathBuf::from(std::env::var("GEMMA_FIXTURES").expect("set GEMMA_FIXTURES"));
+    let cfg = GemmaConfig::load(&model_dir.join("config.json"))?;
+    let weights = Weights::load(&model_dir.join("model.safetensors"))?;
+    let first = ids(&fix.join("prompt_ids.txt"));
+    // The same start, then other tokens, and fewer of them.
+    let shared = first.len() / 2;
+    let mut second = first[..shared].to_vec();
+    second.extend(first[shared..].iter().rev().skip(3));
+
+    let device = runtime::open()?;
+    let capacity = first.len().next_multiple_of(64);
+    let mut session = Session::new(cfg.clone(), capacity);
+    let mut chunk = CompiledStep::new(&device, &cfg, &weights, 8, capacity, &session.past())?;
+    let mut one = CompiledStep::new(&device, &cfg, &weights, 1, capacity, &session.past())?;
+
+    let fresh = session.feed(&device, &mut chunk, &mut one, &second)?;
+    session.cache.clear();
+    session.feed(&device, &mut chunk, &mut one, &first)?;
+    assert!(session.cache.shared(&second) >= shared);
+    let reused = session.feed(&device, &mut chunk, &mut one, &second)?;
+    let (d, scale) = diff(&reused, &fresh);
+    println!("reused against fresh: {d:e} (max |logit| {scale:.2})");
+    assert_eq!(argmax(&reused), argmax(&fresh));
+    // The two split the prompt into steps differently, so they round differently.
+    assert!(d < 1e-2, "logits off by {d:e}");
+    Ok(())
+}
+
 /// FunctionGemma through the factory and the chat API: loaded with `Model::load`, its chat
 /// handle validated against and asked about the weather with one tool offered, it must call that tool
 /// for the city. A second turn with the tool's result must reuse the cached prompt.
