@@ -27,6 +27,9 @@ use teeny_data::hub::{self, LocateError, Repo};
 
 use crate::{Error, Result};
 
+// Only Gemma 3 is a standard decoder so far; the models of teenygrad#220 join it.
+#[cfg(feature = "functiongemma3")]
+pub mod decoder;
 #[cfg(feature = "functiongemma3")]
 pub mod functiongemma;
 #[cfg(feature = "inkling2")]

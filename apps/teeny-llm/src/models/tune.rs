@@ -64,15 +64,19 @@ impl Model {
         match self {
             #[cfg(feature = "functiongemma3")]
             Model::FunctionGemma3 => {
-                use super::functiongemma::{config::GemmaConfig, runner::CompiledStep, serve};
+                use super::decoder::runner::CompiledStep;
+                use super::functiongemma::{config::GemmaConfig, serve};
                 let cfg = GemmaConfig::load(&dir.join("config.json"))
                     .map_err(|e| failed("reading config.json", e))?;
+                let spec = cfg.decoder();
                 let context = options.context_length_for(self, serve::DEFAULT_CONTEXT)? as usize;
                 let mut report = TuneReport::default();
                 for tokens in step_rows(prompt, serve::CHUNK) {
                     progress(&format!("tuning the {tokens}-token step"));
-                    let model = CompiledStep::compile_for_tuning(&device, &cfg, tokens, context)
-                        .map_err(|e| failed(&format!("compiling the {tokens}-token step"), e))?;
+                    let model = CompiledStep::compile_for_tuning(&device, &spec, tokens, context)
+                        .map_err(|e| {
+                        failed(&format!("compiling the {tokens}-token step"), e)
+                    })?;
                     let got = model
                         .tune_into(&device, &mut db, &mut rng, tune)
                         .map_err(|e| failed(&format!("tuning the {tokens}-token step"), e))?;
