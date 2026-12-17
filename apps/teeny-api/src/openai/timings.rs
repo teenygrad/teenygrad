@@ -19,7 +19,8 @@
 //! Not part of OpenAI's API: an extra top-level object on chat and text completion
 //! responses (and on a stream's final usage chunk), which OpenAI clients ignore and
 //! llama.cpp-aware tools read. The `prompt_*`, `predicted_*` and `cache_n` fields are
-//! llama.cpp's; `queued_ms`, `first_token_ms` and `predicted_latencies_ms` are teenygrad's.
+//! llama.cpp's, as are `draft_n` and `draft_n_accepted` (speculative decoding's drafted and
+//! accepted tokens, 0 without a drafter); `queued_ms`, `first_token_ms` and `predicted_latencies_ms` are teenygrad's.
 //!
 //! The first predicted token comes out of the prompt phase, so `predicted_ms`,
 //! `predicted_per_token_ms` and `predicted_per_second` are over the decode steps after it
@@ -53,6 +54,12 @@ pub struct Timings {
     /// Each decode step's latency, in order.
     #[serde(default)]
     pub predicted_latencies_ms: Vec<f64>,
+    /// Tokens a speculative decoder drafted for the model to check.
+    #[serde(default)]
+    pub draft_n: u32,
+    /// Of `draft_n`, those the model accepted.
+    #[serde(default)]
+    pub draft_n_accepted: u32,
 }
 
 #[cfg(feature = "llm")]
@@ -74,6 +81,8 @@ impl From<&teeny_llm::Timings> for Timings {
             queued_ms: ms(t.queued),
             first_token_ms: ms(t.first_token),
             predicted_latencies_ms: t.token_latencies.iter().copied().map(ms).collect(),
+            draft_n: t.draft_tokens,
+            draft_n_accepted: t.accepted_draft_tokens,
         }
     }
 }
@@ -96,6 +105,8 @@ mod tests {
             generated_tokens: 5,
             generation: ms(400),
             token_latencies: vec![ms(100); 4],
+            draft_tokens: 6,
+            accepted_draft_tokens: 4,
         });
         assert_eq!((t.cache_n, t.prompt_n, t.predicted_n), (16, 64, 5));
         assert_eq!(t.prompt_ms, 500.0);
@@ -106,6 +117,7 @@ mod tests {
         assert_eq!(t.predicted_per_second, 10.0);
         assert_eq!((t.queued_ms, t.first_token_ms), (5.0, 510.0));
         assert_eq!(t.predicted_latencies_ms, [100.0; 4]);
+        assert_eq!((t.draft_n, t.draft_n_accepted), (6, 4));
         let json = serde_json::to_value(&t).unwrap();
         for key in [
             "cache_n",

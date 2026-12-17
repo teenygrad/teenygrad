@@ -136,12 +136,16 @@ fn start(serve: Serve<GemmaFormat>, dir: &Path, context: usize, options: &LoadOp
     };
     // The compiled steps hold their own copies.
     drop(weights);
-    serve.run(&mut GemmaEngine {
-        device: &device,
-        session,
-        chunk,
-        one,
-    });
+    serve.run(
+        &mut GemmaEngine {
+            device: &device,
+            session,
+            chunk,
+            one,
+        },
+        // No drafters yet: speculative decoding comes with #226.
+        None,
+    );
 }
 
 /// Compiles the chunked and one-token step graphs, loads the weights into them, and

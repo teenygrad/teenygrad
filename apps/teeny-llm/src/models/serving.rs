@@ -70,6 +70,57 @@ pub(crate) trait Engine {
     /// Called when a reply fails after its prompt ran. An engine whose cache a later
     /// request can't safely extend clears it here.
     fn abandon(&mut self) {}
+
+    /// Readies the engine to check drafted tokens ([`Self::verify`] and
+    /// [`Self::truncate`]), and returns the most tokens one check may run: 0 for an engine
+    /// that can't, which serves without speculation. Called once, when a
+    /// [`SpecDecoder`] is attached.
+    fn start_verifying(&mut self) -> usize {
+        0
+    }
+
+    /// Runs `tokens` at the end of the cache in one step and returns every token's logits,
+    /// in order: row `i` is the prediction for the token after `tokens[i]`.
+    fn verify(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<Vec<f32>>> {
+        anyhow::bail!(
+            "this engine can't check {} drafted tokens: it can't verify",
+            tokens.len()
+        )
+    }
+
+    /// Takes the cache back to `len` tokens, within the latest [`Self::verify`]: how
+    /// rejected drafts are dropped.
+    fn truncate(&mut self, len: usize) -> anyhow::Result<()> {
+        anyhow::bail!("this engine can't truncate its cache to {len} tokens")
+    }
+
+    /// The hidden state of the latest token the engine ran, for drafters that read the
+    /// target model's features (MTP, DFlash, EAGLE). `None` for an engine that doesn't
+    /// keep it.
+    fn hidden_state(&self) -> Option<&[f32]> {
+        None
+    }
+}
+
+/// A speculative decoder's drafter: proposes tokens for the target model to check in
+/// one step, so several can be accepted for the cost of one target step.
+///
+/// The worker drives it the same way whatever drafts the tokens (n-gram lookup, a draft
+/// model, the target's own heads): [`Self::begin`] with the prompt, then for each token
+/// picked, [`Self::draft`] the tokens to follow it, which the engine checks against its
+/// own picks (greedily). The longest run that matches is kept, the cache is taken back
+/// past the first mismatch, and [`Self::accept`] tells the drafter what joined the
+/// context. Output is the same as decoding without a drafter; only the speed differs.
+pub(crate) trait SpecDecoder {
+    /// A request starts: `prompt` is all in the target's cache.
+    fn begin(&mut self, prompt: &[u32]);
+
+    /// Up to `max` tokens to follow `last`, the latest token picked, which is not yet in
+    /// the target's cache. `hidden` is [`Engine::hidden_state`]. Fewer, or none, is fine.
+    fn draft(&mut self, last: u32, hidden: Option<&[f32]>, max: usize) -> anyhow::Result<Vec<u32>>;
+
+    /// `tokens` joined the context: the token drafted from, then the drafts accepted.
+    fn accept(&mut self, tokens: &[u32]);
 }
 
 /// How a model's conversations are written as tokens, and its output read back.
@@ -199,17 +250,47 @@ impl<F: ChatFormat> Serve<F> {
     }
 
     /// Reports the model ready, then answers requests with `engine` until every handle to
-    /// the model is dropped.
-    pub(crate) fn run(self, engine: &mut dyn Engine) {
+    /// the model is dropped, speculating with `drafter` when one is given and the engine
+    /// can verify drafts.
+    pub(crate) fn run(self, engine: &mut dyn Engine, drafter: Option<&mut dyn SpecDecoder>) {
+        let mut drafter = drafter.and_then(|d| {
+            let most = engine.start_verifying();
+            // A check runs the picked token and at least one draft.
+            (most >= 2).then_some(Speculation { drafter: d, most })
+        });
         let _ = self.ready.send(Ok(()));
         for job in self.inbox {
-            answer(engine, &*self.format, job);
+            answer(engine, drafter.as_mut(), &*self.format, job);
         }
     }
 }
 
+/// A drafter, and the most tokens its engine checks at once.
+struct Speculation<'a> {
+    drafter: &'a mut dyn SpecDecoder,
+    most: usize,
+}
+
+/// What taking a generated token led to.
+enum Next {
+    /// Generate another.
+    Go,
+    /// The reply is over; `hit_limit` is whether it ran out of tokens.
+    Done {
+        hit_limit: bool,
+    },
+    /// The client went away.
+    Gone,
+    Failed(Error),
+}
+
 /// Answers `job`, streaming its events. A client that goes away stops the generation.
-fn answer<F: ChatFormat>(engine: &mut dyn Engine, format: &F, job: Job<F::Plan>) {
+fn answer<F: ChatFormat>(
+    engine: &mut dyn Engine,
+    mut spec: Option<&mut Speculation<'_>>,
+    format: &F,
+    job: Job<F::Plan>,
+) {
     let Job {
         accepted,
         prompt,
@@ -220,7 +301,7 @@ fn answer<F: ChatFormat>(engine: &mut dyn Engine, format: &F, job: Job<F::Plan>)
     } = job;
     let mut timings = Recorder::accepted_at(accepted);
     timings.begin_prompt();
-    let (mut logits, cached) = match engine.prefill(&prompt) {
+    let (logits, cached) = match engine.prefill(&prompt) {
         Ok(r) => r,
         Err(e) => {
             let _ = started.send(Err(Error::Inference(format!("{e:#}"))));
@@ -231,33 +312,93 @@ fn answer<F: ChatFormat>(engine: &mut dyn Engine, format: &F, job: Job<F::Plan>)
     if started.send(Ok(())).is_err() {
         return;
     }
+    if let Some(s) = spec.as_deref_mut() {
+        s.drafter.begin(&prompt);
+    }
 
     let room = engine.capacity() - engine.len();
     let limit = max_tokens.map_or(room, |n| n.min(room));
     let mut reply = format.reply(plan);
-    let mut generated = 0usize;
+    // Read while `take`, which counts it, is alive.
+    let generated = std::cell::Cell::new(0usize);
     let send = |e: Result<ChatEvent>| events.unbounded_send(e).is_ok();
-    let outcome = loop {
-        let tok = engine.pick(&logits);
+    let mut take = |tok: u32, timings: &mut Recorder| -> Next {
         timings.token();
-        generated += 1;
+        generated.set(generated.get() + 1);
         let (out, done) = match reply.push(tok) {
             Ok(r) => r,
-            Err(e) => break Err(e),
+            Err(e) => return Next::Failed(e),
         };
         if !out.into_iter().all(|e| send(Ok(e))) {
-            // The client went away: stop generating.
-            return;
+            return Next::Gone;
         }
         if done {
-            break Ok(false);
+            Next::Done { hit_limit: false }
+        } else if generated.get() >= limit {
+            Next::Done { hit_limit: true }
+        } else {
+            Next::Go
         }
-        if generated >= limit {
-            break Ok(true);
+    };
+    let failed = |e: anyhow::Error| Error::Inference(format!("{e:#}"));
+
+    let mut tok = engine.pick(&logits);
+    let outcome = 'generate: loop {
+        match take(tok, &mut timings) {
+            Next::Go => {}
+            Next::Done { hit_limit } => break Ok(hit_limit),
+            // The client went away: stop generating.
+            Next::Gone => return,
+            Next::Failed(e) => break Err(e),
         }
-        logits = match engine.step(tok) {
-            Ok(l) => l,
-            Err(e) => break Err(Error::Inference(format!("{e:#}"))),
+        if let Some(s) = spec.as_deref_mut() {
+            // Room for the drafts and the token after them, in the reply, the cache and
+            // one check.
+            let left = limit - generated.get();
+            let most = left
+                .min(engine.capacity() - engine.len())
+                .min(s.most)
+                .saturating_sub(1);
+            let mut drafts = match s.drafter.draft(tok, engine.hidden_state(), most) {
+                Ok(d) => d,
+                Err(e) => break Err(Error::Inference(format!("drafting: {e:#}"))),
+            };
+            drafts.truncate(most);
+            if !drafts.is_empty() {
+                let start = engine.len();
+                let mut run = Vec::with_capacity(1 + drafts.len());
+                run.push(tok);
+                run.extend_from_slice(&drafts);
+                let rows = match engine.verify(&run) {
+                    Ok(r) => r,
+                    Err(e) => break Err(failed(e)),
+                };
+                let kept = drafts
+                    .iter()
+                    .zip(&rows)
+                    .take_while(|(d, row)| engine.pick(row) == **d)
+                    .count();
+                if let Err(e) = engine.truncate(start + 1 + kept) {
+                    break Err(failed(e));
+                }
+                timings.drafted(drafts.len(), kept);
+                s.drafter.accept(&run[..1 + kept]);
+                for &d in &drafts[..kept] {
+                    match take(d, &mut timings) {
+                        Next::Go => {}
+                        Next::Done { hit_limit } => break 'generate Ok(hit_limit),
+                        Next::Gone => return,
+                        Next::Failed(e) => break 'generate Err(e),
+                    }
+                }
+                tok = engine.pick(&rows[kept]);
+                continue;
+            }
+            s.drafter.accept(&[tok]);
+        }
+        tok = match engine.step(tok) {
+            Ok(l) => engine.pick(&l),
+            Err(e) => break Err(failed(e)),
         };
     };
     match outcome {
@@ -268,7 +409,7 @@ fn answer<F: ChatFormat>(engine: &mut dyn Engine, format: &F, job: Job<F::Plan>)
             send(Ok(ChatEvent::Timings(timings.finish())));
             send(Ok(ChatEvent::Usage(ChatUsage {
                 prompt_tokens: count(prompt.len()),
-                completion_tokens: count(generated),
+                completion_tokens: count(generated.get()),
                 cached_prompt_tokens: count(cached),
                 ..ChatUsage::default()
             })));
@@ -362,21 +503,32 @@ impl<F: ChatFormat> WorkerChat<F> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use super::*;
     use crate::chat::{ChatCompletion, ChatFinishReason, Delta, Message, collect};
 
-    /// Generates a fixed script of tokens, whatever it is given. Its logits are the
-    /// token it means, and its cache is every token it has run.
+    /// Generates a fixed script of tokens, whatever it is given: the token after the
+    /// `n`th generated is `script[n]`, so a step and a check of drafts agree. Its logits are
+    /// the token it means, and its cache is every token it has run.
     struct Scripted {
         capacity: usize,
         script: Vec<u32>,
-        next: usize,
+        prompt_len: usize,
         cache: Vec<u32>,
         /// The step that fails, counted from the first after the prompt.
         fail_at: Option<usize>,
+        /// The most tokens a check runs; 0 for an engine that can't check drafts.
+        verify_most: usize,
         abandoned: Arc<AtomicBool>,
+        /// Steps and checks run, each one pass of the model.
+        passes: Arc<AtomicUsize>,
+    }
+
+    impl Scripted {
+        fn next(&self) -> f32 {
+            self.script[self.cache.len() - self.prompt_len] as f32
+        }
     }
 
     impl Engine for Scripted {
@@ -396,17 +548,18 @@ mod tests {
                 .take_while(|(a, b)| a == b)
                 .count();
             self.cache = prompt.to_vec();
-            self.next = 0;
-            Ok((vec![self.script[0] as f32], cached))
+            self.prompt_len = prompt.len();
+            Ok((vec![self.next()], cached))
         }
 
         fn step(&mut self, token: u32) -> anyhow::Result<Vec<f32>> {
+            self.passes.fetch_add(1, Ordering::SeqCst);
             self.cache.push(token);
-            self.next += 1;
-            if self.fail_at == Some(self.next) {
-                anyhow::bail!("step {} failed", self.next);
+            let n = self.cache.len() - self.prompt_len;
+            if self.fail_at == Some(n) {
+                anyhow::bail!("step {n} failed");
             }
-            Ok(vec![self.script[self.next] as f32])
+            Ok(vec![self.next()])
         }
 
         fn pick(&self, logits: &[f32]) -> u32 {
@@ -415,6 +568,56 @@ mod tests {
 
         fn abandon(&mut self) {
             self.abandoned.store(true, Ordering::SeqCst);
+        }
+
+        fn start_verifying(&mut self) -> usize {
+            self.verify_most
+        }
+
+        fn verify(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<Vec<f32>>> {
+            assert!(tokens.len() <= self.verify_most, "{tokens:?} in one check");
+            self.passes.fetch_add(1, Ordering::SeqCst);
+            let mut rows = Vec::new();
+            for &t in tokens {
+                self.cache.push(t);
+                rows.push(vec![self.next()]);
+            }
+            Ok(rows)
+        }
+
+        fn truncate(&mut self, len: usize) -> anyhow::Result<()> {
+            assert!(len <= self.cache.len());
+            self.cache.truncate(len);
+            Ok(())
+        }
+    }
+
+    /// Drafts from its own guess at the script: the drafts after the `n`th generated token
+    /// are `guess[n + 1..]`.
+    struct Guesser {
+        guess: Vec<u32>,
+        context: Vec<u32>,
+        prompt_len: usize,
+    }
+
+    impl SpecDecoder for Guesser {
+        fn begin(&mut self, prompt: &[u32]) {
+            self.context = prompt.to_vec();
+            self.prompt_len = prompt.len();
+        }
+
+        fn draft(
+            &mut self,
+            _last: u32,
+            _hidden: Option<&[f32]>,
+            max: usize,
+        ) -> anyhow::Result<Vec<u32>> {
+            let n = self.context.len() - self.prompt_len;
+            Ok(self.guess.iter().skip(n + 1).take(max).copied().collect())
+        }
+
+        fn accept(&mut self, tokens: &[u32]) {
+            self.context.extend_from_slice(tokens);
         }
     }
 
@@ -462,17 +665,52 @@ mod tests {
         }
     }
 
-    /// The script `5 6 0 7`, served with room for `capacity` tokens.
-    fn served(capacity: usize, fail_at: Option<usize>) -> (WorkerChat<Numbers>, Arc<AtomicBool>) {
+    /// How [`served_with`] serves.
+    struct Setup {
+        capacity: usize,
+        script: Vec<u32>,
+        fail_at: Option<usize>,
+        verify_most: usize,
+        /// The drafter's guess at the script; `None` for no drafter.
+        guess: Option<Vec<u32>>,
+    }
+
+    impl Default for Setup {
+        fn default() -> Self {
+            Self {
+                capacity: 64,
+                script: vec![5, 6, 0, 7],
+                fail_at: None,
+                verify_most: 0,
+                guess: None,
+            }
+        }
+    }
+
+    struct Served {
+        chat: WorkerChat<Numbers>,
+        abandoned: Arc<AtomicBool>,
+        passes: Arc<AtomicUsize>,
+    }
+
+    fn served_with(setup: Setup) -> Served {
         let abandoned = Arc::new(AtomicBool::new(false));
+        let passes = Arc::new(AtomicUsize::new(0));
         let mut engine = Scripted {
-            capacity,
-            script: vec![5, 6, 0, 7],
-            next: 0,
+            capacity: setup.capacity,
+            script: setup.script,
+            prompt_len: 0,
             cache: Vec::new(),
-            fail_at,
+            fail_at: setup.fail_at,
+            verify_most: setup.verify_most,
             abandoned: abandoned.clone(),
+            passes: passes.clone(),
         };
+        let mut drafter = setup.guess.map(|guess| Guesser {
+            guess,
+            context: Vec::new(),
+            prompt_len: 0,
+        });
         let format = Arc::new(Numbers);
         let (jobs, inbox) = mpsc::channel();
         let (ready_tx, ready) = mpsc::sync_channel(1);
@@ -481,7 +719,12 @@ mod tests {
             inbox,
             format: format.clone(),
         };
-        let worker = std::thread::spawn(move || serve.run(&mut engine));
+        let worker = std::thread::spawn(move || {
+            serve.run(
+                &mut engine,
+                drafter.as_mut().map(|d| d as &mut dyn SpecDecoder),
+            )
+        });
         ready.recv().expect("the worker starts").expect("serving");
         let chat = WorkerChat {
             info: ModelInfo {
@@ -490,12 +733,26 @@ mod tests {
                 owned_by: "test".into(),
             },
             capabilities: Capabilities::default(),
-            capacity,
+            capacity: setup.capacity,
             format,
             jobs,
             worker: Some(worker),
         };
-        (chat, abandoned)
+        Served {
+            chat,
+            abandoned,
+            passes,
+        }
+    }
+
+    /// The script `5 6 0 7`, served with room for `capacity` tokens.
+    fn served(capacity: usize, fail_at: Option<usize>) -> (WorkerChat<Numbers>, Arc<AtomicBool>) {
+        let s = served_with(Setup {
+            capacity,
+            fail_at,
+            ..Setup::default()
+        });
+        (s.chat, s.abandoned)
     }
 
     fn request(messages: usize, max_tokens: Option<u32>) -> ChatRequest {
@@ -568,5 +825,56 @@ mod tests {
         let done = ask(&chat, request(3, None)).await.expect("a second reply");
         assert_eq!(done.usage.prompt_tokens, 3);
         assert_eq!(done.usage.cached_prompt_tokens, 2);
+    }
+
+    /// A script the drafter mostly guesses: it gets `8` wrong. The `7` after the end is
+    /// what a check of drafts up to the end predicts next.
+    fn speculating(guess: Option<Vec<u32>>, verify_most: usize) -> Served {
+        served_with(Setup {
+            script: vec![5, 6, 7, 8, 9, 0, 7],
+            verify_most,
+            guess,
+            ..Setup::default()
+        })
+    }
+
+    #[tokio::test]
+    async fn test_speculation_gives_the_same_reply_in_fewer_passes() {
+        let plain = speculating(None, 0);
+        let alone = ask(&plain.chat, request(2, None)).await.expect("a reply");
+        let spec = speculating(Some(vec![5, 6, 7, 3, 9, 0]), 4);
+        let sped = ask(&spec.chat, request(2, None)).await.expect("a reply");
+
+        assert_eq!(alone.choices[0].message.content.as_deref(), Some("567890"));
+        assert_eq!(sped.choices, alone.choices);
+        assert_eq!(sped.usage, alone.usage);
+        // After 5: drafts 6 7 3, of which 6 7 are kept and 8 replaces 3. After 8:
+        // drafts 9 0, both kept. Two checks where plain decoding takes five steps.
+        let t = sped.timings.expect("timings");
+        assert_eq!((t.draft_tokens, t.accepted_draft_tokens), (5, 4));
+        assert_eq!(t.generated_tokens, 6);
+        assert_eq!(plain.passes.load(Ordering::SeqCst), 5);
+        assert_eq!(spec.passes.load(Ordering::SeqCst), 2);
+        let t = alone.timings.expect("timings");
+        assert_eq!((t.draft_tokens, t.accepted_draft_tokens), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn test_a_drafter_is_unused_when_its_engine_cannot_verify() {
+        let spec = speculating(Some(vec![5, 6, 7, 8, 9, 0]), 0);
+        let done = ask(&spec.chat, request(2, None)).await.expect("a reply");
+        assert_eq!(done.choices[0].message.content.as_deref(), Some("567890"));
+        assert_eq!(done.timings.expect("timings").draft_tokens, 0);
+        assert_eq!(spec.passes.load(Ordering::SeqCst), 5);
+    }
+
+    #[tokio::test]
+    async fn test_drafts_never_run_past_the_reply_s_token_limit() {
+        let spec = speculating(Some(vec![5, 6, 7, 8, 9, 0]), 16);
+        let done = ask(&spec.chat, request(2, Some(3))).await.expect("a reply");
+        assert_eq!(done.choices[0].message.content.as_deref(), Some("567"));
+        assert_eq!(done.choices[0].finish_reason, ChatFinishReason::Length);
+        // After 5, room for two more tokens: one draft, and the token after it.
+        assert_eq!(done.timings.expect("timings").draft_tokens, 1);
     }
 }
