@@ -122,7 +122,7 @@ const BLOCK: i32 = 256;
 /// Graph-level relative-bias gather: `[T * heads, rel_extent]` to `[T * heads, KV]`.
 ///
 /// The past length is read from a shared [`PastLen`] at each launch, as
-/// [`super::attention`] does, so one compiled graph serves every step of a sequence.
+/// [`crate::kernels::attention`] does, so one compiled graph serves every step of a sequence.
 /// Baking it in would mean recompiling the whole model for every token.
 pub struct RelBiasOp<D: FloatBytes + Send + Sync + 'static> {
     /// Attention heads.

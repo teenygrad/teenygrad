@@ -46,11 +46,11 @@ use teeny_runtime::split::{ParamSlot, SplitDevice, SplitModel, SplitOptions};
 use teeny_runtime::state::{StateBuffer, StateSlots, StateUpdate, state_groups};
 
 use super::config::Inkling2TextConfig;
-use super::kernels::attention::PastLen;
 use super::model::{LayerInputs, build_embed, build_head, build_layer, build_message_block};
 use super::runner::{State, argmax, cache_slots, checkpoint_name, plan};
 use super::session::{Action, actions, message_states};
 use super::weights::Checkpoint;
+use crate::kernels::attention::PastLen;
 use crate::models::graph::StepBuilder;
 
 /// A compiled graph with its outputs, ready to run.

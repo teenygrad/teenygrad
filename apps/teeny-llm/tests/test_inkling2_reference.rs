@@ -49,18 +49,20 @@ use std::rc::Rc;
 use teeny_core::graph::{CustomData, CustomOp, DtypeRepr, Graph, Op, SymTensor};
 use teeny_core::model::LoweringMode;
 use teeny_kernels::graph::TritonLowering;
-use teeny_llm::models::inkling2::kernels::{
+use teeny_llm::kernels::{
     attention::PastLen,
+    gated::{GateAct, GateInputs, GatedActOp, SoftCaps},
+    norm::{RmsNormOp, RmsScale},
+};
+use teeny_llm::models::inkling2::kernels::{
     block_attn::BlockAttnOp,
     dyn_sconv::DynSconvOp,
     l2_clip::{L2ClipOp, ScaledL2ClipOp},
     mix::MessageMixOp,
-    norm::{RmsNormOp, UnweightedRmsNormOp},
     rel_bias::RelBiasOp,
     router::TopKRouterOp,
     sconv::SconvOp,
     softcap::SoftcapOp,
-    swiglu::SwigluOp,
 };
 use teeny_llm::models::naming::{RecordNamed, name_scope};
 use teeny_runtime as runtime;
@@ -377,7 +379,12 @@ fn test_rms_norm_matches_the_reference() {
     let x = f.get("rms_norm.in.x");
     let w = f.get("rms_norm.w.weight");
     let g = OneOp::new(&[x.len() / w.len(), w.len()]);
-    let got = g.run(RmsNormOp::<f32>::new(w.len()), &[], &[x], &[w]);
+    let got = g.run(
+        RmsNormOp::<f32>::new(w.len(), RmsScale::Weight),
+        &[],
+        &[x],
+        &[w],
+    );
     assert_matches_reference("rms norm", &got, f.get("rms_norm.out"), 1e-5);
 }
 
@@ -387,7 +394,12 @@ fn test_unweighted_rms_norm_matches_the_reference() {
     let x = f.get("unweighted_rms_norm.in.x");
     let r = *f.shape("unweighted_rms_norm.in.x").last().unwrap();
     let g = OneOp::new(&[x.len() / r, r]);
-    let got = g.run(UnweightedRmsNormOp::<f32>::new(r), &[], &[x], &[]);
+    let got = g.run(
+        RmsNormOp::<f32>::new(r, RmsScale::Unweighted),
+        &[],
+        &[x],
+        &[],
+    );
     assert_matches_reference(
         "unweighted rms norm",
         &got,
@@ -424,10 +436,15 @@ fn test_swiglu_matches_the_reference() {
     }
     let g = OneOp::new(&[rows, 2 * i]);
     let got = g.run(
-        SwigluOp::<f32>::new(
+        GatedActOp::<f32>::new(
             i,
-            f.scalar("swiglu", "gate_softcap"),
-            f.scalar("swiglu", "up_softcap"),
+            GateAct::Silu {
+                caps: Some(SoftCaps {
+                    gate: f.scalar("swiglu", "gate_softcap"),
+                    up: f.scalar("swiglu", "up_softcap"),
+                }),
+            },
+            GateInputs::Interleaved,
         ),
         &[],
         &[&cat],

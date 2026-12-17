@@ -16,13 +16,11 @@
 
 //! Inkling-2's mixture-of-experts block as a teeny graph.
 //!
-//! **Scope.** This is the MoE half of a decoder layer, not yet a whole step graph.
-//! The attention half is blocked on a kernel that does not exist: Inkling-2 adds a
-//! relative position bias to the attention logits and gives every query a learned
-//! *sink* logit that absorbs probability mass, so its attention weights do not sum to
-//! one. [`crate::kernels::attention::AttentionSpec`] has neither, which is also why
-//! the reference sets `_supports_sdpa = False`. See the module-level notes in
-//! [`super`] for what remains.
+//! **Attention.** Inkling-2 adds a relative position bias to the attention logits and
+//! gives every query a learned *sink* logit that absorbs probability mass, so its
+//! attention weights do not sum to one (why the reference sets `_supports_sdpa =
+//! False`). The shared [`GqaAttentionOp`] does both, with
+//! [`GqaAttentionOp::with_bias_and_sink`].
 //!
 //! What this builds is the whole of `Inkling2LoopSparseMoeBlock`:
 //!
@@ -51,18 +49,15 @@ use teeny_kernels::nn::mlp::quant_token::QuantTokenI8Op;
 
 use super::config::Inkling2TextConfig;
 use super::kernels::{
-    attention::{AttentionSpec, PastLen, SinkAttentionOp},
     block_attn::BlockAttnOp,
     controller::{ControllerApplyOp, ControllerDownOp},
     dyn_sconv::DynSconvOp,
-    embed::EmbedOp,
     expert_gather::ExpertGatherOp,
     expert_gemv_mxfp8::ExpertGemvMxfp8Op,
     expert_gemv_nvfp4::{ExpertGemvNvfp4Op, QuantRowsQ8Op},
     gated_mul::GatedMulOp,
     l2_clip::ScaledL2ClipOp,
     mix::MessageMixOp,
-    norm::{RmsNormOp, UnweightedRmsNormOp},
     rel_bias::RelBiasFusedOp,
     router::TopKRouterOp,
     scale::ScaleOp,
@@ -70,11 +65,14 @@ use super::kernels::{
     sconv::{Post, SconvOp},
     slot_ids::SlotIdsOp,
     softcap::SoftcapOp,
-    swiglu::SwigluOp,
 };
 use super::runner::Quant;
-use crate::kernels::linear::{
-    I8_LANES, LANES, Linear4Bf16Op, LinearLanesBf16Op, LinearLanesI8Op, takes_w8a8,
+use crate::kernels::{
+    attention::{AttentionSpec, GqaAttentionOp, PastLen},
+    embed::{EmbedOp, EmbedWeights},
+    gated::{GateAct, GateInputs, GatedActOp, SoftCaps},
+    linear::{I8_LANES, LANES, Linear4Bf16Op, LinearLanesBf16Op, LinearLanesI8Op, takes_w8a8},
+    norm::{RmsNormOp, RmsScale},
 };
 use crate::models::graph::{add, wrap};
 use crate::models::naming::{RecordNamed, name_scope};
@@ -207,10 +205,15 @@ pub fn build_moe<D: FloatBytes + Send + Sync + 'static>(
         gather(2 * inter, hid, k, x, routed)
     };
     let act = gate_up.record_named(
-        CustomData::new(SwigluOp::<D>::new(
+        CustomData::new(GatedActOp::<D>::new(
             inter,
-            cfg.mlp_gate_softcap as f32,
-            cfg.mlp_up_softcap as f32,
+            GateAct::Silu {
+                caps: Some(SoftCaps {
+                    gate: cfg.mlp_gate_softcap as f32,
+                    up: cfg.mlp_up_softcap as f32,
+                }),
+            },
+            GateInputs::Interleaved,
         )),
         &[],
         None,
@@ -395,7 +398,11 @@ pub fn build_norm<D: FloatBytes + Send + Sync + 'static>(
     width: usize,
 ) -> SymTensor {
     let _g = name_scope(name);
-    x.record_named(CustomData::new(RmsNormOp::<D>::new(width)), &[], None)
+    x.record_named(
+        CustomData::new(RmsNormOp::<D>::new(width, RmsScale::Weight)),
+        &[],
+        None,
+    )
 }
 
 /// Records the relative position bias: the linear, then the scaled clip, profile
@@ -476,7 +483,7 @@ pub fn build_attention<D: FloatBytes + Send + Sync + 'static>(
         scale: (hd as f32).powf(-0.5),
     };
     let attn = q.record_named(
-        CustomData::new(SinkAttentionOp::<D>::new(spec, past_len)),
+        CustomData::new(GqaAttentionOp::<D>::new(spec, past_len).with_bias_and_sink()),
         &[&k, &v, k_cache, v_cache, &bias, &sinks],
         None,
     );
@@ -536,7 +543,7 @@ pub fn build_attn_res<D: FloatBytes + Send + Sync + 'static>(
     // partial separately is the same, since the norm is per row.
     let norm = |x: &SymTensor| {
         x.record_named(
-            CustomData::new(UnweightedRmsNormOp::<D>::new(cfg.hidden_size)),
+            CustomData::new(RmsNormOp::<D>::new(cfg.hidden_size, RmsScale::Unweighted)),
             &[],
             None,
         )
@@ -593,7 +600,7 @@ pub fn build_messages<D: FloatBytes + Send + Sync + 'static>(
     let rows = 2 * (cfg.loop_config.core_end - cfg.loop_config.core_start);
     let norm = |x: &SymTensor| {
         x.record_named(
-            CustomData::new(UnweightedRmsNormOp::<D>::new(hid)),
+            CustomData::new(RmsNormOp::<D>::new(hid, RmsScale::Unweighted)),
             &[],
             None,
         )
@@ -953,7 +960,11 @@ pub fn build_embed<D: FloatBytes + Send + Sync + 'static>(
     let e = {
         let _g = name_scope("embed");
         ids.record_named(
-            CustomData::new(EmbedOp::<D>::new(cfg.vocab_size, cfg.hidden_size)),
+            CustomData::new(EmbedOp::<D>::new(
+                cfg.vocab_size,
+                cfg.hidden_size,
+                EmbedWeights::Bf16Pairs,
+            )),
             &[],
             None,
         )

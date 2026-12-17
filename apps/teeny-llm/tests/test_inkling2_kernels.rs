@@ -36,17 +36,21 @@ use std::rc::Rc;
 use teeny_core::graph::{CustomData, CustomOp, DtypeRepr, Graph, Op, SymTensor};
 use teeny_core::model::LoweringMode;
 use teeny_kernels::graph::TritonLowering;
-use teeny_llm::kernels::linear::{
-    Linear4Bf16Op, Linear4Op, LinearLanesBf16Op, LinearLanesI8Op, interleave_lanes,
-    pack_bf16_halves, quantize_lanes_i8,
+use teeny_llm::kernels::{
+    attention::{AttentionSpec, GqaAttentionOp, PastLen},
+    embed::{EmbedOp, EmbedWeights},
+    gated::{GateAct, GateInputs, GatedActOp, SoftCaps},
+    linear::{
+        Linear4Bf16Op, Linear4Op, LinearLanesBf16Op, LinearLanesI8Op, interleave_lanes,
+        pack_bf16_halves, quantize_lanes_i8,
+    },
+    norm::{RmsNormOp, RmsScale},
 };
 use teeny_llm::models::inkling2::kernels::{
-    attention::{AttentionSpec, PastLen, SinkAttentionOp},
     block_attn::BlockAttnOp,
     cat2::Cat2Op,
     controller::{ControllerApplyOp, ControllerDownOp},
     dyn_sconv::DynSconvOp,
-    embed::EmbedOp,
     expert_gather::ExpertGatherOp,
     expert_gather_mxfp8::ExpertGatherMxfp8Op,
     expert_gather_nvfp4::ExpertGatherNvfp4Op,
@@ -57,14 +61,12 @@ use teeny_llm::models::inkling2::kernels::{
     gated_mul::GatedMulOp,
     l2_clip::{L2ClipOp, ScaledL2ClipOp},
     mix::MessageMixOp,
-    norm::{RmsNormOp, UnweightedRmsNormOp},
     nvfp4::{Nvfp4DequantOp, UnpackByteOp},
     rel_bias::{RelBiasFusedOp, RelBiasOp},
     router::TopKRouterOp,
     scatter_add::ExpertScatterAddOp,
     sconv::{Post, SconvOp},
     softcap::SoftcapOp,
-    swiglu::SwigluOp,
 };
 use teeny_llm::models::inkling2::weights::{Checkpoint, pack_rows};
 use teeny_llm::models::naming::{RecordNamed, name_scope};
@@ -717,7 +719,7 @@ fn test_swiglu_matches_the_reference() {
     let x: Vec<f32> = values(s * 2 * i, 61).iter().map(|v| v * 40.0).collect();
     let want = swiglu_reference(&x, s, i, gcap, ucap);
     let g = OneOp::new(&[s, 2 * i]);
-    let got = g.run(SwigluOp::<f32>::new(i, gcap, ucap), &[], &[&x], &[]);
+    let got = g.run(swiglu_softcap(i, gcap, ucap), &[], &[&x], &[]);
     assert_close("swiglu", &got, &want, 1e-4);
 }
 
@@ -729,7 +731,7 @@ fn test_swiglu_sigmoid_sees_the_uncapped_gate() {
     let (gcap, ucap) = (4.0f32, 25.0f32);
     let x = vec![40.0f32, 1.0]; // gate 40, up 1 -- interleaved, so adjacent
     let g = OneOp::new(&[s, 2 * i]);
-    let got = g.run(SwigluOp::<f32>::new(i, gcap, ucap), &[], &[&x], &[]);
+    let got = g.run(swiglu_softcap(i, gcap, ucap), &[], &[&x], &[]);
     let cap = |v: f32, c: f32| (v / c).tanh() * c;
     let right = cap(40.0, gcap) * (1.0 / (1.0 + (-40.0f32).exp())) * cap(1.0, ucap);
     let wrong = cap(40.0, gcap) * (1.0 / (1.0 + (-cap(40.0, gcap)).exp())) * cap(1.0, ucap);
@@ -829,12 +831,7 @@ fn test_router_gather_swiglu_scatter_compose() {
     );
     // 3. activate
     let ga = OneOp::new(&[t * top_k, 2 * inter]);
-    let act = ga.run(
-        SwigluOp::<f32>::new(inter, gcap, ucap),
-        &[],
-        &[&gate_up],
-        &[],
-    );
+    let act = ga.run(swiglu_softcap(inter, gcap, ucap), &[], &[&gate_up], &[]);
     // 4. gather the down projection, one slot each this time
     let gd = OneOp::new(&[t * top_k, inter]);
     let id2 = gd.input(&[t * top_k, 2]);
@@ -997,7 +994,7 @@ fn run_sink_attention(c: &AttnCase, sinks: &[f32], seed: u64) -> (Vec<f32>, Vec<
         scale: (c.hd as f32).powf(-0.5),
     };
     let got = g.run(
-        SinkAttentionOp::<f32>::new(spec, past),
+        GqaAttentionOp::<f32>::new(spec, past).with_bias_and_sink(),
         &[&kn_in, &vn_in, &kc_in, &vc_in, &b_in, &s_in],
         &[&q, &kn, &vn, &kc_full, &vc_full, &bias, sinks],
         &[],
@@ -1112,7 +1109,7 @@ fn test_bias_changes_the_attention() {
         scale: (c.hd as f32).powf(-0.5),
     };
     let got = g.run(
-        SinkAttentionOp::<f32>::new(spec, past),
+        GqaAttentionOp::<f32>::new(spec, past).with_bias_and_sink(),
         &[&kn_in, &vn_in, &kc_in, &vc_in, &b_in, &s_in],
         &[&q, &kn, &vn, &kc, &vc, &bias, &sinks],
         &[],
@@ -1143,12 +1140,22 @@ fn test_rmsnorm_applies_the_weight_directly() {
         })
         .collect();
     let g = OneOp::new(&[rows, r]);
-    let got = g.run(RmsNormOp::<f32>::new(r), &[], &[&x], &[&w]);
+    let got = g.run(
+        RmsNormOp::<f32>::new(r, RmsScale::Weight),
+        &[],
+        &[&x],
+        &[&w],
+    );
     assert_close("rmsnorm", &got, &want, 1e-4);
     // An all-ones weight must be a no-op on the scale, which `1 + w` would double.
     let ones = vec![1.0f32; r];
     let g2 = OneOp::new(&[rows, r]);
-    let plain = g2.run(RmsNormOp::<f32>::new(r), &[], &[&x], &[&ones]);
+    let plain = g2.run(
+        RmsNormOp::<f32>::new(r, RmsScale::Weight),
+        &[],
+        &[&x],
+        &[&ones],
+    );
     let expect: Vec<f32> = (0..rows * r)
         .map(|i| x[i] / rms(&x[(i / r) * r..(i / r + 1) * r]))
         .collect();
@@ -1163,7 +1170,12 @@ fn test_unweighted_rmsnorm_normalises_without_a_scale() {
         .map(|i| x[i] / rms(&x[(i / r) * r..(i / r + 1) * r]))
         .collect();
     let g = OneOp::new(&[rows, r]);
-    let got = g.run(UnweightedRmsNormOp::<f32>::new(r), &[], &[&x], &[]);
+    let got = g.run(
+        RmsNormOp::<f32>::new(r, RmsScale::Unweighted),
+        &[],
+        &[&x],
+        &[],
+    );
     assert_close("unweighted rmsnorm", &got, &want, 1e-4);
 }
 
@@ -2483,8 +2495,12 @@ fn test_bf16_embedding_returns_the_rows_exactly() {
         .collect();
     let packed = pack_bf16_halves(&w, vocab, hidden).expect("bf16 weights pack");
     let ids = [3.0f32, 0.0, 6.0, 3.0];
-    let got =
-        OneOp::new(&[ids.len()]).run(EmbedOp::<f32>::new(vocab, hidden), &[], &[&ids], &[&packed]);
+    let got = OneOp::new(&[ids.len()]).run(
+        EmbedOp::<f32>::new(vocab, hidden, EmbedWeights::Bf16Pairs),
+        &[],
+        &[&ids],
+        &[&packed],
+    );
     let want: Vec<f32> = ids
         .iter()
         .flat_map(|&id| w[id as usize * hidden..(id as usize + 1) * hidden].to_vec())
@@ -2815,4 +2831,15 @@ fn test_unpinned_rel_bias_grid_is_rejected() {
     assert_ne!(got[0], got[1], "the bias did not follow the past length");
     let want = rel_bias_reference(&logits, t, heads, extent, 9, 32);
     assert_close("pinned rel bias at past 9", &got[1], &want, 0.0);
+}
+
+/// Inkling-2's activation: SwiGLU with both factors softcapped, on interleaved input.
+fn swiglu_softcap(inter: usize, gate: f32, up: f32) -> GatedActOp<f32> {
+    GatedActOp::new(
+        inter,
+        GateAct::Silu {
+            caps: Some(SoftCaps { gate, up }),
+        },
+        GateInputs::Interleaved,
+    )
 }

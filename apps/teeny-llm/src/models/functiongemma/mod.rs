@@ -22,9 +22,9 @@
 //! into a KV cache on the device that runs it and feeding RoPE tables from
 //! [`rope_tables`](crate::kernels::rope::rope_tables).
 //!
-//! The step graph uses the shared kernels in [`crate::kernels`] (attention, linear,
-//! RoPE, last row) and Gemma's own in [`kernels`] (scaled embedding, RMSNorm with its
-//! `1 + w` scale, gated tanh-GELU). See `docs/running-models.md` for running it on CUDA,
+//! The step graph uses only the shared kernels in [`crate::kernels`], with Gemma's
+//! options: an embedding scaled by `sqrt(hidden)`, RMSNorm scaled by `1 + w`, and GeGLU
+//! (gated tanh-GELU). See `docs/running-models.md` for running it on CUDA,
 //! on a RISC-V board and on an x86_64 CPU.
 
 #[cfg(not(feature = "backend"))]
@@ -34,7 +34,6 @@ compile_error!(
 
 pub mod chat;
 pub mod config;
-pub mod kernels;
 pub mod model;
 #[cfg(feature = "backend")]
 pub mod runner;

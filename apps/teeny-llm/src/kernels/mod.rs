@@ -17,13 +17,22 @@
 //! Kernels shared between models, as graph-level custom ops that run on every teeny
 //! backend.
 //!
-//! A model's own kernels live in its module (for example
-//! [`models::functiongemma::kernels`](crate::models::functiongemma::kernels)); a kernel
-//! moves here once it is not specific to one architecture.
+//! One kernel per operation, with each model's variant an option, fixed when the kernel
+//! compiles where a branch would cost speed: [`norm`] (RMSNorm scaled by `w`, `1 + w`, or
+//! not at all), [`embed`] (scaled or not, f32 or bf16 tables), [`gated`] (GeGLU, SwiGLU,
+//! softcapped SwiGLU) and [`attention`] (grouped-query, with an optional window, bias and
+//! sink). A new model picks options here rather than copying a kernel.
+//!
+//! Kernels genuinely specific to one architecture stay in its module (for example
+//! Inkling-2's controllers, convolutions and experts, in
+//! `models::inkling2::kernels`).
 
 pub mod attention;
+pub mod embed;
+pub mod gated;
 pub mod last_row;
 pub mod linear;
+pub mod norm;
 pub mod rope;
 
 /// Checks an op's [`teeny_core::model::RuntimeOp::per_step_slots`]: packs its arguments at

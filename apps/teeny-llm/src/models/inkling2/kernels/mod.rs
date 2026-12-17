@@ -16,12 +16,10 @@
 
 //! Kernels specific to Inkling-2, alongside the shared ones in [`crate::kernels`].
 
-pub mod attention;
 pub mod block_attn;
 pub mod cat2;
 pub mod controller;
 pub mod dyn_sconv;
-pub mod embed;
 pub mod expert_gather;
 pub mod expert_gather_mxfp8;
 pub mod expert_gather_nvfp4;
@@ -30,7 +28,6 @@ pub mod expert_gemv_nvfp4;
 pub mod gated_mul;
 pub mod l2_clip;
 pub mod mix;
-pub mod norm;
 pub mod nvfp4;
 pub mod regroup;
 pub mod rel_bias;
@@ -40,4 +37,3 @@ pub mod scatter_add;
 pub mod sconv;
 pub mod slot_ids;
 pub mod softcap;
-pub mod swiglu;

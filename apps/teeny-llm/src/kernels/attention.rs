@@ -14,8 +14,9 @@
  * limitations under the License.
  */
 
-//! Gemma 3 grouped-query attention over a KV cache, for prompt processing and
-//! token-by-token decoding alike.
+//! Grouped-query attention over a KV cache, for prompt processing and token-by-token
+//! decoding alike: Gemma 3's, and with [`GqaAttentionOp::with_bias_and_sink`]
+//! Inkling-2's, which adds a position bias and an attention sink.
 //!
 //! A step processes `T` new tokens at positions `P .. P + T`, where `P` tokens are
 //! already in the cache. Query `t` (position `P + t`) attends to key position `j`
@@ -33,6 +34,28 @@
 //!
 //! **Layout**: `q` `[T, H * HD]`; `k_new`, `v_new` `[T, KVH * HD]`; `k_cache`,
 //! `v_cache` `[S, KVH * HD]` with rows `0 .. P` valid; output `[T, H * HD]`.
+//!
+//! # The bias and the sink
+//!
+//! `SINK_BIAS`, fixed when the kernel compiles, adds two inputs; without it the kernel
+//! has neither, at no cost.
+//!
+//! **The bias** `[T * H, BSTRIDE]` (Inkling-2's `rel_bias`: a trained bias-vs-distance
+//! profile per query and head, gathered onto key positions) is added to each logit:
+//!
+//! ```text
+//! s[t, h, j] = q[t, h] . k[j, kvh] * scale + bias[t * H + h, j]
+//! ```
+//!
+//! Its row stride may exceed the keys in play: a graph reused across a whole sequence
+//! pins the bias's width to the cache's capacity, and the extra columns are zero.
+//!
+//! **The sink** `[T, H]` is a learned logit per query and head that takes part in the
+//! softmax but carries **no value vector**, so it absorbs probability mass and the
+//! weights deliberately sum to less than one (why Inkling-2's reference can't use SDPA).
+//! It needs no special case in the online softmax: it is exactly a key whose value is
+//! zero, so the running maximum starts at the sink and the running sum at
+//! `exp(sink - sink) = 1`, where plain attention starts them at `-1e30` and 0.
 
 use teeny_core::dtype::{AddOffsets, Comparison, Float, Tensor};
 use teeny_macros::kernel;
@@ -42,12 +65,14 @@ use teeny_triton::triton::*;
 #[allow(clippy::multiple_bound_locations)]
 #[allow(clippy::too_many_arguments)]
 #[kernel]
-pub fn gqa_attention_forward<T: Triton, D: Float, const BLOCK: i32>(
+pub fn gqa_attention_forward<T: Triton, D: Float, const BLOCK: i32, const SINK_BIAS: bool>(
     q_ptr: InPtr<T::Pointer<D>>,
     kn_ptr: InPtr<T::Pointer<D>>,
     vn_ptr: InPtr<T::Pointer<D>>,
     kc_ptr: InPtr<T::Pointer<D>>,
     vc_ptr: InPtr<T::Pointer<D>>,
+    bias_ptr: InPtr<T::Pointer<D>>,
+    sink_ptr: InPtr<T::Pointer<D>>,
     o_ptr: OutPtr<T::Pointer<D>>,
     H: i32,
     KVH: i32,
@@ -55,6 +80,7 @@ pub fn gqa_attention_forward<T: Triton, D: Float, const BLOCK: i32>(
     P: i32,
     LO: i32,
     W: i32,
+    BSTRIDE: i32,
     scale: f32,
 ) where
     T: Triton<I32Tensor = <T as Triton>::Tensor<i32>>,
@@ -99,6 +125,22 @@ pub fn gqa_attention_forward<T: Triton, D: Float, const BLOCK: i32>(
     // per lane.
     let mut m_run = T::full(&[1], D::from_f64(-1.0e30));
     let mut l_run = T::zeros::<D>(&[1]);
+    let zero1 = T::zeros::<D>(&[1]);
+    if SINK_BIAS {
+        // The sink seeds the running maximum, with weight exp(sink - sink) = 1 in the
+        // running sum, and adds nothing to `acc`.
+        m_run = T::load(
+            sink_ptr.add_offsets(T::zeros::<i32>(&[1]) + (t * H + h)),
+            None,
+            Some(zero1),
+            &[],
+            None,
+            None,
+            None,
+            false,
+        );
+        l_run = T::full(&[1], D::from_f64(1.0));
+    }
     let mut acc = T::zeros::<D>(&[BLOCK]);
     // A loop from 0: for `LO..qpos + 1`, teenyc runs `qpos + 1` iterations starting at
     // `LO`, overrunning the query's own key once `LO > 0` (past the window).
@@ -147,7 +189,19 @@ pub fn gqa_attention_forward<T: Triton, D: Float, const BLOCK: i32>(
             None,
             false,
         );
-        let s = T::sum(q * k, Some(0), true);
+        let mut s = T::sum(q * k, Some(0), true);
+        if SINK_BIAS {
+            s = s + T::load(
+                bias_ptr.add_offsets(ione + ((t * H + h) * BSTRIDE + j)),
+                None,
+                Some(zero1),
+                &[],
+                None,
+                None,
+                None,
+                false,
+            );
+        }
         let seen = (ione + j).gt(first);
         let m_new = T::maximum(m_run, T::where_(seen, s, m_run));
         let p = T::where_(seen, T::exp(s - m_new), T::zeros::<D>(&[1]));
@@ -197,11 +251,13 @@ pub struct AttentionSpec {
     pub scale: f32,
 }
 
-/// Graph-level attention: inputs `q`, `k_new`, `v_new`, `k_cache`, `v_cache` (see
-/// the module docs); output shaped as `q`. No weights.
+/// Graph-level attention: inputs `q`, `k_new`, `v_new`, `k_cache`, `v_cache`, and with
+/// [`Self::with_bias_and_sink`] `bias` and `sinks` (see the module docs); output shaped
+/// as `q`. No weights.
 pub struct GqaAttentionOp<D: FloatBytes + Send + Sync + 'static> {
     spec: AttentionSpec,
     past: PastLen,
+    sink_bias: bool,
     _phantom: PhantomData<D>,
 }
 
@@ -217,14 +273,26 @@ impl<D: FloatBytes + Send + Sync + 'static> GqaAttentionOp<D> {
         Self {
             spec,
             past,
+            sink_bias: false,
             _phantom: PhantomData,
         }
+    }
+
+    /// The attention with a logit bias and a valueless sink (Inkling-2's): two more
+    /// inputs, `bias` `[T * H, >= P + T]` and `sinks` `[T, H]`.
+    pub fn with_bias_and_sink(mut self) -> Self {
+        self.sink_bias = true;
+        self
     }
 }
 
 impl<D: FloatBytes + Send + Sync + 'static> CustomOp for GqaAttentionOp<D> {
     fn name(&self) -> &str {
-        "llm.gqa_attention"
+        if self.sink_bias {
+            "llm.sink_attention"
+        } else {
+            "llm.gqa_attention"
+        }
     }
 
     fn infer_output_shape(&self, input_shapes: &[&Shape]) -> Shape {
@@ -237,7 +305,7 @@ impl<D: FloatBytes + Send + Sync + 'static> CustomOp for GqaAttentionOp<D> {
 
     fn lower(&self) -> Option<(String, String, String, Arc<dyn RuntimeOp>)> {
         let block = self.spec.head_dim.next_power_of_two() as i32;
-        let kernel = GqaAttentionForward::<D>::new(block);
+        let kernel = GqaAttentionForward::<D>::new(block, self.sink_bias);
         Some((
             "gqa_attention_forward".to_string(),
             kernel.source,
@@ -245,6 +313,7 @@ impl<D: FloatBytes + Send + Sync + 'static> CustomOp for GqaAttentionOp<D> {
             Arc::new(GqaAttentionRuntimeOp::<D> {
                 spec: self.spec,
                 past: self.past.clone(),
+                sink_bias: self.sink_bias,
                 _phantom: PhantomData,
             }),
         ))
@@ -255,17 +324,19 @@ impl<D: FloatBytes + Send + Sync + 'static> CustomOp for GqaAttentionOp<D> {
 pub struct GqaAttentionRuntimeOp<D: FloatBytes + Send + Sync + 'static> {
     spec: AttentionSpec,
     past: PastLen,
+    sink_bias: bool,
     _phantom: PhantomData<D>,
 }
 
 impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for GqaAttentionRuntimeOp<D> {
     fn n_activation_inputs(&self) -> usize {
-        5
+        if self.sink_bias { 7 } else { 5 }
     }
 
-    /// The past length, and the first key the window lets query 0 see.
+    /// The past length, and the first key the window lets query 0 see. (Seven pointers
+    /// come first: the bias and sink pointers are passed, and unread, without them.)
     fn per_step_slots(&self) -> &'static [usize] {
-        &[9, 10]
+        &[11, 12]
     }
 
     /// One block per query row and head: the past length only moves the keys read.
@@ -293,9 +364,31 @@ impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for GqaAttentionRuntimeOp<
             past <= cache_rows,
             "attention: past length {past} exceeds the {cache_rows}-row KV cache"
         );
+        // Without a bias and sink, their (unread) pointers repeat `q`'s.
+        let bias_stride = if self.sink_bias {
+            // A graph reused across a whole sequence pins the bias's width to the cache
+            // capacity; its extra columns are zero, so only the row stride differs.
+            let stride = inputs[5].1[1];
+            assert!(
+                stride >= past + output_shape[0],
+                "attention: a bias of {stride} keys per row cannot cover {past} cached \
+                 plus {} new",
+                output_shape[0]
+            );
+            stride
+        } else {
+            0
+        };
         for (ptr, _) in &inputs[..5] {
             visitor.visit_ptr(*ptr);
         }
+        let (bias, sinks) = if self.sink_bias {
+            (inputs[5].0, inputs[6].0)
+        } else {
+            (inputs[0].0, inputs[0].0)
+        };
+        visitor.visit_ptr(bias);
+        visitor.visit_ptr(sinks);
         visitor.visit_ptr(output);
         visitor.visit_i32(s.heads as i32);
         visitor.visit_i32(s.kv_heads as i32);
@@ -310,6 +403,7 @@ impl<D: FloatBytes + Send + Sync + 'static> RuntimeOp for GqaAttentionRuntimeOp<
         // The first key query 0 (position `past`) sees.
         visitor.visit_i32((past as i64 - window as i64 + 1).max(0) as i32);
         visitor.visit_i32(window);
+        visitor.visit_i32(bias_stride as i32);
         visitor.visit_f32(s.scale);
     }
 
@@ -334,9 +428,42 @@ mod per_step_tests {
                 scale: 0.5,
             },
             past: past.clone(),
+            sink_bias: false,
             _phantom: PhantomData,
         };
         let (q, kv, cache) = ([2usize, 32], [2usize, 16], [64usize, 16]);
         crate::kernels::per_step::check(&op, &past, &[&q, &kv, &kv, &cache, &cache], 0, &q, (3, 9));
+    }
+
+    #[test]
+    fn test_sink_attention_declares_every_argument_past_len_feeds() {
+        let past = PastLen::default();
+        let op = GqaAttentionRuntimeOp::<f32> {
+            spec: AttentionSpec {
+                heads: 4,
+                kv_heads: 2,
+                head_dim: 8,
+                window: Some(4),
+                scale: 0.5,
+            },
+            past: past.clone(),
+            sink_bias: true,
+            _phantom: PhantomData,
+        };
+        let (q, kv, cache, bias, sinks) = (
+            [2usize, 32],
+            [2usize, 16],
+            [64usize, 16],
+            [8usize, 64],
+            [4usize],
+        );
+        crate::kernels::per_step::check(
+            &op,
+            &past,
+            &[&q, &kv, &kv, &cache, &cache, &bias, &sinks],
+            0,
+            &q,
+            (3, 9),
+        );
     }
 }
