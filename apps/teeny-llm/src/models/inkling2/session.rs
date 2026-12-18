@@ -31,8 +31,8 @@
 use std::collections::HashMap;
 
 use super::config::Inkling2TextConfig;
-use super::kernels::attention::PastLen;
 use super::runner::{State, Step, argmax, plan};
+use crate::kernels::attention::PastLen;
 
 /// Which graph a step needs: the layer, and how many tokens it processes.
 ///

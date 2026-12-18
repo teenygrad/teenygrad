@@ -36,7 +36,7 @@
 //! `attn_res.mlp_queries.{layer}` (`Q = 1`).
 //!
 //! The caller normalises `states` first, with
-//! [`super::norm::UnweightedRmsNormOp`] over rows of `hidden`: the reference norms
+//! [`crate::kernels::norm::RmsNormOp`] (unweighted) over rows of `hidden`: the reference norms
 //! the stack once and uses it as both keys and values.
 //!
 //! Grid: one program per `(token, query)`; `BLOCK` must be at least `hidden`.

@@ -38,8 +38,8 @@ use std::rc::Rc;
 use teeny_core::graph::{DtypeRepr, Graph, Op, SymTensor};
 use teeny_core::model::LoweringMode;
 use teeny_kernels::graph::TritonLowering;
+use teeny_llm::kernels::attention::PastLen;
 use teeny_llm::models::inkling2::config::Inkling2TextConfig;
-use teeny_llm::models::inkling2::kernels::attention::PastLen;
 use teeny_llm::models::inkling2::model::{
     LayerInputs, build_controller, build_embed, build_head, build_layer, build_message_block,
     build_moe, build_router,

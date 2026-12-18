@@ -35,12 +35,12 @@ use teeny_core::model::LoweringMode;
 use teeny_kernels::graph::TritonLowering;
 use teeny_llm::kernels::{
     attention::{AttentionSpec, GqaAttentionOp, PastLen},
+    embed::{EmbedOp, EmbedWeights},
+    gated::{GateAct, GateInputs, GatedActOp},
     last_row::LastRowOp,
     linear::Linear4Op,
+    norm::{RmsNormOp, RmsScale},
     rope::{RopeOp, rope_tables},
-};
-use teeny_llm::models::functiongemma::kernels::{
-    embed::GemmaEmbedOp, gelu_mul::GemmaGeluMulOp, rmsnorm::GemmaRmsNormOp,
 };
 use teeny_runtime as runtime;
 use teeny_runtime::model::{DeviceValue, Feed, Placement, RuntimeModel};
@@ -316,8 +316,37 @@ fn test_gemma_gelu_mul_matches_the_tanh_approximation() {
         .collect();
     let g = OneOp::new(&[n]);
     let u = g.input(&[n]);
-    let got = g.run(GemmaGeluMulOp::<f32>::default(), &[&u], &[&gate, &up], &[]);
+    let got = g.run(
+        GatedActOp::<f32>::new(n, GateAct::GeluTanh, GateInputs::Separate),
+        &[&u],
+        &[&gate, &up],
+        &[],
+    );
     assert_close("gelu_mul", &got, &want, 1e-5);
+}
+
+/// `y = silu(gate) * up` over rows, uncapped and on separate inputs: SwiGLU as Llama
+/// and Qwen use it, which no model here does yet.
+#[test]
+fn test_plain_swiglu_matches_silu_times_up() {
+    let (rows, inter) = (3, 700);
+    let n = rows * inter;
+    let gate: Vec<f32> = values(n, 7).iter().map(|v| v * 8.0).collect();
+    let up = values(n, 8);
+    let want: Vec<f32> = gate
+        .iter()
+        .zip(&up)
+        .map(|(&x, &u)| x / (1.0 + (-x).exp()) * u)
+        .collect();
+    let g = OneOp::new(&[rows, inter]);
+    let u = g.input(&[rows, inter]);
+    let got = g.run(
+        GatedActOp::<f32>::new(inter, GateAct::Silu { caps: None }, GateInputs::Separate),
+        &[&u],
+        &[&gate, &up],
+        &[],
+    );
+    assert_close("swiglu", &got, &want, 1e-5);
 }
 
 /// `y = x / sqrt(mean(x^2) + 1e-6) * (1 + w)` over rows inside a wider tensor, as the
@@ -335,7 +364,12 @@ fn test_gemma_rmsnorm_scales_by_one_plus_w() {
         }
     }
     let g = OneOp::new(&[t, heads * r]);
-    let got = g.run(GemmaRmsNormOp::<f32>::new(r), &[], &[&x], &[&w]);
+    let got = g.run(
+        RmsNormOp::<f32>::new(r, RmsScale::OnePlusWeight),
+        &[],
+        &[&x],
+        &[&w],
+    );
     assert_close("rmsnorm", &got, &want, 1e-5);
 }
 
@@ -355,7 +389,12 @@ fn test_gemma_embed_scales_the_looked_up_rows() {
         })
         .collect();
     let g = OneOp::new(&[ids.len()]);
-    let got = g.run(GemmaEmbedOp::<f32>::new(vocab, hidden), &[], &[&ids], &[&w]);
+    let got = g.run(
+        EmbedOp::<f32>::new(vocab, hidden, EmbedWeights::F32).scaled((hidden as f32).sqrt()),
+        &[],
+        &[&ids],
+        &[&w],
+    );
     assert_close("embed", &got, &want, 1e-5);
 }
 

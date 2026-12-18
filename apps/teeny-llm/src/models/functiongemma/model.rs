@@ -39,10 +39,12 @@ use teeny_core::graph::{CustomData, Graph, SymTensor};
 use teeny_runtime::state::StateSlots;
 
 use super::config::GemmaConfig;
-use super::kernels::{embed::GemmaEmbedOp, gelu_mul::GemmaGeluMulOp, rmsnorm::GemmaRmsNormOp};
 use crate::kernels::{
     attention::{AttentionSpec, GqaAttentionOp, PastLen},
+    embed::{EmbedOp, EmbedWeights},
+    gated::{GateAct, GateInputs, GatedActOp},
     last_row::LastRowOp,
+    norm::{RmsNormOp, RmsScale},
     rope::RopeOp,
 };
 use crate::models::graph::{StepBuilder, add, linear};
@@ -55,7 +57,11 @@ fn rmsnorm<D: FloatBytes + Send + Sync + 'static>(
     row: usize,
 ) -> SymTensor {
     within(leaf, || {
-        x.record_named(CustomData::new(GemmaRmsNormOp::<D>::new(row)), &[], None)
+        x.record_named(
+            CustomData::new(RmsNormOp::<D>::new(row, RmsScale::OnePlusWeight)),
+            &[],
+            None,
+        )
     })
 }
 
@@ -125,7 +131,10 @@ pub fn build_step<D: FloatBytes + Send + Sync + 'static>(
     let model = name_scope("model");
     let mut x = within("embed_tokens", || {
         ids.record_named(
-            CustomData::new(GemmaEmbedOp::<D>::new(cfg.vocab_size, hid)),
+            CustomData::new(
+                EmbedOp::<D>::new(cfg.vocab_size, hid, EmbedWeights::F32)
+                    .scaled((hid as f32).sqrt()),
+            ),
             &[],
             None,
         )
@@ -190,7 +199,11 @@ pub fn build_step<D: FloatBytes + Send + Sync + 'static>(
             let up = within("up_proj", || linear::<D>(&h, hid, cfg.intermediate_size));
             let act = within("act", || {
                 gate.record_named(
-                    CustomData::new(GemmaGeluMulOp::<D>::default()),
+                    CustomData::new(GatedActOp::<D>::new(
+                        cfg.intermediate_size,
+                        GateAct::GeluTanh,
+                        GateInputs::Separate,
+                    )),
                     &[&up],
                     None,
                 )

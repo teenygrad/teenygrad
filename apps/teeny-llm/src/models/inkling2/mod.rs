@@ -48,7 +48,7 @@
 //! normalise and scale by `route_scale`), and the top 8 are gathered.
 //! [`kernels::expert_gather_nvfp4`] and [`kernels::expert_gather_mxfp8`] multiply the
 //! token by those experts' weights **straight out of their quantised form**, decoding
-//! each weight inside the matmul loop; [`kernels::swiglu`] applies the softcapped
+//! each weight inside the matmul loop; [`crate::kernels::gated`] applies the softcapped
 //! gate; [`kernels::scatter_add`] combines the eight results by their router weights.
 //!
 //! **This is where essentially all the time goes.** Per-node tracing on the board
@@ -73,7 +73,7 @@
 //! `mlp.experts.w13_weight` **interleaves the gate and up projections down its rows**
 //! -- gate, up, gate, up -- rather than storing two contiguous halves, which is why
 //! transformers converts it with `Interleave(dim=1)` rather than renaming it.
-//! [`kernels::swiglu`] reads alternating lanes accordingly. Splitting it into halves
+//! [`crate::kernels::gated`] reads alternating lanes accordingly. Splitting it into halves
 //! instead pairs every gate with the wrong up, and the model still emits fluent
 //! nonsense, so nothing short of a reference comparison catches it.
 //!
