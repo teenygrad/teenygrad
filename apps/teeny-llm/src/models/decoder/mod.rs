@@ -29,6 +29,9 @@
 //! | Attention | [`Attention`] | [`blocks::GqaAttention`] | heads, a sliding window per layer, a norm on `q` and `k` (Gemma 3, Qwen3), the logit scale |
 //! | MLP | [`Mlp`] | [`blocks::GatedMlp`] | GeGLU (Gemma) or SwiGLU (Llama, Qwen, Mistral) |
 //!
+//! Each kind of block is a module of [`blocks`] holding its trait, with a file per
+//! implementation (`blocks/attention/gqa_attention.rs`).
+//!
 //! [`LayerNorms`] says which norms a layer has and what the checkpoint calls them. A
 //! [`DecoderSpec`] puts them together, and [`runner`] compiles and runs it.
 //!
@@ -89,32 +92,7 @@ pub mod runner;
 #[cfg(feature = "backend")]
 pub(crate) mod serve;
 
-/// The token embedding: ids `[T]` to `[T, hidden]`.
-pub trait Embedding: Send + Sync {
-    /// Records the lookup of `ids`.
-    fn build(&self, ids: &SymTensor) -> SymTensor;
-}
-
-/// A norm over rows of `row` elements, shape-preserving.
-pub trait Norm: Send + Sync {
-    /// Records the norm of `x`.
-    fn build(&self, x: &SymTensor, row: usize) -> SymTensor;
-}
-
-/// How token positions reach attention: inputs the host feeds each step, and an op that
-/// applies them to the queries and keys.
-pub trait Positions: Send + Sync {
-    /// The step's position inputs, as `(name, width)`: each is `[T, width]`.
-    fn inputs(&self) -> Vec<(String, usize)>;
-
-    /// The inputs' values for a step at token positions `positions`, in [`Self::inputs`]'
-    /// order.
-    fn values(&self, positions: &[usize]) -> Vec<Vec<f32>>;
-
-    /// Records the position encoding of `x` (`[T, heads * head_dim]`) in layer `layer`,
-    /// from the step's position inputs.
-    fn apply(&self, x: &SymTensor, heads: usize, layer: usize, inputs: &[SymTensor]) -> SymTensor;
-}
+pub use blocks::{Attention, AttentionOut, Embedding, Mlp, Norm, Positions};
 
 /// What a layer's attention reads besides its input.
 pub struct LayerInputs<'a> {
@@ -137,31 +115,6 @@ impl LayerInputs<'_> {
     pub fn encode(&self, x: &SymTensor, heads: usize) -> SymTensor {
         self.encoder.apply(x, heads, self.layer, self.positions)
     }
-}
-
-/// A layer's attention block: its output, and the step's keys and values for the cache.
-pub struct AttentionOut {
-    /// `[T, hidden]`.
-    pub out: SymTensor,
-    /// The step's keys, `[T, kv_row]`, as the cache stores them.
-    pub k: SymTensor,
-    /// The step's values, `[T, kv_row]`.
-    pub v: SymTensor,
-}
-
-/// A layer's attention over its KV cache.
-pub trait Attention: Send + Sync {
-    /// The width of one cached row of keys (and of values): `kv_heads * head_dim`.
-    fn kv_row(&self) -> usize;
-
-    /// Records the block on `h`, the normed `[T, hidden]` input.
-    fn build(&self, h: &SymTensor, at: &LayerInputs<'_>) -> AttentionOut;
-}
-
-/// A layer's MLP: `[T, hidden]` to `[T, hidden]`.
-pub trait Mlp: Send + Sync {
-    /// Records the block on `h`, the normed input.
-    fn build(&self, h: &SymTensor) -> SymTensor;
 }
 
 /// The norms around a layer's blocks, by their checkpoint names. Every standard decoder
