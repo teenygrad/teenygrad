@@ -332,8 +332,12 @@ impl serving::Engine for InklingEngine<'_, '_> {
         self.engine.reset();
     }
 
-    /// Keeps what [`Engine::truncate`] needs to take back a step's rejected drafts.
-    fn start_verifying(&mut self) -> usize {
+    /// Keeps what [`Engine::truncate`] needs to take back a step's rejected drafts. Its
+    /// graphs don't output hidden states yet, so a drafter that reads them is refused.
+    fn start_verifying(&mut self, hidden_layers: &[usize]) -> usize {
+        if !hidden_layers.is_empty() {
+            return 0;
+        }
         self.engine.keep_undo(true);
         MAX_TOKENS
     }

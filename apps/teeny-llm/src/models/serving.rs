@@ -72,10 +72,13 @@ pub(crate) trait Engine {
     fn abandon(&mut self) {}
 
     /// Readies the engine to check drafted tokens ([`Self::verify`] and
-    /// [`Self::truncate`]), and returns the most tokens one check may run: 0 for an engine
-    /// that can't, which serves without speculation. Called once, when a
-    /// [`SpecDecoder`] is attached.
-    fn start_verifying(&mut self) -> usize {
+    /// [`Self::truncate`]) and to keep the hidden states of `hidden_layers` (decoder
+    /// layers' outputs, counted from 0) for [`Self::hidden_states`]. Returns the most
+    /// tokens one check may run: 0 for an engine that can't check drafts or keep those
+    /// layers, which serves without speculation. Called once, when a [`SpecDecoder`] is
+    /// attached, with its [`SpecDecoder::hidden_layers`].
+    fn start_verifying(&mut self, hidden_layers: &[usize]) -> usize {
+        let _ = hidden_layers;
         0
     }
 
@@ -94,11 +97,66 @@ pub(crate) trait Engine {
         anyhow::bail!("this engine can't truncate its cache to {len} tokens")
     }
 
-    /// The hidden state of the latest token the engine ran, for drafters that read the
-    /// target model's features (MTP, DFlash, EAGLE). `None` for an engine that doesn't
-    /// keep it.
-    fn hidden_state(&self) -> Option<&[f32]> {
+    /// The hidden states, of the layers [`Self::start_verifying`] was given, of the tokens
+    /// the latest [`Self::prefill`], [`Self::step`] or [`Self::verify`] ran: a row per
+    /// token, oldest first, for drafters that read the target model's features (MTP,
+    /// DFlash, EAGLE-3). A step's and a check's cover every token they ran; a prefill's
+    /// may cover only its last tokens (an engine that runs a prompt in chunks keeps the
+    /// last chunk's). [`Self::truncate`] leaves them alone. `None` while no layers are
+    /// kept.
+    fn hidden_states(&self) -> Option<HiddenStates<'_>> {
         None
+    }
+}
+
+/// The target model's hidden states for a run of tokens: a row of [`Self::width`] floats
+/// per token, oldest first. A row holds each kept layer's output in turn, in the order the
+/// drafter asked for them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct HiddenStates<'a> {
+    width: usize,
+    data: &'a [f32],
+}
+
+// Engines and drafters that read hidden states come with the drafters (#226, #521, #520,
+// #247, #525); until then only the tests build them.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "no engine keeps hidden states yet")
+)]
+impl<'a> HiddenStates<'a> {
+    /// Rows of `width` floats in `data`; `None` unless `data` is whole rows of a nonzero
+    /// width.
+    pub(crate) fn new(width: usize, data: &'a [f32]) -> Option<Self> {
+        (width > 0 && data.len().is_multiple_of(width)).then_some(Self { width, data })
+    }
+
+    /// The floats in a row.
+    pub(crate) fn width(&self) -> usize {
+        self.width
+    }
+
+    /// The tokens covered.
+    pub(crate) fn rows(&self) -> usize {
+        self.data.len() / self.width
+    }
+
+    /// Token `i`'s row, if there is one.
+    pub(crate) fn row(&self, i: usize) -> Option<&'a [f32]> {
+        self.data.chunks_exact(self.width).nth(i)
+    }
+
+    /// The first `n` tokens' rows; `None` if there are fewer.
+    pub(crate) fn first(&self, n: usize) -> Option<Self> {
+        self.data.get(..n * self.width).map(|data| Self {
+            width: self.width,
+            data,
+        })
+    }
+
+    /// Every row, one after another.
+    pub(crate) fn as_slice(&self) -> &'a [f32] {
+        self.data
     }
 }
 
@@ -111,16 +169,30 @@ pub(crate) trait Engine {
 /// own picks (greedily). The longest run that matches is kept, the cache is taken back
 /// past the first mismatch, and [`Self::accept`] tells the drafter what joined the
 /// context. Output is the same as decoding without a drafter; only the speed differs.
+///
+/// A drafter that reads the target's features names the layers in
+/// [`Self::hidden_layers`], and gets their hidden states for every token that joins the
+/// context, a row per token, through [`Self::begin`] and [`Self::accept`].
 pub(crate) trait SpecDecoder {
-    /// A request starts: `prompt` is all in the target's cache.
-    fn begin(&mut self, prompt: &[u32]);
+    /// The target's layers whose hidden states the drafter reads (decoder layers'
+    /// outputs, counted from 0), in the order it wants them in a row. None by default.
+    fn hidden_layers(&self) -> &[usize] {
+        &[]
+    }
+
+    /// A request starts: `prompt` is all in the target's cache. `hidden` covers the last
+    /// [`HiddenStates::rows`] of `prompt`'s tokens, those the target ran for it, or fewer;
+    /// `None` when no layers are kept.
+    fn begin(&mut self, prompt: &[u32], hidden: Option<HiddenStates<'_>>);
 
     /// Up to `max` tokens to follow `last`, the latest token picked, which is not yet in
-    /// the target's cache. `hidden` is [`Engine::hidden_state`]. Fewer, or none, is fine.
-    fn draft(&mut self, last: u32, hidden: Option<&[f32]>, max: usize) -> anyhow::Result<Vec<u32>>;
+    /// the target's cache: every token before it has come through [`Self::begin`] or
+    /// [`Self::accept`]. Fewer, or none, is fine.
+    fn draft(&mut self, last: u32, max: usize) -> anyhow::Result<Vec<u32>>;
 
     /// `tokens` joined the context: the token drafted from, then the drafts accepted.
-    fn accept(&mut self, tokens: &[u32]);
+    /// `hidden` has a row for each of them; `None` when no layers are kept.
+    fn accept(&mut self, tokens: &[u32], hidden: Option<HiddenStates<'_>>);
 }
 
 /// How a model's conversations are written as tokens, and its output read back.
@@ -254,7 +326,7 @@ impl<F: ChatFormat> Serve<F> {
     /// can verify drafts.
     pub(crate) fn run(self, engine: &mut dyn Engine, drafter: Option<&mut dyn SpecDecoder>) {
         let mut drafter = drafter.and_then(|d| {
-            let most = engine.start_verifying();
+            let most = engine.start_verifying(d.hidden_layers());
             // A check runs the picked token and at least one draft.
             (most >= 2).then_some(Speculation { drafter: d, most })
         });
@@ -282,6 +354,21 @@ enum Next {
     /// The client went away.
     Gone,
     Failed(Error),
+}
+
+/// The hidden states of the first `n` tokens the engine's latest step or check ran, for
+/// the drafter's [`SpecDecoder::accept`].
+fn kept_hidden(engine: &dyn Engine, n: usize) -> anyhow::Result<Option<HiddenStates<'_>>> {
+    let Some(h) = engine.hidden_states() else {
+        return Ok(None);
+    };
+    match h.first(n) {
+        Some(first) => Ok(Some(first)),
+        None => anyhow::bail!(
+            "the engine kept hidden states for {} tokens, but {n} joined the context",
+            h.rows()
+        ),
+    }
 }
 
 /// Answers `job`, streaming its events. A client that goes away stops the generation.
@@ -313,7 +400,7 @@ fn answer<F: ChatFormat>(
         return;
     }
     if let Some(s) = spec.as_deref_mut() {
-        s.drafter.begin(&prompt);
+        s.drafter.begin(&prompt, engine.hidden_states());
     }
 
     let room = engine.capacity() - engine.len();
@@ -359,7 +446,7 @@ fn answer<F: ChatFormat>(
                 .min(engine.capacity() - engine.len())
                 .min(s.most)
                 .saturating_sub(1);
-            let mut drafts = match s.drafter.draft(tok, engine.hidden_state(), most) {
+            let mut drafts = match s.drafter.draft(tok, most) {
                 Ok(d) => d,
                 Err(e) => break Err(Error::Inference(format!("drafting: {e:#}"))),
             };
@@ -378,11 +465,15 @@ fn answer<F: ChatFormat>(
                     .zip(&rows)
                     .take_while(|(d, row)| engine.pick(row) == **d)
                     .count();
+                let hidden = match kept_hidden(engine, 1 + kept) {
+                    Ok(h) => h,
+                    Err(e) => break Err(failed(e)),
+                };
+                s.drafter.accept(&run[..1 + kept], hidden);
                 if let Err(e) = engine.truncate(start + 1 + kept) {
                     break Err(failed(e));
                 }
                 timings.drafted(drafts.len(), kept);
-                s.drafter.accept(&run[..1 + kept]);
                 for &d in &drafts[..kept] {
                     match take(d, &mut timings) {
                         Next::Go => {}
@@ -394,12 +485,18 @@ fn answer<F: ChatFormat>(
                 tok = engine.pick(&rows[kept]);
                 continue;
             }
-            s.drafter.accept(&[tok]);
         }
-        tok = match engine.step(tok) {
-            Ok(l) => engine.pick(&l),
+        let logits = match engine.step(tok) {
+            Ok(l) => l,
             Err(e) => break Err(failed(e)),
         };
+        if let Some(s) = spec.as_deref_mut() {
+            match kept_hidden(engine, 1) {
+                Ok(hidden) => s.drafter.accept(&[tok], hidden),
+                Err(e) => break Err(failed(e)),
+            }
+        }
+        tok = engine.pick(&logits);
     };
     match outcome {
         Ok(hit_limit) => {
@@ -503,6 +600,7 @@ impl<F: ChatFormat> WorkerChat<F> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use super::*;
@@ -510,7 +608,8 @@ mod tests {
 
     /// Generates a fixed script of tokens, whatever it is given: the token after the
     /// `n`th generated is `script[n]`, so a step and a check of drafts agree. Its logits are
-    /// the token it means, and its cache is every token it has run.
+    /// the token it means, and its cache is every token it has run. Its hidden state for
+    /// token `t` at layer `l` is `100t + l`.
     struct Scripted {
         capacity: usize,
         script: Vec<u32>,
@@ -523,11 +622,26 @@ mod tests {
         abandoned: Arc<AtomicBool>,
         /// Steps and checks run, each one pass of the model.
         passes: Arc<AtomicUsize>,
+        /// The layers whose hidden states it can keep.
+        layers: usize,
+        /// The layers it keeps.
+        kept: Vec<usize>,
+        /// The kept hidden states of the tokens it ran last.
+        hidden: Vec<f32>,
     }
 
     impl Scripted {
         fn next(&self) -> f32 {
             self.script[self.cache.len() - self.prompt_len] as f32
+        }
+
+        /// Keeps the hidden states of `tokens`, run last.
+        fn ran(&mut self, tokens: &[u32]) {
+            let kept = &self.kept;
+            self.hidden = tokens
+                .iter()
+                .flat_map(|&t| kept.iter().map(move |&l| (100 * t as usize + l) as f32))
+                .collect();
         }
     }
 
@@ -549,12 +663,14 @@ mod tests {
                 .count();
             self.cache = prompt.to_vec();
             self.prompt_len = prompt.len();
+            self.ran(prompt);
             Ok((vec![self.next()], cached))
         }
 
         fn step(&mut self, token: u32) -> anyhow::Result<Vec<f32>> {
             self.passes.fetch_add(1, Ordering::SeqCst);
             self.cache.push(token);
+            self.ran(&[token]);
             let n = self.cache.len() - self.prompt_len;
             if self.fail_at == Some(n) {
                 anyhow::bail!("step {n} failed");
@@ -570,8 +686,16 @@ mod tests {
             self.abandoned.store(true, Ordering::SeqCst);
         }
 
-        fn start_verifying(&mut self) -> usize {
+        fn start_verifying(&mut self, hidden_layers: &[usize]) -> usize {
+            if hidden_layers.iter().any(|&l| l >= self.layers) {
+                return 0;
+            }
+            self.kept = hidden_layers.to_vec();
             self.verify_most
+        }
+
+        fn hidden_states(&self) -> Option<HiddenStates<'_>> {
+            HiddenStates::new(self.kept.len(), &self.hidden)
         }
 
         fn verify(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<Vec<f32>>> {
@@ -582,6 +706,7 @@ mod tests {
                 self.cache.push(t);
                 rows.push(vec![self.next()]);
             }
+            self.ran(tokens);
             Ok(rows)
         }
 
@@ -592,31 +717,54 @@ mod tests {
         }
     }
 
+    /// The tokens a drafter was given hidden states for, with them.
+    type Seen = Arc<Mutex<Vec<(u32, Vec<f32>)>>>;
+
     /// Drafts from its own guess at the script: the drafts after the `n`th generated token
-    /// are `guess[n + 1..]`.
+    /// are `guess[n + 1..]`. Reads the hidden states of `layers`, and records each token
+    /// it is given a row for, with the row.
     struct Guesser {
         guess: Vec<u32>,
         context: Vec<u32>,
         prompt_len: usize,
+        layers: Vec<usize>,
+        seen: Seen,
+    }
+
+    impl Guesser {
+        /// Records the rows in `hidden`, which are the last of `tokens`'.
+        fn see(&self, tokens: &[u32], hidden: Option<HiddenStates<'_>>) {
+            let Some(h) = hidden else { return };
+            assert_eq!(h.width(), self.layers.len());
+            let tokens = &tokens[tokens.len() - h.rows()..];
+            let mut seen = self.seen.lock().expect("the record");
+            for (i, &t) in tokens.iter().enumerate() {
+                seen.push((t, h.row(i).expect("a row per token").to_vec()));
+            }
+        }
     }
 
     impl SpecDecoder for Guesser {
-        fn begin(&mut self, prompt: &[u32]) {
+        fn hidden_layers(&self) -> &[usize] {
+            &self.layers
+        }
+
+        fn begin(&mut self, prompt: &[u32], hidden: Option<HiddenStates<'_>>) {
+            self.see(prompt, hidden);
             self.context = prompt.to_vec();
             self.prompt_len = prompt.len();
         }
 
-        fn draft(
-            &mut self,
-            _last: u32,
-            _hidden: Option<&[f32]>,
-            max: usize,
-        ) -> anyhow::Result<Vec<u32>> {
+        fn draft(&mut self, _last: u32, max: usize) -> anyhow::Result<Vec<u32>> {
             let n = self.context.len() - self.prompt_len;
             Ok(self.guess.iter().skip(n + 1).take(max).copied().collect())
         }
 
-        fn accept(&mut self, tokens: &[u32]) {
+        fn accept(&mut self, tokens: &[u32], hidden: Option<HiddenStates<'_>>) {
+            if let Some(h) = hidden {
+                assert_eq!(h.rows(), tokens.len(), "a row per token accepted");
+            }
+            self.see(tokens, hidden);
             self.context.extend_from_slice(tokens);
         }
     }
@@ -673,6 +821,10 @@ mod tests {
         verify_most: usize,
         /// The drafter's guess at the script; `None` for no drafter.
         guess: Option<Vec<u32>>,
+        /// The layers whose hidden states the engine can keep.
+        engine_layers: usize,
+        /// The layers whose hidden states the drafter reads.
+        drafter_layers: Vec<usize>,
     }
 
     impl Default for Setup {
@@ -683,6 +835,8 @@ mod tests {
                 fail_at: None,
                 verify_most: 0,
                 guess: None,
+                engine_layers: 4,
+                drafter_layers: Vec::new(),
             }
         }
     }
@@ -691,6 +845,8 @@ mod tests {
         chat: WorkerChat<Numbers>,
         abandoned: Arc<AtomicBool>,
         passes: Arc<AtomicUsize>,
+        /// The tokens the drafter was given hidden states for, with them.
+        seen: Seen,
     }
 
     fn served_with(setup: Setup) -> Served {
@@ -705,11 +861,17 @@ mod tests {
             verify_most: setup.verify_most,
             abandoned: abandoned.clone(),
             passes: passes.clone(),
+            layers: setup.engine_layers,
+            kept: Vec::new(),
+            hidden: Vec::new(),
         };
+        let seen = Arc::new(Mutex::new(Vec::new()));
         let mut drafter = setup.guess.map(|guess| Guesser {
             guess,
             context: Vec::new(),
             prompt_len: 0,
+            layers: setup.drafter_layers,
+            seen: seen.clone(),
         });
         let format = Arc::new(Numbers);
         let (jobs, inbox) = mpsc::channel();
@@ -742,6 +904,7 @@ mod tests {
             chat,
             abandoned,
             passes,
+            seen,
         }
     }
 
@@ -876,5 +1039,59 @@ mod tests {
         assert_eq!(done.choices[0].finish_reason, ChatFinishReason::Length);
         // After 5, room for two more tokens: one draft, and the token after it.
         assert_eq!(done.timings.expect("timings").draft_tokens, 1);
+    }
+
+    /// Serves `5 6 7 8 9 0`, guessing `5 6 7 3`: one check keeps `6 7`, then nothing is
+    /// left to draft, so `8` and `9` each take a step.
+    fn reading_layers(engine_layers: usize, drafter_layers: Vec<usize>) -> Served {
+        served_with(Setup {
+            script: vec![5, 6, 7, 8, 9, 0, 7],
+            verify_most: 4,
+            guess: Some(vec![5, 6, 7, 3]),
+            engine_layers,
+            drafter_layers,
+            ..Setup::default()
+        })
+    }
+
+    #[tokio::test]
+    async fn test_a_drafter_gets_the_hidden_states_of_every_token_in_the_context() {
+        let spec = reading_layers(4, vec![3, 0]);
+        let done = ask(&spec.chat, request(2, None)).await.expect("a reply");
+        assert_eq!(done.choices[0].message.content.as_deref(), Some("567890"));
+        assert_eq!(done.timings.expect("timings").draft_tokens, 3);
+
+        let seen = spec.seen.lock().expect("the record").clone();
+        let tokens: Vec<u32> = seen.iter().map(|(t, _)| *t).collect();
+        // The prompt, the check's 5 6 7, then 8 and 9 a step each; 0 ends the reply
+        // without running.
+        assert_eq!(tokens, [100, 101, 5, 6, 7, 8, 9]);
+        for (t, row) in &seen {
+            let t = *t as f32;
+            assert_eq!(row, &[100.0 * t + 3.0, 100.0 * t], "token {t}'s row");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_a_drafter_is_unused_when_its_engine_cannot_keep_its_layers() {
+        let spec = reading_layers(4, vec![4]);
+        let done = ask(&spec.chat, request(2, None)).await.expect("a reply");
+        assert_eq!(done.choices[0].message.content.as_deref(), Some("567890"));
+        assert_eq!(done.timings.expect("timings").draft_tokens, 0);
+        assert_eq!(spec.passes.load(Ordering::SeqCst), 5);
+        assert!(spec.seen.lock().expect("the record").is_empty());
+    }
+
+    #[test]
+    fn test_hidden_states_are_split_into_rows_of_their_width() {
+        let data = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let h = HiddenStates::new(2, &data).expect("whole rows");
+        assert_eq!(h.rows(), 3);
+        assert_eq!(h.row(1), Some(&[3.0, 4.0][..]));
+        assert_eq!(h.row(3), None);
+        assert_eq!(h.first(2).map(|f| f.as_slice()), Some(&data[..4]));
+        assert_eq!(h.first(4), None);
+        assert_eq!(HiddenStates::new(4, &data), None);
+        assert_eq!(HiddenStates::new(0, &data), None);
     }
 }
