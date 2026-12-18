@@ -49,7 +49,12 @@ pub struct Timings {
     /// From the first token to the last.
     pub generation: Duration,
     /// Each decode step's latency, in order: the time from one token to the next.
+    /// With speculative decoding, the tokens of an accepted draft arrive together.
     pub token_latencies: Vec<Duration>,
+    /// Tokens a speculative decoder drafted for the model to check (0 without one).
+    pub draft_tokens: u32,
+    /// Of [`draft_tokens`](Self::draft_tokens), those the model accepted.
+    pub accepted_draft_tokens: u32,
 }
 
 impl Timings {
@@ -153,6 +158,16 @@ impl Recorder {
         }
         self.last_token = Some(now);
         self.timings.generated_tokens = self.timings.generated_tokens.saturating_add(1);
+    }
+
+    /// The model checked `drafted` tokens from a speculative decoder and accepted
+    /// `accepted` of them.
+    pub fn drafted(&mut self, drafted: usize, accepted: usize) {
+        self.timings.draft_tokens = self.timings.draft_tokens.saturating_add(count(drafted));
+        self.timings.accepted_draft_tokens = self
+            .timings
+            .accepted_draft_tokens
+            .saturating_add(count(accepted));
     }
 
     /// What was measured.

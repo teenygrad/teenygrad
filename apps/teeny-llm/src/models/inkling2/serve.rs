@@ -91,11 +91,15 @@ fn start(serve: Serve<InklingFormat>, dir: &Path, capacity: usize, options: &Loa
         Ok(e) => e,
         Err(e) => return serve.fail(e),
     };
-    serve.run(&mut InklingEngine {
-        engine,
-        on: (&device).into(),
-        capacity,
-    });
+    serve.run(
+        &mut InklingEngine {
+            engine,
+            on: (&device).into(),
+            capacity,
+        },
+        // No drafters yet: speculative decoding comes with #226.
+        None,
+    );
 }
 
 /// Reads the config and compiles and loads the engine on `device`.
@@ -143,11 +147,15 @@ fn serve_split(
         Ok(e) => e,
         Err(e) => return serve.fail(e),
     };
-    serve.run(&mut InklingEngine {
-        engine,
-        on: On::Split,
-        capacity,
-    });
+    serve.run(
+        &mut InklingEngine {
+            engine,
+            on: On::Split,
+            capacity,
+        },
+        // No drafters yet: speculative decoding comes with #226.
+        None,
+    );
 }
 
 /// [`start`] across devices, in a build that can't open them.
@@ -322,6 +330,24 @@ impl serving::Engine for InklingEngine<'_, '_> {
     /// The cache holds a partial reply nobody will extend.
     fn abandon(&mut self) {
         self.engine.reset();
+    }
+
+    /// Keeps what [`Engine::truncate`] needs to take back a step's rejected drafts. Its
+    /// graphs don't output hidden states yet, so a drafter that reads them is refused.
+    fn start_verifying(&mut self, hidden_layers: &[usize]) -> usize {
+        if !hidden_layers.is_empty() {
+            return 0;
+        }
+        self.engine.keep_undo(true);
+        MAX_TOKENS
+    }
+
+    fn verify(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<Vec<f32>>> {
+        self.engine.step_many_logits(self.on, tokens)
+    }
+
+    fn truncate(&mut self, len: usize) -> anyhow::Result<()> {
+        self.engine.truncate(len)
     }
 }
 

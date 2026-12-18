@@ -169,6 +169,10 @@ struct WireTimings {
     first_token_ms: f64,
     #[serde(default)]
     predicted_latencies_ms: Vec<f64>,
+    #[serde(default)]
+    draft_n: u32,
+    #[serde(default)]
+    draft_n_accepted: u32,
 }
 
 fn duration_ms(ms: f64) -> Duration {
@@ -190,6 +194,8 @@ impl From<WireTimings> for Timings {
                 .into_iter()
                 .map(duration_ms)
                 .collect(),
+            draft_tokens: w.draft_n,
+            accepted_draft_tokens: w.draft_n_accepted,
         }
     }
 }
@@ -299,6 +305,9 @@ pub struct Run {
     pub first_token_ms: f64,
     pub queued_ms: f64,
     pub round_trip_ms: f64,
+    /// Tokens a speculative decoder drafted, and those the model accepted.
+    pub draft_n: u32,
+    pub draft_n_accepted: u32,
 }
 
 /// What a test measured.
@@ -311,6 +320,10 @@ pub struct TestResult {
     pub cached_tokens: f64,
     /// Tokens generated per run (mean).
     pub generated_tokens: f64,
+    /// Tokens a speculative decoder drafted, and those the model accepted, per run (mean;
+    /// 0 without a drafter).
+    pub draft_tokens: f64,
+    pub accepted_draft_tokens: f64,
     /// The test's rate: prompt tokens per second for `pp`, decode steps per second for `tg`.
     pub tokens_per_second: Summary,
     pub first_token_ms: Summary,
@@ -544,6 +557,8 @@ fn summarise(test: Test, samples: &[Sample]) -> anyhow::Result<TestResult> {
         prompt_tokens: mean(&|t| f64::from(t.prompt_tokens)),
         cached_tokens: mean(&|t| f64::from(t.cached_tokens)),
         generated_tokens: mean(&|t| f64::from(t.generated_tokens)),
+        draft_tokens: mean(&|t| f64::from(t.draft_tokens)),
+        accepted_draft_tokens: mean(&|t| f64::from(t.accepted_draft_tokens)),
         tokens_per_second: Summary::of(&rates),
         first_token_ms: Summary::of(
             &samples
@@ -564,6 +579,8 @@ fn summarise(test: Test, samples: &[Sample]) -> anyhow::Result<TestResult> {
                 first_token_ms: ms(s.timings.first_token),
                 queued_ms: ms(s.timings.queued),
                 round_trip_ms: ms(s.round_trip),
+                draft_n: s.timings.draft_tokens,
+                draft_n_accepted: s.timings.accepted_draft_tokens,
             })
             .collect(),
     })
@@ -609,6 +626,25 @@ impl Report {
                 r.tokens_per_second.stddev,
                 r.first_token_ms.mean,
             ));
+        }
+        let drafted: Vec<&TestResult> = self
+            .results
+            .iter()
+            .filter(|r| r.draft_tokens > 0.0)
+            .collect();
+        if !drafted.is_empty() {
+            out.push_str("\nspeculative decoding:");
+            for r in drafted {
+                out.push_str(&format!(
+                    " {} accepted {:.0} of {:.0} drafted tokens a run ({:.0}%);",
+                    r.test,
+                    r.accepted_draft_tokens,
+                    r.draft_tokens,
+                    100.0 * r.accepted_draft_tokens / r.draft_tokens
+                ));
+            }
+            out.pop();
+            out.push('\n');
         }
         out
     }
