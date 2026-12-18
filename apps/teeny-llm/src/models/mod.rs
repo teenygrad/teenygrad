@@ -32,9 +32,11 @@ pub mod functiongemma;
 #[cfg(feature = "inkling2")]
 pub mod inkling2;
 mod load;
-// Only model graph builders use it.
-#[cfg(feature = "functiongemma3")]
-mod scope;
+// What the models' graph builders share.
+#[cfg(any(feature = "functiongemma3", feature = "inkling2"))]
+pub(crate) mod graph;
+#[cfg(any(feature = "functiongemma3", feature = "inkling2"))]
+pub mod naming;
 #[cfg(all(
     feature = "backend",
     any(feature = "functiongemma3", feature = "inkling2")

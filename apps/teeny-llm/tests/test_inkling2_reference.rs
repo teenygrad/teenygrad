@@ -62,7 +62,7 @@ use teeny_llm::models::inkling2::kernels::{
     softcap::SoftcapOp,
     swiglu::SwigluOp,
 };
-use teeny_llm::models::inkling2::naming::{RecordNamed, name_scope};
+use teeny_llm::models::naming::{RecordNamed, name_scope};
 use teeny_runtime as runtime;
 use teeny_runtime::model::RuntimeModel;
 

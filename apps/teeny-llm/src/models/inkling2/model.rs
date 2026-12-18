@@ -44,9 +44,8 @@
 //! for it are re-packed by [`slot_ids`], which is the one place the two gathers do
 //! not simply chain.
 
-use super::naming::{RecordNamed, name_scope};
 use teeny_core::dtype::FloatBytes;
-use teeny_core::graph::{CustomData, Op, Shape, SymTensor};
+use teeny_core::graph::{CustomData, Op, SymTensor};
 use teeny_kernels::nn::mlp::linear_w8a8::{Bias, LinearW8a8Op};
 use teeny_kernels::nn::mlp::quant_token::QuantTokenI8Op;
 
@@ -77,25 +76,8 @@ use super::runner::Quant;
 use crate::kernels::linear::{
     I8_LANES, LANES, Linear4Bf16Op, LinearLanesBf16Op, LinearLanesI8Op, takes_w8a8,
 };
-
-fn wrap(like: &SymTensor, node_id: usize, shape: Shape) -> SymTensor {
-    SymTensor {
-        node_id,
-        graph: like.graph.clone(),
-        dtype: like.dtype,
-        shape,
-    }
-}
-
-fn add(a: &SymTensor, b: &SymTensor) -> SymTensor {
-    assert_eq!(a.shape, b.shape, "add: operand shapes differ");
-    let shape = a.shape.clone();
-    let node_id =
-        a.graph
-            .borrow_mut()
-            .add_node(Op::Add, vec![a.node_id, b.node_id], a.dtype, shape.clone());
-    wrap(a, node_id, shape)
-}
+use crate::models::graph::{add, wrap};
+use crate::models::naming::{RecordNamed, name_scope};
 
 /// `x` (`[T, k]`) quantised to int8 a token at a time: the node that does it already, if a
 /// linear on `x` came before, so the projections of one activation quantise it once.

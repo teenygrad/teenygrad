@@ -20,6 +20,7 @@ let q = h
 
 A compiled model then lists each parameter slot as `<node name>.<slot name>`
 (`param_info_named`, e.g. `model.layers.0.self_attn.q_proj.weight`), and the model's loader
-looks each one up in the checkpoint. teeny-llm's FunctionGemma builds its names with a small
-`Scope` value passed down its graph builder (`model` → `layers.3` → `self_attn`), producing
-Hugging Face's layout, and its loader refuses a checkpoint with tensors no slot took.
+looks each one up in the checkpoint. teeny-llm's models build their names with a stack of scopes
+(`name_scope("model")` → `"layers.3"` → `"self_attn"`, in `teeny_llm::models::naming`),
+producing Hugging Face's layout, and a loader refuses a checkpoint with tensors no slot
+took.

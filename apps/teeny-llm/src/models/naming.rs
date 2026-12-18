@@ -14,13 +14,15 @@
 //! full-attention and differ structurally -- separate q/k/v input norms instead of
 //! one `attn_norm`, convolutions whose taps are projected per token, and three
 //! attention-residual queries instead of one. There is no RoPE: position enters
-//! Dotted node names for Inkling-2's graph builders.
+//! Dotted node names for the models' graph builders, after their checkpoint tensors
+//! (`model.layers.3.self_attn.q_proj`, to which a compiled model appends each parameter
+//! slot's name, `.weight`), so weights load by name.
 //!
-//! The builders are deep and many-armed, so the names come from a thread-local stack of
-//! scope segments rather than a [`Scope`](crate::models::scope) threaded through every
-//! call. Every node recorded with [`RecordNamed::record_named`] while a guard is alive is
-//! named after the whole stack (`attn.wq_du`), which the runner then maps onto checkpoint
-//! tensors. Recording outside any scope leaves the node unnamed.
+//! Builders are deep and many-armed, so the names come from a thread-local stack of
+//! scope segments rather than a prefix threaded through every call. Every node recorded
+//! with [`RecordNamed::record_named`] while a guard is alive is named after the whole
+//! stack (`attn.wq_du`); [`within`] scopes one node, and [`scoped`] names a node that
+//! isn't a custom op. Recording outside any scope leaves the node unnamed.
 
 use std::cell::RefCell;
 
@@ -54,6 +56,20 @@ pub fn current_scope() -> Option<String> {
         let s = s.borrow();
         (!s.is_empty()).then(|| s.join("."))
     })
+}
+
+/// `record` run inside scope `segment`: the node it records named `<scope>.<segment>`.
+pub fn within<T>(segment: impl Into<String>, record: impl FnOnce() -> T) -> T {
+    let _guard = name_scope(segment);
+    record()
+}
+
+/// The name of `leaf` inside the current scope.
+pub fn scoped(leaf: &str) -> String {
+    match current_scope() {
+        Some(scope) => format!("{scope}.{leaf}"),
+        None => leaf.to_owned(),
+    }
 }
 
 /// [`SymTensor::record_custom`], naming the new node after the current scope.
@@ -94,5 +110,18 @@ mod tests {
             assert_eq!(current_scope().as_deref(), Some("attn.wq_du"));
         }
         assert_eq!(current_scope().as_deref(), Some("attn"));
+    }
+
+    #[test]
+    fn test_within_and_scoped_name_inside_the_current_scope() {
+        assert_eq!(scoped("lm_head"), "lm_head");
+        let _m = name_scope("model");
+        let _l = name_scope("layers.3");
+        assert_eq!(scoped("mlp_residual"), "model.layers.3.mlp_residual");
+        assert_eq!(
+            within("self_attn", || within("q_proj", current_scope)).as_deref(),
+            Some("model.layers.3.self_attn.q_proj")
+        );
+        assert_eq!(current_scope().as_deref(), Some("model.layers.3"));
     }
 }

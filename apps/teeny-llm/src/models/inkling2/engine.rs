@@ -36,7 +36,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::Context;
-use teeny_core::graph::{DtypeRepr, Graph, Op, SymTensor};
+use teeny_core::graph::{Graph, Op, SymTensor};
 use teeny_core::model::LoweringMode;
 use teeny_kernels::graph::TritonLowering;
 use teeny_runtime as runtime;
@@ -51,6 +51,7 @@ use super::model::{LayerInputs, build_embed, build_head, build_layer, build_mess
 use super::runner::{State, argmax, cache_slots, checkpoint_name, plan};
 use super::session::{Action, actions, message_states};
 use super::weights::Checkpoint;
+use crate::models::graph::StepBuilder;
 
 /// A compiled graph with its outputs, ready to run.
 struct Compiled<'d> {
@@ -489,43 +490,9 @@ impl<'d> Compiled<'d> {
     }
 }
 
-/// Builds a graph whose inputs are created in feed order.
-struct Builder {
-    graph: std::rc::Rc<std::cell::RefCell<Graph>>,
-    first: SymTensor,
-}
-
-impl Builder {
-    /// A graph whose first input is `shape`, `None` for a dimension that follows the
-    /// row count: the token count, for a graph that runs on several tokens at once.
-    fn new_dyn(shape: &[Option<usize>]) -> Self {
-        let (first, graph) = SymTensor::input(DtypeRepr::F32, shape.to_vec());
-        Self { graph, first }
-    }
-
-    fn input(&self, shape: &[usize]) -> SymTensor {
-        let shape: Vec<Option<usize>> = shape.iter().map(|&d| Some(d)).collect();
-        self.input_dyn(&shape)
-    }
-
-    fn input_dyn(&self, shape: &[Option<usize>]) -> SymTensor {
-        let shape: Vec<Option<usize>> = shape.to_vec();
-        let node_id =
-            self.graph
-                .borrow_mut()
-                .add_node(Op::Input, vec![], DtypeRepr::F32, shape.clone());
-        SymTensor {
-            node_id,
-            graph: self.graph.clone(),
-            dtype: DtypeRepr::F32,
-            shape,
-        }
-    }
-}
-
 /// One layer's graph, as the engine compiles it: the token count left to the row count.
 pub(crate) struct LayerGraph {
-    builder: Builder,
+    graph: std::rc::Rc<std::cell::RefCell<Graph>>,
     out: super::model::Layer,
     /// Its KV cache: the inputs holding it, and the ops computing a step's rows.
     state: StateSlots,
@@ -546,7 +513,7 @@ impl LayerGraph {
         let kw = cfg.sconv_kernel_size - 1;
         let core = cfg.loop_config.core_start..cfg.loop_config.core_end;
         let t = None;
-        let b = Builder::new_dyn(&[t, Some(hid)]);
+        let mut b = StepBuilder::new(&[t, Some(hid)]);
         let boundary = layer.is_multiple_of(cfg.n_layers_per_attn_res_block);
         let mlp_states = n_states + usize::from(boundary);
         // [T, n, hidden]: the same bytes as the [T * n, hidden] the block
@@ -557,15 +524,14 @@ impl LayerGraph {
         let v_hist = b.input(&[kw, kv]);
         let attn_hist = b.input(&[kw, hid]);
         let mlp_hist = b.input(&[kw, hid]);
-        let k_cache = b.input(&[capacity, kv]);
-        let v_cache = b.input(&[capacity, kv]);
+        let cache = b.kv_cache(capacity, kv);
         let msgs: Option<Vec<SymTensor>> = core
             .contains(&layer)
             .then(|| (0..4).map(|_| b.input_dyn(&[t, Some(hid)])).collect());
         let scale = msgs.as_ref().map(|_| b.input_dyn(&[t, Some(hid)]));
         let msg_refs: Option<[&SymTensor; 4]> = msgs.as_ref().map(|m| [&m[0], &m[1], &m[2], &m[3]]);
         let inputs = LayerInputs {
-            x: &b.first,
+            x: b.first(),
             block_states: &block_states,
             n_states,
             mlp_block_states: &mlp_block_states,
@@ -574,8 +540,8 @@ impl LayerGraph {
             v_hist: &v_hist,
             attn_hist: &attn_hist,
             mlp_hist: &mlp_hist,
-            k_cache: &k_cache,
-            v_cache: &v_cache,
+            k_cache: &cache.k,
+            v_cache: &cache.v,
             messages: msg_refs,
             msg_scale: scale.as_ref(),
             // One graph serves the whole sequence, so the bias has to be as wide
@@ -583,12 +549,9 @@ impl LayerGraph {
             bias_width: Some(capacity),
         };
         let out = build_layer::<f32>(cfg, layer, &inputs, past.clone());
-        let state = StateSlots {
-            caches: [k_cache.node_id, v_cache.node_id],
-            rows: [out.k.node_id, out.v.node_id],
-        };
+        let state = b.kv_rows(&cache, &out.k, &out.v);
         Self {
-            builder: b,
+            graph: b.finish().0,
             out,
             state,
         }
@@ -616,7 +579,7 @@ impl LayerGraph {
     ) -> anyhow::Result<RuntimeModel<'d>> {
         let lowering = TritonLowering::new();
         let target = runtime::default_target(device)?;
-        let g: &Graph = &self.builder.graph.borrow();
+        let g: &Graph = &self.graph.borrow();
         RuntimeModel::compile_with(
             device,
             g,
@@ -725,19 +688,22 @@ pub(crate) fn graph_specs(
     }
     let t = None;
     let mut specs = Vec::with_capacity(cfg.num_hidden_layers + 3);
-    let spec =
-        |key: String, layer: usize, b: Builder, outs: Vec<SymTensor>, runs: usize| GraphSpec {
-            key,
-            layer,
-            graph: b.graph,
-            outs,
-            runs: runs as f64,
-            state: None,
-        };
+    let spec = |key: String,
+                layer: usize,
+                graph: std::rc::Rc<std::cell::RefCell<Graph>>,
+                outs: Vec<SymTensor>,
+                runs: usize| GraphSpec {
+        key,
+        layer,
+        graph,
+        outs,
+        runs: runs as f64,
+        state: None,
+    };
 
-    let b = Builder::new_dyn(&[t]);
-    let out = build_embed::<f32>(cfg, &b.first);
-    specs.push(spec("embed".into(), 0, b, vec![out], 1));
+    let b = StepBuilder::new(&[t]);
+    let out = build_embed::<f32>(cfg, b.first());
+    specs.push(spec("embed".into(), 0, b.finish().0, vec![out], 1));
 
     for (layer, &n_states) in blocks.iter().enumerate().take(cfg.num_hidden_layers) {
         let built = LayerGraph::build(cfg, layer, n_states, capacity, past);
@@ -747,7 +713,7 @@ pub(crate) fn graph_specs(
             ..spec(
                 format!("layer{layer}"),
                 layer,
-                built.builder,
+                built.graph,
                 outs,
                 layer_runs[layer],
             )
@@ -755,11 +721,11 @@ pub(crate) fn graph_specs(
     }
 
     let n = message_states(cfg).max(1);
-    let b = Builder::new_dyn(&[t, Some(n), Some(hid)]);
+    let b = StepBuilder::new(&[t, Some(n), Some(hid)]);
     let partial = b.input_dyn(&[t, Some(hid)]);
-    let built = build_message_block::<f32>(cfg, &b.first, &partial, n);
+    let built = build_message_block::<f32>(cfg, b.first(), &partial, n);
     let flat: Vec<SymTensor> = built.iter().flatten().cloned().collect();
-    specs.push(spec("messages".into(), 0, b, flat, message_runs));
+    specs.push(spec("messages".into(), 0, b.finish().0, flat, message_runs));
 
     // The head sees the block states the last layer left behind: every boundary the token
     // crossed is one block state. The core's later passes restart from its entry state, so
@@ -767,10 +733,10 @@ pub(crate) fn graph_specs(
     let per = cfg.n_layers_per_attn_res_block;
     let head_states = (0..cfg.num_hidden_layers).filter(|l| l % per == 0).count();
     // Per token like the layers, so a verify step can have every row's logits.
-    let b = Builder::new_dyn(&[t, Some(head_states.max(1)), Some(hid)]);
+    let b = StepBuilder::new(&[t, Some(head_states.max(1)), Some(hid)]);
     let partial = b.input_dyn(&[t, Some(hid)]);
-    let out = build_head::<f32>(cfg, &partial, &b.first, head_states, mup_width_multiplier);
-    specs.push(spec("head".into(), 0, b, vec![out], 1));
+    let out = build_head::<f32>(cfg, &partial, b.first(), head_states, mup_width_multiplier);
+    specs.push(spec("head".into(), 0, b.finish().0, vec![out], 1));
     Ok(specs)
 }
 
