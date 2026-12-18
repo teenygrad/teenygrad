@@ -14,22 +14,17 @@
  * limitations under the License.
  */
 
-//! FunctionGemma as a [`ChatModel`]: [`Model::load`](crate::models::Model::load) starts a worker thread that owns the
-//! device, the compiled step graphs and the KV cache, and [`FunctionGemmaChat`] sends it
-//! requests and streams the replies back.
+//! FunctionGemma as a chat model, served by `models::serving`: its engine (the
+//! compiled step graphs and the KV cache) and its chat format (the template, and the
+//! function calls in its replies).
 //!
-//! The runner is synchronous and borrows its device (`CompiledStep<'d>`), so it never
-//! leaves the worker. Requests run one at a time, in the order they arrive, and the KV
-//! cache is kept between them: a conversation re-sent with one more turn only processes
-//! the new turn.
+//! The KV cache is kept between requests: a conversation re-sent with one more turn only
+//! processes the new turn.
 
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::sync::mpsc;
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use futures::channel::{mpsc as async_mpsc, oneshot};
-use futures::future::BoxFuture;
 use serde_json::{Value, json};
 use teeny_runtime as runtime;
 
@@ -37,13 +32,13 @@ use super::GemmaConfig;
 use super::chat::{Chat, parse_calls};
 use super::runner::{CompiledStep, Session, Weights, argmax};
 use crate::chat::{
-    Capabilities, ChatEvent, ChatFinishReason, ChatModel, ChatRequest, ChatStream, ChatUsage,
-    ContentPart, Delta, Message, ToolCallDelta, ToolCallKind, ToolChoice, ToolKind, ToolSupport,
+    Capabilities, ChatEvent, ChatFinishReason, ChatRequest, ContentPart, Delta, Message,
+    ToolCallDelta, ToolCallKind, ToolChoice, ToolKind, ToolSupport,
 };
+use crate::models::serving::{self, ChatFormat, Engine, Reply, Serve, Served};
 use crate::models::{LoadOptions, LoadedModel, Model};
-use crate::timings::Recorder;
-use crate::tokenizer::{HfTokenizer, Tokenizer};
-use crate::{Error, ModelInfo, Result};
+use crate::tokenizer::StreamDecoder;
+use crate::{Error, Result};
 
 /// The KV cache size when [`LoadOptions::context_length`] is not given.
 pub const DEFAULT_CONTEXT: u32 = 1024;
@@ -74,73 +69,20 @@ fn next_call_id() -> String {
 /// `<start_function_response>` (the model waits for a tool's result) and `<end_of_turn>`.
 const STOP_IDS: [u32; 3] = [1, 50, 106];
 
-/// The worker thread's stack: compiling step graphs recurses more deeply than a spawned
-/// thread's default 2 MiB allows for.
-const WORKER_STACK: usize = 32 * 1024 * 1024;
-
 /// Loads FunctionGemma for [`Model::load`]: the weights, the device and both step graphs,
 /// on a worker thread that then serves chat requests.
 pub(crate) fn load(model: Model, options: &LoadOptions) -> Result<LoadedModel> {
-    let dir = model.prepare(options)?;
-    let parameters = model.parameter_count(&dir)?;
-    let context = options.context_length_for(model, DEFAULT_CONTEXT)?;
-    let tokenizer: Arc<dyn Tokenizer> =
-        Arc::new(HfTokenizer::from_file(&dir.join("tokenizer.json"))?);
-
-    let (jobs, inbox) = mpsc::channel::<Job>();
-    let (ready_tx, ready) = mpsc::sync_channel::<Result<()>>(1);
-    let progress = options.clone();
-    let worker = std::thread::Builder::new()
-        .name(format!("{model}"))
-        .stack_size(WORKER_STACK)
-        .spawn(move || {
-            let worker = Worker::start(&dir, context as usize, &progress);
-            let (device, mut parts) = match worker {
-                Ok(w) => w,
-                Err(e) => {
-                    let _ = ready_tx.send(Err(e));
-                    return;
-                }
-            };
-            let compiled = parts.compile(&device, &progress);
-            let (mut chunk, mut one) = match compiled {
-                Ok(steps) => steps,
-                Err(e) => {
-                    let _ = ready_tx.send(Err(e));
-                    return;
-                }
-            };
-            drop(parts.weights.take());
-            let _ = ready_tx.send(Ok(()));
-            // Runs until every handle is dropped, which closes the channel.
-            for job in inbox {
-                parts.run(&device, &mut chunk, &mut one, job);
-            }
-        })
-        .map_err(|e| Error::Inference(format!("starting the {model} worker thread: {e}")))?;
-    ready.recv().map_err(|_| {
-        Error::Inference(format!(
-            "the {model} worker stopped while loading (it panicked)"
-        ))
-    })??;
-    options.report("ready");
-
-    let chat = Arc::new(FunctionGemmaChat {
-        info: ModelInfo {
-            id: model.tag().to_owned(),
-            created: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs()),
-            owned_by: "google".to_owned(),
+    serving::load(
+        model,
+        options,
+        Served {
+            default_context: DEFAULT_CONTEXT,
+            owned_by: "google",
+            capabilities,
         },
-        capabilities: capabilities(context),
-        jobs,
-        worker: Some(worker),
-    });
-    Ok(LoadedModel::from_chat(chat)
-        .with_model(model)
-        .with_parameters(parameters)
-        .with_tokenizer(tokenizer))
+        GemmaFormat::load,
+        start,
+    )
 }
 
 /// What FunctionGemma does: text in and out with function calling (several calls a
@@ -161,281 +103,172 @@ pub fn capabilities(context_length: u32) -> Capabilities {
     }
 }
 
-/// FunctionGemma, loaded and served by its worker thread.
-pub struct FunctionGemmaChat {
-    info: ModelInfo,
-    capabilities: Capabilities,
-    jobs: mpsc::Sender<Job>,
-    /// The worker thread, joined when the last handle goes.
-    worker: Option<std::thread::JoinHandle<()>>,
-}
-
-impl Drop for FunctionGemmaChat {
-    /// Closes the job channel, which ends the worker, and waits for it to free the device.
-    /// Without the wait, a process that drops the model and exits races the worker's
-    /// cleanup against the driver's own shutdown.
-    fn drop(&mut self) {
-        let (closed, _) = mpsc::channel();
-        drop(std::mem::replace(&mut self.jobs, closed));
-        if let Some(worker) = self.worker.take() {
-            // A worker that panicked has nothing left to free.
-            let _ = worker.join();
-        }
-    }
-}
-
-/// A request for the worker: the chat template's inputs, how to shape the reply, and
-/// where to send it.
-struct Job {
-    /// When the request was accepted, so its timings include waiting for the worker.
-    accepted: std::time::Instant,
-    messages: Value,
-    tools: Value,
-    plan: ReplyPlan,
-    started: oneshot::Sender<Result<()>>,
-    events: async_mpsc::UnboundedSender<Result<ChatEvent>>,
-}
-
-impl ChatModel for FunctionGemmaChat {
-    fn info(&self) -> ModelInfo {
-        self.info.clone()
-    }
-
-    fn capabilities(&self) -> Capabilities {
-        self.capabilities.clone()
-    }
-
-    fn chat(&self, request: ChatRequest) -> BoxFuture<'_, Result<ChatStream>> {
-        Box::pin(async move {
-            let (messages, tools) = template_inputs(&request)?;
-            let plan = ReplyPlan::for_request(&request);
-            let (started, on_start) = oneshot::channel();
-            let (events, stream) = async_mpsc::unbounded();
-            self.jobs
-                .send(Job {
-                    accepted: std::time::Instant::now(),
-                    messages,
-                    tools,
-                    plan,
-                    started,
-                    events,
-                })
-                .map_err(|_| self.stopped())?;
-            on_start.await.map_err(|_| self.stopped())??;
-            let stream: ChatStream = Box::pin(stream);
-            Ok(stream)
-        })
-    }
-}
-
-impl FunctionGemmaChat {
-    fn stopped(&self) -> Error {
-        Error::Inference(format!(
-            "the {} worker thread has stopped (it panicked); reload the model",
-            self.info.id
-        ))
-    }
-}
-
-/// The parts of a loaded model that live on its worker thread.
-struct Worker<'d> {
-    cfg: GemmaConfig,
-    chat: Chat,
-    session: Session<'d>,
-    weights: Option<Weights>,
-    stop: Vec<u32>,
-}
-
 fn weights_error(what: &str, e: anyhow::Error) -> Error {
     Error::Weights(format!("{what}: {e:#}"))
 }
 
-fn inference_error(e: anyhow::Error) -> Error {
-    Error::Inference(format!("{e:#}"))
-}
-
-impl<'d> Worker<'d> {
-    /// Reads the config, template and weights and opens the device.
-    fn start(
-        dir: &std::path::Path,
-        context: usize,
-        options: &LoadOptions,
-    ) -> Result<(runtime::Device<'d>, Self)> {
-        let cfg = GemmaConfig::load(&dir.join("config.json"))
-            .map_err(|e| weights_error("reading config.json", e))?;
-        let chat = Chat::load(dir).map_err(|e| weights_error("reading the chat template", e))?;
-        options.report("loading weights");
-        let weights = Weights::load(&dir.join("model.safetensors"))
-            .map_err(|e| weights_error("reading model.safetensors", e))?;
-        options.report(&format!("opening the {} device", runtime::BACKEND_NAME));
-        let device = runtime::open().map_err(|e| {
-            Error::Inference(format!(
+/// The worker: reads the config and weights, opens the device, compiles the chunked and
+/// one-token step graphs, then serves requests.
+fn start(serve: Serve<GemmaFormat>, dir: &Path, context: usize, options: &LoadOptions) {
+    let cfg = match GemmaConfig::load(&dir.join("config.json")) {
+        Ok(c) => c,
+        Err(e) => return serve.fail(weights_error("reading config.json", e)),
+    };
+    options.report("loading weights");
+    let weights = match Weights::load(&dir.join("model.safetensors")) {
+        Ok(w) => w,
+        Err(e) => return serve.fail(weights_error("reading model.safetensors", e)),
+    };
+    options.report(&format!("opening the {} device", runtime::BACKEND_NAME));
+    let device = match runtime::open() {
+        Ok(d) => d,
+        Err(e) => {
+            return serve.fail(Error::Inference(format!(
                 "opening the {} device: {e:#}",
                 runtime::BACKEND_NAME
-            ))
-        })?;
-        let mut stop = cfg.eos_token_id.ids();
-        stop.extend(STOP_IDS);
-        let session = Session::new(cfg.clone(), context);
-        Ok((
-            device,
-            Self {
-                cfg,
-                chat,
-                session,
-                weights: Some(weights),
-                stop,
-            },
-        ))
-    }
+            )));
+        }
+    };
+    let mut session = Session::new(cfg.clone(), context);
+    let (chunk, one) = match compile(&device, &cfg, &weights, &mut session, options) {
+        Ok(steps) => steps,
+        Err(e) => return serve.fail(e),
+    };
+    // The compiled steps hold their own copies.
+    drop(weights);
+    serve.run(&mut GemmaEngine {
+        device: &device,
+        session,
+        chunk,
+        one,
+    });
+}
 
-    /// Compiles the chunked and one-token step graphs and loads the weights into them.
-    fn compile(
-        &mut self,
-        device: &runtime::Device<'d>,
-        options: &LoadOptions,
-    ) -> Result<(CompiledStep<'d>, CompiledStep<'d>)> {
-        let weights = self
-            .weights
-            .as_ref()
-            .ok_or_else(|| Error::Weights("the weights were already released".into()))?;
-        let capacity = self.session.cache.capacity();
-        let compile = |tokens: usize| {
-            options.report(&format!("compiling the {tokens}-token step"));
-            CompiledStep::new(
-                device,
-                &self.cfg,
-                weights,
-                tokens,
-                capacity,
-                &self.session.past(),
-            )
+/// Compiles the chunked and one-token step graphs, loads the weights into them, and
+/// allocates the KV cache.
+fn compile<'d>(
+    device: &runtime::Device<'d>,
+    cfg: &GemmaConfig,
+    weights: &Weights,
+    session: &mut Session<'d>,
+    options: &LoadOptions,
+) -> Result<(CompiledStep<'d>, CompiledStep<'d>)> {
+    let capacity = session.cache.capacity();
+    let compile = |tokens: usize| {
+        options.report(&format!("compiling the {tokens}-token step"));
+        CompiledStep::new(device, cfg, weights, tokens, capacity, &session.past())
             .map_err(|e| Error::Inference(format!("compiling the {tokens}-token step: {e:#}")))
-        };
-        let chunk = compile(CHUNK)?;
-        let one = compile(1)?;
-        self.session
-            .allocate(device, &one)
-            .map_err(|e| Error::Inference(format!("allocating the KV cache: {e:#}")))?;
-        Ok((chunk, one))
+    };
+    let chunk = compile(CHUNK)?;
+    let one = compile(1)?;
+    session
+        .allocate(device, &one)
+        .map_err(|e| Error::Inference(format!("allocating the KV cache: {e:#}")))?;
+    Ok((chunk, one))
+}
+
+/// FunctionGemma on its device: the session and its two compiled steps.
+struct GemmaEngine<'r, 'd: 'r> {
+    device: &'r runtime::Device<'d>,
+    session: Session<'d>,
+    /// The step for [`CHUNK`] tokens, which runs prompts.
+    chunk: CompiledStep<'d>,
+    /// The one-token step.
+    one: CompiledStep<'d>,
+}
+
+impl Engine for GemmaEngine<'_, '_> {
+    fn capacity(&self) -> usize {
+        self.session.cache.capacity()
     }
 
-    /// Answers `job`, streaming its events. A client that goes away stops the generation.
-    fn run(
-        &mut self,
-        device: &runtime::Device<'d>,
-        chunk: &mut CompiledStep<'d>,
-        one: &mut CompiledStep<'d>,
-        job: Job,
-    ) {
-        let Job {
-            accepted,
-            messages,
-            tools,
-            plan,
-            started,
-            events,
-        } = job;
-        let prompt = match self.prompt(&messages, &tools) {
-            Ok(p) => p,
-            Err(e) => {
-                let _ = started.send(Err(e));
-                return;
-            }
-        };
+    fn len(&self) -> usize {
+        self.session.cache.len()
+    }
+
+    fn prefill(&mut self, prompt: &[u32]) -> anyhow::Result<(Vec<f32>, usize)> {
         // What `feed` keeps: the shared prefix, less the token it must run.
         let cached = self
             .session
             .cache
-            .shared(&prompt)
+            .shared(prompt)
             .min(prompt.len().saturating_sub(1));
-        let mut timings = Recorder::accepted_at(accepted);
-        timings.begin_prompt();
-        let mut logits = match self.session.feed(device, chunk, one, &prompt) {
-            Ok(l) => l,
-            Err(e) => {
-                let _ = started.send(Err(inference_error(e)));
-                return;
-            }
-        };
-        timings.end_prompt(prompt.len() - cached, cached);
-        if started.send(Ok(())).is_err() {
-            return;
-        }
-
-        let room = self.session.cache.capacity() - self.session.cache.len();
-        let limit = plan.max_tokens.map_or(room, |n| n.min(room));
-        let mut reply = ReplyAssembler::new(plan);
-        let mut decoder = self.chat.stream_decoder();
-        let mut generated = 0usize;
-        let send = |e: Result<ChatEvent>| events.unbounded_send(e).is_ok();
-        let outcome = loop {
-            let tok = argmax(&logits);
-            timings.token();
-            generated += 1;
-            let piece = match decoder.step(tok) {
-                Ok(p) => p.unwrap_or_default(),
-                Err(e) => break Err(e),
-            };
-            let (out, done) = match reply.push(&piece) {
-                Ok(r) => r,
-                Err(e) => break Err(e),
-            };
-            if !out.into_iter().all(|e| send(Ok(e))) {
-                // The client went away: stop generating.
-                return;
-            }
-            if done || self.stop.contains(&tok) {
-                break Ok(false);
-            }
-            if generated >= limit {
-                break Ok(true);
-            }
-            logits = match self.session.step(device, one, &[tok]) {
-                Ok(l) => l,
-                Err(e) => break Err(inference_error(e)),
-            };
-        };
-        match outcome {
-            Ok(hit_limit) => {
-                for e in reply.finish(hit_limit) {
-                    send(Ok(e));
-                }
-                send(Ok(ChatEvent::Timings(timings.finish())));
-                send(Ok(ChatEvent::Usage(ChatUsage {
-                    prompt_tokens: count(prompt.len()),
-                    completion_tokens: count(generated),
-                    cached_prompt_tokens: count(cached),
-                    ..ChatUsage::default()
-                })));
-            }
-            Err(e) => {
-                send(Err(e));
-            }
-        }
+        let logits = self
+            .session
+            .feed(self.device, &mut self.chunk, &mut self.one, prompt)?;
+        Ok((logits, cached))
     }
 
-    /// The prompt's token ids, refused if it leaves no room in the context for a reply.
-    fn prompt(&self, messages: &Value, tools: &Value) -> Result<Vec<u32>> {
-        let prompt = self
-            .chat
-            .prompt(messages, tools)
-            .map_err(|e| Error::InvalidRequest(format!("rendering the chat template: {e:#}")))?;
-        let capacity = self.session.cache.capacity();
-        if prompt.len() >= capacity {
-            return Err(Error::InvalidRequest(format!(
-                "the conversation is {} tokens, which leaves no room for a reply in the \
-                 model's {capacity}-token context; shorten it or load the model with a \
-                 longer context",
-                prompt.len()
-            )));
-        }
-        Ok(prompt)
+    fn step(&mut self, token: u32) -> anyhow::Result<Vec<f32>> {
+        self.session.step(self.device, &mut self.one, &[token])
+    }
+
+    fn pick(&self, logits: &[f32]) -> u32 {
+        argmax(logits)
     }
 }
 
 fn count(n: usize) -> u32 {
     u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+/// FunctionGemma's chat template, and how its replies carry function calls.
+struct GemmaFormat {
+    chat: Chat,
+    /// Token ids that end a reply.
+    stop: Vec<u32>,
+}
+
+impl GemmaFormat {
+    fn load(dir: &Path) -> Result<Self> {
+        let cfg = GemmaConfig::load(&dir.join("config.json"))
+            .map_err(|e| weights_error("reading config.json", e))?;
+        let chat = Chat::load(dir).map_err(|e| weights_error("reading the chat template", e))?;
+        let mut stop = cfg.eos_token_id.ids();
+        stop.extend(STOP_IDS);
+        Ok(Self { chat, stop })
+    }
+}
+
+impl ChatFormat for GemmaFormat {
+    type Plan = ReplyPlan;
+
+    fn prepare(&self, request: &ChatRequest) -> Result<(Vec<u32>, ReplyPlan)> {
+        let (messages, tools) = template_inputs(request)?;
+        let prompt = self
+            .chat
+            .prompt(&messages, &tools)
+            .map_err(|e| Error::InvalidRequest(format!("rendering the chat template: {e:#}")))?;
+        Ok((prompt, ReplyPlan::for_request(request)))
+    }
+
+    fn reply<'a>(&'a self, plan: ReplyPlan) -> Box<dyn Reply + 'a> {
+        Box::new(GemmaReply {
+            decoder: self.chat.stream_decoder(),
+            assembler: ReplyAssembler::new(plan),
+            stop: &self.stop,
+        })
+    }
+}
+
+/// A reply as it is generated: decoded a token at a time, then assembled into content
+/// and function calls.
+struct GemmaReply<'a> {
+    decoder: Box<dyn StreamDecoder + Send + 'a>,
+    assembler: ReplyAssembler,
+    stop: &'a [u32],
+}
+
+impl Reply for GemmaReply<'_> {
+    fn push(&mut self, token: u32) -> Result<(Vec<ChatEvent>, bool)> {
+        let piece = self.decoder.step(token)?.unwrap_or_default();
+        let (events, done) = self.assembler.push(&piece)?;
+        Ok((events, done || self.stop.contains(&token)))
+    }
+
+    fn finish(self: Box<Self>, hit_limit: bool) -> Vec<ChatEvent> {
+        self.assembler.finish(hit_limit)
+    }
 }
 
 /// The chat template's `messages` and `tools` for `request`, as Hugging Face's
@@ -740,7 +573,7 @@ impl ReplyAssembler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chat::{AssistantMessage, Sampling, Tool, ToolCall, collect};
+    use crate::chat::{AssistantMessage, ChatStream, ChatUsage, Sampling, Tool, ToolCall, collect};
 
     fn weather() -> Tool {
         Tool {

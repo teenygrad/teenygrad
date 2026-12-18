@@ -20,15 +20,16 @@
 
 use std::path::Path;
 
-use minijinja::{Environment, context};
+use minijinja::context;
 use serde_json::Value;
 
+use crate::models::template::ChatTemplate;
 use crate::tokenizer::{AddSpecial, HfTokenizer, SpecialTokens, StreamDecoder, Tokenizer};
 
 /// The tokenizer and chat template of a Hugging Face model folder.
 pub struct Chat {
     tokenizer: HfTokenizer,
-    env: Environment<'static>,
+    template: ChatTemplate,
     bos: String,
 }
 
@@ -37,27 +38,11 @@ impl Chat {
     /// `special_tokens_map.json` in `dir`.
     pub fn load(dir: &Path) -> anyhow::Result<Self> {
         let tokenizer = HfTokenizer::from_file(&dir.join("tokenizer.json"))?;
-        let template = std::fs::read_to_string(dir.join("chat_template.jinja"))
-            .map_err(|e| anyhow::anyhow!("reading {}/chat_template.jinja: {e}", dir.display()))?;
-        let special: Value = serde_json::from_str(
-            &std::fs::read_to_string(dir.join("special_tokens_map.json")).map_err(|e| {
-                anyhow::anyhow!("reading {}/special_tokens_map.json: {e}", dir.display())
-            })?,
-        )?;
-        let bos = match &special["bos_token"] {
-            Value::String(s) => s.clone(),
-            v => v["content"]
-                .as_str()
-                .ok_or_else(|| anyhow::anyhow!("special_tokens_map.json has no bos_token"))?
-                .to_string(),
-        };
-        let mut env = Environment::new();
-        minijinja_contrib::add_to_environment(&mut env);
-        env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
-        env.add_template_owned("chat", template)?;
+        let template = ChatTemplate::load(dir)?;
+        let bos = template.special_token("bos_token")?;
         Ok(Self {
             tokenizer,
-            env,
+            template,
             bos,
         })
     }
@@ -69,12 +54,12 @@ impl Chat {
         } else {
             None
         };
-        Ok(self.env.get_template("chat")?.render(context! {
+        self.template.render(context! {
             messages => messages,
             tools => tools,
             bos_token => &self.bos,
             add_generation_prompt => true,
-        })?)
+        })
     }
 
     /// The token ids of `messages` and `tools`, as Hugging Face's
