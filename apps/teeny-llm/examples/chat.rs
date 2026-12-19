@@ -251,8 +251,8 @@ fn precompile(args: &Args, model: Model, device: &str) -> anyhow::Result<u32> {
     match model {
         #[cfg(feature = "functiongemma3")]
         Model::FunctionGemma3 => {
+            use teeny_llm::models::decoder::runner::CompiledStep;
             use teeny_llm::models::functiongemma::GemmaConfig;
-            use teeny_llm::models::functiongemma::runner::CompiledStep;
             use teeny_llm::models::functiongemma::serve::{CHUNK, DEFAULT_CONTEXT};
             use teeny_runtime as runtime;
 
@@ -264,10 +264,10 @@ fn precompile(args: &Args, model: Model, device: &str) -> anyhow::Result<u32> {
             );
             let context = args.context.unwrap_or(DEFAULT_CONTEXT);
             let model_dir = model.prepare(&load_options(args))?;
-            let cfg = GemmaConfig::load(&model_dir.join("config.json"))?;
+            let spec = GemmaConfig::load(&model_dir.join("config.json"))?.decoder();
             let device = runtime::open()?;
             for tokens in [CHUNK, 1] {
-                CompiledStep::precompile(&device, &cfg, tokens, context as usize, args.aot.force)?;
+                CompiledStep::precompile(&device, &spec, tokens, context as usize, args.aot.force)?;
             }
             Ok(context)
         }

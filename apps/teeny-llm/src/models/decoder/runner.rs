@@ -14,11 +14,13 @@
  * limitations under the License.
  */
 
-//! Runs Gemma step graphs: loads a Hugging Face checkpoint, compiles a step graph per
-//! token count, and drives prompt processing and greedy decoding over a KV cache.
+//! Runs a [`DecoderSpec`]'s step graphs: loads a Hugging Face checkpoint, compiles a
+//! step graph per token count, and drives prompt processing and greedy decoding over a KV
+//! cache.
 
 use std::borrow::Cow;
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::Context as _;
 use teeny_core::graph::Graph;
@@ -31,9 +33,8 @@ use teeny_runtime::model::{CompileOptions, Feed, Pins, RuntimeModel};
 use teeny_runtime::split::{Kept, SplitDevice, SplitModel, SplitOptions, keep_split};
 use teeny_runtime::state::{StateBuffer, StateUpdate};
 
-use super::model::{CACHES_AT, StepGraph, build_step};
-use super::{GemmaConfig, PastLen};
-use crate::kernels::rope::rope_tables;
+use super::{DecoderSpec, StepGraph, build_step};
+use crate::kernels::attention::PastLen;
 use crate::kv::DeviceKvCache;
 
 /// A checkpoint, memory-mapped: tensors are read from the file as they are loaded into a
@@ -71,7 +72,7 @@ impl Weights {
 }
 
 /// Whether to print every node's time and each step's total to stderr
-/// (`TEENY_GEMMA_TRACE=1`).
+/// (`TEENY_GEMMA_TRACE=1`; the name predates other models).
 fn trace() -> bool {
     static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *TRACE.get_or_init(|| std::env::var_os("TEENY_GEMMA_TRACE").is_some_and(|v| v != "0"))
@@ -122,13 +123,13 @@ impl<'d> CompiledStep<'d> {
     /// Records, compiles and loads the step graph for `tokens` tokens.
     pub fn new(
         device: &runtime::Device<'d>,
-        cfg: &GemmaConfig,
+        spec: &DecoderSpec,
         weights: &Weights,
         tokens: usize,
         cache: usize,
         past: &PastLen,
     ) -> anyhow::Result<Self> {
-        let (mut model, out_idx) = Self::compile(device, cfg, tokens, cache, past, false)?;
+        let (mut model, out_idx) = Self::compile(device, spec, tokens, cache, past, false)?;
         model.set_trace(trace());
         let slots: Vec<(String, usize, usize)> = model.param_info_named().collect();
         let keys: Vec<String> = slots.iter().map(|(key, _, _)| key.clone()).collect();
@@ -148,14 +149,14 @@ impl<'d> CompiledStep<'d> {
     #[allow(clippy::too_many_arguments)]
     pub fn new_split(
         devices: &[&dyn SplitDevice<'d>],
-        cfg: &GemmaConfig,
+        spec: &DecoderSpec,
         weights: &Weights,
         tokens: usize,
         cache: usize,
         past: &PastLen,
         pins: &Pins,
     ) -> anyhow::Result<Self> {
-        let (model, out_idx) = Self::load_split(devices, cfg, weights, tokens, cache, past, pins)?;
+        let (model, out_idx) = Self::load_split(devices, spec, weights, tokens, cache, past, pins)?;
         Ok(Self {
             model: StepModel::Split(model),
             out_idx,
@@ -170,7 +171,7 @@ impl<'d> CompiledStep<'d> {
     #[allow(clippy::too_many_arguments)]
     pub fn new_split_if_faster(
         devices: &[&dyn SplitDevice<'d>],
-        cfg: &GemmaConfig,
+        spec: &DecoderSpec,
         weights: &Weights,
         tokens: usize,
         cache: usize,
@@ -179,9 +180,16 @@ impl<'d> CompiledStep<'d> {
         runs: usize,
     ) -> anyhow::Result<(Self, Kept)> {
         let (mut split, out_idx) =
-            Self::load_split(devices, cfg, weights, tokens, cache, past, pins)?;
-        let (mut alone, _) =
-            Self::load_split(devices, cfg, weights, tokens, cache, past, &Pins::default())?;
+            Self::load_split(devices, spec, weights, tokens, cache, past, pins)?;
+        let (mut alone, _) = Self::load_split(
+            devices,
+            spec,
+            weights,
+            tokens,
+            cache,
+            past,
+            &Pins::default(),
+        )?;
         // The new keys and values go into the cache, as a step's do.
         let kept = keep_split(&mut split, &mut alone, &out_idx[..1], runs)?;
         let model = match kept {
@@ -203,7 +211,7 @@ impl<'d> CompiledStep<'d> {
     #[allow(clippy::too_many_arguments)]
     fn load_split(
         devices: &[&dyn SplitDevice<'d>],
-        cfg: &GemmaConfig,
+        spec: &DecoderSpec,
         weights: &Weights,
         tokens: usize,
         cache: usize,
@@ -214,7 +222,7 @@ impl<'d> CompiledStep<'d> {
             graph,
             outputs,
             states,
-        } = build_step::<f32>(cfg, tokens, cache, past);
+        } = build_step(spec, tokens, cache, past);
         let graph: &Graph = &graph.borrow();
         let mut model = SplitModel::compile_options(
             devices,
@@ -254,12 +262,12 @@ impl<'d> CompiledStep<'d> {
     /// are already cached.
     pub fn precompile(
         device: &runtime::Device<'d>,
-        cfg: &GemmaConfig,
+        spec: &DecoderSpec,
         tokens: usize,
         cache: usize,
         force: bool,
     ) -> anyhow::Result<()> {
-        Self::compile(device, cfg, tokens, cache, &PastLen::default(), force).map(drop)
+        Self::compile(device, spec, tokens, cache, &PastLen::default(), force).map(drop)
     }
 
     /// Records and compiles the step graph, returning the model (weights not yet loaded)
@@ -268,11 +276,11 @@ impl<'d> CompiledStep<'d> {
     /// tuner's random ones.
     pub fn compile_for_tuning(
         device: &runtime::Device<'d>,
-        cfg: &GemmaConfig,
+        spec: &DecoderSpec,
         tokens: usize,
         cache: usize,
     ) -> anyhow::Result<RuntimeModel<'d>> {
-        let StepGraph { graph, .. } = build_step::<f32>(cfg, tokens, cache, &PastLen::default());
+        let StepGraph { graph, .. } = build_step(spec, tokens, cache, &PastLen::default());
         let graph: &Graph = &graph.borrow();
         let target = runtime::default_target(device)?;
         RuntimeModel::compile_with(
@@ -292,7 +300,7 @@ impl<'d> CompiledStep<'d> {
 
     fn compile(
         device: &runtime::Device<'d>,
-        cfg: &GemmaConfig,
+        spec: &DecoderSpec,
         tokens: usize,
         cache: usize,
         past: &PastLen,
@@ -302,7 +310,7 @@ impl<'d> CompiledStep<'d> {
             graph,
             outputs,
             states,
-        } = build_step::<f32>(cfg, tokens, cache, past);
+        } = build_step(spec, tokens, cache, past);
         let graph: &Graph = &graph.borrow();
         let lowering = TritonLowering::new();
         let (_, graph_to_dag) = lowering.lower_with_mapping(graph, LoweringMode::Inference)?;
@@ -350,8 +358,8 @@ impl<'d> CompiledStep<'d> {
         }
     }
 
-    /// Runs the step on `inputs` (the first [`CACHES_AT`] of
-    /// [`super::model::step_inputs`]) and the keys and values `cache` holds, writes the
+    /// Runs the step on `inputs` (the token ids and the position inputs, the first
+    /// [`DecoderSpec::caches_at`] of a step's) and the keys and values `cache` holds, writes the
     /// step's own into `cache` after them, and returns the logits. The caller counts them
     /// ([`teeny_kvcache::KvPositions::commit`]).
     pub fn run(
@@ -360,11 +368,6 @@ impl<'d> CompiledStep<'d> {
         inputs: &[&[f32]],
         cache: &DeviceKvCache<'d>,
     ) -> anyhow::Result<Vec<f32>> {
-        anyhow::ensure!(
-            inputs.len() == CACHES_AT,
-            "a step takes {CACHES_AT} inputs besides the KV cache, got {}",
-            inputs.len()
-        );
         let layers = cache.layers();
         anyhow::ensure!(
             1 + 2 * layers.len() == self.out_idx.len(),
@@ -406,10 +409,10 @@ impl<'d> CompiledStep<'d> {
     }
 }
 
-/// Gemma generation state: the config and the KV cache, with the tokens it holds.
+/// Generation state: the model and the KV cache, with the tokens it holds.
 pub struct Session<'d> {
-    /// The model config.
-    pub cfg: GemmaConfig,
+    /// The model.
+    pub spec: Arc<DecoderSpec>,
     /// The KV cache and the tokens whose keys and values it holds.
     pub cache: PrefixCache<DeviceKvCache<'d>>,
 }
@@ -417,10 +420,10 @@ pub struct Session<'d> {
 impl<'d> Session<'d> {
     /// A session over a cache with room for `capacity` tokens, which
     /// [`Self::allocate`] or the first step allocates on the step's device.
-    pub fn new(cfg: GemmaConfig, capacity: usize) -> Self {
-        let cache = DeviceKvCache::new(Self::layout(&cfg, capacity));
+    pub fn new(spec: Arc<DecoderSpec>, capacity: usize) -> Self {
+        let cache = DeviceKvCache::new(Self::layout(&spec, capacity));
         Self {
-            cfg,
+            spec,
             cache: PrefixCache::new(Box::new(cache)),
         }
     }
@@ -437,11 +440,11 @@ impl<'d> Session<'d> {
             .allocate(|layer, words| step.alloc_state(device, layer, words))
     }
 
-    /// The cache shape a `cfg` model with room for `capacity` tokens needs.
-    pub fn layout(cfg: &GemmaConfig, capacity: usize) -> KvLayout {
+    /// The cache shape `spec` needs with room for `capacity` tokens.
+    pub fn layout(spec: &DecoderSpec, capacity: usize) -> KvLayout {
         KvLayout {
-            layers: cfg.num_hidden_layers,
-            row: cfg.num_key_value_heads * cfg.head_dim,
+            layers: spec.layers,
+            row: spec.kv_row(),
             capacity,
         }
     }
@@ -502,14 +505,15 @@ impl<'d> Session<'d> {
         );
         let p0 = self.cache.len();
         let positions: Vec<usize> = (p0..p0 + ids.len()).collect();
-        let hd = self.cfg.head_dim;
-        let (cl, sl) = rope_tables(self.cfg.rope_local_base_freq, hd, &positions);
-        let (cg, sg) = rope_tables(self.cfg.rope_theta, hd, &positions);
         let idf: Vec<f32> = ids.iter().map(|&i| i as f32).collect();
+        let tables = self.spec.positions.values(&positions);
+        let inputs: Vec<&[f32]> = std::iter::once(idf.as_slice())
+            .chain(tables.iter().map(Vec::as_slice))
+            .collect();
 
         self.allocate(device, step)?;
         // The attention ops read `p0` from the cache's past length while the step runs.
-        let logits = step.run(device, &[&idf, &cl, &sl, &cg, &sg], self.cache.cache())?;
+        let logits = step.run(device, &inputs, self.cache.cache())?;
         self.cache.commit(ids)?;
         Ok(logits)
     }

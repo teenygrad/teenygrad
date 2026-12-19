@@ -17,15 +17,13 @@
 //! Gemma 3 text models (`Gemma3ForCausalLM`) on teenygrad, starting with Google's
 //! FunctionGemma (`google/functiongemma-270m-it`).
 //!
-//! [`model::build_step`] records one decoding step as a teeny graph; the host runs it
-//! for the prompt and then once per generated token, writing each step's keys and values
-//! into a KV cache on the device that runs it and feeding RoPE tables from
-//! [`rope_tables`](crate::kernels::rope::rope_tables).
-//!
-//! The step graph uses only the shared kernels in [`crate::kernels`], with Gemma's
-//! options: an embedding scaled by `sqrt(hidden)`, RMSNorm scaled by `1 + w`, and GeGLU
-//! (gated tanh-GELU). See `docs/running-models.md` for running it on CUDA,
-//! on a RISC-V board and on an x86_64 CPU.
+//! Gemma 3 is a standard decoder: [`GemmaConfig::decoder`] describes it as a
+//! [`DecoderSpec`](crate::models::decoder::DecoderSpec), whose step graph the host runs
+//! for the prompt and then once per generated token, with the
+//! [`runner`](crate::models::decoder::runner). What's FunctionGemma's own is its chat
+//! format: the prompt template, and the tool calls in its replies ([`chat`], [`tools`]).
+//! See `docs/running-models.md` for running it on CUDA, on a RISC-V board and on an x86_64
+//! CPU.
 
 #[cfg(not(feature = "backend"))]
 compile_error!(
@@ -34,11 +32,9 @@ compile_error!(
 
 pub mod chat;
 pub mod config;
-pub mod model;
-#[cfg(feature = "backend")]
-pub mod runner;
 #[cfg(feature = "backend")]
 pub mod serve;
+pub mod spec;
 pub mod tools;
 
 pub use crate::kernels::attention::PastLen;

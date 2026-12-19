@@ -14,9 +14,8 @@
  * limitations under the License.
  */
 
-//! FunctionGemma as a chat model, served by `models::serving`: its engine (the
-//! compiled step graphs and the KV cache) and its chat format (the template, and the
-//! function calls in its replies).
+//! FunctionGemma as a chat model, served by `models::serving`: its chat format (the
+//! template, and the function calls in its replies), on the standard decoder's engine.
 //!
 //! The KV cache is kept between requests: a conversation re-sent with one more turn only
 //! processes the new turn.
@@ -26,16 +25,15 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
-use teeny_runtime as runtime;
 
 use super::GemmaConfig;
 use super::chat::{Chat, parse_calls};
-use super::runner::{CompiledStep, Session, Weights, argmax};
 use crate::chat::{
     Capabilities, ChatEvent, ChatFinishReason, ChatRequest, ContentPart, Delta, Message,
     ToolCallDelta, ToolCallKind, ToolChoice, ToolKind, ToolSupport,
 };
-use crate::models::serving::{self, ChatFormat, Engine, Reply, Serve, Served};
+use crate::models::decoder;
+use crate::models::serving::{self, ChatFormat, Reply, Serve, Served};
 use crate::models::{LoadOptions, LoadedModel, Model};
 use crate::tokenizer::StreamDecoder;
 use crate::{Error, Result};
@@ -43,10 +41,7 @@ use crate::{Error, Result};
 /// The KV cache size when [`LoadOptions::context_length`] is not given.
 pub const DEFAULT_CONTEXT: u32 = 1024;
 
-/// Tokens per prompt-processing step: prompts run through a step compiled for this many
-/// tokens while a whole chunk remains, then a token at a time. Public so an ahead-of-time
-/// build compiles the steps loading will use.
-pub const CHUNK: usize = 16;
+pub use crate::models::decoder::serve::CHUNK;
 
 /// A fresh tool call id. OpenAI's contract is that ids are unique within a conversation,
 /// and a conversation spans many replies, so numbering a reply's calls from 0 would give
@@ -107,108 +102,12 @@ fn weights_error(what: &str, e: anyhow::Error) -> Error {
     Error::Weights(format!("{what}: {e:#}"))
 }
 
-/// The worker: reads the config and weights, opens the device, compiles the chunked and
-/// one-token step graphs, then serves requests.
+/// The worker: reads the config, then loads, compiles and serves the model as a standard
+/// decoder.
 fn start(serve: Serve<GemmaFormat>, dir: &Path, context: usize, options: &LoadOptions) {
-    let cfg = match GemmaConfig::load(&dir.join("config.json")) {
-        Ok(c) => c,
-        Err(e) => return serve.fail(weights_error("reading config.json", e)),
-    };
-    options.report("loading weights");
-    let weights = match Weights::load(&dir.join("model.safetensors")) {
-        Ok(w) => w,
-        Err(e) => return serve.fail(weights_error("reading model.safetensors", e)),
-    };
-    options.report(&format!("opening the {} device", runtime::BACKEND_NAME));
-    let device = match runtime::open() {
-        Ok(d) => d,
-        Err(e) => {
-            return serve.fail(Error::Inference(format!(
-                "opening the {} device: {e:#}",
-                runtime::BACKEND_NAME
-            )));
-        }
-    };
-    let mut session = Session::new(cfg.clone(), context);
-    let (chunk, one) = match compile(&device, &cfg, &weights, &mut session, options) {
-        Ok(steps) => steps,
-        Err(e) => return serve.fail(e),
-    };
-    // The compiled steps hold their own copies.
-    drop(weights);
-    serve.run(
-        &mut GemmaEngine {
-            device: &device,
-            session,
-            chunk,
-            one,
-        },
-        // No drafters yet: speculative decoding comes with #226.
-        None,
-    );
-}
-
-/// Compiles the chunked and one-token step graphs, loads the weights into them, and
-/// allocates the KV cache.
-fn compile<'d>(
-    device: &runtime::Device<'d>,
-    cfg: &GemmaConfig,
-    weights: &Weights,
-    session: &mut Session<'d>,
-    options: &LoadOptions,
-) -> Result<(CompiledStep<'d>, CompiledStep<'d>)> {
-    let capacity = session.cache.capacity();
-    let compile = |tokens: usize| {
-        options.report(&format!("compiling the {tokens}-token step"));
-        CompiledStep::new(device, cfg, weights, tokens, capacity, &session.past())
-            .map_err(|e| Error::Inference(format!("compiling the {tokens}-token step: {e:#}")))
-    };
-    let chunk = compile(CHUNK)?;
-    let one = compile(1)?;
-    session
-        .allocate(device, &one)
-        .map_err(|e| Error::Inference(format!("allocating the KV cache: {e:#}")))?;
-    Ok((chunk, one))
-}
-
-/// FunctionGemma on its device: the session and its two compiled steps.
-struct GemmaEngine<'r, 'd: 'r> {
-    device: &'r runtime::Device<'d>,
-    session: Session<'d>,
-    /// The step for [`CHUNK`] tokens, which runs prompts.
-    chunk: CompiledStep<'d>,
-    /// The one-token step.
-    one: CompiledStep<'d>,
-}
-
-impl Engine for GemmaEngine<'_, '_> {
-    fn capacity(&self) -> usize {
-        self.session.cache.capacity()
-    }
-
-    fn len(&self) -> usize {
-        self.session.cache.len()
-    }
-
-    fn prefill(&mut self, prompt: &[u32]) -> anyhow::Result<(Vec<f32>, usize)> {
-        // What `feed` keeps: the shared prefix, less the token it must run.
-        let cached = self
-            .session
-            .cache
-            .shared(prompt)
-            .min(prompt.len().saturating_sub(1));
-        let logits = self
-            .session
-            .feed(self.device, &mut self.chunk, &mut self.one, prompt)?;
-        Ok((logits, cached))
-    }
-
-    fn step(&mut self, token: u32) -> anyhow::Result<Vec<f32>> {
-        self.session.step(self.device, &mut self.one, &[token])
-    }
-
-    fn pick(&self, logits: &[f32]) -> u32 {
-        argmax(logits)
+    match GemmaConfig::load(&dir.join("config.json")) {
+        Ok(cfg) => decoder::serve::run(serve, dir, cfg.decoder(), context, options),
+        Err(e) => serve.fail(weights_error("reading config.json", e)),
     }
 }
 

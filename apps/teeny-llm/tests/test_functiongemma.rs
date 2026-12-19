@@ -22,9 +22,10 @@
 //! from `tests/fixtures/functiongemma/gen_reference.py` (`GEMMA_FIXTURES`); ignored by default.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
+use teeny_llm::models::decoder::runner::{CompiledStep, Session, Weights, argmax};
 use teeny_llm::models::functiongemma::GemmaConfig;
-use teeny_llm::models::functiongemma::runner::{CompiledStep, Session, Weights, argmax};
 use teeny_runtime as runtime;
 
 fn ids(path: &PathBuf) -> Vec<u32> {
@@ -103,7 +104,7 @@ fn test_functiongemma_matches_pytorch() -> anyhow::Result<()> {
         .and_then(|s| s.parse().ok())
         .unwrap_or(usize::MAX);
 
-    let cfg = GemmaConfig::load(&model_dir.join("config.json"))?;
+    let spec = Arc::new(GemmaConfig::load(&model_dir.join("config.json"))?.decoder());
     let weights = Weights::load(&model_dir.join("model.safetensors"))?;
     let prompt = ids(&fix.join("prompt_ids.txt"));
     let want_ids = ids(&fix.join("generated_ids.txt"));
@@ -111,16 +112,16 @@ fn test_functiongemma_matches_pytorch() -> anyhow::Result<()> {
 
     let device = runtime::open()?;
     let capacity = (prompt.len() + want_ids.len()).next_multiple_of(64);
-    let mut session = Session::new(cfg.clone(), capacity);
+    let mut session = Session::new(spec.clone(), capacity);
     let mut prefill = CompiledStep::new(
         &device,
-        &cfg,
+        &spec,
         &weights,
         prompt.len(),
         capacity,
         &session.past(),
     )?;
-    let mut decode = CompiledStep::new(&device, &cfg, &weights, 1, capacity, &session.past())?;
+    let mut decode = CompiledStep::new(&device, &spec, &weights, 1, capacity, &session.past())?;
 
     let mut worst = 0.0f32;
     let mut logits = session.step(&device, &mut prefill, &prompt)?;
@@ -151,7 +152,7 @@ fn test_functiongemma_matches_pytorch() -> anyhow::Result<()> {
 fn test_functiongemma_reuses_a_truncated_prefix() -> anyhow::Result<()> {
     let model_dir = PathBuf::from(std::env::var("GEMMA_MODEL_DIR").expect("set GEMMA_MODEL_DIR"));
     let fix = PathBuf::from(std::env::var("GEMMA_FIXTURES").expect("set GEMMA_FIXTURES"));
-    let cfg = GemmaConfig::load(&model_dir.join("config.json"))?;
+    let spec = Arc::new(GemmaConfig::load(&model_dir.join("config.json"))?.decoder());
     let weights = Weights::load(&model_dir.join("model.safetensors"))?;
     let first = ids(&fix.join("prompt_ids.txt"));
     // The same start, then other tokens, and fewer of them.
@@ -161,9 +162,9 @@ fn test_functiongemma_reuses_a_truncated_prefix() -> anyhow::Result<()> {
 
     let device = runtime::open()?;
     let capacity = first.len().next_multiple_of(64);
-    let mut session = Session::new(cfg.clone(), capacity);
-    let mut chunk = CompiledStep::new(&device, &cfg, &weights, 8, capacity, &session.past())?;
-    let mut one = CompiledStep::new(&device, &cfg, &weights, 1, capacity, &session.past())?;
+    let mut session = Session::new(spec.clone(), capacity);
+    let mut chunk = CompiledStep::new(&device, &spec, &weights, 8, capacity, &session.past())?;
+    let mut one = CompiledStep::new(&device, &spec, &weights, 1, capacity, &session.past())?;
 
     let fresh = session.feed(&device, &mut chunk, &mut one, &second)?;
     session.cache.clear();
@@ -184,8 +185,6 @@ fn test_functiongemma_reuses_a_truncated_prefix() -> anyhow::Result<()> {
 #[tokio::test]
 #[ignore = "needs GEMMA_MODEL_DIR (gated model)"]
 async fn test_functiongemma_serves_chat_with_tool_calls() -> anyhow::Result<()> {
-    use std::sync::Arc;
-
     use teeny_llm::chat::{
         AssistantMessage, ChatFinishReason, ChatModel, ChatRequest, Message, Tool, ToolKind,
         collect, validate,
@@ -309,7 +308,7 @@ fn test_functiongemma_split_across_gpu_and_cpu_matches_pytorch() -> anyhow::Resu
         .and_then(|s| s.parse().ok())
         .unwrap_or(8);
 
-    let cfg = GemmaConfig::load(&model_dir.join("config.json"))?;
+    let spec = Arc::new(GemmaConfig::load(&model_dir.join("config.json"))?.decoder());
     let weights = Weights::load(&model_dir.join("model.safetensors"))?;
     let prompt = ids(&fix.join("prompt_ids.txt"));
     let want_ids = ids(&fix.join("generated_ids.txt"));
@@ -323,10 +322,10 @@ fn test_functiongemma_split_across_gpu_and_cpu_matches_pytorch() -> anyhow::Resu
     let pins = Pins::parse("model.layers.1.*=x86, model.layers.4.mlp.*=x86")?;
 
     let capacity = (prompt.len() + want_ids.len()).next_multiple_of(64);
-    let mut session = Session::new(cfg.clone(), capacity);
+    let mut session = Session::new(spec.clone(), capacity);
     let mut prefill = CompiledStep::new_split(
         &devices,
-        &cfg,
+        &spec,
         &weights,
         prompt.len(),
         capacity,
@@ -335,7 +334,7 @@ fn test_functiongemma_split_across_gpu_and_cpu_matches_pytorch() -> anyhow::Resu
     )?;
     let mut decode = CompiledStep::new_split(
         &devices,
-        &cfg,
+        &spec,
         &weights,
         1,
         capacity,
@@ -388,7 +387,7 @@ fn test_functiongemma_split_across_gpu_and_cpu_matches_pytorch() -> anyhow::Resu
     // segments wait on every crossing, it is not expected to.
     let (_, kept) = CompiledStep::new_split_if_faster(
         &devices,
-        &cfg,
+        &spec,
         &weights,
         1,
         capacity,
