@@ -38,14 +38,10 @@ name = "teeny-fxgraph"
 release = false
 publish = false
 
-# Workspace tools, never published (`publish = false`): teeny-bench is the
-# benchmark harness and teeny-webapp the browser UI binary. Without this,
-# release-plz would still version, tag and changelog them.
-[[package]]
-name = "teeny-bench"
-release = false
-publish = false
-
+# teeny-webapp, the browser UI binary, isn't published (`publish = false`): its
+# build script runs npm, which neither the release workflow nor `cargo install`
+# can rely on (#544). Without this, release-plz would still version, tag and
+# changelog it.
 [[package]]
 name = "teeny-webapp"
 release = false
