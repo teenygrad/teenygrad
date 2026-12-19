@@ -6,6 +6,13 @@ pr_labels = ["release"]
 repo_url = "https://github.com/teenygrad/teenygrad"
 semver_check = true
 
+# Publish only when release-plz's own release PR is merged. With the default
+# (true), every push to main publishes any crate whose version isn't on
+# crates.io yet, so merging a release branch that adds crates publishes them at
+# the old version, built against the old versions of their dependencies, before
+# the release PR has bumped anything.
+release_always = false
+
 # The vendored onnx submodule (support/teeny-onnx/onnx) has 2 files that are
 # both tracked and gitignored by its own upstream .gitignore
 # (workflow_scripts/protobuf/build_protobuf_{unix.sh,win.ps1}, matching its
@@ -28,5 +35,18 @@ publish = false
 
 [[package]]
 name = "teeny-fxgraph"
+release = false
+publish = false
+
+# Workspace tools, never published (`publish = false`): teeny-bench is the
+# benchmark harness and teeny-webapp the browser UI binary. Without this,
+# release-plz would still version, tag and changelog them.
+[[package]]
+name = "teeny-bench"
+release = false
+publish = false
+
+[[package]]
+name = "teeny-webapp"
 release = false
 publish = false
