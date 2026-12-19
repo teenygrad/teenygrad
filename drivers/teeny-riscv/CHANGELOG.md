@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0](https://github.com/teenygrad/teenygrad/compare/teeny-riscv-v0.3.3...teeny-riscv-v0.4.0) - 2026-12-19
+
+### Other
+
+- merge release/0.3.3 into main ([#546](https://github.com/teenygrad/teenygrad/pull/546))
+
 ### Changed
 
 - The code shared with teeny-x86 (compiler, launcher, thread pool, buffers, programs, errors)

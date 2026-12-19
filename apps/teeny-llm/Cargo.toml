@@ -68,7 +68,7 @@ serde_json = { workspace = true }
 thiserror = { workspace = true, features = ["std"] }
 # Finding, downloading and converting checkpoints. Without `download` it is pure Rust.
 # A normal dependency, so it needs a version requirement and must be released first.
-teeny-data = { path = "../../utilities/teeny-data", version = "0.3.3", default-features = false }
+teeny-data = { path = "../../utilities/teeny-data", version = "0.4.0", default-features = false }
 
 # Model and kernel dependencies, all behind the features above.
 anyhow = { workspace = true, features = ["std"] }
@@ -88,7 +88,7 @@ teeny-kernels = { workspace = true, default-features = false, features = ["train
 # `workspace = true`: its default `cuda` must stay off for a RISC-V or x86 build, and a member
 # cannot turn off default features on a workspace-inherited dependency. A normal dependency,
 # so it needs a version requirement and must be released before this crate.
-teeny-runtime = { path = "../../runtime/teeny-runtime", version = "0.3.3", optional = true, default-features = false }
+teeny-runtime = { path = "../../runtime/teeny-runtime", version = "0.4.0", optional = true, default-features = false }
 # Pure-Rust regex backend, so the crate cross-compiles for riscv64 without a C toolchain.
 tokenizers = { version = "0.22.2", default-features = false, features = ["fancy-regex"], optional = true }
 
