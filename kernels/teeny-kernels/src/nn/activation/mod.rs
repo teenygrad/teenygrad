@@ -20,6 +20,7 @@ pub mod gelu;
 pub mod hard;
 pub mod misc;
 pub mod relu;
+pub mod scalar;
 pub mod sigmoid;
 pub mod softmax;
 pub mod tanh;

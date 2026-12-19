@@ -14,12 +14,16 @@
  * limitations under the License.
  */
 
-//! Dataset loading utilities for [teenygrad](https://teenygrad.org): downloading, CSV parsing,
-//! `safetensors` loading, and memory-mapped access.
+//! Data loading for [teenygrad](https://teenygrad.org): model checkpoints from the Hugging
+//! Face hub ([`hub`]), converted once and cached ([`convert`]), memory-mapped `safetensors`
+//! ([`safetensors`]) and, with the `dataset` feature, CSV datasets over HTTP.
 
 #![warn(missing_docs)]
 
+pub mod convert;
+#[cfg(feature = "dataset")]
 pub mod dataset;
 /// Error types.
 pub mod error;
+pub mod hub;
 pub mod safetensors;

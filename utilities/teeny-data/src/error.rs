@@ -20,14 +20,17 @@ pub type Result<T> = anyhow::Result<T>;
 /// Errors produced by [`crate::dataset::loader::load_csv`]/[`crate::safetensors::SafeTensors`].
 #[derive(thiserror::Error, Debug)]
 pub enum Error {
+    #[cfg(feature = "dataset")]
     /// Fetching the CSV over HTTP failed.
     #[error("Failed to download CSV: {0}")]
     DownloadError(#[from] reqwest::Error),
 
+    #[cfg(feature = "dataset")]
     /// The response body wasn't valid CSV for the given delimiter.
     #[error("Failed to parse CSV: {0}")]
     ParseError(#[from] csv::Error),
 
+    #[cfg(feature = "dataset")]
     /// Couldn't reshape the parsed rows into an `ndarray::Array2`.
     #[error("Failed to convert to ndarray: {0}")]
     ArrayError(#[from] ndarray::ShapeError),
@@ -35,6 +38,4 @@ pub enum Error {
     /// A cell's value failed to parse as the requested element type, or no rows were found.
     #[error("Failed to parse value: {0}")]
     ParseValueError(String),
-    // #[error("SafeTensors error: {0}")]
-    // SafeTensorsError(teeny_core::safetensors::SafeTensorsError),
 }

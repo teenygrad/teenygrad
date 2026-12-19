@@ -36,10 +36,14 @@ use crate::{
 pub mod buffer;
 /// Device/context management.
 pub mod context;
+
+pub mod event;
 /// Memory-related helpers.
 pub mod mem;
 /// Compiled kernel programs.
 pub mod program;
+/// Streams, and recording their work as CUDA graphs.
+pub mod stream;
 
 /// The alignment, in bytes, every kernel pointer argument must have. teenyc declares each one
 /// `tt.divisibility = 16`, and Triton then issues 16-byte vector loads and stores through it; a
@@ -152,7 +156,15 @@ pub struct CudaLaunchConfig {
     pub cluster: [u32; 3],
 }
 
-impl LaunchConfig for CudaLaunchConfig {}
+impl LaunchConfig for CudaLaunchConfig {
+    fn from_geometry(grid: [u32; 3], block: [u32; 3], cluster: [u32; 3]) -> Self {
+        Self {
+            grid,
+            block,
+            cluster,
+        }
+    }
+}
 
 /// A CUDA device's static properties, read from `cudaGetDeviceProperties` at
 /// [`CudaDevice::try_new`] time.
@@ -287,6 +299,26 @@ impl<'a> CudaDevice<'a> {
     pub fn info(&self) -> &CudaDeviceInfo {
         &self.info
     }
+
+    /// Makes this device's context the calling thread's current one, unless it already is.
+    /// Allocations, kernel loads, streams and `cuCtxSynchronize` all use the current
+    /// context, and opening a device makes its context current, so with two devices open the
+    /// first's work would otherwise go to the second's context.
+    pub fn make_current(&self) -> Result<()> {
+        let mut current: cuda::CUcontext = std::ptr::null_mut();
+        let status = unsafe { cuda::cuCtxGetCurrent(&mut current) };
+        if status != cuda::cudaError_enum_CUDA_SUCCESS {
+            return Err(Error::from_cuda_error(status).into());
+        }
+        if current == self.context {
+            return Ok(());
+        }
+        let status = unsafe { cuda::cuCtxSetCurrent(self.context) };
+        if status != cuda::cudaError_enum_CUDA_SUCCESS {
+            return Err(Error::from_cuda_error(status).into());
+        }
+        Ok(())
+    }
 }
 
 impl<'a> Drop for CudaDevice<'a> {
@@ -333,9 +365,28 @@ impl<'a> Device<'a> for CudaDevice<'a> {
     type Buffer<N: Num> = CudaBuffer<'a, N>;
     type Program<K: teeny_core::device::program::Kernel> = CudaProgram<'a, K>;
     type LaunchConfig = CudaLaunchConfig;
+    type Stream = stream::CudaStream;
+    type Event = teeny_core::device::topology::Finished;
 
     fn buffer<N: Num>(&self, count: usize) -> teeny_core::errors::Result<Self::Buffer<N>> {
+        self.make_current()?;
         CudaBuffer::try_new(count)
+    }
+
+    fn make_current(&self) -> teeny_core::errors::Result<()> {
+        CudaDevice::make_current(self)
+    }
+
+    /// One unit, the whole GPU, in the GPU's own memory: a CPU unit can't read its buffers,
+    /// nor its kernels a host pointer.
+    fn units(&self) -> teeny_core::errors::Result<Vec<teeny_core::device::topology::UnitInfo>> {
+        use teeny_core::device::topology::{MemoryDomain, UnitInfo};
+        let ordinal = u16::try_from(self.info.id)
+            .map_err(|_| anyhow::anyhow!("CUDA device ordinal {} is negative", self.info.id))?;
+        Ok(vec![UnitInfo::whole_device(
+            1,
+            MemoryDomain::Device(ordinal),
+        )])
     }
 
     fn launch<K: Kernel>(
@@ -344,6 +395,7 @@ impl<'a> Device<'a> for CudaDevice<'a> {
         cfg: &Self::LaunchConfig,
         args: K::Args<'a>,
     ) -> teeny_core::errors::Result<()> {
+        self.make_current()?;
         let mut packer = CudaArgPacker::new();
         args.visit_args(&mut packer);
         packer.check_pointer_alignment()?;
@@ -416,11 +468,10 @@ impl<'a> Device<'a> for CudaDevice<'a> {
 
 impl<'a> CudaDevice<'a> {
     /// Launch a kernel on the given stream without allocating scratch or
-    /// synchronising. Used during CUDA graph capture: the caller must have
-    /// already appended the global-scratch-pad and profile-scratch-pad pointers
+    /// synchronising, as [`crate::device::stream::CudaStream`] does. The caller must
+    /// have already appended the global-scratch-pad and profile-scratch-pad pointers
     /// to `packer` before calling this.
-    pub(crate) fn launch_on_stream<K: Kernel>(
-        &self,
+    pub(crate) fn launch_on_stream_raw<K: Kernel>(
         program: &CudaProgram<'_, K>,
         cfg: &CudaLaunchConfig,
         packer: &mut CudaArgPacker,
@@ -453,15 +504,16 @@ impl<'a> CudaDevice<'a> {
 
     /// Launch a pre-loaded kernel using a dynamically-built arg list.
     ///
-    /// Use this instead of `launch` when the kernel type is erased (e.g. in
-    /// `LoadedModel::forward`) and arguments are packed by `CudaArgPacker`
-    /// via a `RuntimeOp` rather than a static `Kernel::Args` tuple.
+    /// Use this instead of `launch` when the kernel type is erased and arguments
+    /// are packed by `CudaArgPacker` (e.g. via a `RuntimeOp`) rather than a static
+    /// `Kernel::Args` tuple.
     pub fn launch_with_packer<K: Kernel>(
         &self,
         program: &CudaProgram<'_, K>,
         cfg: &CudaLaunchConfig,
         packer: &mut CudaArgPacker,
     ) -> Result<()> {
+        self.make_current()?;
         packer.check_pointer_alignment()?;
         let num_ctas = (cfg.grid[0] * cfg.grid[1] * cfg.grid[2]) as u64;
         let scratch_total = program.metadata.global_scratch_size * num_ctas;
@@ -530,7 +582,7 @@ mod tests {
     }
 
     #[test]
-    fn aligned_and_null_pointers_pass() {
+    fn test_aligned_and_null_pointers_pass() {
         assert!(
             packed(&[0, 0x7f00_0000, 0x7f00_0010])
                 .check_pointer_alignment()
@@ -539,7 +591,7 @@ mod tests {
     }
 
     #[test]
-    fn first_misaligned_pointer_is_reported_with_its_index() {
+    fn test_first_misaligned_pointer_is_reported_with_its_index() {
         let err = packed(&[0x7f00_0000, 0x7f00_0004, 0x7f00_0008])
             .check_pointer_alignment()
             .expect_err("0x7f000004 is not 16-byte aligned");

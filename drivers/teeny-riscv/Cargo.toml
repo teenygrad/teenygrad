@@ -22,19 +22,17 @@ categories = ["hardware-support", "science", "external-ffi-bindings"]
 # This crate's tests always get `teeny-test`'s QEMU helpers (its `qemu-harness` feature, enabled on
 # the dev-dependency below), which only need QEMU when called. They aren't enabled from here:
 # release-plz treats a dev-dependency a feature names as one to release first, and teeny-test
-# depends on teeny-riscv. Not teeny-test's `qemu`, which would turn this crate's `qemu` back on.
+# depends on teeny-riscv.
 qemu = []
 
 [dependencies]
 teeny-core.workspace = true
 teeny-compiler.workspace = true
-thiserror.workspace = true
+teeny-elf.workspace = true
 anyhow.workspace = true
-libloading.workspace = true
-tracing.workspace = true
-tracing-subscriber.workspace = true
 
 [dev-dependencies]
-teeny-kernels = { path = "../../kernels/teeny-kernels" }
+# Without the default `cuda`, which would need the CUDA toolkit to test RISC-V.
+teeny-kernels = { path = "../../kernels/teeny-kernels", default-features = false, features = ["training"] }
 teeny-test = { workspace = true, features = ["riscv", "qemu-harness"] }
 dotenv.workspace = true

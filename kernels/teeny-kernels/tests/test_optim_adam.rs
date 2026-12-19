@@ -94,6 +94,29 @@ fn test_adamw_step_asm() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[test]
+fn test_adamw_step_from_device_asm() -> anyhow::Result<()> {
+    dotenv().ok();
+    let kernel = teeny_kernels::nn::optim::adam::AdamwStepFromDevice::new(BLOCK_SIZE);
+    let target = teeny_runtime::reference_target();
+    let ptx_path = PathBuf::from(teeny_runtime::compile_kernel(
+        &kernel, &target, true, false,
+    )?);
+    let asm = teeny_test::read_compiled_asm(ptx_path);
+    assert_debug_snapshot!(
+        format!(
+            "adamw_step_from_device_source_{}",
+            teeny_runtime::BACKEND_NAME
+        ),
+        kernel.source()
+    );
+    assert_debug_snapshot!(
+        format!("adamw_step_from_device_asm_{}", teeny_runtime::BACKEND_NAME),
+        asm
+    );
+    Ok(())
+}
+
 // ── CUDA: Adam ────────────────────────────────────────────────────────────────
 
 #[test]
@@ -279,6 +302,97 @@ fn test_adamw_step() -> anyhow::Result<()> {
             exp_avg_sq_out[i],
             exp_avg_sq_ex[i]
         );
+    }
+    Ok(())
+}
+
+/// `adamw_step_from_device` against the same PyTorch step as `adamw_step`, with the
+/// hyperparameters in a device buffer.
+#[test]
+#[cfg(feature = "hardware")]
+fn test_adamw_step_from_device() -> anyhow::Result<()> {
+    use teeny_kernels::nn::optim::adam::{AdamwStepFromDevice, adamw_hyper};
+
+    dotenv().ok();
+    let device = teeny_runtime::open()?;
+    let (step_size, bc2_sqrt) = adam_scalars();
+    let fixture = |name: &str| load_fixture(env!("CARGO_MANIFEST_DIR"), name);
+
+    let mut hyper = vec![0.0f32; adamw_hyper::LEN];
+    hyper[adamw_hyper::STEP_SIZE] = step_size;
+    hyper[adamw_hyper::BIAS_CORR2_SQRT] = bc2_sqrt;
+    hyper[adamw_hyper::BETA1] = BETA1;
+    hyper[adamw_hyper::BETA2] = BETA2;
+    hyper[adamw_hyper::EPS] = EPS;
+    hyper[adamw_hyper::WEIGHT_DECAY] = WD;
+    hyper[adamw_hyper::LR] = LR;
+
+    let mut params_buf = device.buffer::<f32>(N)?;
+    let mut grad_buf = device.buffer::<f32>(N)?;
+    let mut exp_avg_buf = device.buffer::<f32>(N)?;
+    let mut exp_avg_sq_buf = device.buffer::<f32>(N)?;
+    let mut hyper_buf = device.buffer::<f32>(adamw_hyper::LEN)?;
+    params_buf.to_device(&fixture("optim_adam/adamw_params_in.bin"))?;
+    grad_buf.to_device(&fixture("optim_adam/adamw_grad.bin"))?;
+    exp_avg_buf.to_device(&fixture("optim_adam/adamw_exp_avg_in.bin"))?;
+    exp_avg_sq_buf.to_device(&fixture("optim_adam/adamw_exp_avg_sq_in.bin"))?;
+    hyper_buf.to_device(&hyper)?;
+
+    let kernel = AdamwStepFromDevice::new(BLOCK_SIZE);
+    let ptx_path = teeny_runtime::compile_kernel(
+        &kernel,
+        &teeny_runtime::default_target(&device)?,
+        true,
+        false,
+    )?;
+    let program = teeny_runtime::load_program::<AdamwStepFromDevice>(&ptx_path)?;
+    device.launch(
+        &program,
+        &teeny_runtime::launch_config(N, &program),
+        (
+            params_buf.as_device_ptr(),
+            grad_buf.as_device_ptr(),
+            exp_avg_buf.as_device_ptr(),
+            exp_avg_sq_buf.as_device_ptr(),
+            hyper_buf.as_device_ptr(),
+            N as i32,
+        ),
+    )?;
+
+    let mut params_out = vec![0.0f32; N];
+    let mut exp_avg_out = vec![0.0f32; N];
+    let mut exp_avg_sq_out = vec![0.0f32; N];
+    params_buf.to_host(&mut params_out)?;
+    exp_avg_buf.to_host(&mut exp_avg_out)?;
+    exp_avg_sq_buf.to_host(&mut exp_avg_sq_out)?;
+    for (what, got, want, tol) in [
+        (
+            "params",
+            &params_out,
+            fixture("optim_adam/adamw_params_out.bin"),
+            1e-4,
+        ),
+        (
+            "exp_avg",
+            &exp_avg_out,
+            fixture("optim_adam/adamw_exp_avg_out.bin"),
+            1e-5,
+        ),
+        (
+            "exp_avg_sq",
+            &exp_avg_sq_out,
+            fixture("optim_adam/adamw_exp_avg_sq_out.bin"),
+            1e-6,
+        ),
+    ] {
+        for i in 0..N {
+            assert!(
+                (got[i] - want[i]).abs() < tol,
+                "adamw_step_from_device {what} at {i}: got={} expected={}",
+                got[i],
+                want[i]
+            );
+        }
     }
     Ok(())
 }

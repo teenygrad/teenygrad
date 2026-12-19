@@ -21,15 +21,39 @@ use crate::{
     nn::Layer,
 };
 
-/// GELU (Gaussian Error Linear Unit) activation layer.
+/// Which form of GELU to compute: PyTorch's `approximate` argument, and the ONNX `Gelu`
+/// attribute of the same name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GeluApproximate {
+    /// Exact GELU, `x * 0.5 * (1 + erf(x / sqrt(2)))`: the default in PyTorch and ONNX.
+    #[default]
+    None,
+    /// The tanh approximation,
+    /// `x * 0.5 * (1 + tanh(sqrt(2 / pi) * (x + 0.044715 * x^3)))`.
+    Tanh,
+}
+
+/// GELU (Gaussian Error Linear Unit) activation layer. Exact unless built with
+/// [`GeluApproximate::Tanh`], as `torch.nn.GELU` is.
 pub struct Gelu<D: Float, T, const RANK: usize> {
+    /// Exact or the tanh approximation.
+    pub approximate: GeluApproximate,
     _pd: PhantomData<(D, T)>,
 }
 
 impl<D: Float, T, const RANK: usize> Gelu<D, T, RANK> {
-    /// Creates a new `Gelu` layer.
+    /// Creates an exact `Gelu` layer, PyTorch's `nn.GELU()`.
     pub fn new() -> Self {
-        Self { _pd: PhantomData }
+        Self::with_approximate(GeluApproximate::None)
+    }
+
+    /// Creates a `Gelu` layer of the given form: `GeluApproximate::Tanh` is PyTorch's
+    /// `nn.GELU(approximate='tanh')`.
+    pub fn with_approximate(approximate: GeluApproximate) -> Self {
+        Self {
+            approximate,
+            _pd: PhantomData,
+        }
     }
 }
 

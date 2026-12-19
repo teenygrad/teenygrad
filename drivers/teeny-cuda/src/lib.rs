@@ -15,7 +15,7 @@
  */
 
 //! The CUDA device backend for [teenygrad](https://teenygrad.org) — driver bindings (via
-//! `bindgen` against the CUDA headers), device/runtime abstraction ([`device`], [`runtime`]),
+//! `bindgen` against the CUDA headers), device abstraction ([`device`]),
 //! and the AOT/JIT kernel-compilation path ([`compiler`]) used by `teeny-kernels`' `cuda`
 //! feature.
 //!
@@ -25,16 +25,14 @@
 
 #![warn(missing_docs)]
 
+/// teeny-core's [`teeny_core::device::backend::Backend`] for CUDA.
+pub mod backend;
 /// AOT/JIT kernel compilation.
 pub mod compiler;
 /// Device and context management.
 pub mod device;
 /// Error types.
 pub mod errors;
-/// Loaded-model execution.
-pub mod model;
-/// CUDA runtime abstraction (streams, memory, launches).
-pub mod runtime;
 
 mod cuda;
 

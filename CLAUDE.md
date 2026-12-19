@@ -20,8 +20,8 @@ cargo build -p teeny-core
 cargo build -p teeny-compiler
 cargo build -p teeny-torch
 
-# Build with compiler features (egg + z3 optimization)
-cargo build -p teeny-core --features compiler
+# Build a model into teeny-llm/teeny-api (a model feature plus a backend)
+cargo build -p teeny-api --features functiongemma3,cuda
 ```
 
 ## Testing
@@ -37,6 +37,9 @@ cargo test -p teeny-macros
 # Run a single test
 cargo test -p teeny-core test_name
 ```
+
+Name every test function `test_<what it checks>`, e.g. `test_u64_above_i64_max_is_out_of_range`.
+This includes names passed to macros that generate tests.
 
 Kernel-compiling tests share `$TEENYC_CACHE_DIR` (default `/tmp/teenyc_cache`) as a scratch
 directory, and can race each other there under `cargo test`'s default parallelism, producing
@@ -68,13 +71,16 @@ The codebase is organized as a Cargo workspace with resolver "3":
 - **core/teeny-core** - Foundation: tensor types, computational graph, neural network layers, dtype system
 - **compiler/** - LLVM backend compilation, FXGraph to optimized code transformation
 - **kernels/** - Triton-based GPU kernels (teeny-kernels, teeny-triton)
-- **drivers/** - Hardware backends: teeny-cpu, teeny-cuda, teeny-vulkan
+- **drivers/** - Hardware backends: teeny-cuda, teeny-riscv (RISC-V RVV boards, or QEMU), teeny-x86 (x86_64 CPUs: AVX2/AVX-512/AMX, run natively)
 - **torch/teeny-torch** - PyO3 Python bindings for PyTorch interoperability
 - **models/** - teeny-hf (Hugging Face integration), teeny-samples
-- **apps/teeny-llm** - LLM inference application (binaries: tllm, tllm-agent, tllm-console)
-- **utilities/** - Helper crates: teeny-cli (AOT compilation helpers), teeny-data (dataset/safetensors loading), teeny-quant (model quantization)
+- **apps/** - Inference serving: teeny-llm (LLM models and API traits), teeny-audio (audio API traits, WAV/PCM codec), teeny-image (image API trait, PNG codec), teeny-api (OpenAI-compatible HTTP API, `teeny-api` bin, a feature per domain), teeny-webapp (browser UI binary; its build.rs runs npm in `ui/`, `TEENY_WEBAPP_UI=skip` builds without Node)
+- **testing/** - teeny-test (kernel/model test harness), teeny-bench (llama-bench-style model benchmarks: `pp`/`tg` tests, in-process or via teeny-api's `timings`)
+- **utilities/** - Helper crates: teeny-cli (AOT compilation helpers), teeny-data (model download from the Hugging Face hub, converted-checkpoint cache via the `Converter` trait, safetensors and dataset loading), teeny-quant (model quantization)
 - **macros/teeny-macros** - Procedural macros (Edition 2021 for macro crate compatibility)
 - **support/teeny-onnx** - ONNX model format support
+- **support/teeny-kvcache** - Pluggable KV caches for the LLMs: the `KvCache` trait, `HostKvCache`, and `PrefixCache` (prefix reuse across turns); the cache owns the `PastLen` attention ops read
+- **support/teeny-elf** - What the CPU drivers (teeny-x86, teeny-riscv) share: the `CpuArch` trait, the compiler generic over it, `ElfProgram`, `HostBuffer`, and the native launcher (per-ABI argument layout, spinning thread pool); each driver keeps its capability type, CPU detection and device
 
 ### Compilation Flow
 
@@ -86,14 +92,17 @@ FXGraph (traced computation) → Compiler → Backends (LLVM/ndarray/Triton)
 
 ### Key Feature Flags
 
-- `teeny-core` has `compiler` feature enabling egg + z3 optimizer
-- `teeny-compiler` has `cpu` and `cuda` backend features
+- `teeny-core`: `std` (off by default, so the crate is `no_std`) and `training` (on by default)
+- `teeny-compiler`: `ndarray` (on by default); its egg e-graph optimizer is always built
+- `teeny-kernels` and `teeny-runtime`: a backend, `cuda` (default), `riscv` (`qemu` runs RISC-V under QEMU) or `x86` (x86_64, run natively); `teeny-kernels` also has `hardware`, for tests that run kernels on a device. `host` picks the CPU backend for the build's architecture (x86 on x86_64, riscv on riscv64, a compile error elsewhere) and refuses a CPU without AVX2+FMA or RISC-V's V extension when the device opens; the explicit backends win over it. x86 kernel snapshots are a fifth snapshot config: `-p teeny-kernels --no-default-features --features x86,training`
+- `teeny-llm`, `teeny-api` and `teeny-bench`: a feature per model (`functiongemma3`, `inkling2`) plus a backend (`cuda`, `riscv`, `qemu`, `x86`, `host`); `teeny-api` also has a feature per domain (`llm` by default, `audio`, `image`)
+- `teeny-data`: `dataset` (CSV over HTTP, on by default) and `download` (hub downloads; builds C code, so off for boards); `teeny-llm` and `teeny-api` pass `download` through
 - Multiple crates have optional `ndarray` support
 
 ### Dependencies
 
-- **Async**: tokio (full features), smol
-- **Compiler**: egg (e-graph optimization), z3 (SMT solver, path-based at `../z3.rs/z3`)
+- **Async**: tokio (full features)
+- **Compiler**: egg (e-graph optimization, in teeny-compiler, teeny-fxgraph and teeny-torch)
 - **Python**: pyo3 with extension-module
 - **Serialization**: safetensors, flatbuffers, protobuf
 - **NLP**: tokenizers

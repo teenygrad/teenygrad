@@ -31,6 +31,9 @@ use teeny_triton::triton::{
 macro_rules! impl_float_unary_runtime_op {
     ($Fwd:ident) => {
         impl<D: Float + Send + Sync + 'static> teeny_core::model::RuntimeOp for $Fwd<D> {
+            fn overwrites_output(&self) -> bool {
+                true
+            }
             fn n_activation_inputs(&self) -> usize {
                 1
             }
@@ -89,7 +92,22 @@ macro_rules! impl_float_unary_runtime_op {
 
 macro_rules! impl_float_unary_runtime_op_no_bwd {
     ($Fwd:ident) => {
+        impl_float_unary_runtime_op_no_bwd!($Fwd, false);
+    };
+    // `zero_gradient`: a step function, whose gradient is zero wherever it is defined,
+    // so it needs no backward kernel (`RuntimeOp::has_zero_gradient`).
+    ($Fwd:ident, zero_gradient) => {
+        impl_float_unary_runtime_op_no_bwd!($Fwd, true);
+    };
+    ($Fwd:ident, $zero_gradient:literal) => {
         impl<D: Float + Send + Sync + 'static> teeny_core::model::RuntimeOp for $Fwd<D> {
+            fn overwrites_output(&self) -> bool {
+                true
+            }
+            #[cfg(feature = "training")]
+            fn has_zero_gradient(&self) -> bool {
+                $zero_gradient
+            }
             fn n_activation_inputs(&self) -> usize {
                 1
             }
@@ -120,7 +138,22 @@ macro_rules! impl_float_unary_runtime_op_no_bwd {
 
 macro_rules! impl_num_unary_runtime_op {
     ($Fwd:ident) => {
+        impl_num_unary_runtime_op!($Fwd, false);
+    };
+    // `zero_gradient`: a step function, whose gradient is zero wherever it is defined,
+    // so it needs no backward kernel (`RuntimeOp::has_zero_gradient`).
+    ($Fwd:ident, zero_gradient) => {
+        impl_num_unary_runtime_op!($Fwd, true);
+    };
+    ($Fwd:ident, $zero_gradient:literal) => {
         impl<D: Num + Send + Sync + 'static> teeny_core::model::RuntimeOp for $Fwd<D> {
+            fn overwrites_output(&self) -> bool {
+                true
+            }
+            #[cfg(feature = "training")]
+            fn has_zero_gradient(&self) -> bool {
+                $zero_gradient
+            }
             fn n_activation_inputs(&self) -> usize {
                 1
             }
@@ -152,6 +185,9 @@ macro_rules! impl_num_unary_runtime_op {
 macro_rules! impl_num_unary_runtime_op_with_bwd {
     ($Fwd:ident) => {
         impl<D: Num + Send + Sync + 'static> teeny_core::model::RuntimeOp for $Fwd<D> {
+            fn overwrites_output(&self) -> bool {
+                true
+            }
             fn n_activation_inputs(&self) -> usize {
                 1
             }
@@ -479,7 +515,7 @@ pub fn elemwise_sign_forward<T: Triton, D: Num, const BLOCK_SIZE: i32>(
     );
 }
 
-impl_num_unary_runtime_op!(ElemwiseSignForward);
+impl_num_unary_runtime_op!(ElemwiseSignForward, zero_gradient);
 
 // ── IsNaN ─────────────────────────────────────────────────────────────────────
 
@@ -589,7 +625,7 @@ pub fn elemwise_ceil_forward<T: Triton, D: Float, const BLOCK_SIZE: i32>(
     );
 }
 
-impl_float_unary_runtime_op_no_bwd!(ElemwiseCeilForward);
+impl_float_unary_runtime_op_no_bwd!(ElemwiseCeilForward, zero_gradient);
 
 // ── Floor (D: Float) ──────────────────────────────────────────────────────────
 
@@ -629,7 +665,7 @@ pub fn elemwise_floor_forward<T: Triton, D: Float, const BLOCK_SIZE: i32>(
     );
 }
 
-impl_float_unary_runtime_op_no_bwd!(ElemwiseFloorForward);
+impl_float_unary_runtime_op_no_bwd!(ElemwiseFloorForward, zero_gradient);
 
 // ── Sqrt (D: Float) ───────────────────────────────────────────────────────────
 
@@ -2054,3 +2090,86 @@ pub fn elemwise_atanh_backward<T: Triton, D: Float, const BLOCK_SIZE: i32>(
 }
 
 impl_float_unary_runtime_op!(ElemwiseAtanhForward);
+
+// ── Copy ──────────────────────────────────────────────────────────────────────
+//
+// An element-for-element copy. On its own it is the identity; its purpose is to give
+// the shape-only operators — Identity, Reshape, Squeeze, Unsqueeze — something to lower
+// to. Those change a tensor's shape metadata while leaving element order untouched, so
+// for contiguous buffers the data movement they need is exactly this.
+//
+// A zero-copy view would be better still, but the executable DAG has no node type that
+// aliases its input's buffer; until it does, a copy is the correct lowering rather than
+// an approximation of one.
+
+/// Forward: y = x
+#[kernel]
+pub fn elemwise_copy_forward<T: Triton, D: Num, const BLOCK_SIZE: i32>(
+    x_ptr: InPtr<T::Pointer<D>>,
+    y_ptr: OutPtr<T::Pointer<D>>,
+    n_elements: i32,
+) where
+    T::I32Tensor: types::Tensor<i32, 1>,
+    T::I32Tensor: Comparison<i32, BoolTensor = T::BoolTensor>,
+    T::Pointer<D>: AddOffsets<i32, 1, T::I32Tensor, Output = T::Tensor<T::Pointer<D>>>,
+{
+    let pid = T::program_id(Axis::X);
+    let block_start = pid * BLOCK_SIZE;
+    let offsets = T::arange(0, BLOCK_SIZE) + block_start;
+    let in_bounds = offsets.lt(n_elements);
+    let x = T::load(
+        x_ptr.add_offsets(offsets),
+        Some(in_bounds),
+        None,
+        &[],
+        None,
+        None,
+        None,
+        false,
+    );
+    T::store(
+        y_ptr.add_offsets(offsets),
+        x,
+        Some(in_bounds),
+        &[],
+        None,
+        None,
+    );
+}
+
+/// Backward: dx = dy. A reshape routes gradients straight through, unchanged.
+#[kernel]
+pub fn elemwise_copy_backward<T: Triton, D: Num, const BLOCK_SIZE: i32>(
+    dy_ptr: InPtr<T::Pointer<D>>,
+    dx_ptr: OutPtr<T::Pointer<D>>,
+    n_elements: i32,
+) where
+    T::I32Tensor: types::Tensor<i32, 1>,
+    T::I32Tensor: Comparison<i32, BoolTensor = T::BoolTensor>,
+    T::Pointer<D>: AddOffsets<i32, 1, T::I32Tensor, Output = T::Tensor<T::Pointer<D>>>,
+{
+    let pid = T::program_id(Axis::X);
+    let block_start = pid * BLOCK_SIZE;
+    let offsets = T::arange(0, BLOCK_SIZE) + block_start;
+    let in_bounds = offsets.lt(n_elements);
+    let dy = T::load(
+        dy_ptr.add_offsets(offsets),
+        Some(in_bounds),
+        None,
+        &[],
+        None,
+        None,
+        None,
+        false,
+    );
+    T::store(
+        dx_ptr.add_offsets(offsets),
+        dy,
+        Some(in_bounds),
+        &[],
+        None,
+        None,
+    );
+}
+
+impl_num_neg_bwd_runtime_op!(ElemwiseCopyForward);

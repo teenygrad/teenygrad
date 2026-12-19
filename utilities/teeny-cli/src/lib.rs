@@ -83,7 +83,10 @@ impl AotArgs {
 /// types across backends. Callers that need the compiled model in-process
 /// (e.g. to immediately `.load()` it onto a live device) should call the
 /// backend's own compile entry point directly instead.
-#[cfg_attr(not(any(feature = "cuda", feature = "riscv")), allow(unused_variables))]
+///
+/// The `--device` names are teeny-runtime's ([`teeny_runtime::aot::devices`]): this crate's
+/// backend features pass through to it.
+#[cfg(feature = "backend")]
 pub fn aot_compile<'a, M, L>(
     model: &M,
     input_dtype: DtypeRepr,
@@ -96,78 +99,52 @@ where
     M: Layer<SymTensor>,
     L: Lowering<'a>,
 {
-    match args.device.as_str() {
-        #[cfg(feature = "cuda")]
-        "cuda" => {
-            let (input, graph) = SymTensor::input(input_dtype, input_shape);
-            let _ = model.call(input);
-            // Match the runtime inference path (e.g. `build_infer_fn` in vision-rs's
-            // parking-garage demo, and examples/yolo26.rs). Anduin is the Triton graph
-            // optimizer hook (currently identity until native fusion lands).
-            use teeny_kernels::graph::{Anduin, GraphOptimizer};
-            let graph = Anduin.optimize(&graph.borrow())?;
-
-            let options = teeny_cuda::compiler::options::Options::parse(
-                args.options.as_deref().unwrap_or(""),
-            )?;
-
-            let cache_dir = args.resolve_cache_dir();
-            std::fs::create_dir_all(&cache_dir)?;
-
-            teeny_cuda::compiler::aot::compile_graph(
-                &graph,
-                lowering,
-                mode,
-                &options,
-                cache_dir.to_string_lossy().as_ref(),
-                args.force,
-            )?;
-
-            Ok(())
-        }
-        #[cfg(feature = "riscv")]
-        "riscv" => {
-            let (input, graph) = SymTensor::input(input_dtype, input_shape);
-            let _ = model.call(input);
-            // Same graph optimization as the cuda arm, so both backends compile the same kernels.
-            use teeny_kernels::graph::{Anduin, GraphOptimizer};
-            let graph = Anduin.optimize(&graph.borrow())?;
-
-            let options = teeny_riscv::compiler::options::Options::parse(
-                args.options.as_deref().unwrap_or(""),
-            )?;
-
-            let cache_dir = args.resolve_cache_dir();
-            std::fs::create_dir_all(&cache_dir)?;
-
-            teeny_riscv::compiler::aot::compile_graph(
-                &graph,
-                lowering,
-                mode,
-                &options,
-                cache_dir.to_string_lossy().as_ref(),
-                args.force,
-            )?;
-
-            Ok(())
-        }
-        other => Err(anyhow!(
-            "unsupported --device '{other}'; supported backends: {}",
-            supported_backends()
-        )),
+    let devices = teeny_runtime::aot::devices();
+    if !devices.contains(&args.device.as_str()) {
+        return Err(anyhow!(
+            "unsupported --device '{}'; supported backends: {}",
+            args.device,
+            devices.join(", ")
+        ));
     }
+    let (input, graph) = SymTensor::input(input_dtype, input_shape);
+    let _ = model.call(input);
+    // Match the runtime inference path (e.g. `build_infer_fn` in vision-rs's parking-garage
+    // demo, and examples/yolo26.rs), so every backend compiles the same kernels. Anduin is
+    // the Triton graph optimizer hook (currently identity until native fusion lands).
+    use teeny_kernels::graph::{Anduin, GraphOptimizer};
+    let graph = Anduin.optimize(&graph.borrow())?;
+
+    let cache_dir = args.resolve_cache_dir();
+    std::fs::create_dir_all(&cache_dir)?;
+    teeny_runtime::aot::compile_graph(
+        &args.device,
+        &graph,
+        lowering,
+        mode,
+        args.options.as_deref().unwrap_or(""),
+        cache_dir.to_string_lossy().as_ref(),
+        args.force,
+    )
 }
 
-fn supported_backends() -> String {
-    let backends: &[&str] = &[
-        #[cfg(feature = "cuda")]
-        "cuda",
-        #[cfg(feature = "riscv")]
-        "riscv",
-    ];
-    if backends.is_empty() {
-        "(none enabled; rebuild teeny-cli with --features cuda or --features riscv)".to_string()
-    } else {
-        backends.join(", ")
-    }
+/// [`aot_compile`] in a build without a backend: always an error saying how to get one.
+#[cfg(not(feature = "backend"))]
+pub fn aot_compile<'a, M, L>(
+    _model: &M,
+    _input_dtype: DtypeRepr,
+    _input_shape: Shape,
+    _lowering: &L,
+    _mode: LoweringMode,
+    args: &AotArgs,
+) -> Result<()>
+where
+    M: Layer<SymTensor>,
+    L: Lowering<'a>,
+{
+    Err(anyhow!(
+        "unsupported --device '{}'; supported backends: (none enabled; rebuild teeny-cli with \
+         --features cuda, riscv, x86 or host)",
+        args.device
+    ))
 }

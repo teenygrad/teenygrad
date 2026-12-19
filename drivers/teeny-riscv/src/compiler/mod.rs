@@ -34,4 +34,4 @@ pub use driver::compile_kernel;
 /// A dedicated triple (not one of the general-purpose `riscv64gc-*` targets) that exists purely
 /// to be compiled through the `mlir` codegen backend's RISC-V path -- see
 /// `rustc_target::spec::targets::riscv64_generic` in the `teeny` compiler fork.
-pub const TARGET_TRIPLE: &str = "riscv64-generic";
+pub const TARGET_TRIPLE: &str = <target::RiscvArch as teeny_elf::CpuArch>::TARGET_TRIPLE;

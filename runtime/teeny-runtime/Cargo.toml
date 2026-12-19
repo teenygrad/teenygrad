@@ -17,15 +17,31 @@ categories = ["hardware-support", "science"]
 # Matches teeny-kernels' default -- the rest of the workspace already assumes a CUDA-capable
 # dev machine by default (`cargo check --workspace` would otherwise hard-fail here on the
 # compile_error! below with no features selected).
-default = ["cuda"]
+default = ["cuda", "training"]
 cuda = ["dep:teeny-cuda"]
+# Training a model: backward kernels, gradients and an AdamW step on `RuntimeModel`.
+training = ["teeny-core/training", "teeny-cuda?/training"]
 riscv = ["dep:teeny-riscv"]
 # On a non-RISC-V host, runs `riscv` kernels under `qemu-riscv64` instead of panicking (see
 # teeny-riscv's `qemu` feature). A riscv64 build runs them natively without it.
 qemu = ["riscv", "teeny-riscv/qemu"]
+# x86_64 CPU kernels, run natively on an x86_64 host. `cuda` and `riscv` take priority over it.
+x86 = ["dep:teeny-x86"]
+# The CPU this binary runs on: the x86 backend in an x86_64 build, the RISC-V one (run
+# natively) in a riscv64 build, and a compile error for any other architecture. Opening the
+# device checks the CPU is one `host` supports -- AVX2 and FMA on x86_64, the V extension on
+# RISC-V -- and fails with what it lacks. `cuda`, `riscv` and `x86` take priority over it.
+host = ["dep:teeny-x86", "dep:teeny-riscv"]
 
 [dependencies]
 teeny-core.workspace = true
+# The kernel that writes a KV cache in device memory (`state::kv_write`).
+teeny-macros.workspace = true
+teeny-triton.workspace = true
 teeny-cuda = { workspace = true, optional = true }
 teeny-riscv = { workspace = true, optional = true }
+teeny-x86 = { workspace = true, optional = true }
 anyhow.workspace = true
+fd-lock.workspace = true
+serde.workspace = true
+serde_json.workspace = true

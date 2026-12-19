@@ -1,0 +1,25 @@
+[package]
+name = "teeny-x86"
+version.workspace = true
+edition.workspace = true
+description.workspace = true
+repository.workspace = true
+license.workspace = true
+homepage.workspace = true
+readme = "README.md"
+documentation = "https://docs.teenygrad.org/api/teenygrad/teeny_x86/"
+keywords = ["x86", "avx512", "cpu", "machine-learning", "kernels"]
+categories = ["hardware-support", "science", "external-ffi-bindings"]
+
+[lib]
+
+[dependencies]
+teeny-core.workspace = true
+teeny-compiler.workspace = true
+teeny-elf.workspace = true
+anyhow.workspace = true
+
+[dev-dependencies]
+# Without the default `cuda`, which would need the CUDA toolkit to test x86.
+teeny-kernels = { path = "../../kernels/teeny-kernels", default-features = false, features = ["training"] }
+dotenv.workspace = true

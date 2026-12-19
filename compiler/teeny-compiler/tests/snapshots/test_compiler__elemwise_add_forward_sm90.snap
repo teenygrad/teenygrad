@@ -26,21 +26,21 @@ expression: generated_ptx.trim()
 	.reg .pred 	%p<9>;
 	.reg .b32 	%r<39>;
 	.reg .b64 	%rd<12>;
-	.loc	1 3220 0
+	.loc	1 3375 0
 $L__func_begin0:
-	.loc	1 3220 0
+	.loc	1 3375 0
 
 	ld.param.b64 	%rd7, [elemwise_add_forward_entry_point_param_0];
 	ld.param.b64 	%rd8, [elemwise_add_forward_entry_point_param_1];
 $L__tmp0:
-	.loc	1 3224 5
-	.loc	1 3204 15, function_name $L__info_string0, inlined_at 1 3224 5
+	.loc	1 3379 5
+	.loc	1 3359 15, function_name $L__info_string0, inlined_at 1 3379 5
 	mov.u32 	%r25, %ctaid.x;
-	.loc	1 3204 61, function_name $L__info_string0, inlined_at 1 3224 5
+	.loc	1 3359 61, function_name $L__info_string0, inlined_at 1 3379 5
 	shl.b32 	%r26, %r25, 10;
 	ld.param.b64 	%rd9, [elemwise_add_forward_entry_point_param_2];
 	ld.param.b32 	%r27, [elemwise_add_forward_entry_point_param_3];
-	.loc	1 3205 19, function_name $L__info_string0, inlined_at 1 3224 5
+	.loc	1 3360 19, function_name $L__info_string0, inlined_at 1 3379 5
 	mov.u32 	%r28, %tid.x;
 	and.b32 	%r29, %r28, 127;
 	shl.b32 	%r30, %r29, 2;
@@ -52,7 +52,7 @@ $L__tmp0:
 	or.b32 	%r36, %r31, 513;
 	or.b32 	%r37, %r31, 514;
 	or.b32 	%r38, %r31, 515;
-	.loc	1 3206 13, function_name $L__info_string0, inlined_at 1 3224 5
+	.loc	1 3361 13, function_name $L__info_string0, inlined_at 1 3379 5
 	setp.lt.s32 	%p1, %r31, %r27;
 	setp.lt.s32 	%p2, %r32, %r27;
 	setp.lt.s32 	%p3, %r33, %r27;
@@ -61,116 +61,116 @@ $L__tmp0:
 	setp.lt.s32 	%p6, %r36, %r27;
 	setp.lt.s32 	%p7, %r37, %r27;
 	setp.lt.s32 	%p8, %r38, %r27;
-	.loc	1 3207 16, function_name $L__info_string0, inlined_at 1 3224 5
+	.loc	1 3362 16, function_name $L__info_string0, inlined_at 1 3379 5
 	mul.wide.s32 	%rd10, %r31, 4;
 	add.s64 	%rd1, %rd7, %rd10;
 	mul.wide.s32 	%rd11, %r35, 4;
 	add.s64 	%rd2, %rd7, %rd11;
-	.loc	1 3206 37, function_name $L__info_string0, inlined_at 1 3224 5
+	.loc	1 3361 37, function_name $L__info_string0, inlined_at 1 3379 5
 	// begin inline asm
-	.loc	1 3206 37, function_name $L__info_string0, inlined_at 1 3224 5
+	.loc	1 3361 37, function_name $L__info_string0, inlined_at 1 3379 5
 	mov.u32 %r1, 0x0;
 	@%p1 ld.global.b32 { %r1 }, [ %rd1 + 0 ];
 
 	// end inline asm
 	// begin inline asm
-	.loc	1 3206 37, function_name $L__info_string0, inlined_at 1 3224 5
+	.loc	1 3361 37, function_name $L__info_string0, inlined_at 1 3379 5
 	mov.u32 %r2, 0x0;
 	@%p2 ld.global.b32 { %r2 }, [ %rd1 + 4 ];
 
 	// end inline asm
 	// begin inline asm
-	.loc	1 3206 37, function_name $L__info_string0, inlined_at 1 3224 5
+	.loc	1 3361 37, function_name $L__info_string0, inlined_at 1 3379 5
 	mov.u32 %r3, 0x0;
 	@%p3 ld.global.b32 { %r3 }, [ %rd1 + 8 ];
 
 	// end inline asm
 	// begin inline asm
-	.loc	1 3206 37, function_name $L__info_string0, inlined_at 1 3224 5
+	.loc	1 3361 37, function_name $L__info_string0, inlined_at 1 3379 5
 	mov.u32 %r4, 0x0;
 	@%p4 ld.global.b32 { %r4 }, [ %rd1 + 12 ];
 
 	// end inline asm
 	// begin inline asm
-	.loc	1 3206 37, function_name $L__info_string0, inlined_at 1 3224 5
+	.loc	1 3361 37, function_name $L__info_string0, inlined_at 1 3379 5
 	mov.u32 %r5, 0x0;
 	@%p5 ld.global.b32 { %r5 }, [ %rd2 + 0 ];
 
 	// end inline asm
 	// begin inline asm
-	.loc	1 3206 37, function_name $L__info_string0, inlined_at 1 3224 5
+	.loc	1 3361 37, function_name $L__info_string0, inlined_at 1 3379 5
 	mov.u32 %r6, 0x0;
 	@%p6 ld.global.b32 { %r6 }, [ %rd2 + 4 ];
 
 	// end inline asm
 	// begin inline asm
-	.loc	1 3206 37, function_name $L__info_string0, inlined_at 1 3224 5
+	.loc	1 3361 37, function_name $L__info_string0, inlined_at 1 3379 5
 	mov.u32 %r7, 0x0;
 	@%p7 ld.global.b32 { %r7 }, [ %rd2 + 8 ];
 
 	// end inline asm
 	// begin inline asm
-	.loc	1 3206 37, function_name $L__info_string0, inlined_at 1 3224 5
+	.loc	1 3361 37, function_name $L__info_string0, inlined_at 1 3379 5
 	mov.u32 %r8, 0x0;
 	@%p8 ld.global.b32 { %r8 }, [ %rd2 + 12 ];
 
 	// end inline asm
-	.loc	1 3209 16, function_name $L__info_string0, inlined_at 1 3224 5
+	.loc	1 3364 16, function_name $L__info_string0, inlined_at 1 3379 5
 	add.s64 	%rd3, %rd8, %rd10;
 	add.s64 	%rd4, %rd8, %rd11;
-	.loc	1 3208 28, function_name $L__info_string0, inlined_at 1 3224 5
+	.loc	1 3363 28, function_name $L__info_string0, inlined_at 1 3379 5
 	// begin inline asm
-	.loc	1 3208 28, function_name $L__info_string0, inlined_at 1 3224 5
+	.loc	1 3363 28, function_name $L__info_string0, inlined_at 1 3379 5
 	mov.u32 %r9, 0x0;
 	@%p1 ld.global.b32 { %r9 }, [ %rd3 + 0 ];
 
 	// end inline asm
 	// begin inline asm
-	.loc	1 3208 28, function_name $L__info_string0, inlined_at 1 3224 5
+	.loc	1 3363 28, function_name $L__info_string0, inlined_at 1 3379 5
 	mov.u32 %r10, 0x0;
 	@%p2 ld.global.b32 { %r10 }, [ %rd3 + 4 ];
 
 	// end inline asm
 	// begin inline asm
-	.loc	1 3208 28, function_name $L__info_string0, inlined_at 1 3224 5
+	.loc	1 3363 28, function_name $L__info_string0, inlined_at 1 3379 5
 	mov.u32 %r11, 0x0;
 	@%p3 ld.global.b32 { %r11 }, [ %rd3 + 8 ];
 
 	// end inline asm
 	// begin inline asm
-	.loc	1 3208 28, function_name $L__info_string0, inlined_at 1 3224 5
+	.loc	1 3363 28, function_name $L__info_string0, inlined_at 1 3379 5
 	mov.u32 %r12, 0x0;
 	@%p4 ld.global.b32 { %r12 }, [ %rd3 + 12 ];
 
 	// end inline asm
 	// begin inline asm
-	.loc	1 3208 28, function_name $L__info_string0, inlined_at 1 3224 5
+	.loc	1 3363 28, function_name $L__info_string0, inlined_at 1 3379 5
 	mov.u32 %r13, 0x0;
 	@%p5 ld.global.b32 { %r13 }, [ %rd4 + 0 ];
 
 	// end inline asm
 	// begin inline asm
-	.loc	1 3208 28, function_name $L__info_string0, inlined_at 1 3224 5
+	.loc	1 3363 28, function_name $L__info_string0, inlined_at 1 3379 5
 	mov.u32 %r14, 0x0;
 	@%p6 ld.global.b32 { %r14 }, [ %rd4 + 4 ];
 
 	// end inline asm
 	// begin inline asm
-	.loc	1 3208 28, function_name $L__info_string0, inlined_at 1 3224 5
+	.loc	1 3363 28, function_name $L__info_string0, inlined_at 1 3379 5
 	mov.u32 %r15, 0x0;
 	@%p7 ld.global.b32 { %r15 }, [ %rd4 + 8 ];
 
 	// end inline asm
 	// begin inline asm
-	.loc	1 3208 28, function_name $L__info_string0, inlined_at 1 3224 5
+	.loc	1 3363 28, function_name $L__info_string0, inlined_at 1 3379 5
 	mov.u32 %r16, 0x0;
 	@%p8 ld.global.b32 { %r16 }, [ %rd4 + 12 ];
 
 	// end inline asm
-	.loc	1 3211 19, function_name $L__info_string0, inlined_at 1 3224 5
+	.loc	1 3366 19, function_name $L__info_string0, inlined_at 1 3379 5
 	add.s64 	%rd5, %rd9, %rd10;
 	add.s64 	%rd6, %rd9, %rd11;
-	.loc	1 3211 41, function_name $L__info_string0, inlined_at 1 3224 5
+	.loc	1 3366 41, function_name $L__info_string0, inlined_at 1 3379 5
 	add.rn.f32 	%r17, %r1, %r9;
 	add.rn.f32 	%r18, %r2, %r10;
 	add.rn.f32 	%r19, %r3, %r11;
@@ -179,7 +179,7 @@ $L__tmp0:
 	add.rn.f32 	%r22, %r6, %r14;
 	add.rn.f32 	%r23, %r7, %r15;
 	add.rn.f32 	%r24, %r8, %r16;
-	.loc	1 3210 20, function_name $L__info_string0, inlined_at 1 3224 5
+	.loc	1 3365 20, function_name $L__info_string0, inlined_at 1 3379 5
 	// begin inline asm
 	@%p1 st.global.b32 [ %rd5 + 0 ], { %r17 };
 
@@ -213,290 +213,9 @@ $L__tmp0:
 
 	// end inline asm
 $L__tmp1:
-	.loc	1 3225 2
+	.loc	1 3380 2
 	ret;
 $L__tmp2:
 $L__func_end0:
 
 }
-	.file	1 "/tmp/teenyc_cache/elemwise_add_forward_4c7a5c0471152b71841256e3fac66e28eed19c3b2a2e6d36baa3c2563a88d913.rs"
-	.section	.debug_abbrev
-	{
-.b8 1
-.b8 17
-.b8 1
-.b8 37
-.b8 8
-.b8 19
-.b8 5
-.b8 3
-.b8 8
-.b8 16
-.b8 6
-.b8 27
-.b8 8
-.b8 0
-.b8 0
-.b8 2
-.b8 46
-.b8 0
-.b8 3
-.b8 8
-.b8 32
-.b8 11
-.b8 0
-.b8 0
-.b8 3
-.b8 46
-.b8 1
-.b8 17
-.b8 1
-.b8 18
-.b8 1
-.b8 49
-.b8 19
-.b8 0
-.b8 0
-.b8 4
-.b8 29
-.b8 0
-.b8 49
-.b8 19
-.b8 17
-.b8 1
-.b8 18
-.b8 1
-.b8 88
-.b8 11
-.b8 89
-.b8 5
-.b8 87
-.b8 11
-.b8 0
-.b8 0
-.b8 0
-	}
-	.section	.debug_info
-	{
-.b32 211
-.b8 2
-.b8 0
-.b32 .debug_abbrev
-.b8 8
-.b8 1
-.b8 116
-.b8 114
-.b8 105
-.b8 116
-.b8 111
-.b8 110
-.b8 0
-.b8 2
-.b8 0
-.b8 101
-.b8 108
-.b8 101
-.b8 109
-.b8 119
-.b8 105
-.b8 115
-.b8 101
-.b8 95
-.b8 97
-.b8 100
-.b8 100
-.b8 95
-.b8 102
-.b8 111
-.b8 114
-.b8 119
-.b8 97
-.b8 114
-.b8 100
-.b8 95
-.b8 52
-.b8 99
-.b8 55
-.b8 97
-.b8 53
-.b8 99
-.b8 48
-.b8 52
-.b8 55
-.b8 49
-.b8 49
-.b8 53
-.b8 50
-.b8 98
-.b8 55
-.b8 49
-.b8 56
-.b8 52
-.b8 49
-.b8 50
-.b8 53
-.b8 54
-.b8 101
-.b8 51
-.b8 102
-.b8 97
-.b8 99
-.b8 54
-.b8 54
-.b8 101
-.b8 50
-.b8 56
-.b8 101
-.b8 101
-.b8 100
-.b8 49
-.b8 57
-.b8 99
-.b8 51
-.b8 98
-.b8 50
-.b8 97
-.b8 50
-.b8 101
-.b8 54
-.b8 100
-.b8 51
-.b8 54
-.b8 98
-.b8 97
-.b8 97
-.b8 51
-.b8 99
-.b8 50
-.b8 53
-.b8 54
-.b8 51
-.b8 97
-.b8 56
-.b8 56
-.b8 100
-.b8 57
-.b8 49
-.b8 51
-.b8 46
-.b8 114
-.b8 115
-.b8 0
-.b32 .debug_line
-.b8 47
-.b8 116
-.b8 109
-.b8 112
-.b8 47
-.b8 116
-.b8 101
-.b8 101
-.b8 110
-.b8 121
-.b8 99
-.b8 95
-.b8 99
-.b8 97
-.b8 99
-.b8 104
-.b8 101
-.b8 0
-.b8 2
-.b8 101
-.b8 108
-.b8 101
-.b8 109
-.b8 119
-.b8 105
-.b8 115
-.b8 101
-.b8 95
-.b8 97
-.b8 100
-.b8 100
-.b8 95
-.b8 102
-.b8 111
-.b8 114
-.b8 119
-.b8 97
-.b8 114
-.b8 100
-.b8 95
-.b8 101
-.b8 110
-.b8 116
-.b8 114
-.b8 121
-.b8 95
-.b8 112
-.b8 111
-.b8 105
-.b8 110
-.b8 116
-.b8 0
-.b8 1
-.b8 3
-.b64 $L__func_begin0
-.b64 $L__func_end0
-.b32 132
-.b8 4
-.b32 132
-.b64 $L__tmp0
-.b64 $L__tmp1
-.b8 1
-.b8 152
-.b8 12
-.b8 5
-.b8 0
-.b8 0
-	}
-	.section	.debug_str
-	{
-$L__info_string0:
-.b8 101
-.b8 108
-.b8 101
-.b8 109
-.b8 119
-.b8 105
-.b8 115
-.b8 101
-.b8 95
-.b8 97
-.b8 100
-.b8 100
-.b8 95
-.b8 102
-.b8 111
-.b8 114
-.b8 119
-.b8 97
-.b8 114
-.b8 100
-.b8 95
-.b8 101
-.b8 110
-.b8 116
-.b8 114
-.b8 121
-.b8 95
-.b8 112
-.b8 111
-.b8 105
-.b8 110
-.b8 116
-.b8 0
-	}
-	.section	.debug_macinfo	{	}
-
-// --- triton-metadata ---
-// meta:name=elemwise_add_forward_entry_point
-// meta:num_warps=4
-// meta:num_ctas=1
-// meta:shared=0
-// meta:tmem_size=0
-// meta:global_scratch_size=0
-// meta:global_scratch_align=1
-// meta:profile_scratch_size=0
-// meta:profile_scratch_align=1

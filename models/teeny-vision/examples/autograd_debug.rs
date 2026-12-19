@@ -26,30 +26,25 @@
 //! We run:
 //!   1. forward_train  → logits (shape [B, N])
 //!   2. inject a known grad_output directly (no loss kernel)
-//!   3. backward       → accumulates dW into grad_param_bufs
+//!   3. backward       → writes dW to the weight's gradient slot
 //!   4. read dW back   → compare with expected
 //!
 //! Then repeat for a 2-layer network: Linear(4→4) → ReLU → Linear(4→2).
 //! This verifies that gradients chain correctly through ReLU.
-
-use std::env;
+//!
+//! Runs through teeny-runtime's `RuntimeModel`, on its backend (CUDA, as teeny-vision's
+//! dev-dependencies set it). teeny-kernels' `test_runtime_training` checks the same on
+//! every backend.
 
 use anyhow::Result;
-use teeny_compiler::compiler::backend::llvm::compiler::LlvmCompiler;
 use teeny_core::{
-    device::context::Context as DeviceContext,
-    graph::{DtypeRepr, SymTensor},
+    graph::{DtypeRepr, Graph, SymTensor},
     model::LoweringMode,
     nn::{Layer, activation::relu::Relu, linear::Linear},
     sequential,
 };
-use teeny_cuda::compiler::target::Target;
-use teeny_cuda::{
-    compiler::{graph::CudaGraphCompiler, target::capability_from_device_info},
-    device::{context::Cuda, mem},
-    model::TensorRef,
-};
 use teeny_kernels::graph::TritonLowering;
+use teeny_runtime::{Device, Target, model::RuntimeModel};
 
 // ── helpers ───────────────────────────────────────────────────────────────────
 
@@ -98,24 +93,37 @@ fn net_linear_relu_linear<D: teeny_core::dtype::Float>() -> impl Fn(SymTensor) -
     ]
 }
 
+/// Compiles `graph` for training at `rows` rows.
+fn compile<'a>(
+    device: &Device<'a>,
+    target: &Target,
+    graph: &Graph,
+    rows: usize,
+) -> Result<RuntimeModel<'a>> {
+    RuntimeModel::compile(
+        device,
+        graph,
+        &TritonLowering::new(),
+        LoweringMode::Training,
+        target,
+        rows,
+        false,
+    )
+}
+
+/// The nodes that have a parameter slot, in DAG order.
+fn param_nodes(model: &RuntimeModel<'_>) -> Vec<usize> {
+    (0..model.len())
+        .filter(|&node| model.param_shape(node, 0).is_some())
+        .collect()
+}
+
 // ── main ─────────────────────────────────────────────────────────────────────
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    let teenyc_path = teeny_compiler::compiler::find_teenyc()?;
-    let ptx_cache =
-        env::var("TEENYC_CACHE_DIR").unwrap_or_else(|_| "/tmp/teenyc_cache".to_string());
-
-    let cuda = Cuda::try_new()?;
-    let device_infos = cuda.list_devices()?;
-    let device = cuda.device(&device_infos[0].id)?;
-    let capability = capability_from_device_info(&device.info)?;
-    println!("device: {} ({})", device.info.name, capability);
-
-    let compiler = LlvmCompiler::new(teenyc_path, ptx_cache)?;
-    let graph_compiler = CudaGraphCompiler::new(compiler);
-    let target = Target::new(capability);
-    let lowering = TritonLowering::new();
+fn main() -> Result<()> {
+    let device = teeny_runtime::open()?;
+    let target = teeny_runtime::default_target(&device)?;
+    println!("backend: {}", teeny_runtime::BACKEND_NAME);
 
     // ─────────────────────────────────────────────────────────────────────────
     // TEST 1: Single Linear(4→2), no bias
@@ -151,41 +159,20 @@ async fn main() -> Result<()> {
     println!("expected dW = {:?}", expected_dw);
 
     let (input_sym, graph) = SymTensor::input(DtypeRepr::F32, vec![None, Some(K)]);
-    let _output = Layer::call(&net_linear_only::<f32>(), input_sym);
+    let output = Layer::call(&net_linear_only::<f32>(), input_sym).node_id;
     let graph = graph.borrow();
 
-    let cuda_model =
-        graph_compiler.compile_model(&graph, &lowering, &target, LoweringMode::Inference, false)?;
-    let mut model = cuda_model.load(&device, B)?;
-
-    let param_info: Vec<(usize, Vec<Vec<usize>>)> = model
-        .param_info()
-        .map(|(idx, shapes)| (idx, shapes.to_vec()))
-        .collect();
-    assert_eq!(param_info.len(), 1, "expected exactly one node with params");
-    let (weight_node, _) = &param_info[0];
-    let weight_node = *weight_node;
+    let mut model = compile(&device, &target, &graph, B)?;
+    let output = model.graph_to_dag()[output];
+    let weights = param_nodes(&model);
+    assert_eq!(weights.len(), 1, "expected exactly one node with params");
+    let weight_node = weights[0];
     model.load_param_f32(weight_node, 0, &w)?;
 
-    // Allocate x on device (owned by ActivationCache)
-    let x_ptr = mem::alloc(B * K * size_of::<f32>())?;
-    unsafe { mem::copy_h_to_d(x_ptr, x.as_ptr(), B * K) }?;
-    let x_ref = TensorRef::new(x_ptr, vec![B, K]);
-
-    model.zero_grad();
-    let (_logits, cache) = model.forward_train(&device, B, &[x_ref])?;
-
-    // Allocate and fill grad_output device buffer
-    let grad_out_ptr = mem::alloc(B * N * size_of::<f32>())?;
-    unsafe { mem::copy_h_to_d(grad_out_ptr, grad_out_host.as_ptr(), B * N) }?;
-    let grad_out_ref = TensorRef::new(grad_out_ptr, vec![B, N]);
-
-    model.backward(&device, B, grad_out_ref, &cache)?;
-    drop(cache);
-
+    model.zero_grad()?;
+    let _logits = model.forward_train(&device, &[&x], &[output])?;
+    model.backward(&device, &[(output, &grad_out_host)])?;
     let actual_dw = model.read_param_grad_f32(weight_node, 0)?;
-
-    mem::free(grad_out_ptr)?;
 
     println!("actual  dW = {:?}", actual_dw);
     let err1 = max_abs_diff(&actual_dw, &expected_dw);
@@ -255,49 +242,25 @@ async fn main() -> Result<()> {
     println!("expected dW1 = {expected_dw1:?}");
 
     let (input_sym2, graph2) = SymTensor::input(DtypeRepr::F32, vec![None, Some(K2)]);
-    let _output2 = Layer::call(&net_linear_relu_linear::<f32>(), input_sym2);
+    let output2 = Layer::call(&net_linear_relu_linear::<f32>(), input_sym2).node_id;
     let graph2 = graph2.borrow();
 
-    let cuda_model2 = graph_compiler.compile_model(
-        &graph2,
-        &lowering,
-        &target,
-        LoweringMode::Inference,
-        false,
-    )?;
-    let mut model2 = cuda_model2.load(&device, B2)?;
+    let mut model2 = compile(&device, &target, &graph2, B2)?;
+    let output2 = model2.graph_to_dag()[output2];
 
-    // Identify which node is W1 (smaller index) and W2 (larger index).
-    let param_nodes: Vec<(usize, Vec<Vec<usize>>)> = model2
-        .param_info()
-        .map(|(idx, shapes)| (idx, shapes.to_vec()))
-        .collect();
-    assert_eq!(param_nodes.len(), 2, "expected 2 weight nodes");
-    // Nodes are in topological order; first node = first linear layer.
-    let (w1_node, _) = &param_nodes[0];
-    let (w2_node, _) = &param_nodes[1];
-    let (w1_node, w2_node) = (*w1_node, *w2_node);
+    // Nodes are in topological order; the first is the first Linear.
+    let weights = param_nodes(&model2);
+    assert_eq!(weights.len(), 2, "expected 2 weight nodes");
+    let (w1_node, w2_node) = (weights[0], weights[1]);
     model2.load_param_f32(w1_node, 0, &w1)?;
     model2.load_param_f32(w2_node, 0, &w2)?;
 
-    let x2_ptr = mem::alloc(B2 * K2 * size_of::<f32>())?;
-    unsafe { mem::copy_h_to_d(x2_ptr, x2.as_ptr(), B2 * K2) }?;
-    let x2_ref = TensorRef::new(x2_ptr, vec![B2, K2]);
-
-    model2.zero_grad();
-    let (_logits2, cache2) = model2.forward_train(&device, B2, &[x2_ref])?;
-
-    let grad_out2_ptr = mem::alloc(B2 * N2 * size_of::<f32>())?;
-    unsafe { mem::copy_h_to_d(grad_out2_ptr, grad_out2_host.as_ptr(), B2 * N2) }?;
-    let grad_out2_ref = TensorRef::new(grad_out2_ptr, vec![B2, N2]);
-
-    model2.backward(&device, B2, grad_out2_ref, &cache2)?;
-    drop(cache2);
+    model2.zero_grad()?;
+    let _logits2 = model2.forward_train(&device, &[&x2], &[output2])?;
+    model2.backward(&device, &[(output2, &grad_out2_host)])?;
 
     let actual_dw1 = model2.read_param_grad_f32(w1_node, 0)?;
     let actual_dw2 = model2.read_param_grad_f32(w2_node, 0)?;
-
-    mem::free(grad_out2_ptr)?;
 
     println!("actual  dW2 = {actual_dw2:?}");
     let err2a = max_abs_diff(&actual_dw2, &expected_dw2);

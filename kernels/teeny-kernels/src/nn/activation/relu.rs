@@ -117,6 +117,10 @@ pub fn relu_backward<T: Triton, D: Num, const BLOCK_SIZE: i32>(
 }
 
 impl<D: Num + Send + Sync + 'static> teeny_core::model::RuntimeOp for ReluForward<D> {
+    fn overwrites_output(&self) -> bool {
+        true
+    }
+
     fn n_activation_inputs(&self) -> usize {
         1
     }

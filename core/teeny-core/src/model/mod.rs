@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+pub mod index_range;
+
 use alloc::{boxed::Box, string::String, sync::Arc, vec, vec::Vec};
 
 use crate::{
@@ -64,6 +66,52 @@ pub struct KernelInstanceBackward {
 /// A runtime execution context (device/stream handles, etc), threaded through arg-packing.
 pub trait RuntimeContext<'a> {}
 
+/// Which random values a tuner fills one of an op's inputs with
+/// ([`RuntimeOp::bench_input`]). Every value is stored in the input's 32-bit words.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum InputDist {
+    /// Floats drawn from N(0, 1).
+    Uniform,
+    /// Floats drawn from N(0, std²): logits for a softmax-like op, say.
+    Scaled {
+        /// The standard deviation.
+        std: f32,
+    },
+    /// Indices in `0..max`, such as token ids or gather indices, encoded as `words` says.
+    Bounded {
+        /// One past the largest index.
+        max: usize,
+        /// How an index is stored.
+        words: IndexWords,
+    },
+    /// Router rows of `2 * top_k` floats: `top_k` positive weights summing to 1, then
+    /// `top_k` distinct expert ids below `experts`.
+    Routing {
+        /// The experts to choose from.
+        experts: usize,
+        /// The experts each row chooses.
+        top_k: usize,
+    },
+    /// Random bytes: packed NVFP4, MXFP8 or int8 weights.
+    Bytes,
+    /// E4M3 scale bytes (NVFP4), four to a word, all finite and normal, so no NaN or
+    /// denormal skews a timing.
+    ScalesE4M3,
+    /// E8M0 scale bytes (MXFP8), four to a word: powers of two near 1.
+    ScalesE8M0,
+}
+
+/// How [`InputDist::Bounded`] stores an index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexWords {
+    /// An `f32` holding a whole number: token ids fed as activations.
+    F32,
+    /// An `i32`, one word.
+    I32,
+    /// An `i64`, two words, low first.
+    I64,
+}
+
 /// Encapsulates the runtime-dispatch behaviour for a compiled op node:
 /// how many activation inputs it takes, what parameter buffers it needs,
 /// how to pack kernel arguments, and how to compute the launch grid.
@@ -80,7 +128,7 @@ pub trait RuntimeOp: Send + Sync {
     fn n_activation_inputs(&self) -> usize;
 
     /// Shapes of additional parameter buffers (weights, biases) needed by this
-    /// op. Called at `LoadedModel::load()` time to pre-allocate device buffers.
+    /// op. Called when a model is compiled, to allocate its parameter buffers.
     /// `input_shapes` / `output_shape` are concrete (batch dim resolved).
     fn param_shapes(&self, input_shapes: &[&[usize]], output_shape: &[usize]) -> Vec<Vec<usize>>;
 
@@ -99,6 +147,71 @@ pub trait RuntimeOp: Send + Sync {
     /// for tiled conv).
     fn forward_output_row_stride(&self, output_shape: &[usize]) -> usize {
         self.forward_output_row_elems(output_shape)
+    }
+
+    /// The positions, in [`Self::pack_args`]' order, of the arguments whose values change
+    /// from one step of a model to the next while its shapes don't, such as an attention
+    /// op's past length and what it derives from it. Default: none.
+    ///
+    /// A schedule (`TEENY_PLACEMENT=sequential`, or a capture) packs every argument once,
+    /// and packs these again each time it issues the launch. An op that reads a value at
+    /// launch (a `PastLen`) must list every argument that value feeds.
+    fn per_step_slots(&self) -> &'static [usize] {
+        &[]
+    }
+
+    /// How a tuner fills input `slot` (activation inputs first, then parameters) with
+    /// random values it can time the kernel on. Default: [`InputDist::Uniform`]. A parameter
+    /// slot with [`Self::param_init_data`] holds that data instead, as the model loads it.
+    ///
+    /// An op that reads indices, routing, packed weights or scales must override this for
+    /// those slots: random floats there would index out of bounds or decode to NaNs. The
+    /// tuner refuses, naming the op and the argument, a slot without init data that feeds a
+    /// kernel argument the kernel declares a pointer to integers (`InPtr<T::Pointer<i32>>`)
+    /// and keeps a float distribution; indices stored as floats it can't see, so list those
+    /// in [`Self::index_slots`].
+    fn bench_input(&self, slot: usize) -> InputDist {
+        let _ = slot;
+        InputDist::Uniform
+    }
+
+    /// The input slots (activation inputs first, then parameters) holding indices or
+    /// routing stored as floats, such as token ids fed as activations: a tune fails, naming
+    /// the op, when one of these keeps a float distribution from [`Self::bench_input`].
+    /// Slots feeding a pointer the kernel declares as integers are checked without being
+    /// listed here. Default: none.
+    fn index_slots(&self) -> &'static [usize] {
+        &[]
+    }
+
+    /// Whether this op's grid and output shape depend only on its input shapes, never on a
+    /// value read at launch, so a schedule may fix them once. Only an op declaring
+    /// [`Self::per_step_slots`] is asked, and a schedule refuses one that says no. Default:
+    /// no, so an op states it rather than a schedule guessing.
+    fn static_launch_shape(&self) -> bool {
+        false
+    }
+
+    /// Whether the forward kernel writes every element of its output, so the output
+    /// need not be cleared before it runs. The default is `false`, which is always
+    /// safe: a kernel that writes only part of its output, or accumulates into it,
+    /// relies on the clear. Say `true` only for a kernel that stores every element,
+    /// such as an elementwise map; a captured run
+    /// (`teeny_runtime::model::RuntimeModel::capture`) then skips the clear, which
+    /// otherwise costs a memset per node on every replay.
+    fn overwrites_output(&self) -> bool {
+        false
+    }
+
+    /// Whether this op's gradient with respect to every input is zero everywhere it is
+    /// defined, as for a step function (`ceil`, `floor`, `sign`). Such an op needs no
+    /// backward kernel: a backward pass stops there, leaving its inputs no gradient from
+    /// it, which is the right answer. Default `false`, so that an op lacking a backward
+    /// kernel for any other reason is reported rather than silently stopping the
+    /// gradient.
+    #[cfg(feature = "training")]
+    fn has_zero_gradient(&self) -> bool {
+        false
     }
 
     /// Natural (unpadded) length of one output row, in elements.
@@ -133,6 +246,21 @@ pub trait RuntimeOp: Send + Sync {
         resolved: &[usize],
     ) -> Vec<usize> {
         resolved.to_vec()
+    }
+
+    /// Fails if a launch over these shapes needs a count or an offset beyond `i32`,
+    /// which the kernel would wrap silently. Executors call this before launching.
+    ///
+    /// The default holds every tensor to `i32::MAX` elements, which is right for a kernel
+    /// that computes flat offsets. Override it for one that indexes through tensor
+    /// descriptors, whose offsets are 64-bit, or that counts in units below an element.
+    fn check_shapes(
+        &self,
+        input_shapes: &[&[usize]],
+        param_shapes: &[Vec<usize>],
+        output_shape: &[usize],
+    ) -> core::result::Result<(), index_range::IndexRangeError> {
+        index_range::check_launch(input_shapes, param_shapes, output_shape, 1)
     }
 
     /// Pack all kernel arguments into `visitor` in the correct order.
@@ -212,6 +340,18 @@ pub trait RuntimeOp: Send + Sync {
     #[cfg(feature = "training")]
     fn has_backward(&self) -> bool {
         false
+    }
+
+    /// [`check_shapes`](Self::check_shapes) for what the backward launch needs beyond the
+    /// forward one, such as a larger grid.
+    #[cfg(feature = "training")]
+    fn check_backward_shapes(
+        &self,
+        input_shapes: &[&[usize]],
+        output_shape: &[usize],
+    ) -> core::result::Result<(), index_range::IndexRangeError> {
+        let _ = (input_shapes, output_shape);
+        Ok(())
     }
 
     /// Returns the required row stride (in elements) for the grad_output buffer
@@ -379,6 +519,22 @@ pub enum LoweringMode {
     Training,
 }
 
+/// A graph operand whose value a lowered op reads from one of its parameter slots;
+/// see [`Lowering::param_bindings`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParamBinding {
+    /// The operand's graph node.
+    pub operand: usize,
+    /// The DAG node whose slot holds the operand's value.
+    pub node: usize,
+    /// The slot, an index into that node's `param_shapes`.
+    pub param: usize,
+    /// The operand's value, when the lowering knows it (an `Op::Constant` it was given
+    /// the value of), for the executor to load into the slot itself. `None` for an
+    /// `Op::Input`, whose value the caller supplies.
+    pub value: Option<crate::graph::ConstantTensor>,
+}
+
 /// Lowers a [`Graph`] into a DAG of [`ExecutableOp`]s, ready to compile/execute.
 pub trait Lowering<'a> {
     /// Lowers `graph` for `mode`.
@@ -417,21 +573,27 @@ pub trait Lowering<'a> {
         Vec::new()
     }
 
+    /// The graph operands that lowered ops read from a parameter slot rather than as an
+    /// activation: a Conv2d's weight and bias, say, which an ONNX import carries as
+    /// `Op::Input` nodes holding the file's initializers.
+    ///
+    /// The DAG keeps an edge from such an operand to its consumer, but the kernel never
+    /// reads the operand's buffer: it reads the slot. An executor uses these to put the
+    /// operand's value into the slot, and to stop asking for it as a run-time feed.
+    /// The default, for a lowering that never routes an operand into a slot, is none.
+    fn param_bindings(
+        &self,
+        _graph: &Graph,
+        _graph_to_dag: &[usize],
+        _mode: LoweringMode,
+    ) -> Vec<ParamBinding> {
+        Vec::new()
+    }
+
     /// Returns the next lowering in a middleware chain, or `None` if this is
     /// the final lowering.  A custom lowering can call `self.base_lowering()`
     /// to delegate ops it does not handle.
     fn base_lowering(&self) -> Option<&dyn Lowering<'a>> {
         None
     }
-}
-
-/// A compiled, runnable model.
-pub trait Model<'a> {
-    /// This model's input type.
-    type Input;
-    /// This model's output type.
-    type Output;
-
-    /// Runs inference, producing `Output` from `input`.
-    fn forward(&self, input: Self::Input) -> Result<Self::Output>;
 }
