@@ -15,4 +15,5 @@
  */
 
 pub mod flatten;
+pub mod fused_mlp;
 pub mod linear;
