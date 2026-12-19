@@ -9,8 +9,6 @@ homepage.workspace = true
 readme = "README.md"
 keywords = ["benchmark", "llm", "inference", "teenygrad"]
 categories = ["development-tools::profiling", "science"]
-# A tool for the repository's own benchmarks; not published yet.
-publish = false
 
 [[bin]]
 name = "teeny-bench"
