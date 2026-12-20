@@ -89,7 +89,8 @@ use crate::models::naming::{name_scope, scoped, within};
 pub mod blocks;
 #[cfg(feature = "backend")]
 pub mod runner;
-#[cfg(feature = "backend")]
+// Serving through the shared loop; Qwen4 joins it when it serves (#558).
+#[cfg(all(feature = "backend", feature = "functiongemma3"))]
 pub(crate) mod serve;
 
 pub use blocks::{Attention, AttentionOut, Embedding, Mlp, Norm, Positions};

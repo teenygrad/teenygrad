@@ -19,8 +19,12 @@
 use teeny_core::graph::SymTensor;
 
 mod gated_mlp;
+#[cfg(feature = "qwen4")]
+mod moe_mlp;
 
 pub use gated_mlp::GatedMlp;
+#[cfg(feature = "qwen4")]
+pub use moe_mlp::{MoeKinds, MoeMlp};
 
 /// A layer's MLP: `[T, hidden]` to `[T, hidden]`.
 pub trait Mlp: Send + Sync {

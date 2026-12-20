@@ -27,8 +27,9 @@ use teeny_data::hub::{self, LocateError, Repo};
 
 use crate::{Error, Result};
 
-// Only Gemma 3 is a standard decoder so far; the models of teenygrad#220 join it.
-#[cfg(feature = "functiongemma3")]
+// Gemma 3 is a standard decoder; Qwen4 builds on its blocks (#547), and the models of
+// teenygrad#220 join them.
+#[cfg(any(feature = "functiongemma3", feature = "qwen4"))]
 pub mod decoder;
 #[cfg(feature = "functiongemma3")]
 pub mod functiongemma;
@@ -36,7 +37,7 @@ pub mod functiongemma;
 pub mod inkling2;
 mod load;
 // What the models' graph builders share.
-#[cfg(any(feature = "functiongemma3", feature = "inkling2"))]
+#[cfg(any(feature = "functiongemma3", feature = "inkling2", feature = "qwen4"))]
 pub(crate) mod graph;
 #[cfg(any(feature = "functiongemma3", feature = "inkling2", feature = "qwen4"))]
 pub mod naming;
