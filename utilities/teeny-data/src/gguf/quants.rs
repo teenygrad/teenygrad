@@ -116,6 +116,16 @@ pub fn iq3s_grid() -> &'static [u32; 512] {
     &IQ3S_GRID
 }
 
+/// IQ3_XXS's codebook: 256 entries of four magnitudes, one a byte.
+pub fn iq3xxs_grid() -> &'static [u32; 256] {
+    &IQ3XXS_GRID
+}
+
+/// IQ4_NL's and IQ4_XS's sixteen non-linear values.
+pub fn iq4nl_values() -> &'static [i8; 16] {
+    &KVALUES_IQ4NL
+}
+
 fn half(b: &[u8], at: usize) -> f32 {
     f16::from_le_bytes([b[at], b[at + 1]]).to_f32()
 }

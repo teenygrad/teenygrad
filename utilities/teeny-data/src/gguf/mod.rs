@@ -556,7 +556,11 @@ mod tests {
             std::fs::write(path, &split_file(no).0).unwrap();
         }
         let first = Gguf::find(&dir.0).unwrap();
-        assert!(first.ends_with("m-00001-of-00002.gguf"), "{}", first.display());
+        assert!(
+            first.ends_with("m-00001-of-00002.gguf"),
+            "{}",
+            first.display()
+        );
         let g = Gguf::open(&first).unwrap();
         assert_eq!(g.str("general.architecture").unwrap(), "test");
         assert_eq!(g.f32("w").unwrap(), [1., 2., 3., 4., 5., 6.]);

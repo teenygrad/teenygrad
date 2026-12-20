@@ -22,7 +22,8 @@
 //!
 //! Dense (one weight matrix, `r` a token) or routed (`r` a token's slot among its `top_k`
 //! experts, `expert(r)` read from an ids input), for [`Kind::Q8_0`], [`Kind::Q4K`],
-//! [`Kind::Q6K`] and [`Kind::IQ3S`]: what Qwen4's GGUFs store their projections in.
+//! [`Kind::Q5K`], [`Kind::Q6K`], [`Kind::IQ3XXS`], [`Kind::IQ3S`] and [`Kind::IQ4XS`]:
+//! what Qwen4's GGUFs store their projections in.
 //!
 //! - **Weights keep their GGML bytes.** A tensor takes the memory its GGUF does: nothing is
 //!   re-quantised or widened. [`ggml_rows`] only regroups them at load time, so that the
@@ -1018,6 +1019,820 @@ pub fn ggml_iq3_s_forward<T: Triton, D: Float, const ROWS: i32>(
     );
 }
 
+/// `y = x * W^T` for Q5_K weights: Q4_K's super-block (f16 `d` and `dmin`, twelve bytes
+/// of six-bit scales and mins) with 32 bytes of fifth bits before the 128 of nibbles. Bit
+/// `j` of `qh[l]` is the fifth bit of element `l` of sub-block `j`.
+#[allow(clippy::multiple_bound_locations)]
+#[kernel]
+pub fn ggml_q5_k_forward<T: Triton, D: Float, const ROWS: i32>(
+    x_ptr: InPtr<T::Pointer<D>>,
+    ids_ptr: InPtr<T::Pointer<f32>>,
+    w_ptr: InPtr<T::Pointer<u8>>,
+    y_ptr: OutPtr<T::Pointer<D>>,
+    N: i32,
+    K: i32,
+    TOP_K: i32,
+    IDS_STRIDE: i32,
+    IDS_OFFSET: i32,
+    SLOT_INPUTS: i32,
+    X_STRIDE: i32,
+) where
+    T: Triton<I32Tensor = <T as Triton>::Tensor<i32>>,
+    T::I32Tensor: Tensor<i32, 1>,
+    T::I32Tensor: core::ops::Add<i32, Output = T::I32Tensor>,
+    T::I32Tensor: core::ops::Add<T::I32Tensor, Output = T::I32Tensor>,
+    T::I32Tensor: core::ops::Sub<T::I32Tensor, Output = T::I32Tensor>,
+    T::I32Tensor: core::ops::Mul<i32, Output = T::I32Tensor>,
+    T::I32Tensor: core::ops::BitAnd<i32, Output = T::I32Tensor>,
+    T::I32Tensor: core::ops::BitOr<T::I32Tensor, Output = T::I32Tensor>,
+    T::I32Tensor: core::ops::Shr<i32, Output = T::I32Tensor>,
+    T::I32Tensor: core::ops::Shl<i32, Output = T::I32Tensor>,
+    T::I32Tensor: Comparison<i32, BoolTensor = T::BoolTensor>,
+    T::Pointer<D>: AddOffsets<i32, 1, T::I32Tensor, Output = T::Tensor<T::Pointer<D>>>,
+    T::Pointer<u8>: AddOffsets<i32, 1, T::I32Tensor, Output = T::Tensor<T::Pointer<u8>>>,
+{
+    let rb = T::program_id(Axis::X);
+    let r = T::program_id(Axis::Y);
+    let mut token = r;
+    let mut expert = 0;
+    if TOP_K > 0 {
+        token = r / TOP_K;
+        expert = T::load_scalar_f32_as_i32(
+            ids_ptr,
+            token * IDS_STRIDE + IDS_OFFSET + (r - token * TOP_K),
+        );
+    }
+    let lanes = T::arange(0, ROWS);
+    let izeros = T::zeros::<i32>(&[ROWS]);
+    let blocks = K / 256;
+    let row_bytes = blocks * 176;
+    let wbase = (expert * (N / ROWS) + rb) * row_bytes * ROWS;
+    // A slot's own input row, or its token's.
+    let xbase = (token + (r - token) * SLOT_INPUTS) * X_STRIDE;
+    let tiny_unit = T::full(&[ROWS], D::from_f64(5.960_464_477_539_063e-8));
+
+    let mut acc = T::zeros::<D>(&[ROWS]);
+    for b in 0..blocks {
+        let at = wbase + b * 176 * ROWS;
+        let h_d = T::cast::<u8, i32>(
+            T::load(
+                w_ptr.add_offsets(lanes + (at)),
+                None,
+                None,
+                &[],
+                None,
+                None,
+                None,
+                false,
+            ),
+            None,
+            false,
+        ) | (T::cast::<u8, i32>(
+            T::load(
+                w_ptr.add_offsets(lanes + (at + ROWS)),
+                None,
+                None,
+                &[],
+                None,
+                None,
+                None,
+                false,
+            ),
+            None,
+            false,
+        ) << 8);
+        let e_d = (h_d >> 10) & 31;
+        let m_d = h_d & 1023;
+        let d = T::where_(
+            e_d.eq(0),
+            T::cast::<i32, D>(m_d, None, false)
+                * tiny_unit
+                * T::cast::<i32, D>((izeros + 1) - ((h_d >> 15) & 1) * 2, None, false),
+            T::cast::<i32, D>(
+                ((h_d >> 15) << 31) | ((e_d + 112) << 23) | (m_d << 13),
+                None,
+                true,
+            ),
+        );
+        let h_dmin = T::cast::<u8, i32>(
+            T::load(
+                w_ptr.add_offsets(lanes + (at + 2 * ROWS)),
+                None,
+                None,
+                &[],
+                None,
+                None,
+                None,
+                false,
+            ),
+            None,
+            false,
+        ) | (T::cast::<u8, i32>(
+            T::load(
+                w_ptr.add_offsets(lanes + (at + 3 * ROWS)),
+                None,
+                None,
+                &[],
+                None,
+                None,
+                None,
+                false,
+            ),
+            None,
+            false,
+        ) << 8);
+        let e_dmin = (h_dmin >> 10) & 31;
+        let m_dmin = h_dmin & 1023;
+        let dmin = T::where_(
+            e_dmin.eq(0),
+            T::cast::<i32, D>(m_dmin, None, false)
+                * tiny_unit
+                * T::cast::<i32, D>((izeros + 1) - ((h_dmin >> 15) & 1) * 2, None, false),
+            T::cast::<i32, D>(
+                ((h_dmin >> 15) << 31) | ((e_dmin + 112) << 23) | (m_dmin << 13),
+                None,
+                true,
+            ),
+        );
+
+        for n in 0..4 {
+            // Sub-blocks 2n (low nibbles) and 2n + 1 (high nibbles) share 32 bytes.
+            let mut s_lo = T::zeros::<D>(&[ROWS]);
+            let mut s_hi = T::zeros::<D>(&[ROWS]);
+            let mut x_lo = T::zeros::<D>(&[ROWS]);
+            let mut x_hi = T::zeros::<D>(&[ROWS]);
+            for l in 0..32 {
+                let q = T::cast::<u8, i32>(
+                    T::load(
+                        w_ptr.add_offsets(lanes + (at + (48 + 32 * n + l) * ROWS)),
+                        None,
+                        None,
+                        &[],
+                        None,
+                        None,
+                        None,
+                        false,
+                    ),
+                    None,
+                    false,
+                );
+                let qh = T::cast::<u8, i32>(
+                    T::load(
+                        w_ptr.add_offsets(lanes + (at + (16 + l) * ROWS)),
+                        None,
+                        None,
+                        &[],
+                        None,
+                        None,
+                        None,
+                        false,
+                    ),
+                    None,
+                    false,
+                );
+                let xa = T::load(
+                    x_ptr.add_offsets(izeros + (xbase + b * 256 + 64 * n + l)),
+                    None,
+                    None,
+                    &[],
+                    None,
+                    None,
+                    None,
+                    false,
+                );
+                let xb = T::load(
+                    x_ptr.add_offsets(izeros + (xbase + b * 256 + 64 * n + 32 + l)),
+                    None,
+                    None,
+                    &[],
+                    None,
+                    None,
+                    None,
+                    false,
+                );
+                let lo = (q & 15) | (((qh >> (2 * n)) & 1) << 4);
+                let hi = (q >> 4) | (((qh >> (2 * n + 1)) & 1) << 4);
+                s_lo = s_lo + T::cast::<i32, D>(lo, None, false) * xa;
+                s_hi = s_hi + T::cast::<i32, D>(hi, None, false) * xb;
+                x_lo = x_lo + xa;
+                x_hi = x_hi + xb;
+            }
+            // The scales and mins as in the Q4_K kernel (GGML's get_scale_min_k4).
+            let low = (izeros + n).lt(2);
+            let j0 = 2 * n;
+            let j1 = 2 * n + 1;
+            let a0 = T::cast::<u8, i32>(
+                T::load(
+                    w_ptr.add_offsets(lanes + (at + (4 + j0) * ROWS)),
+                    None,
+                    None,
+                    &[],
+                    None,
+                    None,
+                    None,
+                    false,
+                ),
+                None,
+                false,
+            );
+            let b0 = T::cast::<u8, i32>(
+                T::load(
+                    w_ptr.add_offsets(lanes + (at + (8 + j0) * ROWS)),
+                    None,
+                    None,
+                    &[],
+                    None,
+                    None,
+                    None,
+                    false,
+                ),
+                None,
+                false,
+            );
+            let c0 = T::cast::<u8, i32>(
+                T::load(
+                    w_ptr.add_offsets(lanes + (at + (4 + (j0 + 4) % 8) * ROWS)),
+                    None,
+                    None,
+                    &[],
+                    None,
+                    None,
+                    None,
+                    false,
+                ),
+                None,
+                false,
+            );
+            let a1 = T::cast::<u8, i32>(
+                T::load(
+                    w_ptr.add_offsets(lanes + (at + (4 + j1) * ROWS)),
+                    None,
+                    None,
+                    &[],
+                    None,
+                    None,
+                    None,
+                    false,
+                ),
+                None,
+                false,
+            );
+            let b1 = T::cast::<u8, i32>(
+                T::load(
+                    w_ptr.add_offsets(lanes + (at + (8 + j1) * ROWS)),
+                    None,
+                    None,
+                    &[],
+                    None,
+                    None,
+                    None,
+                    false,
+                ),
+                None,
+                false,
+            );
+            let c1 = T::cast::<u8, i32>(
+                T::load(
+                    w_ptr.add_offsets(lanes + (at + (4 + (j1 + 4) % 8) * ROWS)),
+                    None,
+                    None,
+                    &[],
+                    None,
+                    None,
+                    None,
+                    false,
+                ),
+                None,
+                false,
+            );
+            let sc0 = T::cast::<i32, D>(
+                T::where_(low, a0 & 63, (b0 & 15) | ((c0 >> 6) << 4)),
+                None,
+                false,
+            );
+            let mn0 = T::cast::<i32, D>(
+                T::where_(low, b0 & 63, (b0 >> 4) | ((a0 >> 6) << 4)),
+                None,
+                false,
+            );
+            let sc1 = T::cast::<i32, D>(
+                T::where_(low, a1 & 63, (b1 & 15) | ((c1 >> 6) << 4)),
+                None,
+                false,
+            );
+            let mn1 = T::cast::<i32, D>(
+                T::where_(low, b1 & 63, (b1 >> 4) | ((a1 >> 6) << 4)),
+                None,
+                false,
+            );
+            acc = acc + d * (sc0 * s_lo + sc1 * s_hi) - dmin * (mn0 * x_lo + mn1 * x_hi);
+        }
+    }
+    T::store(
+        y_ptr.add_offsets(lanes + (r * N + rb * ROWS)),
+        acc,
+        None,
+        &[],
+        None,
+        None,
+    );
+}
+
+/// `y = x * W^T` for IQ4_XS weights: super-blocks of 256, an f16 `d`, a u16 of the six-bit
+/// scales' high bits, four bytes of their low nibbles, then 128 bytes of four-bit indices
+/// into IQ4's non-linear codebook `grid` (16 f32 values). Sub-block `ib` of 32 is scaled
+/// by `d * (ls - 32)`; its first 16 elements are the low nibbles, the next 16 the high.
+#[allow(clippy::multiple_bound_locations)]
+#[kernel]
+pub fn ggml_iq4_xs_forward<T: Triton, D: Float, const ROWS: i32>(
+    x_ptr: InPtr<T::Pointer<D>>,
+    ids_ptr: InPtr<T::Pointer<f32>>,
+    w_ptr: InPtr<T::Pointer<u8>>,
+    grid_ptr: InPtr<T::Pointer<f32>>,
+    y_ptr: OutPtr<T::Pointer<D>>,
+    N: i32,
+    K: i32,
+    TOP_K: i32,
+    IDS_STRIDE: i32,
+    IDS_OFFSET: i32,
+    SLOT_INPUTS: i32,
+    X_STRIDE: i32,
+) where
+    T: Triton<I32Tensor = <T as Triton>::Tensor<i32>>,
+    T::I32Tensor: Tensor<i32, 1>,
+    T::I32Tensor: core::ops::Add<i32, Output = T::I32Tensor>,
+    T::I32Tensor: core::ops::Add<T::I32Tensor, Output = T::I32Tensor>,
+    T::I32Tensor: core::ops::Sub<T::I32Tensor, Output = T::I32Tensor>,
+    T::I32Tensor: core::ops::Mul<i32, Output = T::I32Tensor>,
+    T::I32Tensor: core::ops::BitAnd<i32, Output = T::I32Tensor>,
+    T::I32Tensor: core::ops::BitOr<T::I32Tensor, Output = T::I32Tensor>,
+    T::I32Tensor: core::ops::Shr<i32, Output = T::I32Tensor>,
+    T::I32Tensor: core::ops::Shl<i32, Output = T::I32Tensor>,
+    T::I32Tensor: Comparison<i32, BoolTensor = T::BoolTensor>,
+    T::Pointer<D>: AddOffsets<i32, 1, T::I32Tensor, Output = T::Tensor<T::Pointer<D>>>,
+    T::Pointer<f32>: AddOffsets<i32, 1, T::I32Tensor, Output = T::Tensor<T::Pointer<f32>>>,
+    T::Pointer<u8>: AddOffsets<i32, 1, T::I32Tensor, Output = T::Tensor<T::Pointer<u8>>>,
+{
+    let rb = T::program_id(Axis::X);
+    let r = T::program_id(Axis::Y);
+    let mut token = r;
+    let mut expert = 0;
+    if TOP_K > 0 {
+        token = r / TOP_K;
+        expert = T::load_scalar_f32_as_i32(
+            ids_ptr,
+            token * IDS_STRIDE + IDS_OFFSET + (r - token * TOP_K),
+        );
+    }
+    let lanes = T::arange(0, ROWS);
+    let izeros = T::zeros::<i32>(&[ROWS]);
+    let blocks = K / 256;
+    let row_bytes = blocks * 136;
+    let wbase = (expert * (N / ROWS) + rb) * row_bytes * ROWS;
+    // A slot's own input row, or its token's.
+    let xbase = (token + (r - token) * SLOT_INPUTS) * X_STRIDE;
+    let tiny_unit = T::full(&[ROWS], D::from_f64(5.960_464_477_539_063e-8));
+
+    let mut acc = T::zeros::<D>(&[ROWS]);
+    for b in 0..blocks {
+        let at = wbase + b * 136 * ROWS;
+        let h_d = T::cast::<u8, i32>(
+            T::load(
+                w_ptr.add_offsets(lanes + (at)),
+                None,
+                None,
+                &[],
+                None,
+                None,
+                None,
+                false,
+            ),
+            None,
+            false,
+        ) | (T::cast::<u8, i32>(
+            T::load(
+                w_ptr.add_offsets(lanes + (at + ROWS)),
+                None,
+                None,
+                &[],
+                None,
+                None,
+                None,
+                false,
+            ),
+            None,
+            false,
+        ) << 8);
+        let e_d = (h_d >> 10) & 31;
+        let m_d = h_d & 1023;
+        let d = T::where_(
+            e_d.eq(0),
+            T::cast::<i32, D>(m_d, None, false)
+                * tiny_unit
+                * T::cast::<i32, D>((izeros + 1) - ((h_d >> 15) & 1) * 2, None, false),
+            T::cast::<i32, D>(
+                ((h_d >> 15) << 31) | ((e_d + 112) << 23) | (m_d << 13),
+                None,
+                true,
+            ),
+        );
+        let sh = T::cast::<u8, i32>(
+            T::load(
+                w_ptr.add_offsets(lanes + (at + 2 * ROWS)),
+                None,
+                None,
+                &[],
+                None,
+                None,
+                None,
+                false,
+            ),
+            None,
+            false,
+        ) | (T::cast::<u8, i32>(
+            T::load(
+                w_ptr.add_offsets(lanes + (at + 3 * ROWS)),
+                None,
+                None,
+                &[],
+                None,
+                None,
+                None,
+                false,
+            ),
+            None,
+            false,
+        ) << 8);
+        for ib in 0..8 {
+            let sl = T::cast::<u8, i32>(
+                T::load(
+                    w_ptr.add_offsets(lanes + (at + (4 + ib / 2) * ROWS)),
+                    None,
+                    None,
+                    &[],
+                    None,
+                    None,
+                    None,
+                    false,
+                ),
+                None,
+                false,
+            );
+            let ls = ((sl >> (4 * (ib % 2))) & 15) | (((sh >> (2 * ib)) & 3) << 4);
+            let dl = d * T::cast::<i32, D>(ls + (-32), None, false);
+            let mut sum = T::zeros::<D>(&[ROWS]);
+            for j in 0..16 {
+                let q = T::cast::<u8, i32>(
+                    T::load(
+                        w_ptr.add_offsets(lanes + (at + (8 + 16 * ib + j) * ROWS)),
+                        None,
+                        None,
+                        &[],
+                        None,
+                        None,
+                        None,
+                        false,
+                    ),
+                    None,
+                    false,
+                );
+                let v_lo = T::cast::<f32, D>(
+                    T::load(
+                        grid_ptr.add_offsets(q & 15),
+                        None,
+                        None,
+                        &[],
+                        None,
+                        None,
+                        None,
+                        false,
+                    ),
+                    None,
+                    false,
+                );
+                let v_hi = T::cast::<f32, D>(
+                    T::load(
+                        grid_ptr.add_offsets(q >> 4),
+                        None,
+                        None,
+                        &[],
+                        None,
+                        None,
+                        None,
+                        false,
+                    ),
+                    None,
+                    false,
+                );
+                let x_lo = T::load(
+                    x_ptr.add_offsets(izeros + (xbase + b * 256 + 32 * ib + j)),
+                    None,
+                    None,
+                    &[],
+                    None,
+                    None,
+                    None,
+                    false,
+                );
+                let x_hi = T::load(
+                    x_ptr.add_offsets(izeros + (xbase + b * 256 + 32 * ib + 16 + j)),
+                    None,
+                    None,
+                    &[],
+                    None,
+                    None,
+                    None,
+                    false,
+                );
+                sum = sum + v_lo * x_lo + v_hi * x_hi;
+            }
+            acc = acc + dl * sum;
+        }
+    }
+    T::store(
+        y_ptr.add_offsets(lanes + (r * N + rb * ROWS)),
+        acc,
+        None,
+        &[],
+        None,
+        None,
+    );
+}
+
+/// `y = x * W^T` for IQ3_XXS weights: super-blocks of 256, an f16 `d`, 64 bytes of indices
+/// into the 256-entry codebook `grid` (an f32 word per entry, its bytes four magnitudes),
+/// then a u32 per sub-block of 32: four seven-bit sign indices and a four-bit scale `s`,
+/// for `d * (0.5 + s) / 2`. A sign index's eighth bit is its seven bits' parity, as
+/// GGML's `ksigns_iq2xs` table has it.
+#[allow(clippy::multiple_bound_locations)]
+#[kernel]
+pub fn ggml_iq3_xxs_forward<T: Triton, D: Float, const ROWS: i32>(
+    x_ptr: InPtr<T::Pointer<D>>,
+    ids_ptr: InPtr<T::Pointer<f32>>,
+    w_ptr: InPtr<T::Pointer<u8>>,
+    grid_ptr: InPtr<T::Pointer<f32>>,
+    y_ptr: OutPtr<T::Pointer<D>>,
+    N: i32,
+    K: i32,
+    TOP_K: i32,
+    IDS_STRIDE: i32,
+    IDS_OFFSET: i32,
+    SLOT_INPUTS: i32,
+    X_STRIDE: i32,
+) where
+    T: Triton<I32Tensor = <T as Triton>::Tensor<i32>>,
+    T::I32Tensor: Tensor<i32, 1>,
+    T::I32Tensor: core::ops::Add<i32, Output = T::I32Tensor>,
+    T::I32Tensor: core::ops::Add<T::I32Tensor, Output = T::I32Tensor>,
+    T::I32Tensor: core::ops::Sub<T::I32Tensor, Output = T::I32Tensor>,
+    T::I32Tensor: core::ops::Mul<T::I32Tensor, Output = T::I32Tensor>,
+    T::I32Tensor: core::ops::Mul<i32, Output = T::I32Tensor>,
+    T::I32Tensor: core::ops::BitAnd<i32, Output = T::I32Tensor>,
+    T::I32Tensor: core::ops::BitOr<T::I32Tensor, Output = T::I32Tensor>,
+    T::I32Tensor: core::ops::Shr<i32, Output = T::I32Tensor>,
+    T::I32Tensor: core::ops::Shl<i32, Output = T::I32Tensor>,
+    T::I32Tensor: Comparison<i32, BoolTensor = T::BoolTensor>,
+    T::Pointer<D>: AddOffsets<i32, 1, T::I32Tensor, Output = T::Tensor<T::Pointer<D>>>,
+    T::Pointer<f32>: AddOffsets<i32, 1, T::I32Tensor, Output = T::Tensor<T::Pointer<f32>>>,
+    T::Pointer<u8>: AddOffsets<i32, 1, T::I32Tensor, Output = T::Tensor<T::Pointer<u8>>>,
+{
+    let rb = T::program_id(Axis::X);
+    let r = T::program_id(Axis::Y);
+    let mut token = r;
+    let mut expert = 0;
+    if TOP_K > 0 {
+        token = r / TOP_K;
+        expert = T::load_scalar_f32_as_i32(
+            ids_ptr,
+            token * IDS_STRIDE + IDS_OFFSET + (r - token * TOP_K),
+        );
+    }
+    let lanes = T::arange(0, ROWS);
+    let izeros = T::zeros::<i32>(&[ROWS]);
+    let blocks = K / 256;
+    let row_bytes = blocks * 98;
+    let wbase = (expert * (N / ROWS) + rb) * row_bytes * ROWS;
+    // A slot's own input row, or its token's.
+    let xbase = (token + (r - token) * SLOT_INPUTS) * X_STRIDE;
+    let tiny_unit = T::full(&[ROWS], D::from_f64(5.960_464_477_539_063e-8));
+
+    let mut acc = T::zeros::<D>(&[ROWS]);
+    for b in 0..blocks {
+        let at = wbase + b * 98 * ROWS;
+        let h_d = T::cast::<u8, i32>(
+            T::load(
+                w_ptr.add_offsets(lanes + (at)),
+                None,
+                None,
+                &[],
+                None,
+                None,
+                None,
+                false,
+            ),
+            None,
+            false,
+        ) | (T::cast::<u8, i32>(
+            T::load(
+                w_ptr.add_offsets(lanes + (at + ROWS)),
+                None,
+                None,
+                &[],
+                None,
+                None,
+                None,
+                false,
+            ),
+            None,
+            false,
+        ) << 8);
+        let e_d = (h_d >> 10) & 31;
+        let m_d = h_d & 1023;
+        let d = T::where_(
+            e_d.eq(0),
+            T::cast::<i32, D>(m_d, None, false)
+                * tiny_unit
+                * T::cast::<i32, D>((izeros + 1) - ((h_d >> 15) & 1) * 2, None, false),
+            T::cast::<i32, D>(
+                ((h_d >> 15) << 31) | ((e_d + 112) << 23) | (m_d << 13),
+                None,
+                true,
+            ),
+        );
+        for ib in 0..8 {
+            // The u32 of signs and scale, little-endian from byte 66 + 4 * ib.
+            let a0 = T::cast::<u8, i32>(
+                T::load(
+                    w_ptr.add_offsets(lanes + (at + (66 + 4 * ib) * ROWS)),
+                    None,
+                    None,
+                    &[],
+                    None,
+                    None,
+                    None,
+                    false,
+                ),
+                None,
+                false,
+            );
+            let a1 = T::cast::<u8, i32>(
+                T::load(
+                    w_ptr.add_offsets(lanes + (at + (67 + 4 * ib) * ROWS)),
+                    None,
+                    None,
+                    &[],
+                    None,
+                    None,
+                    None,
+                    false,
+                ),
+                None,
+                false,
+            );
+            let a2 = T::cast::<u8, i32>(
+                T::load(
+                    w_ptr.add_offsets(lanes + (at + (68 + 4 * ib) * ROWS)),
+                    None,
+                    None,
+                    &[],
+                    None,
+                    None,
+                    None,
+                    false,
+                ),
+                None,
+                false,
+            );
+            let a3 = T::cast::<u8, i32>(
+                T::load(
+                    w_ptr.add_offsets(lanes + (at + (69 + 4 * ib) * ROWS)),
+                    None,
+                    None,
+                    &[],
+                    None,
+                    None,
+                    None,
+                    false,
+                ),
+                None,
+                false,
+            );
+            let lo = a0 | (a1 << 8) | (a2 << 16);
+            let db = d
+                * (T::cast::<i32, D>(a3 >> 4, None, false) + T::full(&[ROWS], D::from_f64(0.5)))
+                * T::full(&[ROWS], D::from_f64(0.5));
+            let aux = lo | ((a3 & 15) << 24);
+            let mut sum = T::zeros::<D>(&[ROWS]);
+            for l in 0..4 {
+                let q0 = T::cast::<u8, i32>(
+                    T::load(
+                        w_ptr.add_offsets(lanes + (at + (2 + 8 * ib + 2 * l) * ROWS)),
+                        None,
+                        None,
+                        &[],
+                        None,
+                        None,
+                        None,
+                        false,
+                    ),
+                    None,
+                    false,
+                );
+                let q1 = T::cast::<u8, i32>(
+                    T::load(
+                        w_ptr.add_offsets(lanes + (at + (3 + 8 * ib + 2 * l) * ROWS)),
+                        None,
+                        None,
+                        &[],
+                        None,
+                        None,
+                        None,
+                        false,
+                    ),
+                    None,
+                    false,
+                );
+                let g1 = T::cast::<f32, i32>(
+                    T::load(
+                        grid_ptr.add_offsets(q0),
+                        None,
+                        None,
+                        &[],
+                        None,
+                        None,
+                        None,
+                        false,
+                    ),
+                    None,
+                    true,
+                );
+                let g2 = T::cast::<f32, i32>(
+                    T::load(
+                        grid_ptr.add_offsets(q1),
+                        None,
+                        None,
+                        &[],
+                        None,
+                        None,
+                        None,
+                        false,
+                    ),
+                    None,
+                    true,
+                );
+                let s7 = (aux >> (7 * l)) & 127;
+                let parity = ((s7 & 1)
+                    + ((s7 >> 1) & 1)
+                    + ((s7 >> 2) & 1)
+                    + ((s7 >> 3) & 1)
+                    + ((s7 >> 4) & 1)
+                    + ((s7 >> 5) & 1)
+                    + ((s7 >> 6) & 1))
+                    & 1;
+                let bits = s7 | (parity << 7);
+                for j in 0..4 {
+                    let e = xbase + b * 256 + 32 * ib + 8 * l + j;
+                    let x1 = T::load(
+                        x_ptr.add_offsets(izeros + (e)),
+                        None,
+                        None,
+                        &[],
+                        None,
+                        None,
+                        None,
+                        false,
+                    );
+                    let x2 = T::load(
+                        x_ptr.add_offsets(izeros + (e + 4)),
+                        None,
+                        None,
+                        &[],
+                        None,
+                        None,
+                        None,
+                        false,
+                    );
+                    // A set sign bit negates: 1 - 2 * bit.
+                    let v1 = ((g1 >> (8 * j)) & 255) * ((izeros + 1) - ((bits >> j) & 1) * 2);
+                    let v2 = ((g2 >> (8 * j)) & 255) * ((izeros + 1) - ((bits >> (j + 4)) & 1) * 2);
+                    sum = sum
+                        + T::cast::<i32, D>(v1, None, false) * x1
+                        + T::cast::<i32, D>(v2, None, false) * x2;
+                }
+            }
+            acc = acc + db * sum;
+        }
+    }
+    T::store(
+        y_ptr.add_offsets(lanes + (r * N + rb * ROWS)),
+        acc,
+        None,
+        &[],
+        None,
+        None,
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Load-time layout
 // ---------------------------------------------------------------------------
@@ -1025,7 +1840,42 @@ pub fn ggml_iq3_s_forward<T: Triton, D: Float, const ROWS: i32>(
 use crate::gguf::quants::Kind;
 
 /// The kinds these kernels read.
-pub const KINDS: [Kind; 4] = [Kind::Q8_0, Kind::Q4K, Kind::Q6K, Kind::IQ3S];
+pub const KINDS: [Kind; 7] = [
+    Kind::Q8_0,
+    Kind::Q4K,
+    Kind::Q5K,
+    Kind::Q6K,
+    Kind::IQ3XXS,
+    Kind::IQ3S,
+    Kind::IQ4XS,
+];
+
+/// The codebook a kind's kernel reads, as the op's `grid` parameter: f32 words, the
+/// IQ3 grids' entries by their bits and IQ4's values as numbers.
+fn codebook(kind: Kind) -> Option<Vec<f32>> {
+    use crate::gguf::quants;
+    match kind {
+        Kind::IQ3S => Some(
+            quants::iq3s_grid()
+                .iter()
+                .map(|&e| f32::from_bits(e))
+                .collect(),
+        ),
+        Kind::IQ3XXS => Some(
+            quants::iq3xxs_grid()
+                .iter()
+                .map(|&e| f32::from_bits(e))
+                .collect(),
+        ),
+        Kind::IQ4XS => Some(
+            quants::iq4nl_values()
+                .iter()
+                .map(|&v| f32::from(v))
+                .collect(),
+        ),
+        _ => None,
+    }
+}
 
 /// Bytes in one row of `k` elements of `kind`.
 ///
@@ -1227,7 +2077,16 @@ impl CustomOp for GgmlLinearOp {
         let (name, source) = match self.kind {
             Kind::Q8_0 => ("ggml_q8_0_forward", GgmlQ80Forward::<f32>::new(rows).source),
             Kind::Q4K => ("ggml_q4_k_forward", GgmlQ4KForward::<f32>::new(rows).source),
+            Kind::Q5K => ("ggml_q5_k_forward", GgmlQ5KForward::<f32>::new(rows).source),
             Kind::Q6K => ("ggml_q6_k_forward", GgmlQ6KForward::<f32>::new(rows).source),
+            Kind::IQ3XXS => (
+                "ggml_iq3_xxs_forward",
+                GgmlIq3XxsForward::<f32>::new(rows).source,
+            ),
+            Kind::IQ4XS => (
+                "ggml_iq4_xs_forward",
+                GgmlIq4XsForward::<f32>::new(rows).source,
+            ),
             Kind::IQ3S => (
                 "ggml_iq3_s_forward",
                 GgmlIq3SForward::<f32>::new(rows).source,
@@ -1300,29 +2159,26 @@ impl RuntimeOp for GgmlLinearRuntimeOp {
 
     fn param_shapes(&self, _input_shapes: &[&[usize]], _output_shape: &[usize]) -> Vec<Vec<usize>> {
         let weight = vec![row_words(self.kind, self.experts, self.n, self.k)];
-        if self.kind == Kind::IQ3S {
-            vec![weight, vec![512]]
-        } else {
-            vec![weight]
+        match codebook(self.kind) {
+            Some(grid) => vec![weight, vec![grid.len()]],
+            None => vec![weight],
         }
     }
 
     fn param_names(&self) -> &'static [&'static str] {
-        if self.kind == Kind::IQ3S {
+        if codebook(self.kind).is_some() {
             &["weight", "grid"]
         } else {
             &["weight"]
         }
     }
 
-    /// IQ3_S's codebook, which the op fills itself: a model loads only the weights.
+    /// The codebook, which the op fills itself: a model loads only the weights.
     fn param_init_data(&self, param_idx: usize) -> Option<Vec<u8>> {
-        (self.kind == Kind::IQ3S && param_idx == 1).then(|| {
-            crate::gguf::quants::iq3s_grid()
-                .iter()
-                .flat_map(|e| e.to_le_bytes())
-                .collect()
-        })
+        if param_idx != 1 {
+            return None;
+        }
+        codebook(self.kind).map(|grid| grid.iter().flat_map(|v| v.to_le_bytes()).collect())
     }
 
     // The weights are read as bytes, four to an element.
@@ -1365,7 +2221,7 @@ impl RuntimeOp for GgmlLinearRuntimeOp {
             0
         };
         visitor.visit_ptr(params[0]);
-        if self.kind == Kind::IQ3S {
+        if codebook(self.kind).is_some() {
             visitor.visit_ptr(params[1]);
         }
         visitor.visit_ptr(output);
