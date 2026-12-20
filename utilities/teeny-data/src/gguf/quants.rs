@@ -111,6 +111,11 @@ impl Kind {
     }
 }
 
+/// IQ3_S's codebook: 512 entries of four magnitudes, one a byte.
+pub fn iq3s_grid() -> &'static [u32; 512] {
+    &IQ3S_GRID
+}
+
 fn half(b: &[u8], at: usize) -> f32 {
     f16::from_le_bytes([b[at], b[at + 1]]).to_f32()
 }

@@ -38,7 +38,7 @@ mod load;
 // What the models' graph builders share.
 #[cfg(any(feature = "functiongemma3", feature = "inkling2"))]
 pub(crate) mod graph;
-#[cfg(any(feature = "functiongemma3", feature = "inkling2"))]
+#[cfg(any(feature = "functiongemma3", feature = "inkling2", feature = "qwen4"))]
 pub mod naming;
 #[cfg(all(
     feature = "backend",

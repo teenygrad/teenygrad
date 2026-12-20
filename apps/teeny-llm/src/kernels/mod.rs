@@ -30,6 +30,8 @@
 pub mod attention;
 pub mod embed;
 pub mod gated;
+#[cfg(feature = "gguf")]
+pub mod ggml;
 pub mod last_row;
 pub mod linear;
 pub mod norm;

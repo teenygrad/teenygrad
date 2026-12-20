@@ -35,6 +35,10 @@ job_lint() {
     cargo clippy -p teeny-llm --all-targets --features download -- -D warnings
     cargo clippy -p teeny-llm --all-targets --no-default-features --features gguf -- -D warnings
     cargo clippy -p teeny-data --all-targets --no-default-features --features gguf -- -D warnings
+    # Qwen4's kernels and blocks so far (#547), on each backend.
+    cargo clippy -p teeny-llm --all-targets --no-default-features --features qwen4,cuda -- -D warnings
+    cargo clippy -p teeny-llm --all-targets --no-default-features --features qwen4,riscv -- -D warnings
+    cargo clippy -p teeny-llm --all-targets --no-default-features --features qwen4,x86 -- -D warnings
     cargo clippy -p teeny-data --all-targets --no-default-features -- -D warnings
     cargo clippy -p teeny-data --all-targets --features download -- -D warnings
     cargo clippy -p teeny-llm --all-targets --no-default-features --features functiongemma3,riscv -- -D warnings
@@ -94,6 +98,7 @@ job_x86_kernels() {
 job_x86_apps() {
     cargo test -p teeny-llm --no-default-features --features functiongemma3,x86
     cargo test -p teeny-llm --no-default-features --features inkling2,x86
+    cargo test -p teeny-llm --no-default-features --features qwen4,x86
     cargo test -p teeny-runtime --no-default-features --features host
     cargo test -p teeny-cli --features host
     cargo test -p teeny-llm --no-default-features --features functiongemma3,host
