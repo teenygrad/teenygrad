@@ -35,6 +35,8 @@ pub mod gated;
 pub mod gated_delta;
 #[cfg(feature = "gguf")]
 pub mod ggml;
+#[cfg(feature = "qwen4")]
+pub mod hyper;
 pub mod last_row;
 pub mod linear;
 pub mod moe;

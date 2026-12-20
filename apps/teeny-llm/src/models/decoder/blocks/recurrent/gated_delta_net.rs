@@ -104,6 +104,7 @@ impl GatedDeltaNet {
                 CustomData::new(GdnConvOp {
                     channels: d.conv_dim(),
                     width: self.conv_width,
+                    dilation: 1,
                 }),
                 &[hist],
                 None,
