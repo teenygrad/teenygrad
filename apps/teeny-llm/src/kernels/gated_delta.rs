@@ -19,7 +19,9 @@
 //!
 //! - [`GdnConvOp`]: the causal depthwise convolution of `qkv` over the tokens, then
 //!   SiLU, reading the layer's last `width - 1` input rows as history:
-//!   `xc[t, c] = silu(sum(k) w[c, k] * X[t + k, c])`, `X = [hist; x]`.
+//!   `xc[t, c] = silu(sum(k) w[c, k] * X[t + k, c])`, `X = [hist; x]`. With a
+//!   dilation `d` it reads `X[t + k * d]` over `(width - 1) * d` rows of history, the
+//!   form Qwen4's n-gram embedding mixes its streams with.
 //! - [`GdnScanOp`]: the gated delta rule over the step's tokens, from the state the
 //!   layer ended the last step in. For each value head `hv` (its query and key head is
 //!   `hv % key_heads`, tiled) and token:
@@ -49,7 +51,8 @@ use teeny_core::dtype::{AddOffsets, Comparison, Float, Tensor};
 use teeny_macros::kernel;
 use teeny_triton::triton::*;
 
-/// The convolution above. Grid: `[T, ceil(C / BLOCK)]`; `W` is the filter width.
+/// The convolution above. Grid: `[T, ceil(C / BLOCK)]`; `W` is the filter width and
+/// `DIL` its dilation.
 #[allow(clippy::multiple_bound_locations)]
 #[kernel]
 pub fn gdn_conv_forward<T: Triton, D: Float, const BLOCK: i32, const W: i32>(
@@ -58,6 +61,7 @@ pub fn gdn_conv_forward<T: Triton, D: Float, const BLOCK: i32, const W: i32>(
     w_ptr: InPtr<T::Pointer<D>>,
     y_ptr: OutPtr<T::Pointer<D>>,
     C: i32,
+    DIL: i32,
 ) where
     T: Triton<I32Tensor = <T as Triton>::Tensor<i32>>,
     T::I32Tensor: Tensor<i32, 1>,
@@ -73,11 +77,12 @@ pub fn gdn_conv_forward<T: Triton, D: Float, const BLOCK: i32, const W: i32>(
     let izeros = T::zeros::<i32>(&[BLOCK]);
     let zeros = T::zeros::<D>(&[BLOCK]);
     let mut acc = T::zeros::<D>(&[BLOCK]);
+    let hist_rows = (W - 1) * DIL;
     for k in 0..W {
-        // Row `t + k` of `[hist; x]`: history for the first `W - 1`.
-        let src = t + k;
-        let in_hist = (izeros + src).lt(W - 1);
-        let in_x = (izeros + src).ge(W - 1);
+        // Row `t + k * DIL` of `[hist; x]`: history for the first `(W - 1) * DIL`.
+        let src = t + k * DIL;
+        let in_hist = (izeros + src).lt(hist_rows);
+        let in_x = (izeros + src).ge(hist_rows);
         let h = T::load(
             hist_ptr.add_offsets(c + src * C),
             Some(m & in_hist),
@@ -89,7 +94,7 @@ pub fn gdn_conv_forward<T: Triton, D: Float, const BLOCK: i32, const W: i32>(
             false,
         );
         let x = T::load(
-            x_ptr.add_offsets(c + (src - (W - 1)) * C),
+            x_ptr.add_offsets(c + (src - hist_rows) * C),
             Some(m & in_x),
             Some(zeros),
             &[],
@@ -352,13 +357,15 @@ use teeny_core::model::{RawPtr, RuntimeOp};
 const CONV_BLOCK: i32 = 256;
 
 /// The convolution and SiLU. Inputs: `x` (`[T, channels]`) and `hist`
-/// (`[width - 1, channels]`, zeros at a sequence's start); parameter: `weight`
-/// (`[channels, width]`, GGUF's `ssm_conv1d.weight`).
+/// (`[(width - 1) * dilation, channels]`, zeros at a sequence's start); parameter:
+/// `weight` (`[channels, width]`, GGUF's `ssm_conv1d.weight`).
 pub struct GdnConvOp {
     /// Channels, `2 * key_dim + value_dim`.
     pub channels: usize,
     /// Filter width, `ssm.conv_kernel`.
     pub width: usize,
+    /// Rows from one tap to the next: 1 for Gated DeltaNet.
+    pub dilation: usize,
 }
 
 impl CustomOp for GdnConvOp {
@@ -388,6 +395,7 @@ impl CustomOp for GdnConvOp {
             Arc::new(GdnConvRuntimeOp {
                 channels: self.channels,
                 width: self.width,
+                dilation: self.dilation,
             }),
         ))
     }
@@ -397,6 +405,7 @@ impl CustomOp for GdnConvOp {
 pub struct GdnConvRuntimeOp {
     channels: usize,
     width: usize,
+    dilation: usize,
 }
 
 impl RuntimeOp for GdnConvRuntimeOp {
@@ -428,7 +437,7 @@ impl RuntimeOp for GdnConvRuntimeOp {
         assert_eq!(inputs[0].1[1], self.channels, "GDN conv: input width");
         assert_eq!(
             inputs[1].1,
-            [self.width - 1, self.channels],
+            [(self.width - 1) * self.dilation, self.channels],
             "GDN conv: history shape"
         );
         visitor.visit_ptr(inputs[0].0);
@@ -436,6 +445,7 @@ impl RuntimeOp for GdnConvRuntimeOp {
         visitor.visit_ptr(params[0]);
         visitor.visit_ptr(output);
         visitor.visit_i32(self.channels as i32);
+        visitor.visit_i32(self.dilation as i32);
     }
 
     fn grid(&self, output_shape: &[usize]) -> [u32; 3] {
@@ -714,16 +724,21 @@ pub fn next_history(
     width: usize,
     tokens: usize,
 ) -> Vec<f32> {
-    let keep = width - 1;
+    last_rows(hist, x, channels, width - 1, tokens)
+}
+
+/// The last `rows` rows of `[hist; x[..tokens]]`, both `channels` wide, `hist` being
+/// `rows` rows: a causal convolution's history after a step, for any dilation.
+pub fn last_rows(hist: &[f32], x: &[f32], channels: usize, rows: usize, tokens: usize) -> Vec<f32> {
     assert_eq!(
         hist.len(),
-        keep * channels,
-        "GDN history: {} values",
+        rows * channels,
+        "conv history: {} values, not {rows} rows of {channels}",
         hist.len()
     );
     assert!(
         x.len() >= tokens * channels,
-        "GDN history: {tokens} tokens of {channels} channels need {} values, not {}",
+        "conv history: {tokens} tokens of {channels} channels need {} values, not {}",
         tokens * channels,
         x.len()
     );
@@ -732,7 +747,7 @@ pub fn next_history(
         .chain(&x[..tokens * channels])
         .copied()
         .collect();
-    stacked[stacked.len() - keep * channels..].to_vec()
+    stacked[stacked.len() - rows * channels..].to_vec()
 }
 
 /// The state after token `token` of a step of `tokens`, from a scan's output that kept

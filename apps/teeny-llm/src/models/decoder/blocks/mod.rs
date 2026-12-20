@@ -27,6 +27,8 @@ pub mod norm;
 pub mod positions;
 #[cfg(feature = "qwen4")]
 pub mod recurrent;
+#[cfg(feature = "qwen4")]
+pub mod residual;
 
 pub use attention::{Attention, AttentionOut, GqaAttention};
 #[cfg(feature = "qwen4")]
@@ -41,3 +43,5 @@ pub use norm::{Norm, RmsNorm};
 pub use positions::{Positions, Rope};
 #[cfg(feature = "qwen4")]
 pub use recurrent::{GatedDeltaNet, GdnKinds, GdnOut};
+#[cfg(feature = "qwen4")]
+pub use residual::{HcMix, HyperConnections, PleHash, PleInjection, PleKinds, PleOut, PleTable};

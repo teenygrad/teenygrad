@@ -255,7 +255,11 @@ fn test_gdn_conv_reads_its_history_before_the_step() {
         &[(&[t, c], &x), (&[width - 1, c], &hist)],
         |i| {
             vec![i[0].record_named(
-                CustomData::new(GdnConvOp { channels: c, width }),
+                CustomData::new(GdnConvOp {
+                    channels: c,
+                    width,
+                    dilation: 1,
+                }),
                 &[&i[1]],
                 None,
             )]
