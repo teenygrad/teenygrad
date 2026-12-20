@@ -40,6 +40,8 @@ pub mod linear;
 pub mod moe;
 pub mod norm;
 pub mod rope;
+#[cfg(feature = "qwen4")]
+pub mod sparse_attention;
 
 /// Checks an op's [`teeny_core::model::RuntimeOp::per_step_slots`]: packs its arguments at
 /// two past lengths, and returns the positions whose values differ.

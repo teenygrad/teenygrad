@@ -29,6 +29,10 @@ pub mod positions;
 pub mod recurrent;
 
 pub use attention::{Attention, AttentionOut, GqaAttention};
+#[cfg(feature = "qwen4")]
+pub use attention::{
+    Indexer, SparseAttention, SparseAttentionCaches, SparseAttentionKinds, SparseAttentionOut,
+};
 pub use embedding::{Embedding, TokenEmbedding};
 pub use mlp::{GatedMlp, Mlp};
 #[cfg(feature = "qwen4")]
