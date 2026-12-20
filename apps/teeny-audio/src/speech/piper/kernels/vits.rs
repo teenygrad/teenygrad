@@ -39,8 +39,11 @@ use teeny_triton::triton::*;
 /// WaveNet's gate: `[T, 2H]` to `[T, H]`.
 #[allow(clippy::multiple_bound_locations)]
 #[kernel]
-pub fn gate_forward<T: Triton, D: Float, const BLOCK: i32>(x_ptr: InPtr<T::Pointer<D>>, y_ptr: OutPtr<T::Pointer<D>>, H: i32)
-where
+pub fn gate_forward<T: Triton, D: Float, const BLOCK: i32>(
+    x_ptr: InPtr<T::Pointer<D>>,
+    y_ptr: OutPtr<T::Pointer<D>>,
+    H: i32,
+) where
     T: Triton<I32Tensor = <T as Triton>::Tensor<i32>>,
     T::I32Tensor: Tensor<i32, 1>,
     T::I32Tensor: core::ops::Add<i32, Output = T::I32Tensor>,
@@ -53,11 +56,36 @@ where
     let c = T::arange(0, BLOCK) + (pid % blocks) * BLOCK;
     let m = c.lt(H);
     let zeros = T::zeros::<D>(&[BLOCK]);
-    let a = T::load(x_ptr.add_offsets(c + t * 2 * H), Some(m), Some(zeros), &[], None, None, None, false);
-    let b = T::load(x_ptr.add_offsets(c + (t * 2 * H + H)), Some(m), Some(zeros), &[], None, None, None, false);
+    let a = T::load(
+        x_ptr.add_offsets(c + t * 2 * H),
+        Some(m),
+        Some(zeros),
+        &[],
+        None,
+        None,
+        None,
+        false,
+    );
+    let b = T::load(
+        x_ptr.add_offsets(c + (t * 2 * H + H)),
+        Some(m),
+        Some(zeros),
+        &[],
+        None,
+        None,
+        None,
+        false,
+    );
     let two = T::full(&[BLOCK], D::from_f64(2.0));
     let tanh = two * T::sigmoid(a * two) - T::full(&[BLOCK], D::from_f64(1.0));
-    T::store(y_ptr.add_offsets(c + t * H), tanh * T::sigmoid(b), Some(m), &[], None, None);
+    T::store(
+        y_ptr.add_offsets(c + t * H),
+        tanh * T::sigmoid(b),
+        Some(m),
+        &[],
+        None,
+        None,
+    );
 }
 
 /// Layer norm over each row's `C` channels (`C <= BLOCK`).
@@ -81,15 +109,52 @@ pub fn row_norm_forward<T: Triton, D: Float, const BLOCK: i32>(
     let c = T::arange(0, BLOCK);
     let m = c.lt(C);
     let zeros = T::zeros::<D>(&[BLOCK]);
-    let x = T::load(x_ptr.add_offsets(c + t * C), Some(m), Some(zeros), &[], None, None, None, false);
+    let x = T::load(
+        x_ptr.add_offsets(c + t * C),
+        Some(m),
+        Some(zeros),
+        &[],
+        None,
+        None,
+        None,
+        false,
+    );
     let n_inv = T::full(&[1], D::from_f64(1.0 / (C as f64)));
     let mean = T::broadcast_to(T::sum(x, None, true) * n_inv, &[BLOCK]);
     let diff = T::where_::<D>(m, x - mean, zeros);
     let var = T::sum(diff * diff, None, true) * n_inv;
-    let rstd = T::broadcast_to(T::rsqrt(var + T::full(&[1], D::from_f64(EPS as f64))), &[BLOCK]);
-    let g = T::load(g_ptr.add_offsets(c), Some(m), Some(zeros), &[], None, None, None, false);
-    let b = T::load(b_ptr.add_offsets(c), Some(m), Some(zeros), &[], None, None, None, false);
-    T::store(y_ptr.add_offsets(c + t * C), diff * rstd * g + b, Some(m), &[], None, None);
+    let rstd = T::broadcast_to(
+        T::rsqrt(var + T::full(&[1], D::from_f64(EPS as f64))),
+        &[BLOCK],
+    );
+    let g = T::load(
+        g_ptr.add_offsets(c),
+        Some(m),
+        Some(zeros),
+        &[],
+        None,
+        None,
+        None,
+        false,
+    );
+    let b = T::load(
+        b_ptr.add_offsets(c),
+        Some(m),
+        Some(zeros),
+        &[],
+        None,
+        None,
+        None,
+        false,
+    );
+    T::store(
+        y_ptr.add_offsets(c + t * C),
+        diff * rstd * g + b,
+        Some(m),
+        &[],
+        None,
+        None,
+    );
 }
 
 /// VITS's windowed relative-position attention, heads sharing `rel_k` and `rel_v`
@@ -120,8 +185,16 @@ pub fn rel_attention_forward<T: Triton, D: Float, const BLOCK: i32, const W: i32
     let zeros = T::zeros::<D>(&[BLOCK]);
     let width = HEADS * DH;
     let row = 3 * width;
-    let q = T::load(qkv_ptr.add_offsets(c + (i * row + h * DH)), Some(m), Some(zeros), &[], None, None, None, false)
-        * T::full(&[BLOCK], D::from_f64(SCALE as f64));
+    let q = T::load(
+        qkv_ptr.add_offsets(c + (i * row + h * DH)),
+        Some(m),
+        Some(zeros),
+        &[],
+        None,
+        None,
+        None,
+        false,
+    ) * T::full(&[BLOCK], D::from_f64(SCALE as f64));
 
     let mut best = T::full(&[1], D::from_f64(-1.0e30));
     let mut total = T::zeros::<D>(&[1]);
@@ -150,8 +223,26 @@ pub fn rel_attention_forward<T: Triton, D: Float, const BLOCK: i32, const W: i32
         let rel = j - i;
         if rel >= -W && rel <= W {
             let r = (rel + W) * DH;
-            k = k + T::load(rk_ptr.add_offsets(c + r), Some(m), Some(zeros), &[], None, None, None, false);
-            v = v + T::load(rv_ptr.add_offsets(c + r), Some(m), Some(zeros), &[], None, None, None, false);
+            k = k + T::load(
+                rk_ptr.add_offsets(c + r),
+                Some(m),
+                Some(zeros),
+                &[],
+                None,
+                None,
+                None,
+                false,
+            );
+            v = v + T::load(
+                rv_ptr.add_offsets(c + r),
+                Some(m),
+                Some(zeros),
+                &[],
+                None,
+                None,
+                None,
+                false,
+            );
         }
         let s = T::sum(q * k, None, true);
         let new_best = T::maximum(best, s);
@@ -162,7 +253,14 @@ pub fn rel_attention_forward<T: Triton, D: Float, const BLOCK: i32, const W: i32
         best = new_best;
     }
     let out = acc / T::broadcast_to(total, &[BLOCK]);
-    T::store(y_ptr.add_offsets(c + (i * width + h * DH)), out, Some(m), &[], None, None);
+    T::store(
+        y_ptr.add_offsets(c + (i * width + h * DH)),
+        out,
+        Some(m),
+        &[],
+        None,
+        None,
+    );
 }
 
 /// An embedding lookup: `ids` in column 0 of `[T, STRIDE]` (whole numbers, as floats) to `[T, C]`, scaled.
@@ -190,10 +288,35 @@ pub fn embed_forward<T: Triton, D: Float, const BLOCK: i32>(
     let c = T::arange(0, BLOCK) + (pid % blocks) * BLOCK;
     let m = c.lt(C);
     let zeros = T::zeros::<D>(&[BLOCK]);
-    let id = T::load(ids_ptr.add_offsets(T::arange(0, 1) + t * STRIDE), None, None, &[], None, None, None, false);
+    let id = T::load(
+        ids_ptr.add_offsets(T::arange(0, 1) + t * STRIDE),
+        None,
+        None,
+        &[],
+        None,
+        None,
+        None,
+        false,
+    );
     let id = T::broadcast_to(T::cast::<D, i32>(id, None, false), &[BLOCK]);
-    let e = T::load(table_ptr.add_offsets(c + id * C), Some(m), Some(zeros), &[], None, None, None, false);
-    T::store(y_ptr.add_offsets(c + t * C), e * T::full(&[BLOCK], D::from_f64(SCALE as f64)), Some(m), &[], None, None);
+    let e = T::load(
+        table_ptr.add_offsets(c + id * C),
+        Some(m),
+        Some(zeros),
+        &[],
+        None,
+        None,
+        None,
+        false,
+    );
+    T::store(
+        y_ptr.add_offsets(c + t * C),
+        e * T::full(&[BLOCK], D::from_f64(SCALE as f64)),
+        Some(m),
+        &[],
+        None,
+        None,
+    );
 }
 
 /// Rotary position embedding on the first `R` channels of each `q` and `k` head of a fused
@@ -230,18 +353,63 @@ pub fn rope_forward<T: Triton, D: Float, const BLOCK: i32>(
     let c = T::arange(0, BLOCK);
     let m = c.lt(DH);
     let zeros = T::zeros::<D>(&[BLOCK]);
-    let x = T::load(x_ptr.add_offsets(c + base), Some(m), Some(zeros), &[], None, None, None, false);
+    let x = T::load(
+        x_ptr.add_offsets(c + base),
+        Some(m),
+        Some(zeros),
+        &[],
+        None,
+        None,
+        None,
+        false,
+    );
     let mut y = x;
     if part < 2 {
         let half = R / 2;
         let lo = c.lt(half);
         let hi = c.ge(half) & c.lt(R);
-        let a = T::load(x_ptr.add_offsets(c + (base + half)), Some(lo), Some(zeros), &[], None, None, None, false);
-        let b = T::load(x_ptr.add_offsets(c + base - half), Some(hi), Some(zeros), &[], None, None, None, false);
+        let a = T::load(
+            x_ptr.add_offsets(c + (base + half)),
+            Some(lo),
+            Some(zeros),
+            &[],
+            None,
+            None,
+            None,
+            false,
+        );
+        let b = T::load(
+            x_ptr.add_offsets(c + base - half),
+            Some(hi),
+            Some(zeros),
+            &[],
+            None,
+            None,
+            None,
+            false,
+        );
         let in_r = c.lt(R);
         let ones = T::full(&[BLOCK], D::from_f64(1.0));
-        let cos = T::load(cos_ptr.add_offsets(c + t * R), Some(in_r), Some(ones), &[], None, None, None, false);
-        let sin = T::load(sin_ptr.add_offsets(c + t * R), Some(in_r), Some(zeros), &[], None, None, None, false);
+        let cos = T::load(
+            cos_ptr.add_offsets(c + t * R),
+            Some(in_r),
+            Some(ones),
+            &[],
+            None,
+            None,
+            None,
+            false,
+        );
+        let sin = T::load(
+            sin_ptr.add_offsets(c + t * R),
+            Some(in_r),
+            Some(zeros),
+            &[],
+            None,
+            None,
+            None,
+            false,
+        );
         y = x * cos + (b - a) * sin;
     }
     T::store(y_ptr.add_offsets(c + base), y, Some(m), &[], None, None);
@@ -269,10 +437,44 @@ pub fn affine_forward<T: Triton, D: Float, const BLOCK: i32>(
     let c = T::arange(0, BLOCK) + (pid % blocks) * BLOCK;
     let m = c.lt(C);
     let zeros = T::zeros::<D>(&[BLOCK]);
-    let x = T::load(x_ptr.add_offsets(c + t * C), Some(m), Some(zeros), &[], None, None, None, false);
-    let s = T::load(s_ptr.add_offsets(c), Some(m), Some(zeros), &[], None, None, None, false);
-    let b = T::load(b_ptr.add_offsets(c), Some(m), Some(zeros), &[], None, None, None, false);
-    T::store(y_ptr.add_offsets(c + t * C), x * s + b, Some(m), &[], None, None);
+    let x = T::load(
+        x_ptr.add_offsets(c + t * C),
+        Some(m),
+        Some(zeros),
+        &[],
+        None,
+        None,
+        None,
+        false,
+    );
+    let s = T::load(
+        s_ptr.add_offsets(c),
+        Some(m),
+        Some(zeros),
+        &[],
+        None,
+        None,
+        None,
+        false,
+    );
+    let b = T::load(
+        b_ptr.add_offsets(c),
+        Some(m),
+        Some(zeros),
+        &[],
+        None,
+        None,
+        None,
+        false,
+    );
+    T::store(
+        y_ptr.add_offsets(c + t * C),
+        x * s + b,
+        Some(m),
+        &[],
+        None,
+        None,
+    );
 }
 
 /// Vocos's head, from `[T, 2N]` (log magnitude, then phase) to the complex spectrum `[T, 2N]`
@@ -298,9 +500,41 @@ pub fn spectrum_forward<T: Triton, D: Float, const BLOCK: i32>(
     let m = j.lt(N);
     let zeros = T::zeros::<D>(&[BLOCK]);
     let row = t * 2 * N;
-    let logmag = T::load(x_ptr.add_offsets(j + row), Some(m), Some(zeros), &[], None, None, None, false);
-    let phase = T::load(x_ptr.add_offsets(j + (row + N)), Some(m), Some(zeros), &[], None, None, None, false);
+    let logmag = T::load(
+        x_ptr.add_offsets(j + row),
+        Some(m),
+        Some(zeros),
+        &[],
+        None,
+        None,
+        None,
+        false,
+    );
+    let phase = T::load(
+        x_ptr.add_offsets(j + (row + N)),
+        Some(m),
+        Some(zeros),
+        &[],
+        None,
+        None,
+        None,
+        false,
+    );
     let mag = T::minimum(T::exp(logmag), T::full(&[BLOCK], D::from_f64(MAX as f64)));
-    T::store(y_ptr.add_offsets(j + row), mag * T::cos(phase), Some(m), &[], None, None);
-    T::store(y_ptr.add_offsets(j + (row + N)), mag * T::sin(phase), Some(m), &[], None, None);
+    T::store(
+        y_ptr.add_offsets(j + row),
+        mag * T::cos(phase),
+        Some(m),
+        &[],
+        None,
+        None,
+    );
+    T::store(
+        y_ptr.add_offsets(j + (row + N)),
+        mag * T::sin(phase),
+        Some(m),
+        &[],
+        None,
+        None,
+    );
 }

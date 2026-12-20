@@ -28,7 +28,9 @@
 
 /// Frames per phoneme: `ceil(exp(logw) * length_scale)`.
 pub fn durations(logw: &[f32], length_scale: f32) -> Vec<usize> {
-    logw.iter().map(|&l| (l.exp() * length_scale).ceil().max(0.0) as usize).collect()
+    logw.iter()
+        .map(|&l| (l.exp() * length_scale).ceil().max(0.0) as usize)
+        .collect()
 }
 
 /// `z_p` (`[F, hidden]`, time-major) from the encoder's statistics (`[T, 2 * hidden]`, mean
@@ -40,7 +42,11 @@ pub fn expand_prior(
     noise_scale: f32,
     mut noise: impl FnMut() -> f32,
 ) -> Vec<f32> {
-    assert_eq!(stats.len(), durations.len() * 2 * hidden, "stats are [T, 2 * hidden]");
+    assert_eq!(
+        stats.len(),
+        durations.len() * 2 * hidden,
+        "stats are [T, 2 * hidden]"
+    );
     let frames = durations.iter().sum::<usize>().max(1);
     let mut z = Vec::with_capacity(frames * hidden);
     for (t, &n) in durations.iter().enumerate() {
@@ -48,7 +54,11 @@ pub fn expand_prior(
         for _ in 0..n {
             for c in 0..hidden {
                 let v = row[c];
-                z.push(if noise_scale == 0.0 { v } else { v + noise() * row[hidden + c].exp() * noise_scale });
+                z.push(if noise_scale == 0.0 {
+                    v
+                } else {
+                    v + noise() * row[hidden + c].exp() * noise_scale
+                });
             }
         }
     }

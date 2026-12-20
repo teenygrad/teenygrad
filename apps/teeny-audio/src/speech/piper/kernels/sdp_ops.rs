@@ -32,8 +32,17 @@ const BLOCK: i32 = 64;
 /// A whole row, for the norm (192 wide).
 const ROW: i32 = 256;
 
-fn lowered(kernel: &str, source: String, rt: impl RuntimeOp + 'static) -> Option<(String, String, String, Arc<dyn RuntimeOp>)> {
-    Some((kernel.to_string(), source, "entry_point".to_string(), Arc::new(rt)))
+fn lowered(
+    kernel: &str,
+    source: String,
+    rt: impl RuntimeOp + 'static,
+) -> Option<(String, String, String, Arc<dyn RuntimeOp>)> {
+    Some((
+        kernel.to_string(),
+        source,
+        "entry_point".to_string(),
+        Arc::new(rt),
+    ))
 }
 
 /// A depthwise same-length convolution `[T, C]` to `[T, C]`; `weight` `[K, C]`, `bias` `[C]`.
@@ -46,8 +55,16 @@ pub struct DwConvOp<D> {
 
 impl<D> DwConvOp<D> {
     pub fn new(channels: usize, width: usize, dilation: usize) -> Self {
-        assert!(width % 2 == 1, "depthwise conv: same-length padding needs an odd width");
-        Self { channels, width, dilation, _phantom: PhantomData }
+        assert!(
+            width % 2 == 1,
+            "depthwise conv: same-length padding needs an odd width"
+        );
+        Self {
+            channels,
+            width,
+            dilation,
+            _phantom: PhantomData,
+        }
     }
 }
 
@@ -63,7 +80,14 @@ impl<D: FloatBytes + Send + Sync + 'static> CustomOp for DwConvOp<D> {
     }
     fn lower(&self) -> Option<(String, String, String, Arc<dyn RuntimeOp>)> {
         let k = DwconvForward::<D>::new(BLOCK, self.width as i32, self.dilation as i32);
-        lowered("dwconv_forward", k.source, DwConvRuntimeOp { channels: self.channels, width: self.width })
+        lowered(
+            "dwconv_forward",
+            k.source,
+            DwConvRuntimeOp {
+                channels: self.channels,
+                width: self.width,
+            },
+        )
     }
 }
 
@@ -100,7 +124,11 @@ impl RuntimeOp for DwConvRuntimeOp {
         visitor.visit_i32(self.channels as i32);
     }
     fn grid(&self, output_shape: &[usize]) -> [u32; 3] {
-        [(output_shape[0] * self.channels.div_ceil(BLOCK as usize)) as u32, 1, 1]
+        [
+            (output_shape[0] * self.channels.div_ceil(BLOCK as usize)) as u32,
+            1,
+            1,
+        ]
     }
 }
 
@@ -114,8 +142,16 @@ pub struct NormGeluOp<D> {
 
 impl<D> NormGeluOp<D> {
     pub fn new(channels: usize, eps: f32, residual: bool) -> Self {
-        assert!(channels <= ROW as usize, "norm: {channels} channels is past one block");
-        Self { channels, eps, residual, _phantom: PhantomData }
+        assert!(
+            channels <= ROW as usize,
+            "norm: {channels} channels is past one block"
+        );
+        Self {
+            channels,
+            eps,
+            residual,
+            _phantom: PhantomData,
+        }
     }
 }
 
@@ -134,7 +170,11 @@ impl<D: FloatBytes + Send + Sync + 'static> CustomOp for NormGeluOp<D> {
         lowered(
             "norm_gelu_forward",
             k.source,
-            NormGeluRuntimeOp { channels: self.channels, eps: self.eps, residual: self.residual },
+            NormGeluRuntimeOp {
+                channels: self.channels,
+                eps: self.eps,
+                residual: self.residual,
+            },
         )
     }
 }
@@ -196,7 +236,13 @@ pub struct SplineOp<D> {
 impl<D> SplineOp<D> {
     pub fn new(bins: usize, p1: usize, tail: f32, wscale: f32) -> Self {
         assert!(p1 < 2, "spline: z has two channels");
-        Self { bins, p1, tail, wscale, _phantom: PhantomData }
+        Self {
+            bins,
+            p1,
+            tail,
+            wscale,
+            _phantom: PhantomData,
+        }
     }
 }
 
@@ -215,7 +261,12 @@ impl<D: FloatBytes + Send + Sync + 'static> CustomOp for SplineOp<D> {
         lowered(
             "spline_inverse_forward",
             k.source,
-            SplineRuntimeOp { bins: self.bins, p1: self.p1, tail: self.tail, wscale: self.wscale },
+            SplineRuntimeOp {
+                bins: self.bins,
+                p1: self.p1,
+                tail: self.tail,
+                wscale: self.wscale,
+            },
         )
     }
 }
@@ -244,7 +295,11 @@ impl RuntimeOp for SplineRuntimeOp {
         visitor: &mut dyn ArgVisitor,
     ) {
         assert_eq!(inputs[0].1[1], 2, "spline: z channels");
-        assert_eq!(inputs[1].1[1], 3 * self.bins - 1, "spline: projection channels");
+        assert_eq!(
+            inputs[1].1[1],
+            3 * self.bins - 1,
+            "spline: projection channels"
+        );
         visitor.visit_ptr(inputs[0].0);
         visitor.visit_ptr(inputs[1].0);
         visitor.visit_ptr(output);

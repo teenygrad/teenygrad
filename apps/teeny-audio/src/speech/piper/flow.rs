@@ -66,7 +66,11 @@ impl FlowConfig {
             couplings.push(fi);
             fi += 2;
         }
-        ensure!(!couplings.is_empty(), "voice {}: no flow couplings", voice.name);
+        ensure!(
+            !couplings.is_empty(),
+            "voice {}: no flow couplings",
+            voice.name
+        );
         let pre = voice.shape("flow.flows.0.pre.weight")?; // [hidden, half, 1]
         let inl = voice.shape("flow.flows.0.enc.in_layers.0.weight")?; // [2 hidden, hidden, K]
         let mut layers = 0;
@@ -74,20 +78,32 @@ impl FlowConfig {
             layers += 1;
         }
         ensure!(
-            !voice.has("flow.flows.0.post.weight") || voice.shape("flow.flows.0.post.weight")?[0] == pre[1],
+            !voice.has("flow.flows.0.post.weight")
+                || voice.shape("flow.flows.0.post.weight")?[0] == pre[1],
             "voice {}: only mean-only couplings are ported",
             voice.name
         );
-        Ok(Self { channels: 2 * pre[1], hidden: pre[0], width: inl[2], layers, couplings })
+        Ok(Self {
+            channels: 2 * pre[1],
+            hidden: pre[0],
+            width: inl[2],
+            layers,
+            couplings,
+        })
     }
 }
 
 fn conv(x: &SymTensor, conv: Conv1d, others: &[&SymTensor], name: &str) -> SymTensor {
-    x.record_custom(CustomData::new(Conv1dOp::<f32>::new(conv)), others, None).named(name.to_string())
+    x.record_custom(CustomData::new(Conv1dOp::<f32>::new(conv)), others, None)
+        .named(name.to_string())
 }
 
 /// Records the reverse flow on `z_p` (`[F, channels]`), with the weights it rearranged.
-pub fn build_flow(cfg: &FlowConfig, voice: &Voice, z_p: &SymTensor) -> Result<(SymTensor, Prepared)> {
+pub fn build_flow(
+    cfg: &FlowConfig,
+    voice: &Voice,
+    z_p: &SymTensor,
+) -> Result<(SymTensor, Prepared)> {
     let (c, half, hid) = (cfg.channels, cfg.channels / 2, cfg.hidden);
     let mut prepared = Prepared::new();
     // perm[l] = the physical channel holding logical channel l.
@@ -105,23 +121,44 @@ pub fn build_flow(cfg: &FlowConfig, voice: &Voice, z_p: &SymTensor) -> Result<(S
         }
         prepared.insert(
             format!("{p}.pre.weight"),
-            pack_conv(1, c, hid, |_, ci, co| if logical[ci] < half { w[co * w_in + logical[ci]] } else { 0.0 }),
+            pack_conv(1, c, hid, |_, ci, co| {
+                if logical[ci] < half {
+                    w[co * w_in + logical[ci]]
+                } else {
+                    0.0
+                }
+            }),
         );
         let mut h = conv(&z, Conv1d::new(c, hid, 1, 1), &[], &format!("{p}.pre"));
 
         let mut out: Option<SymTensor> = None;
         for i in 0..cfg.layers {
             let e = format!("{p}.enc");
-            let x_in = conv(&h, Conv1d::new(hid, 2 * hid, cfg.width, 1), &[], &format!("{e}.in_layers.{i}"));
+            let x_in = conv(
+                &h,
+                Conv1d::new(hid, 2 * hid, cfg.width, 1),
+                &[],
+                &format!("{e}.in_layers.{i}"),
+            );
             let acts = x_in.record_custom(CustomData::new(GateOp::<f32>::new(hid)), &[], None);
-            let (rs, [rs_out, rs_in, _]) = voice.conv_raw(&format!("{e}.res_skip_layers.{i}.weight"))?;
-            let rs_b = voice.tensor(&format!("{e}.res_skip_layers.{i}.bias"), super::weights::Layout::AsIs)?;
+            let (rs, [rs_out, rs_in, _]) =
+                voice.conv_raw(&format!("{e}.res_skip_layers.{i}.weight"))?;
+            let rs_b = voice.tensor(
+                &format!("{e}.res_skip_layers.{i}.bias"),
+                super::weights::Layout::AsIs,
+            )?;
             let last = i + 1 == cfg.layers;
             let skip_from = if last { 0 } else { hid };
-            ensure!(rs_out == skip_from + hid, "{e}.res_skip_layers.{i}: {rs_out} outputs");
+            ensure!(
+                rs_out == skip_from + hid,
+                "{e}.res_skip_layers.{i}: {rs_out} outputs"
+            );
             if !last {
                 let name = format!("{e}.res_skip_layers.{i}.res");
-                prepared.insert(format!("{name}.weight"), pack_conv(1, rs_in, hid, |_, ci, co| rs[co * rs_in + ci]));
+                prepared.insert(
+                    format!("{name}.weight"),
+                    pack_conv(1, rs_in, hid, |_, ci, co| rs[co * rs_in + ci]),
+                );
                 prepared.insert(format!("{name}.bias"), rs_b[..hid].to_vec());
                 h = conv(&acts, Conv1d::new(hid, hid, 1, 1).add(), &[&h], &name);
             }
@@ -142,14 +179,36 @@ pub fn build_flow(cfg: &FlowConfig, voice: &Voice, z_p: &SymTensor) -> Result<(S
         let b = voice.tensor(&format!("{p}.post.bias"), super::weights::Layout::AsIs)?;
         prepared.insert(
             format!("{p}.post.weight"),
-            pack_conv(1, hid, c, |_, ci, co| if logical[co] >= half { -w[(logical[co] - half) * w_in + ci] } else { 0.0 }),
+            pack_conv(1, hid, c, |_, ci, co| {
+                if logical[co] >= half {
+                    -w[(logical[co] - half) * w_in + ci]
+                } else {
+                    0.0
+                }
+            }),
         );
         prepared.insert(
             format!("{p}.post.bias"),
-            (0..c).map(|co| if logical[co] >= half { -b[logical[co] - half] } else { 0.0 }).collect(),
+            (0..c)
+                .map(|co| {
+                    if logical[co] >= half {
+                        -b[logical[co] - half]
+                    } else {
+                        0.0
+                    }
+                })
+                .collect(),
         );
-        z = conv(out.as_ref().expect("at least one layer"), Conv1d::new(hid, c, 1, 1).add(), &[&z], &format!("{p}.post"));
+        z = conv(
+            out.as_ref().expect("at least one layer"),
+            Conv1d::new(hid, c, 1, 1).add(),
+            &[&z],
+            &format!("{p}.post"),
+        );
     }
-    ensure!(perm.iter().enumerate().all(|(l, &ph)| l == ph), "the flow ends with its channels permuted");
+    ensure!(
+        perm.iter().enumerate().all(|(l, &ph)| l == ph),
+        "the flow ends with its channels permuted"
+    );
     Ok((z, prepared))
 }

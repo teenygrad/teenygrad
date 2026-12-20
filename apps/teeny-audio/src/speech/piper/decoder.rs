@@ -85,7 +85,11 @@ impl DecoderConfig {
                 voice.name
             );
             let widths = (0..3)
-                .map(|j| voice.shape(&format!("dec.resblocks.{j}.convs1.0.weight")).map(|s| s[2]))
+                .map(|j| {
+                    voice
+                        .shape(&format!("dec.resblocks.{j}.convs1.0.weight"))
+                        .map(|s| s[2])
+                })
                 .collect::<Result<Vec<_>>>()?;
             ResBlock::One { widths }
         } else {
@@ -97,8 +101,17 @@ impl DecoderConfig {
             // Piper's upsamples are width 2 * rate (16 for 8, 8 for 4).
             ups.push((s[2], s[2] / 2, s[0], s[1]));
         }
-        ensure!(!ups.is_empty(), "voice {}: no decoder upsamples", voice.name);
-        Ok(Self { inter_channels: pre[1], initial_channels: pre[0], ups, resblock })
+        ensure!(
+            !ups.is_empty(),
+            "voice {}: no decoder upsamples",
+            voice.name
+        );
+        Ok(Self {
+            inter_channels: pre[1],
+            initial_channels: pre[0],
+            ups,
+            resblock,
+        })
     }
 
     /// Output samples per latent frame (256).
@@ -126,7 +139,12 @@ pub struct DecoderNodes {
 pub fn build_decoder(cfg: &DecoderConfig, z: &SymTensor) -> DecoderNodes {
     let mut x = record(
         z,
-        CustomData::new(Conv1dOp::<f32>::new(Conv1d::new(cfg.inter_channels, cfg.initial_channels, 7, 1))),
+        CustomData::new(Conv1dOp::<f32>::new(Conv1d::new(
+            cfg.inter_channels,
+            cfg.initial_channels,
+            7,
+            1,
+        ))),
         &[],
         "dec.conv_pre",
     );
@@ -152,7 +170,9 @@ pub fn build_decoder(cfg: &DecoderConfig, z: &SymTensor) -> DecoderNodes {
                 for (j, &(kernel, dilations)) in RESBLOCKS.iter().enumerate() {
                     let mut h = x.clone();
                     for (n, &d) in dilations.iter().enumerate() {
-                        let conv = Conv1d::new(c_out, c_out, kernel, d).pre(Pre::LeakyRelu(SLOPE)).residual();
+                        let conv = Conv1d::new(c_out, c_out, kernel, d)
+                            .pre(Pre::LeakyRelu(SLOPE))
+                            .residual();
                         h = record(
                             &h,
                             CustomData::new(Conv1dOp::<f32>::new(conv)),
@@ -169,21 +189,45 @@ pub fn build_decoder(cfg: &DecoderConfig, z: &SymTensor) -> DecoderNodes {
                     let mut h = x.clone();
                     for (n, &d) in RESBLOCK1_DILATIONS.iter().enumerate() {
                         let c1 = Conv1d::new(c_out, c_out, kernel, d).pre(Pre::LeakyRelu(SLOPE));
-                        let t = record(&h, CustomData::new(Conv1dOp::<f32>::new(c1)), &[], &format!("{block}.convs1.{n}"));
+                        let t = record(
+                            &h,
+                            CustomData::new(Conv1dOp::<f32>::new(c1)),
+                            &[],
+                            &format!("{block}.convs1.{n}"),
+                        );
                         // conv2 on t, plus h: the residual is the block's running input.
-                        let c2 = Conv1d::new(c_out, c_out, kernel, 1).pre(Pre::LeakyRelu(SLOPE)).add();
-                        h = record(&t, CustomData::new(Conv1dOp::<f32>::new(c2)), &[&h], &format!("{block}.convs2.{n}"));
+                        let c2 = Conv1d::new(c_out, c_out, kernel, 1)
+                            .pre(Pre::LeakyRelu(SLOPE))
+                            .add();
+                        h = record(
+                            &t,
+                            CustomData::new(Conv1dOp::<f32>::new(c2)),
+                            &[&h],
+                            &format!("{block}.convs2.{n}"),
+                        );
                     }
                     outs.push(h);
                 }
             }
         }
-        x = outs[0].record_custom(CustomData::new(Mean3Op::<f32>::default()), &[&outs[1], &outs[2]], None);
+        x = outs[0].record_custom(
+            CustomData::new(Mean3Op::<f32>::default()),
+            &[&outs[1], &outs[2]],
+            None,
+        );
         stages.push(x.clone());
     }
     let c_last = cfg.ups.last().expect("checked in from_voice").3;
-    let post = Conv1d::new(c_last, 1, 7, 1).pre(Pre::LeakyRelu(SLOPE_POST)).no_bias().tanh();
-    let audio = record(&x, CustomData::new(Conv1dOp::<f32>::new(post)), &[], "dec.conv_post");
+    let post = Conv1d::new(c_last, 1, 7, 1)
+        .pre(Pre::LeakyRelu(SLOPE_POST))
+        .no_bias()
+        .tanh();
+    let audio = record(
+        &x,
+        CustomData::new(Conv1dOp::<f32>::new(post)),
+        &[],
+        "dec.conv_post",
+    );
     DecoderNodes { ups, stages, audio }
 }
 

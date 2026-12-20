@@ -123,7 +123,9 @@ struct Args {
 #[cfg(feature = "vosk")]
 async fn load_vosk(args: &Args, engine: &ModelEngine, events: &Events) -> anyhow::Result<()> {
     use teeny_audio::speech::vosk::{VoskLimits, VoskSpeech};
-    let Some(name) = args.vosk_model.clone() else { return Ok(()) };
+    let Some(name) = args.vosk_model.clone() else {
+        return Ok(());
+    };
     let dir = args.vosk_dir.clone();
     let speaker = args.vosk_speaker;
     tracing::info!(model = %name, dir = %dir.display(), "loading vosk");
@@ -131,10 +133,12 @@ async fn load_vosk(args: &Args, engine: &ModelEngine, events: &Events) -> anyhow
         model: VoskSpeech::MODEL_ID.to_owned(),
         detail: format!("compiling {name}"),
     });
-    let loaded = tokio::task::spawn_blocking(move || VoskSpeech::load(dir, name, VoskLimits::default(), speaker))
-        .await
-        .context("the vosk loading thread panicked")
-        .and_then(|r| r.context("loading the vosk model"));
+    let loaded = tokio::task::spawn_blocking(move || {
+        VoskSpeech::load(dir, name, VoskLimits::default(), speaker)
+    })
+    .await
+    .context("the vosk loading thread panicked")
+    .and_then(|r| r.context("loading the vosk model"));
     let speech = match loaded {
         Ok(s) => s,
         Err(e) => {

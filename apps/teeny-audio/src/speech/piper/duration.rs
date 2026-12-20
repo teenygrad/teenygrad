@@ -65,11 +65,28 @@ impl DurationConfig {
         while voice.has(&format!("dp.convs.convs_sep.{layers}.weight")) {
             layers += 1;
         }
-        let couplings: Vec<usize> = (1..16).filter(|fi| voice.has(&format!("dp.flows.{fi}.pre.weight"))).collect();
-        ensure!(!couplings.is_empty() && voice.has("dp.flows.0.m"), "voice {}: not a stochastic duration predictor", voice.name);
+        let couplings: Vec<usize> = (1..16)
+            .filter(|fi| voice.has(&format!("dp.flows.{fi}.pre.weight")))
+            .collect();
+        ensure!(
+            !couplings.is_empty() && voice.has("dp.flows.0.m"),
+            "voice {}: not a stochastic duration predictor",
+            voice.name
+        );
         let proj = voice.shape(&format!("dp.flows.{}.proj.weight", couplings[0]))?;
-        ensure!(proj[0] % 3 == 2, "voice {}: unexpected spline projection {proj:?}", voice.name);
-        Ok(Self { hidden: pre[1], filter: pre[0], width: sep[2], layers, bins: (proj[0] + 1) / 3, couplings })
+        ensure!(
+            proj[0] % 3 == 2,
+            "voice {}: unexpected spline projection {proj:?}",
+            voice.name
+        );
+        Ok(Self {
+            hidden: pre[1],
+            filter: pre[0],
+            width: sep[2],
+            layers,
+            bins: (proj[0] + 1) / 3,
+            couplings,
+        })
     }
 }
 
@@ -82,24 +99,58 @@ fn conv(x: &SymTensor, c: Conv1d, others: &[&SymTensor], name: &str) -> SymTenso
 }
 
 /// DDSConv on `x` (`[T, filter]`), its weights under `prefix` (`dp.convs`, `dp.flows.3.convs`).
-fn dds(cfg: &DurationConfig, voice: &Voice, prepared: &mut Prepared, x: SymTensor, prefix: &str) -> Result<SymTensor> {
+fn dds(
+    cfg: &DurationConfig,
+    voice: &Voice,
+    prepared: &mut Prepared,
+    x: SymTensor,
+    prefix: &str,
+) -> Result<SymTensor> {
     let (c, k) = (cfg.filter, cfg.width);
     let mut x = x;
     for i in 0..cfg.layers {
         let sep = format!("{prefix}.convs_sep.{i}");
         let (w, _) = voice.conv_raw(&format!("{sep}.weight"))?; // [C, 1, K]
-        prepared.insert(format!("{sep}.weight"), (0..k * c).map(|n| w[(n % c) * k + n / c]).collect());
-        let y = record(&x, CustomData::new(DwConvOp::<f32>::new(c, k, 3usize.pow(i as u32))), &[], &sep);
-        let y = record(&y, CustomData::new(NormGeluOp::<f32>::new(c, EPS, false)), &[], &format!("{prefix}.norms_1.{i}"));
-        let y = conv(&y, Conv1d::new(c, c, 1, 1), &[], &format!("{prefix}.convs_1x1.{i}"));
-        x = record(&y, CustomData::new(NormGeluOp::<f32>::new(c, EPS, true)), &[&x], &format!("{prefix}.norms_2.{i}"));
+        prepared.insert(
+            format!("{sep}.weight"),
+            (0..k * c).map(|n| w[(n % c) * k + n / c]).collect(),
+        );
+        let y = record(
+            &x,
+            CustomData::new(DwConvOp::<f32>::new(c, k, 3usize.pow(i as u32))),
+            &[],
+            &sep,
+        );
+        let y = record(
+            &y,
+            CustomData::new(NormGeluOp::<f32>::new(c, EPS, false)),
+            &[],
+            &format!("{prefix}.norms_1.{i}"),
+        );
+        let y = conv(
+            &y,
+            Conv1d::new(c, c, 1, 1),
+            &[],
+            &format!("{prefix}.convs_1x1.{i}"),
+        );
+        x = record(
+            &y,
+            CustomData::new(NormGeluOp::<f32>::new(c, EPS, true)),
+            &[&x],
+            &format!("{prefix}.norms_2.{i}"),
+        );
     }
     Ok(x)
 }
 
 /// Records the duration predictor on the encoder's `x` (`[T, hidden]`) and the noise `z`
 /// (`[T, 2]`); returns `logw` (`[T, 1]`) and the weights it rearranged.
-pub fn build_duration(cfg: &DurationConfig, voice: &Voice, x: &SymTensor, z: &SymTensor) -> Result<(SymTensor, Prepared)> {
+pub fn build_duration(
+    cfg: &DurationConfig,
+    voice: &Voice,
+    x: &SymTensor,
+    z: &SymTensor,
+) -> Result<(SymTensor, Prepared)> {
     let f = cfg.filter;
     let mut prepared = Prepared::new();
     let g = conv(x, Conv1d::new(cfg.hidden, f, 1, 1), &[], "dp.pre");
@@ -113,10 +164,23 @@ pub fn build_duration(cfg: &DurationConfig, voice: &Voice, x: &SymTensor, z: &Sy
         perm.swap(0, 1);
         let p = format!("dp.flows.{fi}");
         let (w, _) = voice.conv_raw(&format!("{p}.pre.weight"))?; // [filter, 1, 1]
-        prepared.insert(format!("{p}.pre.weight"), pack_conv(1, 2, f, |_, ci, co| if ci == perm[0] { w[co] } else { 0.0 }));
-        let h = conv(&z, Conv1d::new(2, f, 1, 1).add(), &[&g], &format!("{p}.pre"));
+        prepared.insert(
+            format!("{p}.pre.weight"),
+            pack_conv(1, 2, f, |_, ci, co| if ci == perm[0] { w[co] } else { 0.0 }),
+        );
+        let h = conv(
+            &z,
+            Conv1d::new(2, f, 1, 1).add(),
+            &[&g],
+            &format!("{p}.pre"),
+        );
         let h = dds(cfg, voice, &mut prepared, h, &format!("{p}.convs"))?;
-        let h = conv(&h, Conv1d::new(f, 3 * cfg.bins - 1, 1, 1), &[], &format!("{p}.proj"));
+        let h = conv(
+            &h,
+            Conv1d::new(f, 3 * cfg.bins - 1, 1, 1),
+            &[],
+            &format!("{p}.proj"),
+        );
         let spline = SplineOp::<f32>::new(cfg.bins, perm[1], TAIL, 1.0 / (f as f32).sqrt());
         z = z.record_custom(CustomData::new(spline), &[&h], None);
     }
@@ -125,7 +189,10 @@ pub fn build_duration(cfg: &DurationConfig, voice: &Voice, x: &SymTensor, z: &Sy
     // flows.0 reversed, on logical channel 0 only: logw = (z - m) * exp(-logs).
     let m = voice.tensor("dp.flows.0.m", Layout::AsIs)?;
     let e = voice.tensor("dp.flows.0.exp", Layout::AsIs)?;
-    prepared.insert("dp.flows.0.weight".into(), pack_conv(1, 2, 1, |_, ci, _| if ci == perm[0] { e[0] } else { 0.0 }));
+    prepared.insert(
+        "dp.flows.0.weight".into(),
+        pack_conv(1, 2, 1, |_, ci, _| if ci == perm[0] { e[0] } else { 0.0 }),
+    );
     prepared.insert("dp.flows.0.bias".into(), vec![-m[0] * e[0]]);
     let logw = conv(&z, Conv1d::new(2, 1, 1, 1), &[], "dp.flows.0");
     Ok((logw, prepared))

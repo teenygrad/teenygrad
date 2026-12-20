@@ -37,7 +37,8 @@ impl Dictionary {
     /// Reads `word prob phonemes...` lines; of a word's pronunciations, the most probable (the
     /// first, on a tie) is kept.
     pub fn open(path: &Path) -> Result<Self> {
-        let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let text =
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
         Ok(Self::parse(&text))
     }
 
@@ -46,8 +47,12 @@ impl Dictionary {
         let mut probs: HashMap<String, f64> = HashMap::new();
         for line in text.lines() {
             let mut it = line.trim_start().splitn(3, char::is_whitespace);
-            let (Some(word), Some(prob), Some(phonemes)) = (it.next(), it.next(), it.next()) else { continue };
-            let Ok(prob) = prob.parse::<f64>() else { continue };
+            let (Some(word), Some(prob), Some(phonemes)) = (it.next(), it.next(), it.next()) else {
+                continue;
+            };
+            let Ok(prob) = prob.parse::<f64>() else {
+                continue;
+            };
             if probs.get(word).copied().unwrap_or(0.0) < prob {
                 words.insert(word.to_string(), phonemes.trim().to_string());
                 probs.insert(word.to_string(), prob);
@@ -120,7 +125,10 @@ pub fn rule_phonemes(word: &str) -> Vec<String> {
     // Stress marks: `+` makes the next character stressed.
     let mut phones: Vec<(String, u8, char)> = Vec::new(); // (phone, stress, original character)
     let mut stress = 0;
-    for c in std::iter::once('#').chain(word.chars()).chain(std::iter::once('#')) {
+    for c in std::iter::once('#')
+        .chain(word.chars())
+        .chain(std::iter::once('#'))
+    {
         if c == '+' {
             stress = 1;
         } else {
@@ -146,7 +154,9 @@ pub fn rule_phonemes(word: &str) -> Vec<String> {
     for (phone, stress, _) in &phones {
         let single = (phone.chars().count() == 1).then(|| phone.chars().next().unwrap());
         let prev_single = (prev.chars().count() == 1).then(|| prev.chars().next().unwrap());
-        if prev_single.is_some_and(|p| START_SYLLABLE.contains(p)) && single.is_some_and(|c| "яюеё".contains(c)) {
+        if prev_single.is_some_and(|p| START_SYLLABLE.contains(p))
+            && single.is_some_and(|c| "яюеё".contains(c))
+        {
             out.push("j".to_string());
         }
         match single.and_then(vowel) {
@@ -180,7 +190,10 @@ fn pieces(text: &str) -> Vec<Piece<'_>> {
             3
         } else if rest.starts_with("- ") {
             2
-        } else if matches!(bytes[i], b' ' | b',' | b'.' | b'?' | b'!' | b';' | b':' | b'"' | b'(' | b')') {
+        } else if matches!(
+            bytes[i],
+            b' ' | b',' | b'.' | b'?' | b'!' | b';' | b':' | b'"' | b'(' | b')'
+        ) {
             1
         } else {
             0
@@ -229,24 +242,41 @@ pub struct TextFrontEnd {
 }
 
 impl TextFrontEnd {
-    pub fn new(phoneme_id_map: HashMap<String, i64>, dictionary: Dictionary, wordpiece: WordPiece) -> Self {
-        Self { ids: phoneme_id_map, dictionary, wordpiece }
+    pub fn new(
+        phoneme_id_map: HashMap<String, i64>,
+        dictionary: Dictionary,
+        wordpiece: WordPiece,
+    ) -> Self {
+        Self {
+            ids: phoneme_id_map,
+            dictionary,
+            wordpiece,
+        }
     }
 
     /// Reads `<name>.json`, `<name>.dictionary` and `<name>.bert-vocab.txt` from `dir`, as
     /// `vosk-convert.py` writes them.
     pub fn open(dir: &Path, name: &str) -> Result<Self> {
         let config: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(dir.join(format!("{name}.json"))).context("reading the Vosk config")?,
+            &std::fs::read_to_string(dir.join(format!("{name}.json")))
+                .context("reading the Vosk config")?,
         )?;
         if config["model_type"] != "multistream_v1" {
-            bail!("{name}: model_type {}; this front end is multistream_v1", config["model_type"]);
+            bail!(
+                "{name}: model_type {}; this front end is multistream_v1",
+                config["model_type"]
+            );
         }
         let ids = config["phoneme_id_map"]
             .as_object()
             .context("the config has no phoneme_id_map")?
             .iter()
-            .map(|(k, v)| Ok((k.clone(), v.as_i64().context("a phoneme id is not an integer")?)))
+            .map(|(k, v)| {
+                Ok((
+                    k.clone(),
+                    v.as_i64().context("a phoneme id is not an integer")?,
+                ))
+            })
             .collect::<Result<_>>()?;
         Ok(Self::new(
             ids,
@@ -256,10 +286,9 @@ impl TextFrontEnd {
     }
 
     fn id(&self, phoneme: &str) -> Result<i64> {
-        self.ids
-            .get(phoneme)
-            .copied()
-            .with_context(|| format!("no phoneme `{phoneme}` in this voice (Vosk speaks Russian only)"))
+        self.ids.get(phoneme).copied().with_context(|| {
+            format!("no phoneme `{phoneme}` in this voice (Vosk speaks Russian only)")
+        })
     }
 
     /// `Synth.synth_audio`'s front end for `multistream_v1`.
@@ -278,7 +307,9 @@ impl TextFrontEnd {
                 Piece::Quote => in_quote = 1 - in_quote,
                 Piece::Punct("- ") | Piece::Punct("-") => punct.push("-".into()),
                 Piece::Punct(p) => punct.push(p.into()),
-                Piece::Space => phonemes.push((" ".into(), std::mem::take(&mut punct), in_quote, word)),
+                Piece::Space => {
+                    phonemes.push((" ".into(), std::mem::take(&mut punct), in_quote, word))
+                }
                 Piece::Word(w) => {
                     let phones = match self.dictionary.get(w) {
                         Some(p) => p.split_whitespace().map(str::to_string).collect(),
@@ -314,15 +345,29 @@ impl TextFrontEnd {
                 }
                 None => "_",
             };
-            ids.push([self.id(p)?, self.id(cur)?, *quote, self.id(&last_punct)?, self.id(&last_sentence)?]);
+            ids.push([
+                self.id(p)?,
+                self.id(cur)?,
+                *quote,
+                self.id(&last_punct)?,
+                self.id(&last_sentence)?,
+            ]);
             if *word >= word_tokens.len() {
-                bail!("phoneme `{p}` belongs to word {word}, but ruBert found only {} words", word_tokens.len());
+                bail!(
+                    "phoneme `{p}` belongs to word {word}, but ruBert found only {} words",
+                    word_tokens.len()
+                );
             }
             phoneme_word.push(*word);
         }
         ids.reverse();
         phoneme_word.reverse();
-        Ok(Encoded { ids, bert_tokens, word_tokens, phoneme_word })
+        Ok(Encoded {
+            ids,
+            bert_tokens,
+            word_tokens,
+            phoneme_word,
+        })
     }
 
     /// `Synth.get_word_bert(text, nopunc=True)`'s selection: ruBert's tokens, and which stand for
@@ -357,15 +402,34 @@ const MAX_WORD_CHARS: usize = 100;
 
 impl WordPiece {
     pub fn open(path: &Path) -> Result<Self> {
-        let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let text =
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
         Self::parse(&text)
     }
 
     pub fn parse(vocab_txt: &str) -> Result<Self> {
-        let tokens: Vec<String> = vocab_txt.lines().map(|l| l.trim_end_matches('\r').to_string()).collect();
-        let vocab: HashMap<String, u32> = tokens.iter().enumerate().map(|(i, t)| (t.clone(), i as u32)).collect();
-        let get = |t: &str| vocab.get(t).copied().with_context(|| format!("the BERT vocabulary has no {t}"));
-        Ok(Self { unk: get("[UNK]")?, cls: get("[CLS]")?, sep: get("[SEP]")?, vocab, tokens })
+        let tokens: Vec<String> = vocab_txt
+            .lines()
+            .map(|l| l.trim_end_matches('\r').to_string())
+            .collect();
+        let vocab: HashMap<String, u32> = tokens
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.clone(), i as u32))
+            .collect();
+        let get = |t: &str| {
+            vocab
+                .get(t)
+                .copied()
+                .with_context(|| format!("the BERT vocabulary has no {t}"))
+        };
+        Ok(Self {
+            unk: get("[UNK]")?,
+            cls: get("[CLS]")?,
+            sep: get("[SEP]")?,
+            vocab,
+            tokens,
+        })
     }
 
     pub fn token(&self, id: u32) -> &str {
@@ -395,7 +459,11 @@ impl WordPiece {
             let mut hit = None;
             while start < end {
                 let piece: String = chars[start..end].iter().collect();
-                let piece = if start > 0 { format!("##{piece}") } else { piece };
+                let piece = if start > 0 {
+                    format!("##{piece}")
+                } else {
+                    piece
+                };
                 if let Some(&id) = self.vocab.get(&piece) {
                     hit = Some(id);
                     break;
@@ -495,9 +563,18 @@ mod tests {
     #[test]
     fn test_rules_match_the_examples_in_vosk_g2p() {
         // From the comment at the top of vosk_tts/g2p.py.
-        assert_eq!(rule_phonemes("абстракцион+истов").join(" "), "a0 b s t r a0 k c i0 o0 nj i1 s t o0 v");
-        assert_eq!(rule_phonemes("абстр+акцию").join(" "), "a0 b s t r a1 k c i0 j u0");
-        assert_eq!(rule_phonemes("абстр+акция").join(" "), "a0 b s t r a1 k c i0 j a0");
+        assert_eq!(
+            rule_phonemes("абстракцион+истов").join(" "),
+            "a0 b s t r a0 k c i0 o0 nj i1 s t o0 v"
+        );
+        assert_eq!(
+            rule_phonemes("абстр+акцию").join(" "),
+            "a0 b s t r a1 k c i0 j u0"
+        );
+        assert_eq!(
+            rule_phonemes("абстр+акция").join(" "),
+            "a0 b s t r a1 k c i0 j a0"
+        );
     }
 
     #[test]

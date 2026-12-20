@@ -45,7 +45,11 @@ pub struct VoskLimits {
 
 impl Default for VoskLimits {
     fn default() -> Self {
-        Self { tokens: 512, phonemes: 512, frames: 2048 }
+        Self {
+            tokens: 512,
+            phonemes: 512,
+            frames: 2048,
+        }
     }
 }
 
@@ -62,7 +66,12 @@ pub struct VoskSynthesis {
 
 impl Default for VoskSynthesis {
     fn default() -> Self {
-        Self { speaker: 0, speech_rate: 1.0, noise_level: 0.8, seed: 0 }
+        Self {
+            speaker: 0,
+            speech_rate: 1.0,
+            noise_level: 0.8,
+            seed: 0,
+        }
     }
 }
 
@@ -97,15 +106,28 @@ pub struct VoskVoice<'d> {
 
 impl<'d> VoskVoice<'d> {
     /// Opens `<dir>/<name>` (converted by `vosk-convert.py`) and compiles its graphs.
-    pub fn open(device: &runtime::Device<'d>, dir: &Path, name: &str, limits: VoskLimits) -> Result<Self> {
+    pub fn open(
+        device: &runtime::Device<'d>,
+        dir: &Path,
+        name: &str,
+        limits: VoskLimits,
+    ) -> Result<Self> {
         let front = TextFrontEnd::open(dir, name).context("opening the front end")?;
         let bert = Bert::open(device, dir, name, limits.tokens)?;
         let encoder = VoskEncoder::open(device, dir, name, limits.phonemes)?;
         let decoder = VoskDecoder::open(device, dir, name, limits.frames)?;
         let vocoder = VoskVocoder::open(device, dir, name, limits.frames)?;
-        let config: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join(format!("{name}.json")))?)?;
+        let config: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join(format!("{name}.json")))?)?;
         let sample_rate = config["audio"]["sample_rate"].as_u64().unwrap_or(22050) as u32;
-        Ok(Self { front, bert, encoder, decoder, vocoder, sample_rate })
+        Ok(Self {
+            front,
+            bert,
+            encoder,
+            decoder,
+            vocoder,
+            sample_rate,
+        })
     }
 
     pub fn speakers(&self) -> usize {
@@ -113,7 +135,12 @@ impl<'d> VoskVoice<'d> {
     }
 
     /// One sentence of front-end-ready text (see [`super::normalize`]) to audio.
-    pub fn synthesize(&mut self, device: &runtime::Device<'d>, text: &str, s: &VoskSynthesis) -> Result<Vec<f32>> {
+    pub fn synthesize(
+        &mut self,
+        device: &runtime::Device<'d>,
+        text: &str,
+        s: &VoskSynthesis,
+    ) -> Result<Vec<f32>> {
         let enc = self.front.encode(text)?;
         let words = self.bert.run(device, &enc.bert_tokens)?;
         let mut per_phoneme = Vec::with_capacity(enc.ids.len() * 768);
@@ -121,7 +148,9 @@ impl<'d> VoskVoice<'d> {
             let t = enc.word_tokens[w];
             per_phoneme.extend_from_slice(&words[t * 768..(t + 1) * 768]);
         }
-        let e = self.encoder.run(device, &enc.ids, &per_phoneme, s.speaker, s.speech_rate)?;
+        let e = self
+            .encoder
+            .run(device, &enc.ids, &per_phoneme, s.speaker, s.speech_rate)?;
         let h = self.encoder.cfg.hidden;
         let frames: usize = e.durations.iter().sum();
         ensure!(
@@ -133,7 +162,9 @@ impl<'d> VoskVoice<'d> {
         let mu = expand(&e.mu, h, &e.durations);
         let m = self.decoder.cfg.mel;
         let mut noise = Normal::new(s.seed);
-        let x0: Vec<f32> = (0..frames * m).map(|_| noise.sample() * s.noise_level).collect();
+        let x0: Vec<f32> = (0..frames * m)
+            .map(|_| noise.sample() * s.noise_level)
+            .collect();
         let mel = self.decoder.run(device, &mu, frames, &x0, s.speaker)?.mel;
         if frames < 2 {
             return Ok(Vec::new());

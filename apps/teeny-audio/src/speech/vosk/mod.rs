@@ -27,12 +27,12 @@ pub mod bert;
 pub mod decoder;
 #[cfg(feature = "piper")]
 pub mod encoder;
-#[cfg(feature = "piper")]
-pub mod vocoder;
 pub mod normalize;
 #[cfg(feature = "piper")]
 pub mod speech;
 pub mod text;
+#[cfg(feature = "piper")]
+pub mod vocoder;
 #[cfg(feature = "piper")]
 pub mod voice;
 

@@ -28,14 +28,51 @@
 //! шесть`, not the ordinal) is beyond this.
 
 const ONES: [&str; 20] = [
-    "ноль", "один", "два", "три", "четыре", "пять", "шесть", "семь", "восемь", "девять", "десять",
-    "одиннадцать", "двенадцать", "тринадцать", "четырнадцать", "пятнадцать", "шестнадцать",
-    "семнадцать", "восемнадцать", "девятнадцать",
+    "ноль",
+    "один",
+    "два",
+    "три",
+    "четыре",
+    "пять",
+    "шесть",
+    "семь",
+    "восемь",
+    "девять",
+    "десять",
+    "одиннадцать",
+    "двенадцать",
+    "тринадцать",
+    "четырнадцать",
+    "пятнадцать",
+    "шестнадцать",
+    "семнадцать",
+    "восемнадцать",
+    "девятнадцать",
 ];
-const TENS: [&str; 10] =
-    ["", "", "двадцать", "тридцать", "сорок", "пятьдесят", "шестьдесят", "семьдесят", "восемьдесят", "девяносто"];
-const HUNDREDS: [&str; 10] =
-    ["", "сто", "двести", "триста", "четыреста", "пятьсот", "шестьсот", "семьсот", "восемьсот", "девятьсот"];
+const TENS: [&str; 10] = [
+    "",
+    "",
+    "двадцать",
+    "тридцать",
+    "сорок",
+    "пятьдесят",
+    "шестьдесят",
+    "семьдесят",
+    "восемьдесят",
+    "девяносто",
+];
+const HUNDREDS: [&str; 10] = [
+    "",
+    "сто",
+    "двести",
+    "триста",
+    "четыреста",
+    "пятьсот",
+    "шестьсот",
+    "семьсот",
+    "восемьсот",
+    "девятьсот",
+];
 
 /// 1..999 as words; `feminine` for thousands (`одна`, `две`).
 fn triple(n: u64, feminine: bool, out: &mut Vec<&'static str>) {
@@ -81,11 +118,20 @@ pub fn number_words(n: u64) -> String {
         return ONES[0].to_string();
     }
     if n >= 1_000_000_000_000 {
-        return n.to_string().chars().map(|c| ONES[c.to_digit(10).unwrap() as usize]).collect::<Vec<_>>().join(" ");
+        return n
+            .to_string()
+            .chars()
+            .map(|c| ONES[c.to_digit(10).unwrap() as usize])
+            .collect::<Vec<_>>()
+            .join(" ");
     }
     let mut out = Vec::new();
     let scales: [(u64, bool, [&str; 3]); 3] = [
-        (1_000_000_000, false, ["миллиард", "миллиарда", "миллиардов"]),
+        (
+            1_000_000_000,
+            false,
+            ["миллиард", "миллиарда", "миллиардов"],
+        ),
         (1_000_000, false, ["миллион", "миллиона", "миллионов"]),
         (1_000, true, ["тысяча", "тысячи", "тысяч"]),
     ];
@@ -105,20 +151,41 @@ pub fn number_words(n: u64) -> String {
 /// A digit string as words: whole numbers up to 10^12; leading zeros read digit by digit.
 fn digits_words(digits: &str) -> String {
     if digits.len() > 1 && digits.starts_with('0') {
-        return digits.chars().map(|c| ONES[c.to_digit(10).unwrap() as usize]).collect::<Vec<_>>().join(" ");
+        return digits
+            .chars()
+            .map(|c| ONES[c.to_digit(10).unwrap() as usize])
+            .collect::<Vec<_>>()
+            .join(" ");
     }
     match digits.parse::<u64>() {
         Ok(n) => number_words(n),
-        Err(_) => digits.chars().map(|c| ONES[c.to_digit(10).unwrap() as usize]).collect::<Vec<_>>().join(" "),
+        Err(_) => digits
+            .chars()
+            .map(|c| ONES[c.to_digit(10).unwrap() as usize])
+            .collect::<Vec<_>>()
+            .join(" "),
     }
 }
 
 /// Latin to Cyrillic, letter groups first: roughly how a Russian reader says an English word.
 fn transliterate(word: &str) -> String {
     const GROUPS: [(&str, &str); 16] = [
-        ("sch", "ш"), ("tch", "ч"), ("sh", "ш"), ("ch", "ч"), ("zh", "ж"), ("kh", "х"), ("th", "т"),
-        ("ph", "ф"), ("ck", "к"), ("qu", "кв"), ("oo", "у"), ("ee", "и"), ("ya", "я"), ("yu", "ю"),
-        ("yo", "йо"), ("ou", "ау"),
+        ("sch", "ш"),
+        ("tch", "ч"),
+        ("sh", "ш"),
+        ("ch", "ч"),
+        ("zh", "ж"),
+        ("kh", "х"),
+        ("th", "т"),
+        ("ph", "ф"),
+        ("ck", "к"),
+        ("qu", "кв"),
+        ("oo", "у"),
+        ("ee", "и"),
+        ("ya", "я"),
+        ("yu", "ю"),
+        ("yo", "йо"),
+        ("ou", "ау"),
     ];
     let lower = word.to_lowercase();
     let chars: Vec<char> = lower.chars().collect();
@@ -215,8 +282,13 @@ pub fn normalize(text: &str) -> String {
             space(&mut out);
             out.push_str(&digits_words(&whole));
             // A decimal point or comma between digits: "1.5" -> "один точка пять".
-            if i + 1 < chars.len() && matches!(chars[i], '.' | ',') && chars[i + 1].is_ascii_digit() {
-                let sep = if chars[i] == '.' { "точка" } else { "запятая" };
+            if i + 1 < chars.len() && matches!(chars[i], '.' | ',') && chars[i + 1].is_ascii_digit()
+            {
+                let sep = if chars[i] == '.' {
+                    "точка"
+                } else {
+                    "запятая"
+                };
                 i += 1;
                 let start = i;
                 while i < chars.len() && chars[i].is_ascii_digit() {
@@ -304,9 +376,16 @@ fn push_split(out: &mut Vec<String>, s: &str, max_chars: usize) {
     let mid = chars.len() / 2;
     let cut = [',', ' ']
         .iter()
-        .find_map(|sep| (0..chars.len()).filter(|&i| chars[i] == *sep).min_by_key(|&i| i.abs_diff(mid)))
+        .find_map(|sep| {
+            (0..chars.len())
+                .filter(|&i| chars[i] == *sep)
+                .min_by_key(|&i| i.abs_diff(mid))
+        })
         .unwrap_or(mid);
-    let (a, b): (String, String) = (chars[..=cut].iter().collect(), chars[cut + 1..].iter().collect());
+    let (a, b): (String, String) = (
+        chars[..=cut].iter().collect(),
+        chars[cut + 1..].iter().collect(),
+    );
     push_split(out, a.trim(), max_chars);
     push_split(out, b.trim(), max_chars);
 }
@@ -323,20 +402,35 @@ mod tests {
         assert_eq!(number_words(1001), "одна тысяча один");
         assert_eq!(number_words(11_000), "одиннадцать тысяч");
         assert_eq!(number_words(8880), "восемь тысяч восемьсот восемьдесят");
-        assert_eq!(number_words(3_400_512), "три миллиона четыреста тысяч пятьсот двенадцать");
+        assert_eq!(
+            number_words(3_400_512),
+            "три миллиона четыреста тысяч пятьсот двенадцать"
+        );
     }
 
     #[test]
     fn test_text_normalizes() {
-        assert_eq!(normalize("В 2026 году вышло 3 альбома."), "В две тысячи двадцать шесть году вышло три альбома.");
-        assert_eq!(normalize("Версия 1.5, порт 8880."), "Версия один точка пять, порт восемь тысяч восемьсот восемьдесят.");
-        assert_eq!(normalize("Файл config — 50%."), "Файл конфиг - пятьдесят процентов.");
+        assert_eq!(
+            normalize("В 2026 году вышло 3 альбома."),
+            "В две тысячи двадцать шесть году вышло три альбома."
+        );
+        assert_eq!(
+            normalize("Версия 1.5, порт 8880."),
+            "Версия один точка пять, порт восемь тысяч восемьсот восемьдесят."
+        );
+        assert_eq!(
+            normalize("Файл config — 50%."),
+            "Файл конфиг - пятьдесят процентов."
+        );
         assert_eq!(normalize("«Да» & #1…"), "\"Да\" и номер один...");
     }
 
     #[test]
     fn test_long_sentences_split() {
-        let s = sentences("Первое. Второе предложение, длинное, очень длинное! Третье?", 20);
+        let s = sentences(
+            "Первое. Второе предложение, длинное, очень длинное! Третье?",
+            20,
+        );
         assert!(s.iter().all(|x| x.chars().count() <= 20), "{s:?}");
         assert_eq!(s[0], "Первое.");
         assert_eq!(s.last().unwrap(), "Третье?");

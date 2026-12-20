@@ -29,7 +29,10 @@ use futures::future::BoxFuture;
 
 use super::normalize::{normalize, sentences};
 use super::voice::{VoskLimits, VoskSynthesis, VoskVoice};
-use crate::speech::{SpeechCapabilities, SpeechEvent, SpeechModel, SpeechRequest, SpeechStream, SpeechStyle, SpeechUsage};
+use crate::speech::{
+    SpeechCapabilities, SpeechEvent, SpeechModel, SpeechRequest, SpeechStream, SpeechStyle,
+    SpeechUsage,
+};
 use crate::{Error, ModelInfo, Result};
 
 /// The longest piece of text one pass synthesizes, in characters: well inside the graphs' limits.
@@ -60,67 +63,99 @@ impl VoskSpeech {
 
     /// Opens the converted model `name` in `dir` on the build's backend and compiles it; blocks
     /// until ready. `default_speaker` comes first in the voice list.
-    pub fn load(dir: PathBuf, name: String, limits: VoskLimits, default_speaker: usize) -> anyhow::Result<Self> {
+    pub fn load(
+        dir: PathBuf,
+        name: String,
+        limits: VoskLimits,
+        default_speaker: usize,
+    ) -> anyhow::Result<Self> {
         let (jobs, rx) = mpsc::channel::<Job>();
         let (ready_tx, ready_rx) = mpsc::channel::<anyhow::Result<(usize, u32)>>();
-        std::thread::Builder::new().name("vosk".into()).spawn(move || {
-            let device = match teeny_runtime::open() {
-                Ok(d) => d,
-                Err(e) => {
+        std::thread::Builder::new()
+            .name("vosk".into())
+            .spawn(move || {
+                let device = match teeny_runtime::open() {
+                    Ok(d) => d,
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e));
+                        return;
+                    }
+                };
+                let mut voice = match VoskVoice::open(&device, &dir, &name, limits) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e.context(format!("opening {name}"))));
+                        return;
+                    }
+                };
+                if let Some(steps) = std::env::var("VOSK_STEPS")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    && let Err(e) = voice.decoder.set_steps(steps)
+                {
                     let _ = ready_tx.send(Err(e));
                     return;
                 }
-            };
-            let mut voice = match VoskVoice::open(&device, &dir, &name, limits) {
-                Ok(v) => v,
-                Err(e) => {
-                    let _ = ready_tx.send(Err(e.context(format!("opening {name}"))));
-                    return;
-                }
-            };
-            if let Some(steps) = std::env::var("VOSK_STEPS").ok().and_then(|s| s.parse().ok())
-                && let Err(e) = voice.decoder.set_steps(steps)
-            {
-                let _ = ready_tx.send(Err(e));
-                return;
-            }
-            let _ = ready_tx.send(Ok((voice.speakers(), voice.sample_rate)));
-            while let Ok(job) = rx.recv() {
-                let mut s = VoskSynthesis { speaker: job.speaker, speech_rate: job.speed, ..Default::default() };
-                s.noise_level = job.style.noise_scale.unwrap_or(s.noise_level);
-                let (mut chars, mut samples) = (0u32, 0u32);
-                for (i, sentence) in job.sentences.iter().enumerate() {
-                    s.seed = i as u64 + 1;
-                    let audio = match voice.synthesize(&device, sentence, &s) {
-                        Ok(a) => a,
-                        Err(e) => {
-                            let _ = job.reply.unbounded_send(Err(Error::Inference(format!("{sentence}: {e:#}"))));
-                            break;
-                        }
+                let _ = ready_tx.send(Ok((voice.speakers(), voice.sample_rate)));
+                while let Ok(job) = rx.recv() {
+                    let mut s = VoskSynthesis {
+                        speaker: job.speaker,
+                        speech_rate: job.speed,
+                        ..Default::default()
                     };
-                    chars += sentence.chars().count() as u32;
-                    samples += audio.len() as u32;
-                    if job.reply.unbounded_send(Ok(SpeechEvent::Samples(audio))).is_err() {
-                        break; // the listener left
+                    s.noise_level = job.style.noise_scale.unwrap_or(s.noise_level);
+                    let (mut chars, mut samples) = (0u32, 0u32);
+                    for (i, sentence) in job.sentences.iter().enumerate() {
+                        s.seed = i as u64 + 1;
+                        let audio = match voice.synthesize(&device, sentence, &s) {
+                            Ok(a) => a,
+                            Err(e) => {
+                                let _ = job.reply.unbounded_send(Err(Error::Inference(format!(
+                                    "{sentence}: {e:#}"
+                                ))));
+                                break;
+                            }
+                        };
+                        chars += sentence.chars().count() as u32;
+                        samples += audio.len() as u32;
+                        if job
+                            .reply
+                            .unbounded_send(Ok(SpeechEvent::Samples(audio)))
+                            .is_err()
+                        {
+                            break; // the listener left
+                        }
                     }
+                    let _ = job.reply.unbounded_send(Ok(SpeechEvent::Done(SpeechUsage {
+                        input_tokens: chars,
+                        output_tokens: samples,
+                    })));
                 }
-                let _ = job
-                    .reply
-                    .unbounded_send(Ok(SpeechEvent::Done(SpeechUsage { input_tokens: chars, output_tokens: samples })));
-            }
-        })?;
-        let (speakers, sample_rate) =
-            ready_rx.recv().map_err(|_| anyhow::anyhow!("the vosk worker stopped while opening"))??;
-        anyhow::ensure!(default_speaker < speakers, "speaker {default_speaker}: the model has {speakers}");
+            })?;
+        let (speakers, sample_rate) = ready_rx
+            .recv()
+            .map_err(|_| anyhow::anyhow!("the vosk worker stopped while opening"))??;
+        anyhow::ensure!(
+            default_speaker < speakers,
+            "speaker {default_speaker}: the model has {speakers}"
+        );
         let mut voices: Vec<String> = (0..speakers).map(Self::voice_name).collect();
         voices.swap(0, default_speaker);
-        Ok(Self { voices, sample_rate, jobs: Mutex::new(jobs) })
+        Ok(Self {
+            voices,
+            sample_rate,
+            jobs: Mutex::new(jobs),
+        })
     }
 }
 
 impl SpeechModel for VoskSpeech {
     fn info(&self) -> ModelInfo {
-        ModelInfo { id: Self::MODEL_ID.to_owned(), created: 0, owned_by: "teenygrad".to_owned() }
+        ModelInfo {
+            id: Self::MODEL_ID.to_owned(),
+            created: 0,
+            owned_by: "teenygrad".to_owned(),
+        }
     }
 
     fn capabilities(&self) -> SpeechCapabilities {
@@ -136,14 +171,28 @@ impl SpeechModel for VoskSpeech {
 
     fn speak(&self, request: SpeechRequest) -> BoxFuture<'_, Result<SpeechStream>> {
         Box::pin(async move {
-            let voice = if self.voices.contains(&request.voice) { &request.voice } else { &self.voices[0] };
-            let speaker: usize = voice.rsplit('-').next().and_then(|n| n.parse().ok()).unwrap_or(0);
+            let voice = if self.voices.contains(&request.voice) {
+                &request.voice
+            } else {
+                &self.voices[0]
+            };
+            let speaker: usize = voice
+                .rsplit('-')
+                .next()
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(0);
             let sentences = sentences(&normalize(&request.input), MAX_SENTENCE_CHARS);
             let (reply, events) = stream_mpsc::unbounded();
             self.jobs
                 .lock()
                 .map_err(|_| Error::Inference("the vosk worker's queue is poisoned".into()))?
-                .send(Job { speaker, sentences, speed: request.speed, style: request.style, reply })
+                .send(Job {
+                    speaker,
+                    sentences,
+                    speed: request.speed,
+                    style: request.style,
+                    reply,
+                })
                 .map_err(|_| Error::Inference("the vosk worker has stopped".into()))?;
             let stream: SpeechStream = Box::pin(events);
             Ok(stream)

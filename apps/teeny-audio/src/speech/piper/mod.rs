@@ -35,7 +35,7 @@ pub mod model;
 pub mod speech;
 pub mod weights;
 
-pub use model::{Limits, PiperVoice, Synthesis};
-pub use speech::{Phonemizer, PiperSpeech};
 #[cfg(feature = "espeak")]
 pub use espeak::EspeakNg;
+pub use model::{Limits, PiperVoice, Synthesis};
+pub use speech::{Phonemizer, PiperSpeech};

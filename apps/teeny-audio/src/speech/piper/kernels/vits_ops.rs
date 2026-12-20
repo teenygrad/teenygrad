@@ -25,7 +25,10 @@ use teeny_core::dtype::FloatBytes;
 use teeny_core::graph::{CustomOp, Shape};
 use teeny_core::model::{RawPtr, RuntimeOp};
 
-use super::vits::{AffineForward, EmbedForward, GateForward, RelAttentionForward, RopeForward, RowNormForward, SpectrumForward};
+use super::vits::{
+    AffineForward, EmbedForward, GateForward, RelAttentionForward, RopeForward, RowNormForward,
+    SpectrumForward,
+};
 
 /// Channels per program for the row-wise kernels.
 const BLOCK: i32 = 64;
@@ -54,7 +57,12 @@ macro_rules! custom_op {
 
             fn lower(&self) -> Option<(String, String, String, Arc<dyn RuntimeOp>)> {
                 let (kernel, source) = self.kernel();
-                Some((kernel.to_string(), source, "entry_point".to_string(), Arc::new(self.runtime())))
+                Some((
+                    kernel.to_string(),
+                    source,
+                    "entry_point".to_string(),
+                    Arc::new(self.runtime()),
+                ))
             }
         }
     };
@@ -68,7 +76,10 @@ pub struct GateOp<D> {
 
 impl<D: FloatBytes + Send + Sync + 'static> GateOp<D> {
     pub fn new(hidden: usize) -> Self {
-        Self { hidden, _phantom: PhantomData }
+        Self {
+            hidden,
+            _phantom: PhantomData,
+        }
     }
     fn output_shape(&self, input: &Shape) -> Shape {
         vec![input[0], Some(self.hidden)]
@@ -77,7 +88,9 @@ impl<D: FloatBytes + Send + Sync + 'static> GateOp<D> {
         ("gate_forward", GateForward::<D>::new(BLOCK).source)
     }
     fn runtime(&self) -> GateRuntimeOp {
-        GateRuntimeOp { hidden: self.hidden }
+        GateRuntimeOp {
+            hidden: self.hidden,
+        }
     }
 }
 custom_op!(GateOp, "piper.gate");
@@ -108,7 +121,11 @@ impl RuntimeOp for GateRuntimeOp {
         visitor.visit_i32(self.hidden as i32);
     }
     fn grid(&self, output_shape: &[usize]) -> [u32; 3] {
-        [(output_shape[0] * self.hidden.div_ceil(BLOCK as usize)) as u32, 1, 1]
+        [
+            (output_shape[0] * self.hidden.div_ceil(BLOCK as usize)) as u32,
+            1,
+            1,
+        ]
     }
 }
 
@@ -121,18 +138,31 @@ pub struct RowNormOp<D> {
 
 impl<D: FloatBytes + Send + Sync + 'static> RowNormOp<D> {
     pub fn new(channels: usize, eps: f32) -> Self {
-        assert!(channels <= MAX_ROW, "layer norm: {channels} channels is past one block");
-        Self { channels, eps, _phantom: PhantomData }
+        assert!(
+            channels <= MAX_ROW,
+            "layer norm: {channels} channels is past one block"
+        );
+        Self {
+            channels,
+            eps,
+            _phantom: PhantomData,
+        }
     }
     fn output_shape(&self, input: &Shape) -> Shape {
         input.clone()
     }
     fn kernel(&self) -> (&'static str, String) {
         let row = (ROW as usize).max(self.channels.next_power_of_two());
-        ("row_norm_forward", RowNormForward::<D>::new(row as i32).source)
+        (
+            "row_norm_forward",
+            RowNormForward::<D>::new(row as i32).source,
+        )
     }
     fn runtime(&self) -> RowNormRuntimeOp {
-        RowNormRuntimeOp { channels: self.channels, eps: self.eps }
+        RowNormRuntimeOp {
+            channels: self.channels,
+            eps: self.eps,
+        }
     }
 }
 custom_op!(RowNormOp, "piper.layer_norm");
@@ -185,17 +215,32 @@ pub struct RelAttentionOp<D> {
 
 impl<D: FloatBytes + Send + Sync + 'static> RelAttentionOp<D> {
     pub fn new(heads: usize, head_dim: usize, window: usize) -> Self {
-        assert!(head_dim <= HEAD as usize, "attention: head width {head_dim} is past one block");
-        Self { heads, head_dim, window, _phantom: PhantomData }
+        assert!(
+            head_dim <= HEAD as usize,
+            "attention: head width {head_dim} is past one block"
+        );
+        Self {
+            heads,
+            head_dim,
+            window,
+            _phantom: PhantomData,
+        }
     }
     fn output_shape(&self, input: &Shape) -> Shape {
         vec![input[0], Some(self.heads * self.head_dim)]
     }
     fn kernel(&self) -> (&'static str, String) {
-        ("rel_attention_forward", RelAttentionForward::<D>::new(HEAD, self.window as i32).source)
+        (
+            "rel_attention_forward",
+            RelAttentionForward::<D>::new(HEAD, self.window as i32).source,
+        )
     }
     fn runtime(&self) -> RelAttentionRuntimeOp {
-        RelAttentionRuntimeOp { heads: self.heads, head_dim: self.head_dim, window: self.window }
+        RelAttentionRuntimeOp {
+            heads: self.heads,
+            head_dim: self.head_dim,
+            window: self.window,
+        }
     }
 }
 custom_op!(RelAttentionOp, "piper.rel_attention");
@@ -226,7 +271,11 @@ impl RuntimeOp for RelAttentionRuntimeOp {
         _output_row_stride: i32,
         visitor: &mut dyn ArgVisitor,
     ) {
-        assert_eq!(inputs[0].1[1], 3 * self.heads * self.head_dim, "attention: fused q, k, v");
+        assert_eq!(
+            inputs[0].1[1],
+            3 * self.heads * self.head_dim,
+            "attention: fused q, k, v"
+        );
         visitor.visit_ptr(inputs[0].0);
         visitor.visit_ptr(params[0]);
         visitor.visit_ptr(params[1]);
@@ -251,7 +300,12 @@ pub struct EmbedOp<D> {
 
 impl<D: FloatBytes + Send + Sync + 'static> EmbedOp<D> {
     pub fn new(vocab: usize, channels: usize, scale: f32) -> Self {
-        Self { vocab, channels, scale, _phantom: PhantomData }
+        Self {
+            vocab,
+            channels,
+            scale,
+            _phantom: PhantomData,
+        }
     }
     fn output_shape(&self, input: &Shape) -> Shape {
         vec![input[0], Some(self.channels)]
@@ -260,7 +314,11 @@ impl<D: FloatBytes + Send + Sync + 'static> EmbedOp<D> {
         ("embed_forward", EmbedForward::<D>::new(BLOCK).source)
     }
     fn runtime(&self) -> EmbedRuntimeOp {
-        EmbedRuntimeOp { vocab: self.vocab, channels: self.channels, scale: self.scale }
+        EmbedRuntimeOp {
+            vocab: self.vocab,
+            channels: self.channels,
+            scale: self.scale,
+        }
     }
 }
 custom_op!(EmbedOp, "piper.embed");
@@ -298,7 +356,11 @@ impl RuntimeOp for EmbedRuntimeOp {
         visitor.visit_f32(self.scale);
     }
     fn grid(&self, output_shape: &[usize]) -> [u32; 3] {
-        [(output_shape[0] * self.channels.div_ceil(BLOCK as usize)) as u32, 1, 1]
+        [
+            (output_shape[0] * self.channels.div_ceil(BLOCK as usize)) as u32,
+            1,
+            1,
+        ]
     }
 }
 
@@ -314,9 +376,21 @@ pub struct RopeOp<D> {
 
 impl<D: FloatBytes + Send + Sync + 'static> RopeOp<D> {
     pub fn new(heads: usize, head_dim: usize, rotary: usize, max_len: usize) -> Self {
-        assert!(head_dim <= BLOCK as usize, "rope: head width {head_dim} is past one block");
-        assert!(rotary <= head_dim && rotary.is_multiple_of(2), "rope: {rotary} rotary channels of {head_dim}");
-        Self { heads, head_dim, rotary, max_len, _phantom: PhantomData }
+        assert!(
+            head_dim <= BLOCK as usize,
+            "rope: head width {head_dim} is past one block"
+        );
+        assert!(
+            rotary <= head_dim && rotary.is_multiple_of(2),
+            "rope: {rotary} rotary channels of {head_dim}"
+        );
+        Self {
+            heads,
+            head_dim,
+            rotary,
+            max_len,
+            _phantom: PhantomData,
+        }
     }
     fn output_shape(&self, input: &Shape) -> Shape {
         input.clone()
@@ -325,7 +399,12 @@ impl<D: FloatBytes + Send + Sync + 'static> RopeOp<D> {
         ("rope_forward", RopeForward::<D>::new(BLOCK).source)
     }
     fn runtime(&self) -> RopeRuntimeOp {
-        RopeRuntimeOp { heads: self.heads, head_dim: self.head_dim, rotary: self.rotary, max_len: self.max_len }
+        RopeRuntimeOp {
+            heads: self.heads,
+            head_dim: self.head_dim,
+            rotary: self.rotary,
+            max_len: self.max_len,
+        }
     }
 }
 custom_op!(RopeOp, "vosk.rope");
@@ -342,7 +421,10 @@ impl RuntimeOp for RopeRuntimeOp {
         1
     }
     fn param_shapes(&self, _: &[&[usize]], _: &[usize]) -> Vec<Vec<usize>> {
-        vec![vec![self.max_len, self.rotary], vec![self.max_len, self.rotary]]
+        vec![
+            vec![self.max_len, self.rotary],
+            vec![self.max_len, self.rotary],
+        ]
     }
     fn param_names(&self) -> &'static [&'static str] {
         &["cos", "sin"]
@@ -356,8 +438,17 @@ impl RuntimeOp for RopeRuntimeOp {
         _output_row_stride: i32,
         visitor: &mut dyn ArgVisitor,
     ) {
-        assert_eq!(inputs[0].1[1], 3 * self.heads * self.head_dim, "rope: fused q, k, v");
-        assert!(inputs[0].1[0] <= self.max_len, "rope: {} rows past the table's {}", inputs[0].1[0], self.max_len);
+        assert_eq!(
+            inputs[0].1[1],
+            3 * self.heads * self.head_dim,
+            "rope: fused q, k, v"
+        );
+        assert!(
+            inputs[0].1[0] <= self.max_len,
+            "rope: {} rows past the table's {}",
+            inputs[0].1[0],
+            self.max_len
+        );
         visitor.visit_ptr(inputs[0].0);
         visitor.visit_ptr(params[0]);
         visitor.visit_ptr(params[1]);
@@ -379,7 +470,10 @@ pub struct AffineOp<D> {
 
 impl<D: FloatBytes + Send + Sync + 'static> AffineOp<D> {
     pub fn new(channels: usize) -> Self {
-        Self { channels, _phantom: PhantomData }
+        Self {
+            channels,
+            _phantom: PhantomData,
+        }
     }
     fn output_shape(&self, input: &Shape) -> Shape {
         input.clone()
@@ -388,7 +482,9 @@ impl<D: FloatBytes + Send + Sync + 'static> AffineOp<D> {
         ("affine_forward", AffineForward::<D>::new(BLOCK).source)
     }
     fn runtime(&self) -> AffineRuntimeOp {
-        AffineRuntimeOp { channels: self.channels }
+        AffineRuntimeOp {
+            channels: self.channels,
+        }
     }
 }
 custom_op!(AffineOp, "vosk.affine");
@@ -424,7 +520,11 @@ impl RuntimeOp for AffineRuntimeOp {
         visitor.visit_i32(self.channels as i32);
     }
     fn grid(&self, output_shape: &[usize]) -> [u32; 3] {
-        [(output_shape[0] * self.channels.div_ceil(BLOCK as usize)) as u32, 1, 1]
+        [
+            (output_shape[0] * self.channels.div_ceil(BLOCK as usize)) as u32,
+            1,
+            1,
+        ]
     }
 }
 
@@ -438,7 +538,11 @@ pub struct SpectrumOp<D> {
 
 impl<D: FloatBytes + Send + Sync + 'static> SpectrumOp<D> {
     pub fn new(bins: usize, max: f32) -> Self {
-        Self { bins, max, _phantom: PhantomData }
+        Self {
+            bins,
+            max,
+            _phantom: PhantomData,
+        }
     }
     fn output_shape(&self, input: &Shape) -> Shape {
         input.clone()
@@ -447,7 +551,10 @@ impl<D: FloatBytes + Send + Sync + 'static> SpectrumOp<D> {
         ("spectrum_forward", SpectrumForward::<D>::new(BLOCK).source)
     }
     fn runtime(&self) -> SpectrumRuntimeOp {
-        SpectrumRuntimeOp { bins: self.bins, max: self.max }
+        SpectrumRuntimeOp {
+            bins: self.bins,
+            max: self.max,
+        }
     }
 }
 custom_op!(SpectrumOp, "vosk.spectrum");
@@ -480,6 +587,10 @@ impl RuntimeOp for SpectrumRuntimeOp {
         visitor.visit_f32(self.max);
     }
     fn grid(&self, output_shape: &[usize]) -> [u32; 3] {
-        [(output_shape[0] * self.bins.div_ceil(BLOCK as usize)) as u32, 1, 1]
+        [
+            (output_shape[0] * self.bins.div_ceil(BLOCK as usize)) as u32,
+            1,
+            1,
+        ]
     }
 }

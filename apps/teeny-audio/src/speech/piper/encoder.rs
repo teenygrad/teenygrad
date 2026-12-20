@@ -58,7 +58,11 @@ impl EncoderConfig {
         while voice.has(&format!("enc_p.encoder.attn_layers.{layers}.conv_q.weight")) {
             layers += 1;
         }
-        ensure!(layers > 0 && rel[0] == 1, "voice {}: unexpected encoder", voice.name);
+        ensure!(
+            layers > 0 && rel[0] == 1,
+            "voice {}: unexpected encoder",
+            voice.name
+        );
         Ok(Self {
             vocab: emb[0],
             hidden: emb[1],
@@ -88,7 +92,11 @@ fn conv(x: &SymTensor, c: Conv1d, others: &[&SymTensor], name: &str) -> SymTenso
 }
 
 /// Records the encoder on phoneme ids (`[T, 1]`, as floats), with the weights it fused.
-pub fn build_encoder(cfg: &EncoderConfig, voice: &Voice, ids: &SymTensor) -> Result<(EncoderNodes, Prepared)> {
+pub fn build_encoder(
+    cfg: &EncoderConfig,
+    voice: &Voice,
+    ids: &SymTensor,
+) -> Result<(EncoderNodes, Prepared)> {
     let h = cfg.hidden;
     let mut prepared = Prepared::new();
     let mut x = record(
@@ -106,16 +114,28 @@ pub fn build_encoder(cfg: &EncoderConfig, voice: &Voice, ids: &SymTensor) -> Res
             ws.push(voice.conv_raw(&format!("{a}.{part}.weight"))?.0);
             bias.extend(voice.tensor(&format!("{a}.{part}.bias"), Layout::AsIs)?);
         }
-        prepared.insert(format!("{a}.qkv.weight"), pack_conv(1, h, 3 * h, |_, ci, co| ws[co / h][(co % h) * h + ci]));
+        prepared.insert(
+            format!("{a}.qkv.weight"),
+            pack_conv(1, h, 3 * h, |_, ci, co| ws[co / h][(co % h) * h + ci]),
+        );
         prepared.insert(format!("{a}.qkv.bias"), bias);
         let qkv = conv(&x, Conv1d::new(h, 3 * h, 1, 1), &[], &format!("{a}.qkv"));
         let att = record(
             &qkv,
-            CustomData::new(RelAttentionOp::<f32>::new(cfg.heads, h / cfg.heads, cfg.window)),
+            CustomData::new(RelAttentionOp::<f32>::new(
+                cfg.heads,
+                h / cfg.heads,
+                cfg.window,
+            )),
             &[],
             &a,
         );
-        let y = conv(&att, Conv1d::new(h, h, 1, 1).add(), &[&x], &format!("{a}.conv_o"));
+        let y = conv(
+            &att,
+            Conv1d::new(h, h, 1, 1).add(),
+            &[&x],
+            &format!("{a}.conv_o"),
+        );
         x = record(
             &y,
             CustomData::new(RowNormOp::<f32>::new(h, EPS)),
@@ -123,10 +143,17 @@ pub fn build_encoder(cfg: &EncoderConfig, voice: &Voice, ids: &SymTensor) -> Res
             &format!("enc_p.encoder.norm_layers_1.{i}"),
         );
         let f = format!("enc_p.encoder.ffn_layers.{i}");
-        let mid = conv(&x, Conv1d::new(h, cfg.filter, cfg.ffn_width, 1), &[], &format!("{f}.conv_1"));
+        let mid = conv(
+            &x,
+            Conv1d::new(h, cfg.filter, cfg.ffn_width, 1),
+            &[],
+            &format!("{f}.conv_1"),
+        );
         let y = conv(
             &mid,
-            Conv1d::new(cfg.filter, h, cfg.ffn_width, 1).pre(Pre::LeakyRelu(0.0)).add(),
+            Conv1d::new(cfg.filter, h, cfg.ffn_width, 1)
+                .pre(Pre::LeakyRelu(0.0))
+                .add(),
             &[&x],
             &format!("{f}.conv_2"),
         );

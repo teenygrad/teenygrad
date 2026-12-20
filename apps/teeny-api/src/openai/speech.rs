@@ -103,7 +103,10 @@ impl CreateSpeechRequest {
             if let Some(v) = value
                 && !(0.0..=hi).contains(&v)
             {
-                return Err(ApiError::invalid_request(format!("{name} {v} is outside 0 to {hi}"), Some(name)));
+                return Err(ApiError::invalid_request(
+                    format!("{name} {v} is outside 0 to {hi}"),
+                    Some(name),
+                ));
             }
         }
         let voice = match self.voice {
@@ -118,7 +121,11 @@ impl CreateSpeechRequest {
                 format,
                 speed: self.speed.unwrap_or(1.0),
                 stream: stream == StreamFormat::Sse,
-                style: SpeechStyle { noise_scale: self.noise_scale, noise_w: self.noise_w, word_pause: self.word_pause },
+                style: SpeechStyle {
+                    noise_scale: self.noise_scale,
+                    noise_w: self.noise_w,
+                    word_pause: self.word_pause,
+                },
             },
             stream,
         ))
@@ -214,8 +221,16 @@ mod tests {
             "model": "m", "input": "hi", "voice": "a", "noise_scale": 0.3, "word_pause": 0.1
         }))
         .unwrap();
-        assert_eq!(r.style, SpeechStyle { noise_scale: Some(0.3), noise_w: None, word_pause: Some(0.1) });
-        let bad = parse(serde_json::json!({"model": "m", "input": "hi", "voice": "a", "noise_w": 5.0}));
+        assert_eq!(
+            r.style,
+            SpeechStyle {
+                noise_scale: Some(0.3),
+                noise_w: None,
+                word_pause: Some(0.1)
+            }
+        );
+        let bad =
+            parse(serde_json::json!({"model": "m", "input": "hi", "voice": "a", "noise_w": 5.0}));
         assert_eq!(bad.unwrap_err().body.param.as_deref(), Some("noise_w"));
     }
 }

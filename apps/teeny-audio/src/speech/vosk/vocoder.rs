@@ -66,7 +66,12 @@ pub struct VoskVocoder<'d> {
 }
 
 impl<'d> VoskVocoder<'d> {
-    pub fn open(device: &runtime::Device<'d>, dir: &Path, name: &str, max_frames: usize) -> Result<Self> {
+    pub fn open(
+        device: &runtime::Device<'d>,
+        dir: &Path,
+        name: &str,
+        max_frames: usize,
+    ) -> Result<Self> {
         let ck = Checkpoint::open(dir, name)?;
         let emb = ck.shape(&format!("{V}.embed.weight"))?; // [dim, mel, 7]
         let (dim, mel, k_emb) = (emb[0], emb[1], emb[2]);
@@ -77,51 +82,141 @@ impl<'d> VoskVocoder<'d> {
         }
         let basis = ck.shape("vocoder.head.inverse_basis")?; // [2 * bins, 1, window]
         let (spec, window) = (basis[0], basis[2]);
-        ensure!(ck.shape("vocoder.head.out.weight")? == vec![dim, spec], "unexpected Vocos head");
+        ensure!(
+            ck.shape("vocoder.head.out.weight")? == vec![dim, spec],
+            "unexpected Vocos head"
+        );
 
         let mut p: HashMap<String, Vec<f32>> = HashMap::new();
         let norm = |p: &mut HashMap<String, Vec<f32>>, name: &str| -> Result<()> {
-            p.insert(format!("{name}.gamma"), ck.tensor(&format!("{name}.weight"))?);
+            p.insert(
+                format!("{name}.gamma"),
+                ck.tensor(&format!("{name}.weight"))?,
+            );
             p.insert(format!("{name}.beta"), ck.tensor(&format!("{name}.bias"))?);
             Ok(())
         };
         let (input, graph) = SymTensor::input(DtypeRepr::F32, vec![None, Some(mel)]);
-        p.insert(format!("{V}.embed.weight"), ck.conv(&format!("{V}.embed.weight"), None)?);
-        let x = conv(&input, Conv1d::new(mel, dim, k_emb, 1), &[], &format!("{V}.embed"));
+        p.insert(
+            format!("{V}.embed.weight"),
+            ck.conv(&format!("{V}.embed.weight"), None)?,
+        );
+        let x = conv(
+            &input,
+            Conv1d::new(mel, dim, k_emb, 1),
+            &[],
+            &format!("{V}.embed"),
+        );
         norm(&mut p, &format!("{V}.norm"))?;
-        let mut x = record(&x, CustomData::new(RowNormOp::<f32>::new(dim, EPS)), &[], &format!("{V}.norm"));
+        let mut x = record(
+            &x,
+            CustomData::new(RowNormOp::<f32>::new(dim, EPS)),
+            &[],
+            &format!("{V}.norm"),
+        );
         for b in 0..blocks {
             let c = format!("{V}.convnext.{b}");
             let dw = ck.tensor(&format!("{c}.dwconv.weight"))?; // [dim, 1, K]
             let k = dw.len() / dim;
-            p.insert(format!("{c}.dwconv.weight"), (0..k * dim).map(|i| dw[(i % dim) * k + i / dim]).collect());
-            let y = record(&x, CustomData::new(DwConvOp::<f32>::new(dim, k, 1)), &[], &format!("{c}.dwconv"));
+            p.insert(
+                format!("{c}.dwconv.weight"),
+                (0..k * dim).map(|i| dw[(i % dim) * k + i / dim]).collect(),
+            );
+            let y = record(
+                &x,
+                CustomData::new(DwConvOp::<f32>::new(dim, k, 1)),
+                &[],
+                &format!("{c}.dwconv"),
+            );
             norm(&mut p, &format!("{c}.norm"))?;
-            let y = record(&y, CustomData::new(RowNormOp::<f32>::new(dim, EPS)), &[], &format!("{c}.norm"));
-            let y = conv(&y, Conv1d::new(dim, inter, 1, 1), &[], &format!("{c}.pwconv1"));
+            let y = record(
+                &y,
+                CustomData::new(RowNormOp::<f32>::new(dim, EPS)),
+                &[],
+                &format!("{c}.norm"),
+            );
+            let y = conv(
+                &y,
+                Conv1d::new(dim, inter, 1, 1),
+                &[],
+                &format!("{c}.pwconv1"),
+            );
             let gamma = ck.tensor(&format!("{c}.gamma"))?;
             let w2 = ck.tensor(&format!("{c}.pwconv2.weight"))?; // [inter, dim]
-            p.insert(format!("{c}.pwconv2.weight"), w2.iter().enumerate().map(|(i, w)| w * gamma[i % dim]).collect());
+            p.insert(
+                format!("{c}.pwconv2.weight"),
+                w2.iter()
+                    .enumerate()
+                    .map(|(i, w)| w * gamma[i % dim])
+                    .collect(),
+            );
             let b2 = ck.tensor(&format!("{c}.pwconv2.bias"))?;
-            p.insert(format!("{c}.pwconv2.bias"), b2.iter().zip(&gamma).map(|(b, g)| b * g).collect());
-            x = conv(&y, Conv1d::new(inter, dim, 1, 1).pre(Pre::Gelu).add(), &[&x], &format!("{c}.pwconv2"));
+            p.insert(
+                format!("{c}.pwconv2.bias"),
+                b2.iter().zip(&gamma).map(|(b, g)| b * g).collect(),
+            );
+            x = conv(
+                &y,
+                Conv1d::new(inter, dim, 1, 1).pre(Pre::Gelu).add(),
+                &[&x],
+                &format!("{c}.pwconv2"),
+            );
         }
         norm(&mut p, &format!("{V}.final_layer_norm"))?;
-        let x = record(&x, CustomData::new(RowNormOp::<f32>::new(dim, EPS)), &[], &format!("{V}.final_layer_norm"));
+        let x = record(
+            &x,
+            CustomData::new(RowNormOp::<f32>::new(dim, EPS)),
+            &[],
+            &format!("{V}.final_layer_norm"),
+        );
         let s = conv(&x, Conv1d::new(dim, spec, 1, 1), &[], "vocoder.head.out");
-        let s = record(&s, CustomData::new(SpectrumOp::<f32>::new(spec / 2, MAX_MAG)), &[], "vocoder.head.spectrum");
+        let s = record(
+            &s,
+            CustomData::new(SpectrumOp::<f32>::new(spec / 2, MAX_MAG)),
+            &[],
+            "vocoder.head.spectrum",
+        );
         let basis = ck.tensor("vocoder.head.inverse_basis")?; // [spec, window]: already [C_in, C_out]
-        p.insert("vocoder.head.istft.weight".into(), basis.iter().map(|v| v * ISTFT_SCALE).collect());
-        let frames_out = conv(&s, Conv1d::new(spec, window, 1, 1).no_bias(), &[], "vocoder.head.istft");
-        let model = Compiled::new(device, &graph, &frames_out, max_frames, &[&p], &ck, "vocoder")?;
-        Ok(Self { model, mel, window, max_frames })
+        p.insert(
+            "vocoder.head.istft.weight".into(),
+            basis.iter().map(|v| v * ISTFT_SCALE).collect(),
+        );
+        let frames_out = conv(
+            &s,
+            Conv1d::new(spec, window, 1, 1).no_bias(),
+            &[],
+            "vocoder.head.istft",
+        );
+        let model = Compiled::new(
+            device,
+            &graph,
+            &frames_out,
+            max_frames,
+            &[&p],
+            &ck,
+            "vocoder",
+        )?;
+        Ok(Self {
+            model,
+            mel,
+            window,
+            max_frames,
+        })
     }
 
     /// `mel` `[frames, 80]` to `(frames - 1) * 256` samples, as the ONNX graph gives.
     pub fn run(&mut self, device: &runtime::Device<'d>, mel: &[f32]) -> Result<Vec<f32>> {
         let frames = mel.len() / self.mel;
-        ensure!(frames > 1 && frames * self.mel == mel.len(), "vocoder: {} values is not whole frames", mel.len());
-        ensure!(frames <= self.max_frames, "{frames} frames; the vocoder was compiled for at most {}", self.max_frames);
+        ensure!(
+            frames > 1 && frames * self.mel == mel.len(),
+            "vocoder: {} values is not whole frames",
+            mel.len()
+        );
+        ensure!(
+            frames <= self.max_frames,
+            "{frames} frames; the vocoder was compiled for at most {}",
+            self.max_frames
+        );
         let chunks = self.model.run(device, frames, mel)?;
         // Overlap-add, then drop half a window at each end (the STFT's centre padding).
         let w = self.window;
@@ -131,6 +226,9 @@ impl<'d> VoskVocoder<'d> {
                 *o += v;
             }
         }
-        Ok(out[w / 2..out.len() - w / 2].iter().map(|v| v.clamp(-1.0, 1.0)).collect())
+        Ok(out[w / 2..out.len() - w / 2]
+            .iter()
+            .map(|v| v.clamp(-1.0, 1.0))
+            .collect())
     }
 }

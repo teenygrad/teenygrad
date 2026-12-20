@@ -67,7 +67,10 @@ pub struct Limits {
 
 impl Default for Limits {
     fn default() -> Self {
-        Self { phonemes: 2048, frames: 4096 }
+        Self {
+            phonemes: 2048,
+            frames: 4096,
+        }
     }
 }
 
@@ -104,19 +107,35 @@ fn compile<'d>(
 ) -> Result<Compiled<'d>> {
     let graph: &Graph = &graph.borrow();
     let lowering = TritonLowering::new();
-    let (_, graph_to_dag) =
-        lowering.lower_with_mapping(graph, LoweringMode::Inference).with_context(|| format!("lowering the {what}"))?;
+    let (_, graph_to_dag) = lowering
+        .lower_with_mapping(graph, LoweringMode::Inference)
+        .with_context(|| format!("lowering the {what}"))?;
     let target = runtime::default_target(device)?;
-    let mut model = RuntimeModel::compile(device, graph, &lowering, LoweringMode::Inference, &target, rows, false)
-        .with_context(|| format!("compiling the {what}"))?;
+    let mut model = RuntimeModel::compile(
+        device,
+        graph,
+        &lowering,
+        LoweringMode::Inference,
+        &target,
+        rows,
+        false,
+    )
+    .with_context(|| format!("compiling the {what}"))?;
     // `PIPER_TRACE=1` prints each node's time as it runs.
     model.set_trace(std::env::var_os("PIPER_TRACE").is_some_and(|v| v != "0"));
     let slots: Vec<(String, usize, usize)> = model.param_info_named().collect();
     for (name, node, idx) in &slots {
-        let data = voice.param(name, prepared).with_context(|| format!("the {what}'s parameter {name}"))?;
-        model.load_param_f32(*node, *idx, &data).with_context(|| format!("loading {name}"))?;
+        let data = voice
+            .param(name, prepared)
+            .with_context(|| format!("the {what}'s parameter {name}"))?;
+        model
+            .load_param_f32(*node, *idx, &data)
+            .with_context(|| format!("loading {name}"))?;
     }
-    Ok(Compiled { model, outputs: outs.iter().map(|n| graph_to_dag[n.node_id]).collect() })
+    Ok(Compiled {
+        model,
+        outputs: outs.iter().map(|n| graph_to_dag[n.node_id]).collect(),
+    })
 }
 
 /// An open voice on a device.
@@ -140,34 +159,73 @@ pub struct PiperVoice<'d> {
 
 impl<'d> PiperVoice<'d> {
     /// Opens `<dir>/<name>` (a converted voice) and compiles its two graphs on `device`.
-    pub fn open(device: &runtime::Device<'d>, dir: &Path, name: &str, limits: Limits) -> Result<Self> {
+    pub fn open(
+        device: &runtime::Device<'d>,
+        dir: &Path,
+        name: &str,
+        limits: Limits,
+    ) -> Result<Self> {
         let voice = Voice::open(dir, name)?;
         let enc = EncoderConfig::from_voice(&voice)?;
         let dp = DurationConfig::from_voice(&voice)?;
         let flow = FlowConfig::from_voice(&voice)?;
         let dec = DecoderConfig::from_voice(&voice)?;
-        ensure!(flow.channels == dec.inter_channels && enc.hidden == flow.channels, "voice {name}: mismatched widths");
+        ensure!(
+            flow.channels == dec.inter_channels && enc.hidden == flow.channels,
+            "voice {name}: mismatched widths"
+        );
 
         // Front: ids and the duration noise to log durations and the prior's statistics.
         let (input, graph) = SymTensor::input(DtypeRepr::F32, vec![None, Some(3)]);
         let (nodes, mut prepared) = build_encoder(&enc, &voice, &input)?;
-        prepared.insert("dp.noise.weight".into(), pack_conv(1, 3, 2, |_, ci, co| if ci == co + 1 { 1.0 } else { 0.0 }));
+        prepared.insert(
+            "dp.noise.weight".into(),
+            pack_conv(1, 3, 2, |_, ci, co| if ci == co + 1 { 1.0 } else { 0.0 }),
+        );
         let noise = input
-            .record_custom(CustomData::new(Conv1dOp::<f32>::new(Conv1d::new(3, 2, 1, 1).no_bias())), &[], None)
+            .record_custom(
+                CustomData::new(Conv1dOp::<f32>::new(Conv1d::new(3, 2, 1, 1).no_bias())),
+                &[],
+                None,
+            )
             .named("dp.noise".to_string());
         let (logw, dp_prepared) = build_duration(&dp, &voice, &nodes.x, &noise)?;
         prepared.extend(dp_prepared);
-        let front = compile(device, &graph, &[&logw, &nodes.stats], &voice, &prepared, limits.phonemes, "encoder")?;
+        let front = compile(
+            device,
+            &graph,
+            &[&logw, &nodes.stats],
+            &voice,
+            &prepared,
+            limits.phonemes,
+            "encoder",
+        )?;
 
         // Flow: the prior over frames to the decoder's latents.
         let (input, graph) = SymTensor::input(DtypeRepr::F32, vec![None, Some(flow.channels)]);
         let (z, prepared) = build_flow(&flow, &voice, &input)?;
-        let flow_graph = compile(device, &graph, &[&z], &voice, &prepared, limits.frames, "flow")?;
+        let flow_graph = compile(
+            device,
+            &graph,
+            &[&z],
+            &voice,
+            &prepared,
+            limits.frames,
+            "flow",
+        )?;
 
         // Decoder: one padded chunk of latents to audio.
         let (input, graph) = SymTensor::input(DtypeRepr::F32, vec![None, Some(flow.channels)]);
         let audio = build_decoder(&dec, &input).audio;
-        let decoder = compile(device, &graph, &[&audio], &voice, &Prepared::default(), CHUNK + 2 * DECODER_PAD, "decoder")?;
+        let decoder = compile(
+            device,
+            &graph,
+            &[&audio],
+            &voice,
+            &Prepared::default(),
+            CHUNK + 2 * DECODER_PAD,
+            "decoder",
+        )?;
 
         let cfg = &voice.config;
         let inference = &cfg["inference"];
@@ -184,16 +242,29 @@ impl<'d> PiperVoice<'d> {
             .context("the config has no phoneme_id_map")?
             .iter()
             .map(|(k, v)| {
-                let ids = v.as_array().map(|a| a.iter().filter_map(|i| i.as_f64()).map(|i| i as f32).collect()).unwrap_or_default();
+                let ids = v
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|i| i.as_f64())
+                            .map(|i| i as f32)
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 (k.clone(), ids)
             })
             .collect();
         Ok(Self {
             sample_rate: cfg["audio"]["sample_rate"].as_u64().unwrap_or(22_050) as u32,
-            espeak_voice: cfg["espeak"]["voice"].as_str().unwrap_or("en-us").to_string(),
+            espeak_voice: cfg["espeak"]["voice"]
+                .as_str()
+                .unwrap_or("en-us")
+                .to_string(),
             defaults,
             limits,
-            space: id_map.get(" ").and_then(|ids: &Vec<f32>| ids.first().copied()),
+            space: id_map
+                .get(" ")
+                .and_then(|ids: &Vec<f32>| ids.first().copied()),
             id_map,
             hidden: flow.channels,
             hop: dec.hop(),
@@ -222,7 +293,12 @@ impl<'d> PiperVoice<'d> {
     }
 
     /// Speaks one sentence's ids: mono samples in `[-1, 1]` at [`Self::sample_rate`].
-    pub fn synthesize_ids(&mut self, device: &runtime::Device<'d>, ids: &[f32], s: &Synthesis) -> Result<Vec<f32>> {
+    pub fn synthesize_ids(
+        &mut self,
+        device: &runtime::Device<'d>,
+        ids: &[f32],
+        s: &Synthesis,
+    ) -> Result<Vec<f32>> {
         let mut audio = Vec::new();
         self.synthesize_ids_chunked(device, ids, s, |chunk| {
             audio.extend_from_slice(chunk);
@@ -248,10 +324,15 @@ impl<'d> PiperVoice<'d> {
             self.limits.phonemes
         );
         let mut rng = Normal::new(s.seed);
-        let input: Vec<f32> =
-            ids.iter().flat_map(|&id| [id, rng.sample() * s.noise_w, rng.sample() * s.noise_w]).collect();
+        let input: Vec<f32> = ids
+            .iter()
+            .flat_map(|&id| [id, rng.sample() * s.noise_w, rng.sample() * s.noise_w])
+            .collect();
         self.front.model.set_rows(ids.len())?;
-        let got = self.front.model.run(device, &[&input], &self.front.outputs)?;
+        let got = self
+            .front
+            .model
+            .run(device, &[&input], &self.front.outputs)?;
         let (logw, stats) = (&got[0], &got[1]);
 
         let mut frames_per_id = durations(logw, s.length_scale);
@@ -270,9 +351,15 @@ impl<'d> PiperVoice<'d> {
             (frames * self.hop) as f32 / self.sample_rate as f32,
             self.limits.frames
         );
-        let z_p = expand_prior(stats, self.hidden, &frames_per_id, s.noise_scale, || rng.sample());
+        let z_p = expand_prior(stats, self.hidden, &frames_per_id, s.noise_scale, || {
+            rng.sample()
+        });
         self.flow.model.set_rows(frames)?;
-        let z = self.flow.model.run(device, &[&z_p], &self.flow.outputs)?.remove(0);
+        let z = self
+            .flow
+            .model
+            .run(device, &[&z_p], &self.flow.outputs)?
+            .remove(0);
 
         let c = self.hidden;
         let mut start = 0;
@@ -283,7 +370,11 @@ impl<'d> PiperVoice<'d> {
             let lo = start.saturating_sub(DECODER_PAD);
             let hi = (start + len + DECODER_PAD).min(frames);
             self.decoder.model.set_rows(hi - lo)?;
-            let audio = self.decoder.model.run(device, &[&z[lo * c..hi * c]], &self.decoder.outputs)?.remove(0);
+            let audio = self
+                .decoder
+                .model
+                .run(device, &[&z[lo * c..hi * c]], &self.decoder.outputs)?
+                .remove(0);
             let skip = (start - lo) * self.hop;
             if !sink(&audio[skip..skip + len * self.hop]) {
                 break;
@@ -302,7 +393,10 @@ struct Normal {
 
 impl Normal {
     fn new(seed: u64) -> Self {
-        Self { state: seed ^ 0x9E37_79B9_7F4A_7C15, spare: None }
+        Self {
+            state: seed ^ 0x9E37_79B9_7F4A_7C15,
+            spare: None,
+        }
     }
 
     fn uniform(&mut self) -> f64 {

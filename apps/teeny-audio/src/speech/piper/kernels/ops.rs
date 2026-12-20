@@ -26,7 +26,8 @@ use teeny_core::graph::{CustomOp, Shape};
 use teeny_core::model::{RawPtr, RuntimeOp};
 
 use super::conv::{
-    Conv1dTiledForward, ConvTranspose1dTiledForward, Mean3Forward, POST_BIAS, POST_RESIDUAL, POST_TANH,
+    Conv1dTiledForward, ConvTranspose1dTiledForward, Mean3Forward, POST_BIAS, POST_RESIDUAL,
+    POST_TANH,
 };
 
 /// Elements per program for elementwise kernels.
@@ -40,7 +41,11 @@ const TILE_CI: i32 = 32;
 /// fp32 accuracy, and on the Arc GPU 5x faster than IEEE); `PIPER_DOT=ieee` or `PIPER_DOT=tf32`
 /// (about 1e-3 relative error) to compare.
 fn dot_precision() -> i32 {
-    match std::env::var("PIPER_DOT").unwrap_or_default().to_ascii_lowercase().as_str() {
+    match std::env::var("PIPER_DOT")
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
         "ieee" => 0,
         "tf32" => 1,
         _ => 2,
@@ -104,8 +109,20 @@ pub struct Conv1d {
 impl Conv1d {
     /// A plain convolution with bias.
     pub fn new(c_in: usize, c_out: usize, width: usize, dilation: usize) -> Self {
-        assert!(width % 2 == 1, "conv1d: same-length padding needs an odd width, not {width}");
-        Self { c_in, c_out, width, dilation, pre: Pre::None, bias: true, residual: Residual::None, tanh: false }
+        assert!(
+            width % 2 == 1,
+            "conv1d: same-length padding needs an odd width, not {width}"
+        );
+        Self {
+            c_in,
+            c_out,
+            width,
+            dilation,
+            pre: Pre::None,
+            bias: true,
+            residual: Residual::None,
+            tanh: false,
+        }
     }
 
     pub fn pre(mut self, pre: Pre) -> Self {
@@ -137,7 +154,11 @@ impl Conv1d {
 
     fn post(&self) -> i32 {
         (if self.bias { POST_BIAS } else { 0 })
-            | (if self.residual != Residual::None { POST_RESIDUAL } else { 0 })
+            | (if self.residual != Residual::None {
+                POST_RESIDUAL
+            } else {
+                0
+            })
             | (if self.tanh { POST_TANH } else { 0 })
     }
 }
@@ -150,7 +171,10 @@ pub struct Conv1dOp<D: FloatBytes + Send + Sync + 'static> {
 
 impl<D: FloatBytes + Send + Sync + 'static> Conv1dOp<D> {
     pub fn new(conv: Conv1d) -> Self {
-        Self { conv, _phantom: PhantomData }
+        Self {
+            conv,
+            _phantom: PhantomData,
+        }
     }
 }
 
@@ -194,9 +218,12 @@ pub struct Conv1dRuntimeOp {
 }
 
 impl RuntimeOp for Conv1dRuntimeOp {
-
     fn n_activation_inputs(&self) -> usize {
-        if self.conv.residual == Residual::Other { 2 } else { 1 }
+        if self.conv.residual == Residual::Other {
+            2
+        } else {
+            1
+        }
     }
 
     fn param_shapes(&self, _input_shapes: &[&[usize]], _output_shape: &[usize]) -> Vec<Vec<usize>> {
@@ -209,7 +236,11 @@ impl RuntimeOp for Conv1dRuntimeOp {
     }
 
     fn param_names(&self) -> &'static [&'static str] {
-        if self.conv.bias { &["weight", "bias"] } else { &["weight"] }
+        if self.conv.bias {
+            &["weight", "bias"]
+        } else {
+            &["weight"]
+        }
     }
 
     fn pack_args(
@@ -230,7 +261,10 @@ impl RuntimeOp for Conv1dRuntimeOp {
         visitor.visit_ptr(match c.residual {
             Residual::None => inputs[0].0,
             Residual::Input => {
-                assert_eq!(c.c_in, c.c_out, "conv1d: a residual input needs C_in == C_out");
+                assert_eq!(
+                    c.c_in, c.c_out,
+                    "conv1d: a residual input needs C_in == C_out"
+                );
                 inputs[0].0
             }
             Residual::Other => {
@@ -246,7 +280,8 @@ impl RuntimeOp for Conv1dRuntimeOp {
     }
 
     fn grid(&self, output_shape: &[usize]) -> [u32; 3] {
-        let tiles = output_shape[0].div_ceil(TILE_T as usize) * self.conv.c_out.div_ceil(TILE_CO as usize);
+        let tiles =
+            output_shape[0].div_ceil(TILE_T as usize) * self.conv.c_out.div_ceil(TILE_CO as usize);
         [tiles as u32, 1, 1]
     }
 }
@@ -268,7 +303,13 @@ impl ConvTranspose1d {
             width.is_multiple_of(stride) && (width - stride).is_multiple_of(2),
             "conv_transpose1d: width {width} must be a multiple of stride {stride}, with even padding"
         );
-        Self { c_in, c_out, width, stride, pre }
+        Self {
+            c_in,
+            c_out,
+            width,
+            stride,
+            pre,
+        }
     }
 
     fn padding(&self) -> usize {
@@ -284,7 +325,10 @@ pub struct ConvTranspose1dOp<D: FloatBytes + Send + Sync + 'static> {
 
 impl<D: FloatBytes + Send + Sync + 'static> ConvTranspose1dOp<D> {
     pub fn new(conv: ConvTranspose1d) -> Self {
-        Self { conv, _phantom: PhantomData }
+        Self {
+            conv,
+            _phantom: PhantomData,
+        }
     }
 }
 
@@ -294,7 +338,10 @@ impl<D: FloatBytes + Send + Sync + 'static> CustomOp for ConvTranspose1dOp<D> {
     }
 
     fn infer_output_shape(&self, input_shapes: &[&Shape]) -> Shape {
-        vec![input_shapes[0][0].map(|t| t * self.conv.stride), Some(self.conv.c_out)]
+        vec![
+            input_shapes[0][0].map(|t| t * self.conv.stride),
+            Some(self.conv.c_out),
+        ]
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -328,7 +375,6 @@ pub struct ConvTranspose1dRuntimeOp {
 }
 
 impl RuntimeOp for ConvTranspose1dRuntimeOp {
-
     fn n_activation_inputs(&self) -> usize {
         1
     }
@@ -353,7 +399,11 @@ impl RuntimeOp for ConvTranspose1dRuntimeOp {
     ) {
         let c = &self.conv;
         assert_eq!(inputs[0].1[1], c.c_in, "conv_transpose1d: input channels");
-        assert_eq!(output_shape[0], inputs[0].1[0] * c.stride, "conv_transpose1d: output length");
+        assert_eq!(
+            output_shape[0],
+            inputs[0].1[0] * c.stride,
+            "conv_transpose1d: output length"
+        );
         visitor.visit_ptr(inputs[0].0);
         visitor.visit_ptr(params[0]);
         visitor.visit_ptr(params[1]);
@@ -368,7 +418,8 @@ impl RuntimeOp for ConvTranspose1dRuntimeOp {
         // Phases x frame tiles (over the input's length, plus one) x channel tiles.
         let c = &self.conv;
         let len_in = output_shape[0] / c.stride;
-        let tiles = c.stride * (len_in + 1).div_ceil(TILE_T as usize) * c.c_out.div_ceil(TILE_CO as usize);
+        let tiles =
+            c.stride * (len_in + 1).div_ceil(TILE_T as usize) * c.c_out.div_ceil(TILE_CO as usize);
         [tiles as u32, 1, 1]
     }
 }
@@ -380,7 +431,9 @@ pub struct Mean3Op<D: FloatBytes + Send + Sync + 'static> {
 
 impl<D: FloatBytes + Send + Sync + 'static> Default for Mean3Op<D> {
     fn default() -> Self {
-        Self { _phantom: PhantomData }
+        Self {
+            _phantom: PhantomData,
+        }
     }
 }
 
@@ -411,7 +464,6 @@ impl<D: FloatBytes + Send + Sync + 'static> CustomOp for Mean3Op<D> {
 pub struct Mean3RuntimeOp;
 
 impl RuntimeOp for Mean3RuntimeOp {
-
     fn n_activation_inputs(&self) -> usize {
         3
     }

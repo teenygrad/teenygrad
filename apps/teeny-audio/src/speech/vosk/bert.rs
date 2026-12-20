@@ -61,25 +61,48 @@ pub struct BertWeights {
 impl BertWeights {
     pub fn open(dir: &Path, name: &str) -> Result<Self> {
         let path = dir.join(format!("{name}.bert.safetensors"));
-        let file = File::open(&path)
-            .with_context(|| format!("opening {} (convert the model with scripts/vosk-convert.py)", path.display()))?;
+        let file = File::open(&path).with_context(|| {
+            format!(
+                "opening {} (convert the model with scripts/vosk-convert.py)",
+                path.display()
+            )
+        })?;
         // SAFETY: read-only, and the file is not modified while it is open.
-        let mmap = unsafe { Mmap::map(&file) }.with_context(|| format!("mapping {}", path.display()))?;
+        let mmap =
+            unsafe { Mmap::map(&file) }.with_context(|| format!("mapping {}", path.display()))?;
         let (hidden, layers, intermediate, max_positions) = {
-            let t = SafeTensors::deserialize(&mmap).with_context(|| format!("reading {}", path.display()))?;
+            let t = SafeTensors::deserialize(&mmap)
+                .with_context(|| format!("reading {}", path.display()))?;
             let shape = |n: &str| -> Result<Vec<usize>> {
-                Ok(t.tensor(n).with_context(|| format!("{}: no {n}", path.display()))?.shape().to_vec())
+                Ok(t.tensor(n)
+                    .with_context(|| format!("{}: no {n}", path.display()))?
+                    .shape()
+                    .to_vec())
             };
             let pos = shape("embeddings.position_embeddings.weight")?;
             let inter = shape("encoder.layer.0.intermediate.dense.weight")?;
             let mut layers = 0;
-            while t.tensor(&format!("encoder.layer.{layers}.output.dense.weight")).is_ok() {
+            while t
+                .tensor(&format!("encoder.layer.{layers}.output.dense.weight"))
+                .is_ok()
+            {
                 layers += 1;
             }
             (pos[1], layers, inter[1], pos[0])
         };
-        ensure!(layers > 0 && hidden % 64 == 0, "{}: not a BERT checkpoint", path.display());
-        Ok(Self { mmap, hidden, heads: hidden / 64, layers, intermediate, max_positions })
+        ensure!(
+            layers > 0 && hidden % 64 == 0,
+            "{}: not a BERT checkpoint",
+            path.display()
+        );
+        Ok(Self {
+            mmap,
+            hidden,
+            heads: hidden / 64,
+            layers,
+            intermediate,
+            max_positions,
+        })
     }
 
     fn tensors(&self) -> SafeTensors<'_> {
@@ -89,17 +112,27 @@ impl BertWeights {
     /// `name` as float32, as stored.
     pub fn tensor(&self, name: &str) -> Result<Vec<f32>> {
         let t = self.tensors();
-        let view = t.tensor(name).with_context(|| format!("ruBert: no tensor {name}"))?;
+        let view = t
+            .tensor(name)
+            .with_context(|| format!("ruBert: no tensor {name}"))?;
         if view.dtype() != Dtype::F32 {
             bail!("ruBert: {name} is {:?}, expected F32", view.dtype());
         }
-        Ok(view.data().as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect())
+        Ok(view
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect())
     }
 
     /// Row `row` of a `[N, hidden]` table, added into `out`.
     fn add_row(&self, name: &str, row: usize, out: &mut [f32]) -> Result<()> {
         let t = self.tensors();
-        let view = t.tensor(name).with_context(|| format!("ruBert: no tensor {name}"))?;
+        let view = t
+            .tensor(name)
+            .with_context(|| format!("ruBert: no tensor {name}"))?;
         let n = view.shape()[0];
         ensure!(row < n, "ruBert: row {row} of {name} (it has {n})");
         let bytes = &view.data()[row * self.hidden * 4..(row + 1) * self.hidden * 4];
@@ -111,7 +144,12 @@ impl BertWeights {
 
     /// The embeddings before their LayerNorm, `[T, hidden]`: word + position + token type 0.
     pub fn embed(&self, tokens: &[u32]) -> Result<Vec<f32>> {
-        ensure!(tokens.len() <= self.max_positions, "{} tokens; ruBert takes at most {}", tokens.len(), self.max_positions);
+        ensure!(
+            tokens.len() <= self.max_positions,
+            "{} tokens; ruBert takes at most {}",
+            tokens.len(),
+            self.max_positions
+        );
         let h = self.hidden;
         let mut x = vec![0.0f32; tokens.len() * h];
         for (t, &id) in tokens.iter().enumerate() {
@@ -143,7 +181,14 @@ fn record(x: &SymTensor, op: CustomData, others: &[&SymTensor], name: &str) -> S
     x.record_custom(op, others, None).named(name.to_string())
 }
 
-fn linear(x: &SymTensor, c_in: usize, c_out: usize, pre: Pre, add: Option<&SymTensor>, name: &str) -> SymTensor {
+fn linear(
+    x: &SymTensor,
+    c_in: usize,
+    c_out: usize,
+    pre: Pre,
+    add: Option<&SymTensor>,
+    name: &str,
+) -> SymTensor {
     let mut c = Conv1d::new(c_in, c_out, 1, 1).pre(pre);
     let others: Vec<&SymTensor> = add.into_iter().collect();
     if add.is_some() {
@@ -159,7 +204,10 @@ fn layer_norm(x: &SymTensor, h: usize, name: &str) -> SymTensor {
 /// Records ruBert on its summed embeddings (`[T, hidden]`), with the weights it fused. Returns
 /// the embeddings' LayerNorm output and each layer's.
 #[allow(clippy::type_complexity)]
-pub fn build_bert(w: &BertWeights, input: &SymTensor) -> Result<(Vec<SymTensor>, HashMap<String, Vec<f32>>)> {
+pub fn build_bert(
+    w: &BertWeights,
+    input: &SymTensor,
+) -> Result<(Vec<SymTensor>, HashMap<String, Vec<f32>>)> {
     let h = w.hidden;
     let mut prepared = HashMap::new();
     let mut x = layer_norm(input, h, "embeddings.LayerNorm");
@@ -187,11 +235,37 @@ pub fn build_bert(w: &BertWeights, input: &SymTensor) -> Result<(Vec<SymTensor>,
         prepared.insert(format!("{l}.attention.self.emb_rel_v"), vec![0.0; 64]);
 
         let qkv = linear(&x, h, 3 * h, Pre::None, None, &format!("{l}.qkv"));
-        let att = record(&qkv, CustomData::new(RelAttentionOp::<f32>::new(w.heads, 64, 0)), &[], &format!("{l}.attention.self"));
-        let y = linear(&att, h, h, Pre::None, Some(&x), &format!("{l}.attention.output.dense"));
+        let att = record(
+            &qkv,
+            CustomData::new(RelAttentionOp::<f32>::new(w.heads, 64, 0)),
+            &[],
+            &format!("{l}.attention.self"),
+        );
+        let y = linear(
+            &att,
+            h,
+            h,
+            Pre::None,
+            Some(&x),
+            &format!("{l}.attention.output.dense"),
+        );
         x = layer_norm(&y, h, &format!("{l}.attention.output.LayerNorm"));
-        let mid = linear(&x, h, w.intermediate, Pre::None, None, &format!("{l}.intermediate.dense"));
-        let y = linear(&mid, w.intermediate, h, Pre::Gelu, Some(&x), &format!("{l}.output.dense"));
+        let mid = linear(
+            &x,
+            h,
+            w.intermediate,
+            Pre::None,
+            None,
+            &format!("{l}.intermediate.dense"),
+        );
+        let y = linear(
+            &mid,
+            w.intermediate,
+            h,
+            Pre::Gelu,
+            Some(&x),
+            &format!("{l}.output.dense"),
+        );
         x = layer_norm(&y, h, &format!("{l}.output.LayerNorm"));
         outs.push(x.clone());
     }
@@ -208,7 +282,12 @@ pub struct Bert<'d> {
 }
 
 impl<'d> Bert<'d> {
-    pub fn open(device: &runtime::Device<'d>, dir: &Path, name: &str, max_tokens: usize) -> Result<Self> {
+    pub fn open(
+        device: &runtime::Device<'d>,
+        dir: &Path,
+        name: &str,
+        max_tokens: usize,
+    ) -> Result<Self> {
         let weights = BertWeights::open(dir, name)?;
         let max_tokens = max_tokens.min(weights.max_positions);
         let (input, graph): (SymTensor, Rc<RefCell<Graph>>) =
@@ -216,22 +295,45 @@ impl<'d> Bert<'d> {
         let (outs, prepared) = build_bert(&weights, &input)?;
         let graph: &Graph = &graph.borrow();
         let lowering = TritonLowering::new();
-        let (_, graph_to_dag) = lowering.lower_with_mapping(graph, LoweringMode::Inference).context("lowering ruBert")?;
+        let (_, graph_to_dag) = lowering
+            .lower_with_mapping(graph, LoweringMode::Inference)
+            .context("lowering ruBert")?;
         let target = runtime::default_target(device)?;
-        let mut model = RuntimeModel::compile(device, graph, &lowering, LoweringMode::Inference, &target, max_tokens, false)
-            .context("compiling ruBert")?;
+        let mut model = RuntimeModel::compile(
+            device,
+            graph,
+            &lowering,
+            LoweringMode::Inference,
+            &target,
+            max_tokens,
+            false,
+        )
+        .context("compiling ruBert")?;
         model.set_trace(std::env::var_os("PIPER_TRACE").is_some_and(|v| v != "0"));
         let slots: Vec<(String, usize, usize)> = model.param_info_named().collect();
         for (name, node, idx) in &slots {
-            let data = weights.param(name, &prepared).with_context(|| format!("ruBert's parameter {name}"))?;
-            model.load_param_f32(*node, *idx, &data).with_context(|| format!("loading {name}"))?;
+            let data = weights
+                .param(name, &prepared)
+                .with_context(|| format!("ruBert's parameter {name}"))?;
+            model
+                .load_param_f32(*node, *idx, &data)
+                .with_context(|| format!("loading {name}"))?;
         }
         let outputs = outs.iter().map(|n| graph_to_dag[n.node_id]).collect();
-        Ok(Self { weights, model, outputs, max_tokens })
+        Ok(Self {
+            weights,
+            model,
+            outputs,
+            max_tokens,
+        })
     }
 
     /// Every stage's output for `tokens`: the embeddings', then each layer's, `[T, hidden]` each.
-    pub fn run_all(&mut self, device: &runtime::Device<'d>, tokens: &[u32]) -> Result<Vec<Vec<f32>>> {
+    pub fn run_all(
+        &mut self,
+        device: &runtime::Device<'d>,
+        tokens: &[u32],
+    ) -> Result<Vec<Vec<f32>>> {
         ensure!(
             !tokens.is_empty() && tokens.len() <= self.max_tokens,
             "{} tokens; ruBert was compiled for 1 to {}",

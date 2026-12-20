@@ -113,8 +113,10 @@ pub fn conv1d_forward<
                 if PRE == 1 {
                     x = T::maximum(x, x * T::full(&[BLOCK], D::from_f64(SLOPE as f64)));
                 } else if PRE == 2 {
-                    x = x * T::full(&[BLOCK], D::from_f64(0.5))
-                        * (T::full(&[BLOCK], D::from_f64(1.0)) + T::erf(x * T::full(&[BLOCK], D::from_f64(0.7071067811865476))));
+                    x = x
+                        * T::full(&[BLOCK], D::from_f64(0.5))
+                        * (T::full(&[BLOCK], D::from_f64(1.0))
+                            + T::erf(x * T::full(&[BLOCK], D::from_f64(0.7071067811865476))));
                 } else if PRE == 3 {
                     x = x * T::sigmoid(x);
                 }
@@ -133,7 +135,16 @@ pub fn conv1d_forward<
         }
     }
     if POST % 2 == 1 {
-        let b = T::load(b_ptr.add_offsets(co), Some(m), Some(zeros), &[], None, None, None, false);
+        let b = T::load(
+            b_ptr.add_offsets(co),
+            Some(m),
+            Some(zeros),
+            &[],
+            None,
+            None,
+            None,
+            false,
+        );
         acc = acc + b;
     }
     if (POST / 2) % 2 == 1 {
@@ -154,7 +165,14 @@ pub fn conv1d_forward<
         let two = T::full(&[BLOCK], D::from_f64(2.0));
         acc = two * T::sigmoid(acc * two) - T::full(&[BLOCK], D::from_f64(1.0));
     }
-    T::store(y_ptr.add_offsets(co + t * C_OUT), acc, Some(m), &[], None, None);
+    T::store(
+        y_ptr.add_offsets(co + t * C_OUT),
+        acc,
+        Some(m),
+        &[],
+        None,
+        None,
+    );
 }
 
 /// [`conv1d_forward`] as tiles for matrix units: a program computes a `BT` x `BCO` tile of
@@ -227,8 +245,10 @@ pub fn conv1d_tiled_forward<
             if PRE == 1 {
                 xt = T::maximum(xt, xt * T::full(&[BT, BCI], D::from_f64(SLOPE as f64)));
             } else if PRE == 2 {
-                xt = xt * T::full(&[BT, BCI], D::from_f64(0.5))
-                    * (T::full(&[BT, BCI], D::from_f64(1.0)) + T::erf(xt * T::full(&[BT, BCI], D::from_f64(0.7071067811865476))));
+                xt = xt
+                    * T::full(&[BT, BCI], D::from_f64(0.5))
+                    * (T::full(&[BT, BCI], D::from_f64(1.0))
+                        + T::erf(xt * T::full(&[BT, BCI], D::from_f64(0.7071067811865476))));
             } else if PRE == 3 {
                 xt = xt * T::sigmoid(xt);
             }
@@ -261,11 +281,30 @@ pub fn conv1d_tiled_forward<
     let y_ok = t2.lt(LEN) & co2.lt(C_OUT);
     let y_zeros = T::zeros::<D>(&[BT, BCO]);
     if POST % 2 == 1 {
-        let b = T::load(b_ptr.add_offsets(co), Some(co_ok), Some(T::zeros::<D>(&[BCO])), &[], None, None, None, false);
+        let b = T::load(
+            b_ptr.add_offsets(co),
+            Some(co_ok),
+            Some(T::zeros::<D>(&[BCO])),
+            &[],
+            None,
+            None,
+            None,
+            false,
+        );
         acc = acc + T::broadcast_to(T::expand_dims(b, 0), &[BT, BCO]);
     }
     if (POST / 2) % 2 == 1 {
-        acc = acc + T::load(r_ptr.add_offsets(y_off), Some(y_ok), Some(y_zeros), &[], None, None, None, false);
+        acc = acc
+            + T::load(
+                r_ptr.add_offsets(y_off),
+                Some(y_ok),
+                Some(y_zeros),
+                &[],
+                None,
+                None,
+                None,
+                false,
+            );
     }
     if POST >= 4 {
         let two = T::full(&[BT, BCO], D::from_f64(2.0));
@@ -314,7 +353,16 @@ pub fn conv_transpose1d_forward<
     // reading input frame (t + P - k) / S.
     let r = (t + P) % S;
     let base = (t + P - r) / S;
-    let mut acc = T::load(b_ptr.add_offsets(co), Some(m), Some(zeros), &[], None, None, None, false);
+    let mut acc = T::load(
+        b_ptr.add_offsets(co),
+        Some(m),
+        Some(zeros),
+        &[],
+        None,
+        None,
+        None,
+        false,
+    );
     for j in 0..K / S {
         let k = r + j * S;
         let src = base - j;
@@ -334,8 +382,10 @@ pub fn conv_transpose1d_forward<
                 if PRE == 1 {
                     x = T::maximum(x, x * T::full(&[BLOCK], D::from_f64(SLOPE as f64)));
                 } else if PRE == 2 {
-                    x = x * T::full(&[BLOCK], D::from_f64(0.5))
-                        * (T::full(&[BLOCK], D::from_f64(1.0)) + T::erf(x * T::full(&[BLOCK], D::from_f64(0.7071067811865476))));
+                    x = x
+                        * T::full(&[BLOCK], D::from_f64(0.5))
+                        * (T::full(&[BLOCK], D::from_f64(1.0))
+                            + T::erf(x * T::full(&[BLOCK], D::from_f64(0.7071067811865476))));
                 } else if PRE == 3 {
                     x = x * T::sigmoid(x);
                 }
@@ -353,7 +403,14 @@ pub fn conv_transpose1d_forward<
             }
         }
     }
-    T::store(y_ptr.add_offsets(co + t * C_OUT), acc, Some(m), &[], None, None);
+    T::store(
+        y_ptr.add_offsets(co + t * C_OUT),
+        acc,
+        Some(m),
+        &[],
+        None,
+        None,
+    );
 }
 
 /// [`conv_transpose1d_forward`] as tiles for matrix units. Output frames `t = m * S + r - P`
@@ -411,12 +468,23 @@ pub fn conv_transpose1d_tiled_forward<
             let ci = T::arange(0, BCI) + c0;
             let x_col = T::broadcast_to(T::expand_dims(ci, 0), &[BT, BCI]);
             let x_ok = src2.ge(0) & src2.lt(LEN_IN) & x_col.lt(C_IN);
-            let mut xt = T::load(x_ptr.add_offsets(src2 * C_IN + x_col), Some(x_ok), Some(x_zeros), &[], None, None, None, false);
+            let mut xt = T::load(
+                x_ptr.add_offsets(src2 * C_IN + x_col),
+                Some(x_ok),
+                Some(x_zeros),
+                &[],
+                None,
+                None,
+                None,
+                false,
+            );
             if PRE == 1 {
                 xt = T::maximum(xt, xt * T::full(&[BT, BCI], D::from_f64(SLOPE as f64)));
             } else if PRE == 2 {
-                xt = xt * T::full(&[BT, BCI], D::from_f64(0.5))
-                    * (T::full(&[BT, BCI], D::from_f64(1.0)) + T::erf(xt * T::full(&[BT, BCI], D::from_f64(0.7071067811865476))));
+                xt = xt
+                    * T::full(&[BT, BCI], D::from_f64(0.5))
+                    * (T::full(&[BT, BCI], D::from_f64(1.0))
+                        + T::erf(xt * T::full(&[BT, BCI], D::from_f64(0.7071067811865476))));
             } else if PRE == 3 {
                 xt = xt * T::sigmoid(xt);
             }
@@ -441,12 +509,28 @@ pub fn conv_transpose1d_tiled_forward<
             c0 += BCI;
         }
     }
-    let b = T::load(b_ptr.add_offsets(co), Some(co.lt(C_OUT)), Some(T::zeros::<D>(&[BCO])), &[], None, None, None, false);
+    let b = T::load(
+        b_ptr.add_offsets(co),
+        Some(co.lt(C_OUT)),
+        Some(T::zeros::<D>(&[BCO])),
+        &[],
+        None,
+        None,
+        None,
+        false,
+    );
     acc = acc + T::broadcast_to(T::expand_dims(b, 0), &[BT, BCO]);
     let t2 = T::broadcast_to(T::expand_dims(m * S + (r - P), 1), &[BT, BCO]);
     let co2 = T::broadcast_to(T::expand_dims(co, 0), &[BT, BCO]);
     let y_ok = t2.ge(0) & t2.lt(LEN_IN * S) & co2.lt(C_OUT);
-    T::store(y_ptr.add_offsets(t2 * C_OUT + co2), acc, Some(y_ok), &[], None, None);
+    T::store(
+        y_ptr.add_offsets(t2 * C_OUT + co2),
+        acc,
+        Some(y_ok),
+        &[],
+        None,
+        None,
+    );
 }
 
 /// `y = (a + b + c) / 3`: HiFi-GAN averages its three resblocks per stage.
@@ -468,9 +552,43 @@ pub fn mean3_forward<T: Triton, D: Float, const BLOCK: i32>(
     let offs = T::arange(0, BLOCK) + T::program_id(Axis::X) * BLOCK;
     let m = offs.lt(N);
     let zeros = T::zeros::<D>(&[BLOCK]);
-    let a = T::load(a_ptr.add_offsets(offs), Some(m), Some(zeros), &[], None, None, None, false);
-    let b = T::load(b_ptr.add_offsets(offs), Some(m), Some(zeros), &[], None, None, None, false);
-    let c = T::load(c_ptr.add_offsets(offs), Some(m), Some(zeros), &[], None, None, None, false);
+    let a = T::load(
+        a_ptr.add_offsets(offs),
+        Some(m),
+        Some(zeros),
+        &[],
+        None,
+        None,
+        None,
+        false,
+    );
+    let b = T::load(
+        b_ptr.add_offsets(offs),
+        Some(m),
+        Some(zeros),
+        &[],
+        None,
+        None,
+        None,
+        false,
+    );
+    let c = T::load(
+        c_ptr.add_offsets(offs),
+        Some(m),
+        Some(zeros),
+        &[],
+        None,
+        None,
+        None,
+        false,
+    );
     let third = T::full(&[BLOCK], D::from_f64(1.0 / 3.0));
-    T::store(y_ptr.add_offsets(offs), (a + b + c) * third, Some(m), &[], None, None);
+    T::store(
+        y_ptr.add_offsets(offs),
+        (a + b + c) * third,
+        Some(m),
+        &[],
+        None,
+        None,
+    );
 }
