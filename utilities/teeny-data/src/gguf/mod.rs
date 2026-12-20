@@ -18,6 +18,9 @@
 //!
 //! Models that ship only as GGUF have no original checkpoint to translate back to, so
 //! they read llama.cpp's tensor names and GGML's `ne` order directly.
+//!
+//! A model split by `llama-gguf-split` (`name-00001-of-00003.gguf`, ...) opens from its
+//! first file: the metadata is the first file's, the tensors are all the files'.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -51,7 +54,9 @@ pub struct Info {
     pub ne: Vec<usize>,
     /// How its elements are stored.
     pub kind: Kind,
-    /// From the start of the data section.
+    /// Which file of a split model holds it.
+    file: usize,
+    /// From the start of that file's data section.
     offset: usize,
 }
 
@@ -66,10 +71,16 @@ impl Info {
     }
 }
 
-/// A memory-mapped GGUF file: its metadata, and where each tensor is.
-pub struct Gguf {
+/// One mapped file: the map and where its data section starts.
+struct File {
     map: Mmap,
     data: usize,
+}
+
+/// A memory-mapped GGUF model, in one file or split across several: its metadata, and
+/// where each tensor is.
+pub struct Gguf {
+    files: Vec<File>,
     /// The metadata, by key.
     pub meta: HashMap<String, Value>,
     /// Each tensor's place, by name.
@@ -131,7 +142,8 @@ impl Cursor<'_> {
 }
 
 impl Gguf {
-    /// The model GGUF in `dir` (or `dir` itself when it is a file).
+    /// The model GGUF in `dir` (or `dir` itself when it is a file): for a split model,
+    /// its first file.
     pub fn find(dir: &Path) -> anyhow::Result<std::path::PathBuf> {
         if dir.is_file() {
             return Ok(dir.to_path_buf());
@@ -143,6 +155,11 @@ impl Gguf {
                 let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
                 !["mmproj", "imatrix"].iter().any(|s| name.starts_with(s))
             })
+            // A split model opens from its first file.
+            .filter(|p| {
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                !name.contains("-of-") || name.contains("-00001-of-")
+            })
             .collect();
         found.sort();
         found
@@ -151,11 +168,64 @@ impl Gguf {
             .ok_or_else(|| anyhow::anyhow!("no .gguf file in {}", dir.display()))
     }
 
-    /// Maps and reads the GGUF file at `path`.
+    /// Opens a GGUF file; for a split model, its first file, which brings the rest.
     ///
     /// # Errors
-    /// If the file cannot be read, is not a GGUF, or a tensor runs past its end.
+    /// If a file is missing, is not a GGUF, or its tensors run past its end.
     pub fn open(path: &Path) -> anyhow::Result<Self> {
+        let (file, meta, mut tensors) = Self::parse(path, 0)?;
+        let mut files = vec![file];
+        let count = match meta.get("split.count") {
+            Some(Value::Int(n)) => usize::try_from(*n)?,
+            _ => 1,
+        };
+        for no in 1..count {
+            let sibling = Self::split_path(path, no, count)?;
+            let (file, _, more) = Self::parse(&sibling, no)?;
+            files.push(file);
+            for (name, info) in more {
+                anyhow::ensure!(
+                    tensors.insert(name.clone(), info).is_none(),
+                    "{name} is in more than one file of {}",
+                    path.display()
+                );
+            }
+        }
+        if let Some(Value::Int(n)) = meta.get("split.tensors.count") {
+            anyhow::ensure!(
+                tensors.len() == usize::try_from(*n)?,
+                "{} names {n} tensors across its {count} files, but they hold {}",
+                path.display(),
+                tensors.len()
+            );
+        }
+        Ok(Self {
+            files,
+            meta,
+            tensors,
+        })
+    }
+
+    /// File `no` (from 0) of the `count` files of a split model whose first is `first`:
+    /// `name-00001-of-00003.gguf` gives `name-00002-of-00003.gguf`.
+    fn split_path(first: &Path, no: usize, count: usize) -> anyhow::Result<std::path::PathBuf> {
+        let name = first.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let suffix = format!("-00001-of-{count:05}.gguf");
+        let stem = name.strip_suffix(&suffix).ok_or_else(|| {
+            anyhow::anyhow!(
+                "{} is split into {count} files, but is not named like its first (*{suffix})",
+                first.display()
+            )
+        })?;
+        Ok(first.with_file_name(format!("{stem}-{:05}-of-{count:05}.gguf", no + 1)))
+    }
+
+    /// Maps one file and reads its header; its tensors are tagged as file `no`.
+    #[allow(clippy::type_complexity)]
+    fn parse(
+        path: &Path,
+        no: usize,
+    ) -> anyhow::Result<(File, HashMap<String, Value>, HashMap<String, Info>)> {
         let f = std::fs::File::open(path)
             .map_err(|e| anyhow::anyhow!("opening {}: {e}", path.display()))?;
         // Safety: the file is read-only for the life of the process.
@@ -190,20 +260,26 @@ impl Gguf {
                 .collect::<anyhow::Result<Vec<_>>>()?;
             let kind = Kind::from_ggml(c.u32()?).map_err(|e| anyhow::anyhow!("{name}: {e}"))?;
             let offset = c.len()?;
-            tensors.insert(name, Info { ne, kind, offset });
+            tensors.insert(
+                name,
+                Info {
+                    ne,
+                    kind,
+                    file: no,
+                    offset,
+                },
+            );
         }
         let data = c.at.div_ceil(align) * align;
-        let g = Self {
-            map,
-            data,
-            meta,
-            tensors,
-        };
-        for (name, info) in &g.tensors {
-            let end = g.data + info.offset + info.kind.bytes(info.elements())?;
-            anyhow::ensure!(end <= g.map.len(), "{name} runs past the end of the file");
+        for (name, info) in &tensors {
+            let end = data + info.offset + info.kind.bytes(info.elements())?;
+            anyhow::ensure!(
+                end <= map.len(),
+                "{name} runs past the end of {}",
+                path.display()
+            );
         }
-        Ok(g)
+        Ok((File { map, data }, meta, tensors))
     }
 
     /// Where the tensor `name` is.
@@ -219,8 +295,9 @@ impl Gguf {
     /// A tensor's encoded bytes.
     pub fn raw(&self, name: &str) -> anyhow::Result<&[u8]> {
         let info = self.info(name)?;
-        let start = self.data + info.offset;
-        Ok(&self.map[start..start + info.kind.bytes(info.elements())?])
+        let file = &self.files[info.file];
+        let start = file.data + info.offset;
+        Ok(&file.map[start..start + info.kind.bytes(info.elements())?])
     }
 
     /// A whole tensor decoded to f32, in GGML order.
@@ -441,6 +518,53 @@ mod tests {
         let info = g.info("w").unwrap();
         assert_eq!((info.elements(), info.row()), (6, 3));
         assert_eq!(g.f32("w").unwrap(), [1., 2., 3., 4., 5., 6.]);
+    }
+
+    /// One file of a model split in two: `w` (3x2) in the first, `v` (2) in the second.
+    fn split_file(no: u64) -> Writer {
+        let mut w = Writer::header(1, if no == 0 { 4 } else { 1 });
+        if no == 0 {
+            w.key("general.architecture", 8);
+            w.str("test");
+            w.key("split.count", 2);
+            w.0.extend(2u16.to_le_bytes());
+            w.key("split.tensors.count", 5);
+            w.0.extend(2i32.to_le_bytes());
+        }
+        w.key("split.no", 2);
+        w.0.extend((no as u16).to_le_bytes());
+        let (name, ne, values): (&str, &[u64], &[f32]) = if no == 0 {
+            ("w", &[3, 2], &[1., 2., 3., 4., 5., 6.])
+        } else {
+            ("v", &[2], &[7., 8.])
+        };
+        w.str(name);
+        w.u32(ne.len() as u32);
+        ne.iter().for_each(|&d| w.u64(d));
+        w.u32(0);
+        w.u64(0);
+        w.pad(32);
+        values.iter().for_each(|v| w.0.extend(v.to_le_bytes()));
+        w
+    }
+
+    #[test]
+    fn test_a_split_model_opens_from_its_first_file() {
+        let dir = tempdir::Dir::new();
+        for no in 0..2 {
+            let path = dir.0.join(format!("m-{:05}-of-00002.gguf", no + 1));
+            std::fs::write(path, &split_file(no).0).unwrap();
+        }
+        let first = Gguf::find(&dir.0).unwrap();
+        assert!(first.ends_with("m-00001-of-00002.gguf"), "{}", first.display());
+        let g = Gguf::open(&first).unwrap();
+        assert_eq!(g.str("general.architecture").unwrap(), "test");
+        assert_eq!(g.f32("w").unwrap(), [1., 2., 3., 4., 5., 6.]);
+        assert_eq!(g.f32("v").unwrap(), [7., 8.]);
+
+        std::fs::remove_file(dir.0.join("m-00002-of-00002.gguf")).unwrap();
+        let err = Gguf::open(&first).err().unwrap().to_string();
+        assert!(err.contains("m-00002-of-00002.gguf"), "{err}");
     }
 
     #[test]
