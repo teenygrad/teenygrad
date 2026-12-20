@@ -21,8 +21,14 @@ use teeny_core::graph::SymTensor;
 use crate::models::decoder::LayerInputs;
 
 mod gqa_attention;
+#[cfg(feature = "qwen4")]
+mod sparse_attention;
 
 pub use gqa_attention::GqaAttention;
+#[cfg(feature = "qwen4")]
+pub use sparse_attention::{
+    Indexer, SparseAttention, SparseAttentionCaches, SparseAttentionKinds, SparseAttentionOut,
+};
 
 /// A layer's attention block: its output, and the step's keys and values for the cache.
 pub struct AttentionOut {
