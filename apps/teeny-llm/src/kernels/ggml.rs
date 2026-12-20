@@ -56,6 +56,8 @@ pub fn ggml_q8_0_forward<T: Triton, D: Float, const ROWS: i32>(
     K: i32,
     TOP_K: i32,
     IDS_STRIDE: i32,
+    IDS_OFFSET: i32,
+    SLOT_INPUTS: i32,
     X_STRIDE: i32,
 ) where
     T: Triton<I32Tensor = <T as Triton>::Tensor<i32>>,
@@ -79,14 +81,18 @@ pub fn ggml_q8_0_forward<T: Triton, D: Float, const ROWS: i32>(
     let mut expert = 0;
     if TOP_K > 0 {
         token = r / TOP_K;
-        expert = T::load_scalar_f32_as_i32(ids_ptr, token * IDS_STRIDE + (r - token * TOP_K));
+        expert = T::load_scalar_f32_as_i32(
+            ids_ptr,
+            token * IDS_STRIDE + IDS_OFFSET + (r - token * TOP_K),
+        );
     }
     let lanes = T::arange(0, ROWS);
     let izeros = T::zeros::<i32>(&[ROWS]);
     let blocks = K / 32;
     let row_bytes = blocks * 34;
     let wbase = (expert * (N / ROWS) + rb) * row_bytes * ROWS;
-    let xbase = token * X_STRIDE;
+    // A slot's own input row, or its token's.
+    let xbase = (token + (r - token) * SLOT_INPUTS) * X_STRIDE;
 
     let mut acc = T::zeros::<D>(&[ROWS]);
     for b in 0..blocks {
@@ -186,6 +192,8 @@ pub fn ggml_q4_k_forward<T: Triton, D: Float, const ROWS: i32>(
     K: i32,
     TOP_K: i32,
     IDS_STRIDE: i32,
+    IDS_OFFSET: i32,
+    SLOT_INPUTS: i32,
     X_STRIDE: i32,
 ) where
     T: Triton<I32Tensor = <T as Triton>::Tensor<i32>>,
@@ -208,14 +216,18 @@ pub fn ggml_q4_k_forward<T: Triton, D: Float, const ROWS: i32>(
     let mut expert = 0;
     if TOP_K > 0 {
         token = r / TOP_K;
-        expert = T::load_scalar_f32_as_i32(ids_ptr, token * IDS_STRIDE + (r - token * TOP_K));
+        expert = T::load_scalar_f32_as_i32(
+            ids_ptr,
+            token * IDS_STRIDE + IDS_OFFSET + (r - token * TOP_K),
+        );
     }
     let lanes = T::arange(0, ROWS);
     let izeros = T::zeros::<i32>(&[ROWS]);
     let blocks = K / 256;
     let row_bytes = blocks * 144;
     let wbase = (expert * (N / ROWS) + rb) * row_bytes * ROWS;
-    let xbase = token * X_STRIDE;
+    // A slot's own input row, or its token's.
+    let xbase = (token + (r - token) * SLOT_INPUTS) * X_STRIDE;
     let tiny_unit = T::full(&[ROWS], D::from_f64(5.960_464_477_539_063e-8));
 
     let mut acc = T::zeros::<D>(&[ROWS]);
@@ -486,6 +498,8 @@ pub fn ggml_q6_k_forward<T: Triton, D: Float, const ROWS: i32>(
     K: i32,
     TOP_K: i32,
     IDS_STRIDE: i32,
+    IDS_OFFSET: i32,
+    SLOT_INPUTS: i32,
     X_STRIDE: i32,
 ) where
     T: Triton<I32Tensor = <T as Triton>::Tensor<i32>>,
@@ -509,14 +523,18 @@ pub fn ggml_q6_k_forward<T: Triton, D: Float, const ROWS: i32>(
     let mut expert = 0;
     if TOP_K > 0 {
         token = r / TOP_K;
-        expert = T::load_scalar_f32_as_i32(ids_ptr, token * IDS_STRIDE + (r - token * TOP_K));
+        expert = T::load_scalar_f32_as_i32(
+            ids_ptr,
+            token * IDS_STRIDE + IDS_OFFSET + (r - token * TOP_K),
+        );
     }
     let lanes = T::arange(0, ROWS);
     let izeros = T::zeros::<i32>(&[ROWS]);
     let blocks = K / 256;
     let row_bytes = blocks * 210;
     let wbase = (expert * (N / ROWS) + rb) * row_bytes * ROWS;
-    let xbase = token * X_STRIDE;
+    // A slot's own input row, or its token's.
+    let xbase = (token + (r - token) * SLOT_INPUTS) * X_STRIDE;
     let tiny_unit = T::full(&[ROWS], D::from_f64(5.960_464_477_539_063e-8));
 
     let mut acc = T::zeros::<D>(&[ROWS]);
@@ -771,6 +789,8 @@ pub fn ggml_iq3_s_forward<T: Triton, D: Float, const ROWS: i32>(
     K: i32,
     TOP_K: i32,
     IDS_STRIDE: i32,
+    IDS_OFFSET: i32,
+    SLOT_INPUTS: i32,
     X_STRIDE: i32,
 ) where
     T: Triton<I32Tensor = <T as Triton>::Tensor<i32>>,
@@ -795,14 +815,18 @@ pub fn ggml_iq3_s_forward<T: Triton, D: Float, const ROWS: i32>(
     let mut expert = 0;
     if TOP_K > 0 {
         token = r / TOP_K;
-        expert = T::load_scalar_f32_as_i32(ids_ptr, token * IDS_STRIDE + (r - token * TOP_K));
+        expert = T::load_scalar_f32_as_i32(
+            ids_ptr,
+            token * IDS_STRIDE + IDS_OFFSET + (r - token * TOP_K),
+        );
     }
     let lanes = T::arange(0, ROWS);
     let izeros = T::zeros::<i32>(&[ROWS]);
     let blocks = K / 256;
     let row_bytes = blocks * 110;
     let wbase = (expert * (N / ROWS) + rb) * row_bytes * ROWS;
-    let xbase = token * X_STRIDE;
+    // A slot's own input row, or its token's.
+    let xbase = (token + (r - token) * SLOT_INPUTS) * X_STRIDE;
     let tiny_unit = T::full(&[ROWS], D::from_f64(5.960_464_477_539_063e-8));
 
     let mut acc = T::zeros::<D>(&[ROWS]);
@@ -1088,14 +1112,28 @@ pub enum Routing {
     /// One `[n, k]` matrix; a row of output per row of input.
     Dense,
     /// `experts` matrices, and `top_k` of them per token, named by an ids input
-    /// (`[T, >= top_k]`, expert ids as f32 at the start of each row). The output has a row
-    /// per (token, slot): `[T * top_k, n]`.
+    /// (`[T, >= top_k]`, the expert ids as f32 in the last `top_k` of each row, as a
+    /// router's `[weights | ids]` row has them). The output has a row per (token, slot):
+    /// `[T * top_k, n]`.
     Experts {
         /// Matrices the weight parameter holds.
         experts: usize,
         /// Experts per token.
         top_k: usize,
+        /// Whether a slot reads its token's input row or its own.
+        inputs: ExpertInputs,
     },
+}
+
+/// The input rows of a routed [`GgmlLinearOp`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpertInputs {
+    /// `[T, k]`: every slot of a token reads the token's row (an expert's gate and up
+    /// projections).
+    PerToken,
+    /// `[T * top_k, k]`: each slot reads its own row (an expert's down projection, on
+    /// what its gate and up made).
+    PerSlot,
 }
 
 /// A bias-free projection with GGML-quantised weights. Its input is `[T, k]`, plus the
@@ -1127,7 +1165,7 @@ impl GgmlLinearOp {
             "{n} outputs are not a multiple of {ROWS}"
         );
         let _ = row_bytes(kind, k);
-        if let Routing::Experts { experts, top_k } = routing {
+        if let Routing::Experts { experts, top_k, .. } = routing {
             assert!(
                 top_k > 0 && top_k <= experts,
                 "top_k {top_k} is not in 1..={experts}"
@@ -1154,6 +1192,16 @@ impl GgmlLinearOp {
             Routing::Experts { top_k, .. } => top_k,
         }
     }
+
+    fn per_slot(&self) -> bool {
+        matches!(
+            self.routing,
+            Routing::Experts {
+                inputs: ExpertInputs::PerSlot,
+                ..
+            }
+        )
+    }
 }
 
 impl CustomOp for GgmlLinearOp {
@@ -1162,7 +1210,12 @@ impl CustomOp for GgmlLinearOp {
     }
 
     fn infer_output_shape(&self, input_shapes: &[&Shape]) -> Shape {
-        vec![input_shapes[0][0].map(|t| t * self.top_k()), Some(self.n)]
+        let rows = if self.per_slot() {
+            input_shapes[0][0]
+        } else {
+            input_shapes[0][0].map(|t| t * self.top_k())
+        };
+        vec![rows, Some(self.n)]
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -1194,6 +1247,7 @@ impl CustomOp for GgmlLinearOp {
                     Routing::Dense => 0,
                     Routing::Experts { top_k, .. } => top_k,
                 },
+                per_slot: self.per_slot(),
             }),
         ))
     }
@@ -1207,6 +1261,8 @@ pub struct GgmlLinearRuntimeOp {
     experts: usize,
     /// 0 for a dense projection.
     top_k: usize,
+    /// Each slot reads its own input row.
+    per_slot: bool,
 }
 
 impl RuntimeOp for GgmlLinearRuntimeOp {
@@ -1234,7 +1290,12 @@ impl RuntimeOp for GgmlLinearRuntimeOp {
         input_shapes: &[&[usize]],
         _resolved: &[usize],
     ) -> Vec<usize> {
-        vec![input_shapes[0][0] * self.top_k.max(1), self.n]
+        let rows = if self.per_slot {
+            input_shapes[0][0]
+        } else {
+            input_shapes[0][0] * self.top_k.max(1)
+        };
+        vec![rows, self.n]
     }
 
     fn param_shapes(&self, _input_shapes: &[&[usize]], _output_shape: &[usize]) -> Vec<Vec<usize>> {
@@ -1312,6 +1373,9 @@ impl RuntimeOp for GgmlLinearRuntimeOp {
         visitor.visit_i32(self.k as i32);
         visitor.visit_i32(self.top_k as i32);
         visitor.visit_i32(ids_stride as i32);
+        // The ids are the last `top_k` of each row.
+        visitor.visit_i32(ids_stride.saturating_sub(self.top_k) as i32);
+        visitor.visit_i32(i32::from(self.per_slot));
         visitor.visit_i32(self.k as i32);
     }
 

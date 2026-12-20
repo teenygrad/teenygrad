@@ -29,5 +29,7 @@ pub mod positions;
 pub use attention::{Attention, AttentionOut, GqaAttention};
 pub use embedding::{Embedding, TokenEmbedding};
 pub use mlp::{GatedMlp, Mlp};
+#[cfg(feature = "qwen4")]
+pub use mlp::{MoeKinds, MoeMlp};
 pub use norm::{Norm, RmsNorm};
 pub use positions::{Positions, Rope};

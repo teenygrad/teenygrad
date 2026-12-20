@@ -37,7 +37,7 @@ use teeny_core::graph::{CustomData, DtypeRepr, Graph, Op, SymTensor};
 use teeny_core::model::LoweringMode;
 use teeny_kernels::graph::TritonLowering;
 use teeny_llm::gguf::quants::{Kind, decode};
-use teeny_llm::kernels::ggml::{GgmlLinearOp, ROWS, Routing, ggml_rows, row_bytes};
+use teeny_llm::kernels::ggml::{ExpertInputs, GgmlLinearOp, ROWS, Routing, ggml_rows, row_bytes};
 use teeny_llm::models::naming::{RecordNamed, name_scope};
 use teeny_runtime as runtime;
 use teeny_runtime::model::RuntimeModel;
@@ -119,8 +119,8 @@ fn run(
     let k = op.k;
     let (first, graph): (SymTensor, Rc<RefCell<Graph>>) =
         SymTensor::input(DtypeRepr::F32, vec![Some(t), Some(k)]);
-    let ids_input = ids.map(|(_, width)| {
-        let shape = vec![Some(t), Some(width)];
+    let ids_input = ids.map(|(ids, width)| {
+        let shape = vec![Some(ids.len() / width), Some(width)];
         let node_id = graph
             .borrow_mut()
             .add_node(Op::Input, vec![], DtypeRepr::F32, shape.clone());
@@ -215,14 +215,43 @@ fn check_experts(kind: Kind, n: usize, k: usize, seed: u64) {
     let mut rng = Rng(seed);
     let raw = blocks(kind, experts * n, k, &mut rng);
     let x: Vec<f32> = (0..t * k).map(|_| rng.unit()).collect();
-    // Rows of three: two expert ids, then a value past them that must not be read.
-    let ids = [2.0, 0.0, 9.0, 1.0, 2.0, 9.0];
+    // A router's rows: a value that must not be read (where its weights are), then the
+    // two expert ids.
+    let ids = [9.0, 2.0, 0.0, 9.0, 1.0, 2.0];
     let weight = ggml_rows(kind, &raw, experts, n, k).expect("regrouping the rows");
-    let op = GgmlLinearOp::new(kind, n, k, Routing::Experts { experts, top_k });
-    let got = run(op, &x, t, Some((&ids, 3)), &weight);
+    let routing = Routing::Experts {
+        experts,
+        top_k,
+        inputs: ExpertInputs::PerToken,
+    };
+    let got = run(
+        GgmlLinearOp::new(kind, n, k, routing),
+        &x,
+        t,
+        Some((&ids, 3)),
+        &weight,
+    );
     let rows = [(0, 2), (0, 0), (1, 1), (1, 2)];
     let want = reference(&raw, kind, n, k, &x, &rows);
     assert_close(&format!("{kind:?} experts"), &got, &want, 1e-5);
+
+    // The same slots, each reading its own row of `xs` (`[T * top_k, k]`).
+    let xs: Vec<f32> = (0..t * top_k * k).map(|_| rng.unit()).collect();
+    let routing = Routing::Experts {
+        experts,
+        top_k,
+        inputs: ExpertInputs::PerSlot,
+    };
+    let got = run(
+        GgmlLinearOp::new(kind, n, k, routing),
+        &xs,
+        t * top_k,
+        Some((&ids, 3)),
+        &weight,
+    );
+    let rows = [(0, 2), (1, 0), (2, 1), (3, 2)];
+    let want = reference(&raw, kind, n, k, &xs, &rows);
+    assert_close(&format!("{kind:?} experts per slot"), &got, &want, 1e-5);
 }
 
 #[test]

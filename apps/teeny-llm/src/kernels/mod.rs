@@ -29,11 +29,13 @@
 
 pub mod attention;
 pub mod embed;
+pub mod expert_combine;
 pub mod gated;
 #[cfg(feature = "gguf")]
 pub mod ggml;
 pub mod last_row;
 pub mod linear;
+pub mod moe;
 pub mod norm;
 pub mod rope;
 
