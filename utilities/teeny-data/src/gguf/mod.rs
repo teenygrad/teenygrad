@@ -32,10 +32,15 @@ use self::quants::Kind;
 /// A metadata value.
 #[derive(Debug, Clone)]
 pub enum Value {
+    /// Any of GGUF's integer types.
     Int(i64),
+    /// `f32` or `f64`.
     Float(f64),
+    /// A bool.
     Bool(bool),
+    /// A UTF-8 string.
     Str(String),
+    /// An array of one type.
     Array(Vec<Value>),
 }
 
@@ -44,6 +49,7 @@ pub enum Value {
 pub struct Info {
     /// GGML's `ne`: innermost (contiguous) dimension first.
     pub ne: Vec<usize>,
+    /// How its elements are stored.
     pub kind: Kind,
     /// From the start of the data section.
     offset: usize,
@@ -60,10 +66,13 @@ impl Info {
     }
 }
 
+/// A memory-mapped GGUF file: its metadata, and where each tensor is.
 pub struct Gguf {
     map: Mmap,
     data: usize,
+    /// The metadata, by key.
     pub meta: HashMap<String, Value>,
+    /// Each tensor's place, by name.
     pub tensors: HashMap<String, Info>,
 }
 
@@ -142,6 +151,10 @@ impl Gguf {
             .ok_or_else(|| anyhow::anyhow!("no .gguf file in {}", dir.display()))
     }
 
+    /// Maps and reads the GGUF file at `path`.
+    ///
+    /// # Errors
+    /// If the file cannot be read, is not a GGUF, or a tensor runs past its end.
     pub fn open(path: &Path) -> anyhow::Result<Self> {
         let f = std::fs::File::open(path)
             .map_err(|e| anyhow::anyhow!("opening {}: {e}", path.display()))?;
@@ -193,6 +206,10 @@ impl Gguf {
         Ok(g)
     }
 
+    /// Where the tensor `name` is.
+    ///
+    /// # Errors
+    /// If there is no such tensor.
     pub fn info(&self, name: &str) -> anyhow::Result<&Info> {
         self.tensors
             .get(name)
@@ -233,12 +250,20 @@ impl Gguf {
         Ok(())
     }
 
+    /// The metadata value `key`.
+    ///
+    /// # Errors
+    /// If there is no such key.
     pub fn get(&self, key: &str) -> anyhow::Result<&Value> {
         self.meta
             .get(key)
             .ok_or_else(|| anyhow::anyhow!("no metadata key {key} in the GGUF"))
     }
 
+    /// The integer `key`.
+    ///
+    /// # Errors
+    /// If the key is missing or not an integer.
     pub fn int(&self, key: &str) -> anyhow::Result<i64> {
         match self.get(key)? {
             Value::Int(v) => Ok(*v),
@@ -246,10 +271,18 @@ impl Gguf {
         }
     }
 
+    /// The integer `key`, as a size.
+    ///
+    /// # Errors
+    /// If the key is missing, not an integer, or negative.
     pub fn usize(&self, key: &str) -> anyhow::Result<usize> {
         Ok(usize::try_from(self.int(key)?)?)
     }
 
+    /// The number `key` (an integer is widened).
+    ///
+    /// # Errors
+    /// If the key is missing or not a number.
     pub fn float(&self, key: &str) -> anyhow::Result<f64> {
         match self.get(key)? {
             Value::Float(v) => Ok(*v),
@@ -258,6 +291,10 @@ impl Gguf {
         }
     }
 
+    /// The string `key`.
+    ///
+    /// # Errors
+    /// If the key is missing or not a string.
     pub fn str(&self, key: &str) -> anyhow::Result<&str> {
         match self.get(key)? {
             Value::Str(v) => Ok(v),
@@ -265,6 +302,10 @@ impl Gguf {
         }
     }
 
+    /// The array `key`.
+    ///
+    /// # Errors
+    /// If the key is missing or not an array.
     pub fn array(&self, key: &str) -> anyhow::Result<&[Value]> {
         match self.get(key)? {
             Value::Array(v) => Ok(v),
@@ -272,6 +313,10 @@ impl Gguf {
         }
     }
 
+    /// The array of bools `key`.
+    ///
+    /// # Errors
+    /// If the key is missing or not an array of bools.
     pub fn bools(&self, key: &str) -> anyhow::Result<Vec<bool>> {
         self.array(key)?
             .iter()
@@ -282,6 +327,10 @@ impl Gguf {
             .collect()
     }
 
+    /// The array of strings `key`.
+    ///
+    /// # Errors
+    /// If the key is missing or not an array of strings.
     pub fn strings(&self, key: &str) -> anyhow::Result<Vec<&str>> {
         self.array(key)?
             .iter()

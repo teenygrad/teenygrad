@@ -16,7 +16,8 @@
 
 //! Data loading for [teenygrad](https://teenygrad.org): model checkpoints from the Hugging
 //! Face hub ([`hub`]), converted once and cached ([`convert`]), memory-mapped `safetensors`
-//! ([`safetensors`]) and, with the `dataset` feature, CSV datasets over HTTP.
+//! ([`safetensors`]), with the `gguf` feature GGUF files and CPU decoders for GGML's block
+//! quantisations ([`gguf`]), and, with the `dataset` feature, CSV datasets over HTTP.
 
 #![warn(missing_docs)]
 
@@ -25,5 +26,7 @@ pub mod convert;
 pub mod dataset;
 /// Error types.
 pub mod error;
+#[cfg(feature = "gguf")]
+pub mod gguf;
 pub mod hub;
 pub mod safetensors;

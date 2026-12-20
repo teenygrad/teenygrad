@@ -18,6 +18,8 @@ dataset = ["dep:tokio", "dep:reqwest", "dep:ndarray", "dep:csv"]
 # Downloading from the Hugging Face hub (`hub::fetch`, `hub::RemoteRepo`). Its TLS stack
 # builds C code, so builds for boards leave it off and get their weights from the host.
 download = ["dep:reqwest", "reqwest/blocking"]
+# GGUF files and GGML's block quantisations (`teeny_data::gguf`), decoded on the CPU.
+gguf = []
 
 [dependencies]
 anyhow = { workspace = true, features = ["std"] }

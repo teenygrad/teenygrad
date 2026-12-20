@@ -30,22 +30,39 @@ const QK_K: usize = 256;
 /// A GGML tensor type this reader decodes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
+    /// 32-bit floats.
     F32,
+    /// IEEE half floats.
     F16,
+    /// bfloat16.
     BF16,
+    /// Blocks of 32: five-bit values with an f16 scale and minimum.
     Q5_1,
+    /// Blocks of 32: int8 values with an f16 scale.
     Q8_0,
+    /// Super-blocks of 256: four-bit values, six-bit sub-block scales and minimums.
     Q4K,
+    /// Super-blocks of 256: Q4_K with a fifth bit per value.
     Q5K,
+    /// Super-blocks of 256: six-bit values, int8 scales per 16.
     Q6K,
+    /// Super-blocks of 256: a 1024-entry codebook of eight magnitudes, with signs.
     IQ2S,
+    /// Super-blocks of 256: a 256-entry codebook of four magnitudes, with signs.
     IQ3XXS,
+    /// Super-blocks of 256: a 512-entry codebook of four magnitudes, with signs.
     IQ3S,
+    /// Super-blocks of 256: IQ4's non-linear values, six-bit sub-block scales.
     IQ4XS,
+    /// Blocks of 32: IQ4's non-linear values with an f16 scale.
     IQ4NL,
 }
 
 impl Kind {
+    /// The kind of GGML type number `id`.
+    ///
+    /// # Errors
+    /// If this reader does not decode the type.
     pub fn from_ggml(id: u32) -> anyhow::Result<Self> {
         Ok(match id {
             0 => Self::F32,
