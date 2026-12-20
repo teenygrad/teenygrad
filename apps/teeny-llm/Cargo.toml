@@ -42,6 +42,9 @@ inkling2 = [
   "dep:teeny-runtime",
   "hf-tokenizer",
 ]
+# Qwen4 (GGUF), on teenygrad's kernels: the GGML projections and its blocks so far (#547).
+# Needs a backend, as the other models do.
+qwen4 = ["gguf", "kernels", "dep:half", "dep:teeny-kernels", "dep:teeny-runtime"]
 # GGUF files and GGML's block quantisations, decoded on the CPU: `teeny_data::gguf`,
 # re-exported as `teeny_llm::gguf` for the models that read them.
 gguf = ["teeny-data/gguf"]
