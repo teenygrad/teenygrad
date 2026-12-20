@@ -116,7 +116,7 @@ mod tests {
     }
 
     #[test]
-    fn reads_the_shared_flag() {
+    fn test_reads_the_shared_flag() {
         assert!(imports_shared_memory(&module(3)));
         assert!(!imports_shared_memory(&module(1)));
         assert!(!imports_shared_memory(b"\0asm\x01\0\0\0"));

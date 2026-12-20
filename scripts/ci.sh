@@ -46,6 +46,8 @@ job_lint() {
     cargo clippy -p teeny-api --all-targets --no-default-features --features inkling2,x86 -- -D warnings
     cargo clippy -p teeny-runtime --all-targets --no-default-features --features x86 -- -D warnings
     cargo clippy -p teeny-cli --all-targets --features x86 -- -D warnings
+    # The WebAssembly driver's tests skip until teenyc has the wasm32-teeny-kernel target.
+    cargo clippy -p teeny-wasm -p teeny-wasm-web --all-targets -- -D warnings
     cargo clippy -p teeny-runtime --all-targets --no-default-features --features host -- -D warnings
     cargo clippy -p teeny-llm --all-targets --no-default-features --features functiongemma3,host -- -D warnings
     cargo clippy -p teeny-cli --all-targets --features host -- -D warnings

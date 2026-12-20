@@ -14,7 +14,6 @@
  * limitations under the License.
  */
 
-
 //! A whole small MLP in one kernel: 4 dense layers with tanh between them, each program running
 //! `BLOCK_M` rows through every layer with the activations kept in registers. Sized for neural
 //! signed-distance fields (3 -> 48 -> 48 -> 48 -> 1); weights are passed zero-padded to
@@ -55,12 +54,22 @@ pub fn fused_mlp4_tanh_forward<
     let row = pid * BLOCK_M;
 
     // x: [M, D_IN] (row-major, already padded to D_IN columns).
-    let x_desc = T::make_tensor_descriptor(x_ptr, &[M, D_IN], &[D_IN, 1], &[BLOCK_M, D_IN], Some(PaddingOption::Zero));
+    let x_desc = T::make_tensor_descriptor(
+        x_ptr,
+        &[M, D_IN],
+        &[D_IN, 1],
+        &[BLOCK_M, D_IN],
+        Some(PaddingOption::Zero),
+    );
     // Weights are stored [K, N] (input-major), so each layer is h @ W with no transpose.
-    let w0_desc = T::make_tensor_descriptor(w0_ptr, &[D_IN, D_HID], &[D_HID, 1], &[D_IN, D_HID], None);
-    let w1_desc = T::make_tensor_descriptor(w1_ptr, &[D_HID, D_HID], &[D_HID, 1], &[D_HID, D_HID], None);
-    let w2_desc = T::make_tensor_descriptor(w2_ptr, &[D_HID, D_HID], &[D_HID, 1], &[D_HID, D_HID], None);
-    let w3_desc = T::make_tensor_descriptor(w3_ptr, &[D_HID, D_OUT], &[D_OUT, 1], &[D_HID, D_OUT], None);
+    let w0_desc =
+        T::make_tensor_descriptor(w0_ptr, &[D_IN, D_HID], &[D_HID, 1], &[D_IN, D_HID], None);
+    let w1_desc =
+        T::make_tensor_descriptor(w1_ptr, &[D_HID, D_HID], &[D_HID, 1], &[D_HID, D_HID], None);
+    let w2_desc =
+        T::make_tensor_descriptor(w2_ptr, &[D_HID, D_HID], &[D_HID, 1], &[D_HID, D_HID], None);
+    let w3_desc =
+        T::make_tensor_descriptor(w3_ptr, &[D_HID, D_OUT], &[D_OUT, 1], &[D_HID, D_OUT], None);
 
     let x = T::load_tensor_descriptor(x_desc, &[row, 0]);
     let w0 = T::load_tensor_descriptor(w0_desc, &[0, 0]);
@@ -70,10 +79,46 @@ pub fn fused_mlp4_tanh_forward<
 
     let hid = T::arange(0, D_HID);
     let outs = T::arange(0, D_OUT);
-    let b0 = T::load(b0_ptr.add_offsets(hid), None, None, &[], None, None, None, false);
-    let b1 = T::load(b1_ptr.add_offsets(hid), None, None, &[], None, None, None, false);
-    let b2 = T::load(b2_ptr.add_offsets(hid), None, None, &[], None, None, None, false);
-    let b3 = T::load(b3_ptr.add_offsets(outs), None, None, &[], None, None, None, false);
+    let b0 = T::load(
+        b0_ptr.add_offsets(hid),
+        None,
+        None,
+        &[],
+        None,
+        None,
+        None,
+        false,
+    );
+    let b1 = T::load(
+        b1_ptr.add_offsets(hid),
+        None,
+        None,
+        &[],
+        None,
+        None,
+        None,
+        false,
+    );
+    let b2 = T::load(
+        b2_ptr.add_offsets(hid),
+        None,
+        None,
+        &[],
+        None,
+        None,
+        None,
+        false,
+    );
+    let b3 = T::load(
+        b3_ptr.add_offsets(outs),
+        None,
+        None,
+        &[],
+        None,
+        None,
+        None,
+        false,
+    );
 
     let one = T::full(&[BLOCK_M, D_HID], 1.0f32);
     let two = T::full(&[BLOCK_M, D_HID], 2.0f32);
@@ -91,6 +136,12 @@ pub fn fused_mlp4_tanh_forward<
     let y = T::dot::<f32, f32>(h, w3, None, InputPrecision::IEEE, None)
         + T::broadcast_to(T::expand_dims(b3, 0), &[BLOCK_M, D_OUT]);
 
-    let y_desc = T::make_tensor_descriptor(y_ptr, &[M, D_OUT], &[D_OUT, 1], &[BLOCK_M, D_OUT], Some(PaddingOption::Zero));
+    let y_desc = T::make_tensor_descriptor(
+        y_ptr,
+        &[M, D_OUT],
+        &[D_OUT, 1],
+        &[BLOCK_M, D_OUT],
+        Some(PaddingOption::Zero),
+    );
     T::store_tensor_descriptor(y_desc, &[row, 0], y);
 }

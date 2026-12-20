@@ -92,7 +92,7 @@ mod tests {
     use super::Capability;
 
     #[test]
-    fn display_round_trips_through_from_str() {
+    fn test_display_round_trips_through_from_str() {
         for cap in [
             Capability::Simd128,
             Capability::RelaxedSimd,

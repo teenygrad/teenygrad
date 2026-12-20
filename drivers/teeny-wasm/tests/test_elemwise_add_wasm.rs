@@ -30,7 +30,7 @@ const BLOCK_SIZE: i32 = 128;
 const N: usize = 1000;
 
 #[test]
-fn elemwise_add_wasm_matches_host() -> anyhow::Result<()> {
+fn test_elemwise_add_wasm_matches_host() -> anyhow::Result<()> {
     dotenv().ok();
     if let Some(why) = teeny_wasm::unavailable() {
         eprintln!("skipped: {why}");

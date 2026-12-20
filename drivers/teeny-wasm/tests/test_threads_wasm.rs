@@ -44,7 +44,7 @@ fn values(n: usize, seed: u64, scale: f32) -> Vec<f32> {
 }
 
 #[test]
-fn fused_mlp_on_worker_pool_matches_one_thread() -> anyhow::Result<()> {
+fn test_fused_mlp_on_worker_pool_matches_one_thread() -> anyhow::Result<()> {
     dotenv().ok();
     if let Some(why) = teeny_wasm::unavailable() {
         eprintln!("skipped: {why}");

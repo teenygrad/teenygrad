@@ -45,7 +45,7 @@ fn values(n: usize, seed: u64, scale: f32) -> Vec<f32> {
 }
 
 #[test]
-fn sdf_mlp_forward_on_wasm_matches_reference() -> anyhow::Result<()> {
+fn test_sdf_mlp_forward_on_wasm_matches_reference() -> anyhow::Result<()> {
     dotenv().ok();
     if let Some(why) = teeny_wasm::unavailable() {
         eprintln!("skipped: {why}");
@@ -171,7 +171,7 @@ fn pad(v: &[f32], len: usize) -> Vec<f32> {
 }
 
 #[test]
-fn fused_sdf_mlp_on_wasm_matches_reference() -> anyhow::Result<()> {
+fn test_fused_sdf_mlp_on_wasm_matches_reference() -> anyhow::Result<()> {
     dotenv().ok();
     if let Some(why) = teeny_wasm::unavailable() {
         eprintln!("skipped: {why}");
