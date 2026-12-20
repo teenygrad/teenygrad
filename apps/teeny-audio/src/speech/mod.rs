@@ -22,6 +22,11 @@
 //! repeats it; [`validate`] refuses what the model cannot do first.
 //! [`EchoSpeechModel`](crate::testing::EchoSpeechModel) is the reference implementation.
 
+#[cfg(feature = "piper")]
+pub mod piper;
+#[cfg(feature = "vosk")]
+pub mod vosk;
+
 use std::pin::Pin;
 
 use futures::future::BoxFuture;
@@ -46,6 +51,19 @@ pub struct SpeechRequest {
     pub speed: f32,
     /// Whether the audio is wanted as it is produced.
     pub stream: bool,
+    /// Finer control, for models that have it; `None` keeps the voice's own setting.
+    pub style: SpeechStyle,
+}
+
+/// How a VITS-style voice (Piper) varies its speech. Not part of OpenAI's API.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SpeechStyle {
+    /// Intonation variation (Piper's `noise_scale`, about 0.667): lower is flatter.
+    pub noise_scale: Option<f32>,
+    /// Rhythm variation (`noise_w`, about 0.8): lower is more even.
+    pub noise_w: Option<f32>,
+    /// Extra silence after each word, in seconds.
+    pub word_pause: Option<f32>,
 }
 
 impl Default for SpeechRequest {
@@ -58,6 +76,7 @@ impl Default for SpeechRequest {
             format: AudioEncoding::Mp3,
             speed: 1.0,
             stream: false,
+            style: SpeechStyle::default(),
         }
     }
 }

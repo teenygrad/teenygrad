@@ -128,6 +128,11 @@ jobs:
           cargo clippy -p teeny-api --all-targets --no-default-features --features inkling2,x86 -- -D warnings
           cargo clippy -p teeny-runtime --all-targets --no-default-features --features x86 -- -D warnings
           cargo clippy -p teeny-cli --all-targets --features x86 -- -D warnings
+          # Piper and Vosk voices (teeny-audio) on x86. `espeak` only compiles here: it links a
+          # libespeak-ng newer than Ubuntu's (see teeny-audio's Cargo.toml), so its tests stay local.
+          cargo clippy -p teeny-audio --all-targets --no-default-features --features vosk -- -D warnings
+          cargo clippy -p teeny-audio --all-targets --features piper,vosk,espeak,x86 -- -D warnings
+          cargo clippy -p teeny-api --all-targets --no-default-features --features vosk,x86 -- -D warnings
           # `host`: the x86 backend on this x86_64 runner, chosen by the build's architecture.
           cargo clippy -p teeny-runtime --all-targets --no-default-features --features host -- -D warnings
           cargo clippy -p teeny-llm --all-targets --no-default-features --features functiongemma3,host -- -D warnings
@@ -319,6 +324,8 @@ jobs:
         run: |
           cargo test -p teeny-llm --no-default-features --features functiongemma3,x86
           cargo test -p teeny-llm --no-default-features --features inkling2,x86
+          # Piper's kernel tests; its and Vosk's model tests skip without the converted voices.
+          cargo test -p teeny-audio --features piper,vosk,x86
 
       # `host` opens the device only on a CPU it supports (AVX2 and FMA here); the test checks
       # that against the runner's own CPU either way.
