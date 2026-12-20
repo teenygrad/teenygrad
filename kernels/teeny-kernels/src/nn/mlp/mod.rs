@@ -15,6 +15,7 @@
  */
 
 pub mod flatten;
+pub mod fused_mlp;
 pub mod linear;
 pub mod linear_w8a8;
 pub mod quant_token;
