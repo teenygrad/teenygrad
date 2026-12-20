@@ -36,6 +36,8 @@ pub mod functiongemma;
 #[cfg(feature = "inkling2")]
 pub mod inkling2;
 mod load;
+#[cfg(feature = "qwen4")]
+pub mod qwen4;
 // What the models' graph builders share.
 #[cfg(any(feature = "functiongemma3", feature = "inkling2", feature = "qwen4"))]
 pub(crate) mod graph;

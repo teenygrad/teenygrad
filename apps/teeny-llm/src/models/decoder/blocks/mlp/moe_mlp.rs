@@ -86,12 +86,14 @@ impl MoeMlp {
         per_slot: Routing,
     ) -> SymTensor {
         let others: Vec<&SymTensor> = ids.into_iter().collect();
-        let project = |x: &SymTensor, kind, n, k, routing| {
-            x.record_named(
+        // The shared expert is dense, and may be stored in f32.
+        let project = |x: &SymTensor, kind, n, k, routing| match routing {
+            Routing::Dense => crate::kernels::ggml::project(x, kind, n, k),
+            Routing::Experts { .. } => x.record_named(
                 CustomData::new(GgmlLinearOp::new(kind, n, k, routing)),
                 &others,
                 None,
-            )
+            ),
         };
         let gate = within("gate_proj", || project(h, gate_up, ff, k, per_token));
         let up = within("up_proj", || project(h, gate_up, ff, k, per_token));
