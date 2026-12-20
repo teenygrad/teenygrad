@@ -382,7 +382,7 @@ mod tests {
     }
 
     #[test]
-    fn reads_metadata_and_tensors() {
+    fn test_a_gguf_file_s_metadata_and_tensors_read_back() {
         let (_dir, path) = sample().save();
         let g = Gguf::open(&path).unwrap();
         assert_eq!(g.str("general.architecture").unwrap(), "test");
@@ -395,7 +395,7 @@ mod tests {
     }
 
     #[test]
-    fn wrong_types_and_missing_names_are_errors() {
+    fn test_wrong_types_and_missing_names_are_errors() {
         let (_dir, path) = sample().save();
         let g = Gguf::open(&path).unwrap();
         assert!(g.int("general.architecture").is_err());
@@ -404,7 +404,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_bad_magic_and_truncation() {
+    fn test_bad_magic_and_truncated_files_are_rejected() {
         let mut w = sample();
         w.0[..4].copy_from_slice(b"GGUX");
         let (_dir, path) = w.save();
@@ -418,7 +418,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_an_unknown_quantisation() {
+    fn test_an_unknown_quantisation_is_rejected() {
         let mut w = sample();
         // The tensor's GGML type follows its two u64 dims.
         let name =

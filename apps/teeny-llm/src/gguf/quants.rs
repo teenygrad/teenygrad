@@ -357,7 +357,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn block_sizes_match_ggml() {
+    fn test_block_sizes_match_ggml() {
         // The static_asserts in ggml-common.h, restated.
         assert_eq!(Kind::Q5_1.block().1, 2 * 2 + 4 + 16);
         assert_eq!(Kind::Q4K.block().1, 2 * 2 + 12 + QK_K / 2);
@@ -370,7 +370,7 @@ mod tests {
     }
 
     #[test]
-    fn q8_0_scales_signed_bytes() {
+    fn test_q8_0_scales_signed_bytes() {
         let mut b = vec![0u8; 34];
         b[..2].copy_from_slice(&f16::from_f32(0.5).to_le_bytes());
         b[2] = 4;
@@ -381,7 +381,7 @@ mod tests {
     }
 
     #[test]
-    fn iq4_xs_uses_the_nonlinear_codebook() {
+    fn test_iq4_xs_uses_the_nonlinear_codebook() {
         // Scale 33 - 32 = 1 in sub-block 0 (low nibble 1, high bits 2 => 0x21 = 33).
         let mut b = vec![0u8; 136];
         b[..2].copy_from_slice(&f16::from_f32(1.0).to_le_bytes());
@@ -395,7 +395,7 @@ mod tests {
     }
 
     #[test]
-    fn iq3_xxs_reads_grid_bytes_and_signs() {
+    fn test_iq3_xxs_reads_grid_bytes_and_signs() {
         let mut b = vec![0u8; 98];
         b[..2].copy_from_slice(&f16::from_f32(2.0).to_le_bytes());
         b[2] = 1; // first grid index of the first group
