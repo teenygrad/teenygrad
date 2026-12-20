@@ -586,10 +586,8 @@ fn test_speaks_text() {
         let path = out.join(format!("teenygrad-{voice}.wav"));
         let mut wav = Vec::new();
         let data = (samples.len() * 2) as u32;
-        for (tag, v) in [(b"RIFF", 36 + data)] {
-            wav.extend(tag);
-            wav.extend(v.to_le_bytes());
-        }
+        wav.extend(b"RIFF");
+        wav.extend((36 + data).to_le_bytes());
         wav.extend(b"WAVEfmt ");
         for v in [16u32, 1 | (1 << 16), rate, rate * 2, 2 | (16 << 16)] {
             wav.extend(v.to_le_bytes());

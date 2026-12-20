@@ -316,7 +316,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn numbers_read_as_words() {
+    fn test_numbers_read_as_words() {
         assert_eq!(number_words(0), "ноль");
         assert_eq!(number_words(21), "двадцать один");
         assert_eq!(number_words(2026), "две тысячи двадцать шесть");
@@ -327,7 +327,7 @@ mod tests {
     }
 
     #[test]
-    fn text_normalizes() {
+    fn test_text_normalizes() {
         assert_eq!(normalize("В 2026 году вышло 3 альбома."), "В две тысячи двадцать шесть году вышло три альбома.");
         assert_eq!(normalize("Версия 1.5, порт 8880."), "Версия один точка пять, порт восемь тысяч восемьсот восемьдесят.");
         assert_eq!(normalize("Файл config — 50%."), "Файл конфиг - пятьдесят процентов.");
@@ -335,7 +335,7 @@ mod tests {
     }
 
     #[test]
-    fn long_sentences_split() {
+    fn test_long_sentences_split() {
         let s = sentences("Первое. Второе предложение, длинное, очень длинное! Третье?", 20);
         assert!(s.iter().all(|x| x.chars().count() <= 20), "{s:?}");
         assert_eq!(s[0], "Первое.");

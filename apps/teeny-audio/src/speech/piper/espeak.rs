@@ -24,7 +24,8 @@
 //! ```
 //!
 //! espeak-ng keeps one global state, so every call holds one process-wide lock. Needs the
-//! `espeak` feature and libespeak-ng (1.52 or later, for the terminator call).
+//! `espeak` feature and a libespeak-ng with `espeak_TextToPhonemesWithTerminator`: espeak-ng's
+//! master branch, as Piper builds it. Releases up to 1.52.0 (and so distribution packages) lack it.
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::{Path, PathBuf};

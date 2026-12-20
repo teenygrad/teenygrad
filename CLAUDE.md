@@ -96,6 +96,7 @@ FXGraph (traced computation) → Compiler → Backends (LLVM/ndarray/Triton)
 - `teeny-compiler`: `ndarray` (on by default); its egg e-graph optimizer is always built
 - `teeny-kernels` and `teeny-runtime`: a backend, `cuda` (default), `riscv` (`qemu` runs RISC-V under QEMU) or `x86` (x86_64, run natively); `teeny-kernels` also has `hardware`, for tests that run kernels on a device. `host` picks the CPU backend for the build's architecture (x86 on x86_64, riscv on riscv64, a compile error elsewhere) and refuses a CPU without AVX2+FMA or RISC-V's V extension when the device opens; the explicit backends win over it. x86 kernel snapshots are a fifth snapshot config: `-p teeny-kernels --no-default-features --features x86,training`
 - `teeny-llm`, `teeny-api` and `teeny-bench`: a feature per model (`functiongemma3`, `inkling2`) plus a backend (`cuda`, `riscv`, `qemu`, `x86`, `host`); `teeny-api` also has a feature per domain (`llm` by default, `audio`, `image`)
+- `teeny-audio`: `piper` (Piper/VITS voices on teenygrad's kernels; needs a backend, `x86` or `cuda`), `vosk` (Vosk's Russian TTS; its text front end alone, the voice with `piper`) and `espeak` (text to phonemes through libespeak-ng, which must be built from espeak-ng's master: releases up to 1.52.0 lack the call it uses); `teeny-api` has `piper` and `vosk` too
 - `teeny-data`: `dataset` (CSV over HTTP, on by default) and `download` (hub downloads; builds C code, so off for boards); `teeny-llm` and `teeny-api` pass `download` through
 - Multiple crates have optional `ndarray` support
 

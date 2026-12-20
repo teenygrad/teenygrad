@@ -18,6 +18,9 @@
 
 // Triton kernels take each tensor and stride as its own argument, as in teeny-kernels.
 #![allow(clippy::too_many_arguments)]
+// Kernel bodies spell 1/sqrt(2) out: teenyc's no_core build cannot resolve
+// `core::f64::consts`, so clippy's suggestion to use it breaks the kernels.
+#![allow(clippy::approx_constant)]
 
 pub mod conv;
 pub mod ops;
