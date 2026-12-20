@@ -72,9 +72,10 @@ fn blocks(kind: Kind, rows: usize, k: usize, rng: &mut Rng) -> Vec<u8> {
     // Where each block keeps its f16 scales, and their size.
     let scales: &[(usize, f32)] = match kind {
         Kind::Q8_0 => &[(0, 0.01)],
-        Kind::Q4K => &[(0, 0.002), (2, 0.002)],
+        Kind::Q4K | Kind::Q5K => &[(0, 0.002), (2, 0.002)],
         Kind::Q6K => &[(208, 0.002)],
-        Kind::IQ3S => &[(0, 0.01)],
+        Kind::IQ3S | Kind::IQ3XXS => &[(0, 0.01)],
+        Kind::IQ4XS => &[(0, 0.0005)],
         other => panic!("no test blocks for {other:?}"),
     };
     for b in raw.chunks_exact_mut(block) {
@@ -292,4 +293,34 @@ fn test_iq3_s_dense_matches_the_decoded_weights() {
 #[test]
 fn test_iq3_s_experts_use_each_slot_s_expert() {
     check_experts(Kind::IQ3S, ROWS, 256, 8);
+}
+
+#[test]
+fn test_q5_k_dense_matches_the_decoded_weights() {
+    check_dense(Kind::Q5K, 2 * ROWS, 512, 3, 9);
+}
+
+#[test]
+fn test_q5_k_experts_use_each_slot_s_expert() {
+    check_experts(Kind::Q5K, ROWS, 256, 10);
+}
+
+#[test]
+fn test_iq3_xxs_dense_matches_the_decoded_weights() {
+    check_dense(Kind::IQ3XXS, 2 * ROWS, 512, 3, 11);
+}
+
+#[test]
+fn test_iq3_xxs_experts_use_each_slot_s_expert() {
+    check_experts(Kind::IQ3XXS, ROWS, 256, 12);
+}
+
+#[test]
+fn test_iq4_xs_dense_matches_the_decoded_weights() {
+    check_dense(Kind::IQ4XS, 2 * ROWS, 512, 3, 13);
+}
+
+#[test]
+fn test_iq4_xs_experts_use_each_slot_s_expert() {
+    check_experts(Kind::IQ4XS, ROWS, 256, 14);
 }
