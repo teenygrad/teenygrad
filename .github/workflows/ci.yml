@@ -113,6 +113,8 @@ jobs:
         run: |
           cargo clippy -p teeny-llm --all-targets -- -D warnings
           cargo clippy -p teeny-llm --all-targets --features download -- -D warnings
+          cargo clippy -p teeny-llm --all-targets --no-default-features --features gguf -- -D warnings
+          cargo clippy -p teeny-data --all-targets --no-default-features --features gguf -- -D warnings
           cargo clippy -p teeny-data --all-targets --no-default-features -- -D warnings
           cargo clippy -p teeny-data --all-targets --features download -- -D warnings
           cargo clippy -p teeny-llm --all-targets --no-default-features --features functiongemma3,riscv -- -D warnings
@@ -237,6 +239,7 @@ jobs:
         run: |
           cargo test -p teeny-llm --no-default-features --features functiongemma3,riscv
           cargo test -p teeny-llm --no-default-features --features inkling2,riscv
+          cargo test -p teeny-data --no-default-features --features gguf
 
   # The x86 backend runs kernels natively on this x86_64 runner, so unlike cuda and riscv its
   # execution tests (`hardware`) run here too, alongside the x86 snapshots. Tests that need

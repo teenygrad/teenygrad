@@ -42,6 +42,9 @@ inkling2 = [
   "dep:teeny-runtime",
   "hf-tokenizer",
 ]
+# GGUF files and GGML's block quantisations, decoded on the CPU: `teeny_data::gguf`,
+# re-exported as `teeny_llm::gguf` for the models that read them.
+gguf = ["teeny-data/gguf"]
 # The kernels shared between models (`teeny_llm::kernels`). Enabled by every model
 # feature; on its own it builds the kernels without any model.
 kernels = ["dep:teeny-core", "dep:teeny-kvcache", "dep:teeny-macros", "dep:teeny-triton"]

@@ -33,6 +33,8 @@ job_lint() {
     # Clippy teeny-llm models (cuda, riscv, x86)
     cargo clippy -p teeny-llm --all-targets -- -D warnings
     cargo clippy -p teeny-llm --all-targets --features download -- -D warnings
+    cargo clippy -p teeny-llm --all-targets --no-default-features --features gguf -- -D warnings
+    cargo clippy -p teeny-data --all-targets --no-default-features --features gguf -- -D warnings
     cargo clippy -p teeny-data --all-targets --no-default-features -- -D warnings
     cargo clippy -p teeny-data --all-targets --features download -- -D warnings
     cargo clippy -p teeny-llm --all-targets --no-default-features --features functiongemma3,riscv -- -D warnings
@@ -80,6 +82,7 @@ job_test() {
     cargo test -p teeny-bench --no-default-features --features inkling2,riscv
     cargo test -p teeny-llm --no-default-features --features functiongemma3,riscv
     cargo test -p teeny-llm --no-default-features --features inkling2,riscv
+    cargo test -p teeny-data --no-default-features --features gguf
 }
 
 job_x86_kernels() {
