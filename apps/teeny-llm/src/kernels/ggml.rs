@@ -1384,6 +1384,29 @@ impl RuntimeOp for GgmlLinearRuntimeOp {
     }
 }
 
+/// A dense projection of `x` (`[T, k]`) to `[T, n]` over weights stored as `kind`: f32
+/// through [`crate::models::graph::linear`] (its `weight` is `[n, k]` f32), and any
+/// of [`KINDS`] through [`GgmlLinearOp`]. GGUF files keep small tensors (gates, norms'
+/// neighbours) in f32 next to quantised ones, so a block takes each tensor's kind.
+#[cfg(feature = "qwen4")]
+pub fn project(
+    x: &teeny_core::graph::SymTensor,
+    kind: Kind,
+    n: usize,
+    k: usize,
+) -> teeny_core::graph::SymTensor {
+    use crate::models::naming::RecordNamed as _;
+    if kind == Kind::F32 {
+        crate::models::graph::linear::<f32>(x, k, n)
+    } else {
+        x.record_named(
+            teeny_core::graph::CustomData::new(GgmlLinearOp::new(kind, n, k, Routing::Dense)),
+            &[],
+            None,
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Kind, ROWS, ggml_rows, row_bytes};

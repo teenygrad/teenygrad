@@ -31,6 +31,8 @@ pub mod attention;
 pub mod embed;
 pub mod expert_combine;
 pub mod gated;
+#[cfg(feature = "qwen4")]
+pub mod gated_delta;
 #[cfg(feature = "gguf")]
 pub mod ggml;
 pub mod last_row;

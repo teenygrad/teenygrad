@@ -25,6 +25,8 @@ pub mod embedding;
 pub mod mlp;
 pub mod norm;
 pub mod positions;
+#[cfg(feature = "qwen4")]
+pub mod recurrent;
 
 pub use attention::{Attention, AttentionOut, GqaAttention};
 pub use embedding::{Embedding, TokenEmbedding};
@@ -33,3 +35,5 @@ pub use mlp::{GatedMlp, Mlp};
 pub use mlp::{MoeKinds, MoeMlp};
 pub use norm::{Norm, RmsNorm};
 pub use positions::{Positions, Rope};
+#[cfg(feature = "qwen4")]
+pub use recurrent::{GatedDeltaNet, GdnKinds, GdnOut};
